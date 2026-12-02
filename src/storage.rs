@@ -275,6 +275,8 @@ pub struct Store {
     route_policy: RoutePolicy,
     mirror_status:
         std::sync::Mutex<std::collections::BTreeMap<String, crate::mirror_worker::Status>>,
+    snapshot_comparisons:
+        std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<AtomicBool>>>,
 }
 
 impl Store {
@@ -449,6 +451,7 @@ impl Store {
             legacy_md5_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            snapshot_comparisons: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -638,7 +641,7 @@ impl Store {
             serials.insert(source.as_str(), base)?;
             filters.insert(source.as_str(), policy.as_str())?;
         }
-        write.commit()?;
+        self.commit_source_write(&source, write)?;
         Ok(())
     }
 
@@ -747,7 +750,7 @@ impl Store {
                 count += 1;
             }
         }
-        write.commit()?;
+        self.commit_source_write(&source, write)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(count)
     }
@@ -955,7 +958,7 @@ impl Store {
             )?;
             serials.insert(source.as_str(), end)?;
         }
-        write.commit()?;
+        self.commit_source_write(&source, write)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(end)
     }
@@ -1097,7 +1100,7 @@ impl Store {
             );
             state.insert(source.as_str(), encoded.as_str())?;
         }
-        write.commit()?;
+        self.commit_source_write(&source, write)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(count)
     }
@@ -1291,7 +1294,7 @@ impl Store {
             )?;
             local_serials.insert(source.as_str(), local_serial)?;
         }
-        write.commit()?;
+        self.commit_source_write(&source, write)?;
         Ok(actions)
     }
 
