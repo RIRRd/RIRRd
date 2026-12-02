@@ -287,6 +287,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess helper for process_exit_rolls_back_reconciliation"]
+    fn crash_reconciliation_child() -> Result<()> {
+        let path = std::env::var_os("RIRRD_RECONCILE_CRASH_TEST_PATH")
+            .context("missing reconciliation crash fixture")?;
+        let store = Store::open(Path::new(&path))?;
+        let changed = parse("aut-num: AS64496\nas-name: UNCOMMITTED\nsource: TEST\n");
+        let exit_without_dropping = std::iter::from_fn(|| std::process::exit(74));
+        store.reconcile_snapshot(
+            "TEST",
+            [Ok(changed)].into_iter().chain(exit_without_dropping),
+        )?;
+        anyhow::bail!("crash helper unexpectedly returned")
+    }
+
+    #[test]
+    fn process_exit_rolls_back_reconciliation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.redb");
+        let store = Store::open(&path)?;
+        let old = seed(&store)?;
+        drop(store);
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "storage::reconcile::tests::crash_reconciliation_child",
+                "--ignored",
+            ])
+            .env("RIRRD_RECONCILE_CRASH_TEST_PATH", &path)
+            .output()?;
+        assert_eq!(child.status.code(), Some(74));
+        let reopened = Store::open(&path)?;
+        assert_eq!(reopened.verify()?, 5);
+        assert_eq!(
+            reopened.first("aut-num", "AS64496", &["TEST".into()])?,
+            Some(old[0].clone())
+        );
+        assert_eq!(reopened.source_serial("TEST")?, None);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn public_reads_continue_while_reconciliation_is_staged() -> Result<()> {
         use std::sync::mpsc::sync_channel;
         let dir = tempfile::tempdir()?;
