@@ -103,12 +103,37 @@ generation until native queries, source serials, memory and disk checks pass.
 A read-only comparison against a snapshot at the same serial can establish
 whether the rebuild removed drift.
 
-Snapshot-only reconciliation keeps unchanged rows and updates one source in a
-transaction. It rejects sources with committed NRTM cursors, so retention-gap
+Ordinary snapshot-only reconciliation keeps unchanged rows and updates one
+source in a transaction. It rejects sources with committed NRTM cursors, so retention-gap
 recovery uses the inactive rebuild procedure above. A periodic common-serial
 comparison or reviewed rebuild remains necessary for detecting historical
 drift on incremental feeds. Advancing a cursor manually cannot supply omitted
 operations.
+
+A confirmed divergence at an unchanged cursor has a narrower offline repair
+path. First verify an immutable complete normalized snapshot and its hash
+against an independent receipt at exactly the candidate's committed serial.
+Open the inactive candidate with the repair-enabled binary and its own
+configuration. The source must have an explicit retained-class filter matching
+the stored policy. The repair rejects authoritative sources, NRTMv4 state,
+downstream journal rows and input outside that policy. It preserves the cursor
+and filter, and rolls back if insertions, modifications and deletions together
+exceed the acknowledged limit of 1 through 4,096 changes. The private online
+snapshot interface retains its snapshot-only behavior.
+
+For example, with source `EXAMPLE` independently verified at serial 12345 and
+at most one expected correction:
+
+```sh
+rust-irrd --config /private/candidate.toml import snapshot \
+  --source EXAMPLE --file /private/EXAMPLE.rpsl --reconcile \
+  --repair-nrtm3-serial 12345 --repair-max-changes 1 \
+  --acknowledge-same-serial-repair
+```
+
+Check the reported insertion/modification/deletion counts against the evidence,
+run `database verify`, and confirm all source serials and unrelated source
+counts before activating the candidate. An identical retry makes zero changes.
 
 ## Snapshot refresh safeguards
 
