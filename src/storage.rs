@@ -36,6 +36,9 @@ use crate::{
 #[path = "storage_maintenance.rs"]
 mod maintenance;
 
+#[path = "storage_reconcile.rs"]
+mod reconcile;
+
 #[path = "storage_queries.rs"]
 mod queries;
 pub(crate) use queries::{InverseFilter, QueryScanLimit};
@@ -86,6 +89,15 @@ const AUTH_AUDIT: TableDefinition<JournalKey, AuditValue> =
 const PROTECTED_NAMES: TableDefinition<Identity<'static>, ()> =
     TableDefinition::new("authoritative_protected_names_v1");
 const NRTM3_RETAINED_OPERATIONS: u64 = 4096;
+
+#[derive(Debug, Default, serde::Serialize, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub objects: u64,
+    pub inserted: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    pub unchanged: u64,
+}
 
 /// One immutable redb snapshot for an entire logical query. It is registry
 /// bound and owned by calculation scopes, never by outgoing response bodies.
