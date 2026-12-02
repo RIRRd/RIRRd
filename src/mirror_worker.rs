@@ -293,7 +293,7 @@ fn fetch_once(
             retries < MAX_CATCHUP_RETRIES && range.1 > start,
             "NRTMv3 mirror response exceeds staging byte limit"
         );
-        let serials = (range.1 - start + 1) / 2;
+        let serials = (range.1 - start).div_ceil(2);
         let serials = serials.min(MAX_CATCHUP_SERIALS);
         requested_end = Some(start + serials - 1);
         retries += 1;
