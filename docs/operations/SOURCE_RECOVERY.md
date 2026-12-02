@@ -59,6 +59,57 @@ before activation: 21 datasets, fifteen incremental feeds and six daily
 snapshots. This is evidence for that prepared image, not a guarantee that every
 upstream will remain available. Consult live telemetry for subsequent status.
 
+Scheduled pulls stage at most 64 MiB per response and share a fifteen-second
+network deadline. If a complete `LAST` transfer exceeds that byte cap, the
+worker validates its staged START header and retries the same first serial with
+a finite range of at most 1,024 serials. Oversized finite responses halve the
+range down to one serial, with at most eleven retries under the original
+network deadline. Each rejected body is discarded before retrying. Only a
+complete response with the expected first serial, an ending serial within the
+requested range, valid operations, matching END and EOF can advance the cursor.
+Ordinary polls retain their existing `LAST` request. A single oversized object,
+an expired serial or a protocol error leaves the last committed data available
+and requires operator review.
+
+A successful finite batch can leave more updates to fetch on subsequent polls.
+The `following` state records a successful check or batch, so compare the
+committed cursor with the peer's advertised serials when diagnosing backlog.
+Filtered feeds keep their advertised serial gaps and class policy during these
+batches. The peer controls retained serial ranges and access policy. RIPE
+documents its current retention and paired-snapshot procedure in its
+[NRTM access guide](https://docs.db.ripe.net/RIPE-Database-Mirror/Access-to-NRTM/).
+IRRd describes inclusive serial ranges and full-reload journal reset in its
+[mirroring guide](https://github.com/irrdnet/irrd/blob/v4.5.4/docs/users/mirroring.rst).
+
+For an actual journal-retention gap, or evidence of silent drift such as a
+missing older LACNIC object while current polls succeed, prepare a replacement
+on a spare host or volume with capacity for its complete database, download
+scratch and rollback image. Keep the coherent serving registry available while
+preparing that inactive replacement. Obtain a complete current snapshot and
+its matching serial from the same configured publisher and serial namespace.
+Preserve encoding, class filters and source identity. Import the snapshot into
+the inactive candidate, then catch up from that verified base using the normal
+`source sync-nrtm3` CLI. Its `--end-serial` option permits finite bootstrap
+batches within the usual transfer cap. Supply `--base-serial` only for the first
+batch, using the serial paired with the snapshot.
+
+Run configuration and database verification on the inactive candidate, check
+each source/class count against its baseline, and compare representative exact,
+origin and set answers. Counts alone cannot detect substitutions or missing
+objects offset by new ones. Before activation, bring every candidate mirror
+cursor at least to the final cursor served by the old generation, coordinating
+that final boundary with the generation switch. Preserve the verified previous
+generation until native queries, source serials, memory and disk checks pass.
+A read-only comparison against a snapshot at the same serial can establish
+whether the rebuild removed drift.
+
+Snapshot-only reconciliation keeps unchanged rows and updates one source in a
+transaction. It rejects sources with committed NRTM cursors, so retention-gap
+recovery uses the inactive rebuild procedure above. A periodic common-serial
+comparison or reviewed rebuild remains necessary for detecting historical
+drift on incremental feeds. Advancing a cursor manually cannot supply omitted
+operations.
+
 ## Snapshot refresh safeguards
 
 Use these safeguards in your own automation:

@@ -63,7 +63,7 @@ pub fn fetch(
     fetch_until(endpoint, source, start, None, timeout, max_bytes)
 }
 
-fn fetch_until(
+pub(crate) fn fetch_until(
     endpoint: SocketAddr,
     source: &str,
     start: u64,
