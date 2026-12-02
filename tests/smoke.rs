@@ -189,20 +189,19 @@ prefixes = ["198.51.100.128/25"]
             command.arg("--delete");
         }
         let mut child = command.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(secrets.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+        let written = child.stdin.take().unwrap().write_all(secrets.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        if let Err(error) = written {
+            // The CLI can reject a mirror before it needs credentials on stdin.
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(!output.status.success());
+        }
+        output
     };
     let contact = person("Test Operator", "OPER-TEST", "ROOT-MNT");
-    assert!(
-        !submit("MIRROR", &contact, "root test secret\n", false)
-            .status
-            .success()
-    );
+    let rejected = submit("MIRROR", &contact, "root test secret\n", false);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("source is not authoritative"));
     let failed = submit("TEST", &contact, "bad test secret\n", false);
     assert!(!failed.status.success());
     assert!(!String::from_utf8_lossy(&failed.stderr).contains("bad test secret"));
