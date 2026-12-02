@@ -55,15 +55,39 @@
     const mirror = row.mirror;
     if (mirror) {
       const checked = mirror.checked_at_unix_seconds, interval = mirror.interval_seconds;
-      if (!Number.isFinite(checked) || checked <= 0 || !Number.isFinite(interval) || interval <= 0 || checked > Date.now() / 1000 + 60) return ['Check unverified', true];
-      const stale = Date.now() / 1000 - checked > Math.max(180, interval * 3);
+      const succeeded = mirror.last_success_unix_seconds ?? checked;
+      const now = Date.now() / 1000;
+      if (!Number.isFinite(checked) || checked <= 0 || !Number.isFinite(succeeded) || succeeded <= 0 || !Number.isFinite(interval) || interval <= 0 || checked > now + 60 || succeeded > now + 60) return ['Check unverified', true];
+      const stale = Math.max(now - checked, now - succeeded) > Math.max(180, interval * 3);
       return stale ? ['Check overdue', true] : mirror.state === 'following' ? ['Live updates', false] : ['Retrying mirror', true];
     }
     if (!publicMode()) return ['Local dataset', false];
-    const imported = Date.parse(row.imported_at);
-    if (!Number.isFinite(imported) || imported > Date.now() + 60000) return ['Snapshot age unknown', true];
-    const stale = Date.now() - imported > 48 * 3600000;
-    return stale ? ['Snapshot overdue', true] : ['Scheduled snapshot', false];
+    const failures = latest?.last_refresh?.failed;
+    if (Array.isArray(failures) && failures.some(item => item.source === row.source)) return ['Snapshot refresh failed', true];
+    const checked = Date.parse(row.snapshot_reconciled_at || row.imported_at);
+    if (!Number.isFinite(checked) || checked > Date.now() + 60000) return ['Snapshot age unknown', true];
+    const stale = Date.now() - checked > 48 * 3600000;
+    return stale ? ['Snapshot check overdue', true] : row.snapshot_reconciled_at ? ['Snapshot checked', false] : ['Scheduled snapshot', false];
+  }
+  function refreshSummary(state) {
+    if (!state || typeof state !== 'object') return null;
+    const completed = Array.isArray(state.completed) ? state.completed.length : 0;
+    const failed = Array.isArray(state.failed) ? state.failed : [];
+    const names = failed.map(item => item.source).filter(name => typeof name === 'string');
+    if (state.state === 'partial') return ['Snapshot refresh incomplete' + (names.length ? ' · failed sources: ' + names.join(', ') : ''), true];
+    if (state.state === 'failed') return ['Snapshot refresh failed · last committed data remains available', true];
+    if (state.state === 'running') return ['Snapshot refresh running · ' + completed + ' sources completed' + (names.length ? ' · failed sources: ' + names.join(', ') : ''), failed.length > 0];
+    if (state.state === 'complete' || state.state === 'ok') {
+      const when = Number.isFinite(Date.parse(state.completed_at)) ? ' · ' + ago(state.completed_at) : '';
+      return ['Snapshot refresh completed' + (completed ? ' · ' + completed + ' sources checked' : '') + when, false];
+    }
+    return null;
+  }
+  function renderRefresh() {
+    const target = el('refresh-observed'), summary = refreshSummary(latest?.last_refresh);
+    target.hidden = !summary;
+    target.textContent = summary ? summary[0] : '';
+    target.classList.toggle('warning', Boolean(summary?.[1]));
   }
   function sourceRows() {
     if (latest?.sources && Array.isArray(latest.sources)) return latest.sources;
@@ -93,7 +117,7 @@
       choose.addEventListener('click', () => { el('source-detail').value = row.source; renderDetail(); }); th.append(choose); tr.append(th);
       for (const value of [Object.keys(counts).length ? count(current) : row.objects == null ? '—' : count(row.objects), count(counts.route), count(counts.route6), count(counts['as-set'])]) { const td = document.createElement('td'); td.textContent = value; tr.append(td); }
       const state = document.createElement('td'); state.append(badge(mode, warning)); tr.append(state);
-      const check = document.createElement('td'), checked = new Date(row.mirror?.checked_at_unix_seconds * 1000), when = row.mirror ? Number.isFinite(checked.getTime()) ? checked.toISOString() : null : row.imported_at;
+      const check = document.createElement('td'), checked = new Date(row.mirror?.checked_at_unix_seconds * 1000), when = row.mirror ? Number.isFinite(checked.getTime()) ? checked.toISOString() : null : row.snapshot_reconciled_at || row.imported_at;
       check.textContent = when ? ago(when) : 'Unreported'; check.title = when || ''; tr.append(check); el('source-rows').append(tr);
     }
     const names = rows.map(row => row.source);
@@ -125,12 +149,16 @@
       for (const [name, value] of values) { const item = document.createElement('li'); item.textContent = name + ': ' + count(value); list.append(item); }
       details.append(title, list); out.append(details);
     }
-    const note = document.createElement('p'); note.className = 'fine'; note.textContent = row.mirror ? 'Committed mirror serial: ' + (row.mirror.serial ?? 'Not reported') + '. Last successful check: ' + (row.mirror.last_success_unix_seconds ? new Date(row.mirror.last_success_unix_seconds * 1000).toISOString() : 'Unreported') : 'Snapshot imported: ' + (row.imported_at || 'Unreported') + '. A snapshot is not a continuous feed.'; out.append(note);
+    const note = document.createElement('p'); note.className = 'fine'; note.textContent = row.mirror ? 'Committed mirror serial: ' + (row.mirror.serial ?? 'Not reported') + '. Last successful check: ' + (row.mirror.last_success_unix_seconds ? new Date(row.mirror.last_success_unix_seconds * 1000).toISOString() : 'Unreported') : (row.snapshot_reconciled_at ? 'Snapshot reconciled: ' + row.snapshot_reconciled_at : 'Snapshot imported: ' + (row.imported_at || 'Unreported')) + '. Publisher timestamps are shown in the receipts below.'; out.append(note);
     for (const file of row.downloads || []) {
       const details = document.createElement('details'), title = document.createElement('summary'), info = document.createElement('p'), hash = document.createElement('pre');
       details.dataset.receipt=file.url;details.open=opened.has(file.url);
       title.textContent = 'Publication receipt · ' + (file.url.split('/').pop() || row.source);
-      info.className = 'fine'; info.textContent = file.url + ' · fetched ' + file.fetched_at + ' · ' + (file.transport_authenticated ? 'HTTPS' : 'Unauthenticated FTP') + (file.mirror_serial != null ? ' · peer serial ' + file.mirror_serial + ' · peer updated ' + file.mirror_last_update : '');
+      const publication = file.last_modified ? ' · publisher snapshot modified ' + file.last_modified : '';
+      const peerSerial = file.mirror_serial != null ? ' · peer serial ' + file.mirror_serial : '';
+      const peerUpdate = file.mirror_last_update ? ' · peer source updated ' + file.mirror_last_update : '';
+      info.className = 'fine';
+      info.textContent = file.url + ' · fetched ' + file.fetched_at + ' · ' + (file.transport_authenticated ? 'HTTPS' : 'Unauthenticated FTP') + publication + peerSerial + peerUpdate + (!publication && !peerUpdate ? ' · publisher timestamp unreported' : '');
       hash.textContent = 'SHA-256: ' + file.sha256; details.append(title, info, hash); out.append(details);
     }
   }
@@ -184,6 +212,7 @@
       for (const group of Object.values(latest.class_counts || {})) for (const [name, value] of Object.entries(group)) totals[name] = (totals[name] || 0) + value;
       text('live-objects', count(latest.total_objects)); text('count-route', count(totals.route)); text('count-route6', count(totals.route6)); text('count-as-set', count(totals['as-set']));
       text('live-observed', latest.observed_at ? 'Observed ' + new Date(latest.observed_at).toLocaleString() + '. Counts include committed incremental edits.' : 'Committed database counts.');
+      renderRefresh();
       if (latest.native_http) {
         el('http-admission').hidden = false; const metrics=el('http-admission-metrics');metrics.replaceChildren();
         for (const [label,value]of [['HTTP attempts',count(latest.native_http.requests)],['Successful HTTP replies',count(latest.native_http.successful)],['Rate limited · 429',count(latest.native_http.rate_limited)],['Admission busy',count(latest.native_http.admission_busy)],['Server errors',count(latest.native_http.server_errors)],['Successful p95',latest.native_http.successful_p95_ms==null?'No samples':latest.native_http.successful_p95_ms.toFixed(3)+' ms']]) {const box=document.createElement('div'),name=document.createElement('span'),number=document.createElement('strong');name.textContent=label;number.textContent=value;box.append(name,number);metrics.append(box);}
@@ -193,11 +222,17 @@
       if (['overview','system'].includes(selected) || force) await refreshHistory(force);
       el('resource-metrics').replaceChildren();
       el('resource-metrics').classList.remove('stale');
-      const cache = latest.service_file_cache_bytes, allocated = latest.database_allocated_bytes;
+      const cache = latest.service_file_cache_bytes;
       const rows = [['Application RAM', bytes(latest.process_rss_bytes), 'Current process resident memory (RSS)'],
         [cache == null ? 'Service total' : 'Service file cache', bytes(cache ?? latest.cgroup_memory_bytes), cache == null ? 'Includes charged cache and kernel memory' : bytes(latest.service_reclaimable_cache_bytes) + ' clean inactive pages; reclaimable estimate'],
         ['CPU · one core = 100%', latest.cpu_percent_one_core == null ? 'Waiting for a second sample' : latest.cpu_percent_one_core.toFixed(2) + '%', 'Current interval, not a lifetime peak'],
-        [allocated == null ? 'Database file' : 'Database on disk', (allocated ?? latest.database_bytes) == null ? 'Not reported' : ((allocated ?? latest.database_bytes) / 1073741824).toFixed(2) + ' GiB', allocated == null ? 'File length; allocated space unavailable' : (latest.database_bytes / 1073741824).toFixed(2) + ' GiB file length']];
+        ['Logical database file', bytes(latest.database_bytes), 'Logical file length']];
+      const volume = latest.shared_storage;
+      if (volume?.shared) {
+        const available = volume.available && Number.isFinite(volume.used_bytes) && Number.isFinite(volume.total_bytes);
+        rows.push(['Shared filesystem used', available ? bytes(volume.used_bytes) : 'Unavailable',
+          available ? bytes(volume.total_bytes) + ' total · All data and metadata on the shared filesystem; count once across service tiers.' : 'Configured shared filesystem counters are unavailable.']);
+      }
       for (const [label, value, detail] of rows) {
         const card = document.createElement('article'), name = document.createElement('span'), number = document.createElement('strong'), note = document.createElement('small'); name.textContent = label; number.textContent = value; note.textContent = detail; card.append(name, number, note); el('resource-metrics').append(card);
       }

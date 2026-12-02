@@ -236,3 +236,5 @@ footer { padding: 22px 36px; color: var(--muted); font-size: 11px; border-top: 1
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; transition: none !important; }
 }
+
+#refresh-observed.warning { color: var(--warning); }
