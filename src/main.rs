@@ -25,6 +25,7 @@ mod route_policy;
 mod rpsl;
 mod scope;
 mod sets;
+mod snapshot_control;
 mod storage;
 mod submission_http;
 mod whois;
@@ -120,6 +121,15 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SourceCommand {
+    /// Reconcile a trusted snapshot through the running daemon's private Unix socket.
+    ReconcileSnapshot {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..=7200))]
+        timeout_seconds: u64,
+    },
     /// Apply a signed NRTMv4 snapshot or delta chain from local files.
     ApplyNrtm4 {
         #[arg(long)]
@@ -272,6 +282,9 @@ enum ImportCommand {
         /// Acknowledge replacement of an authoritative source by a trusted operator.
         #[arg(long)]
         authoritative_restore: bool,
+        /// Reconcile a snapshot-only source offline, retaining unchanged records.
+        #[arg(long, conflicts_with = "authoritative_restore")]
+        reconcile: bool,
         /// Last serial published elsewhere, for rebuilding an older authoritative copy.
         #[arg(long, requires = "authoritative_restore")]
         serial_floor: Option<u64>,
@@ -289,6 +302,33 @@ fn main() -> Result<()> {
         .init();
     let config = Config::load(&cli.config)?;
     match cli.command {
+        Command::Source {
+            command:
+                SourceCommand::ReconcileSnapshot {
+                    source,
+                    file,
+                    timeout_seconds,
+                },
+        } => {
+            ensure!(
+                config.sources.contains(&source)
+                    && !config.authoritative_sources.contains(&source)
+                    && !config.nrtm3_sync.contains_key(&source),
+                "online snapshots require a configured snapshot-only mirror source"
+            );
+            let socket = config
+                .snapshot_control_socket
+                .as_deref()
+                .context("snapshot_control_socket is not configured")?;
+            let report = snapshot_control::request(
+                socket,
+                &source,
+                &file,
+                config.max_snapshot_bytes,
+                Duration::from_secs(timeout_seconds),
+            )?;
+            println!("{report}");
+        }
         Command::Source {
             command:
                 SourceCommand::ApplyNrtm4 {
@@ -455,6 +495,7 @@ fn main() -> Result<()> {
                     source,
                     file,
                     authoritative_restore,
+                    reconcile,
                     serial_floor,
                 },
         } => {
@@ -468,6 +509,8 @@ fn main() -> Result<()> {
             let store = Store::open_with_cache(&config.database, config.database_cache_bytes())?;
             let objects = if authoritative_restore {
                 store.replace_authoritative_source(&source, records, serial_floor)?
+            } else if reconcile {
+                store.reconcile_snapshot(&source, records)?.objects
             } else {
                 store.replace_source(&source, records)?
             };
@@ -809,8 +852,35 @@ async fn serve(
         ),
         None => None,
     };
+    #[cfg(unix)]
+    let snapshot_listener = config
+        .snapshot_control_socket
+        .as_deref()
+        .map(snapshot_control::bind)
+        .transpose()?;
     let (stop, stopped) = watch::channel(false);
     let mut services = JoinSet::new();
+    #[cfg(unix)]
+    if let Some(listener) = snapshot_listener {
+        let sources = config
+            .sources
+            .iter()
+            .filter(|source| {
+                !config.authoritative_sources.contains(*source)
+                    && !config.nrtm3_sync.contains_key(*source)
+            })
+            .cloned()
+            .collect();
+        services.spawn(snapshot_control::serve(
+            listener,
+            store.clone(),
+            sources,
+            config.database.clone(),
+            config.max_snapshot_bytes,
+            config.snapshot_control_reserve_bytes,
+            stopped.clone(),
+        ));
+    }
     let mut peer_slots = HashMap::new();
     for (source, mirror) in &config.nrtm3_sync {
         let slots = peer_slots

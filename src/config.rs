@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DATABASE_CACHE_MIB: usize = 64;
 
+fn default_snapshot_reserve_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
 fn default_database_cache_mib() -> usize {
     DEFAULT_DATABASE_CACHE_MIB
 }
@@ -20,6 +24,10 @@ pub struct Config {
     #[serde(default)]
     pub node: NodeConfig,
     pub database: PathBuf,
+    /// Private Unix control socket for trusted online snapshot reconciliation.
+    pub snapshot_control_socket: Option<PathBuf>,
+    #[serde(default = "default_snapshot_reserve_bytes")]
+    pub snapshot_control_reserve_bytes: u64,
     #[serde(default = "default_database_cache_mib")]
     pub database_cache_mib: usize,
     pub worker_threads: Option<usize>,
@@ -337,6 +345,18 @@ impl Config {
         ensure!(
             (1..=64 * 1024 * 1024 * 1024).contains(&config.max_snapshot_bytes),
             "max_snapshot_bytes must be between 1 byte and 64 GiB"
+        );
+        if let Some(socket) = &config.snapshot_control_socket {
+            ensure!(cfg!(unix), "snapshot control requires Unix sockets");
+            ensure!(
+                socket.is_absolute() && socket.as_os_str().len() <= 100,
+                "snapshot control socket must be an absolute path of at most 100 bytes"
+            );
+        }
+        ensure!(
+            (1024 * 1024..=16 * 1024 * 1024 * 1024)
+                .contains(&config.snapshot_control_reserve_bytes),
+            "snapshot control reserve must be between 1 MiB and 16 GiB"
         );
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
         if config.database.is_relative() {
