@@ -285,6 +285,15 @@ enum ImportCommand {
         /// Reconcile a snapshot-only source offline, retaining unchanged records.
         #[arg(long, conflicts_with = "authoritative_restore")]
         reconcile: bool,
+        /// Keep this exact filtered NRTMv3 cursor during a bounded offline correction.
+        #[arg(long, requires_all = ["reconcile", "repair_max_changes", "acknowledge_same_serial_repair"], value_parser = clap::value_parser!(u64).range(1..))]
+        repair_nrtm3_serial: Option<u64>,
+        /// Maximum inserted, modified and deleted objects in a same-serial correction.
+        #[arg(long, requires = "repair_nrtm3_serial", value_parser = clap::value_parser!(u64).range(1..=4096))]
+        repair_max_changes: Option<u64>,
+        /// Acknowledge independently proven snapshot drift at an unchanged upstream cursor.
+        #[arg(long, requires_all = ["reconcile", "repair_nrtm3_serial", "repair_max_changes"])]
+        acknowledge_same_serial_repair: bool,
         /// Last serial published elsewhere, for rebuilding an older authoritative copy.
         #[arg(long, requires = "authoritative_restore")]
         serial_floor: Option<u64>,
@@ -496,6 +505,9 @@ fn main() -> Result<()> {
                     file,
                     authoritative_restore,
                     reconcile,
+                    repair_nrtm3_serial,
+                    repair_max_changes,
+                    acknowledge_same_serial_repair,
                     serial_floor,
                 },
         } => {
@@ -504,23 +516,79 @@ fn main() -> Result<()> {
                 config.authoritative_sources.contains(&source) == authoritative_restore,
                 "authoritative sources require --authoritative-restore for snapshot replacement"
             );
+            let repair_classes = if repair_nrtm3_serial.is_some() {
+                ensure!(
+                    acknowledge_same_serial_repair && reconcile,
+                    "same-serial repair requires explicit acknowledgement and reconciliation"
+                );
+                ensure!(
+                    !config.nrtm3_serve.contains_key(&source),
+                    "same-serial repair cannot alter a source serving downstream NRTM"
+                );
+                let mirror = config
+                    .nrtm3_sync
+                    .get(&source)
+                    .context("same-serial repair requires a configured filtered mirror")?;
+                ensure!(
+                    !mirror.object_class_filter.is_empty(),
+                    "same-serial repair requires explicit configured retained classes"
+                );
+                Some(mirror.object_class_filter.clone())
+            } else {
+                None
+            };
             let start = Instant::now();
             let records = import::snapshot(&file, config.max_snapshot_bytes)?;
-            let store = Store::open_with_cache(&config.database, config.database_cache_bytes())?;
-            let objects = if authoritative_restore {
+            let store = if repair_nrtm3_serial.is_some() {
+                Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?
+            } else {
+                Store::open_with_cache(&config.database, config.database_cache_bytes())?
+            };
+            let mut changes = None;
+            let objects = if let Some(serial) = repair_nrtm3_serial {
+                let report = store.repair_nrtm3_snapshot(
+                    &source,
+                    serial,
+                    repair_classes
+                        .as_ref()
+                        .context("missing repair source policy")?,
+                    repair_max_changes.context("missing repair change budget")?,
+                    records,
+                )?;
+                let objects = report.objects;
+                changes = Some(report);
+                objects
+            } else if authoritative_restore {
                 store.replace_authoritative_source(&source, records, serial_floor)?
             } else if reconcile {
-                store.reconcile_snapshot(&source, records)?.objects
+                let report = store.reconcile_snapshot(&source, records)?;
+                let objects = report.objects;
+                changes = Some(report);
+                objects
             } else {
                 store.replace_source(&source, records)?
             };
-            println!(
-                "{}",
-                serde_json::json!({
-                    "source": source, "objects": objects, "elapsed_seconds": start.elapsed().as_secs_f64()
-                })
-            );
+            let mut result = serde_json::json!({
+                "source": source, "objects": objects, "elapsed_seconds": start.elapsed().as_secs_f64()
+            });
+            if let Some(report) = changes {
+                let values = serde_json::to_value(report)?;
+                result
+                    .as_object_mut()
+                    .context("invalid reconciliation result")?
+                    .extend(
+                        values
+                            .as_object()
+                            .context("invalid reconciliation report")?
+                            .clone(),
+                    );
+            }
+            if let Some(serial) = repair_nrtm3_serial {
+                result["repaired_serial"] = serial.into();
+            }
+            println!("{result}");
         }
+
         Command::Server {
             repack_to,
             repack_cache_mib,

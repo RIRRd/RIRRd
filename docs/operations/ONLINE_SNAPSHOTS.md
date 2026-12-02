@@ -69,3 +69,27 @@ existing explicit replacement semantics. Large rebaselines and format changes
 should be prepared and verified on an inactive registry with adequate space.
 The production Python workflow and provider rules are maintained with the
 website deployment tools in `tools/live-service/REFRESH.md`.
+
+## Bounded offline same-serial mirror correction
+
+A filtered NRTMv3 mirror can require a narrowly proven correction when its
+snapshot at the committed serial omitted an operation. Stop the daemon and
+preserve a rollback copy first. Independently prove the complete input snapshot,
+exact cursor namespace and discrepancy; this is not a journal-gap recovery mode.
+
+```sh
+rust-irrd --config /etc/rust-irrd/irrd.toml import snapshot \
+  --source SOURCE --file /private-staging/source.rpsl --reconcile \
+  --repair-nrtm3-serial SERIAL --repair-max-changes 1 \
+  --acknowledge-same-serial-repair
+```
+
+All flags are required together. The command opens an existing registry, derives
+retained classes from the configured mirror, and requires an exact transactional
+match of committed serial and pinned filter. Authoritative, NRTMv4 and downstream
+journal sources are excluded. The serial and filter remain unchanged; inserted,
+modified and deleted objects share the explicit budget of 1–4096 changes. Any
+stale cursor, policy mismatch, invalid or incomplete input, or exceeded budget
+rolls back the whole correction. The result reports mutation counts and the
+unchanged `repaired_serial`. Verify the registry and expected object before
+restarting. Routine online snapshot control continues to reject mirrored sources.
