@@ -287,6 +287,51 @@ mod tests {
     }
 
     #[test]
+    fn public_reads_continue_while_reconciliation_is_staged() -> Result<()> {
+        use std::sync::mpsc::sync_channel;
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let old = seed(&store)?;
+        let fresh = parse("aut-num: AS64496\nas-name: NEW\nsource: TEST\n");
+        let (staged, staging) = sync_channel(1);
+        let (resume, resumed) = sync_channel(1);
+        let (observed, observation) = sync_channel(1);
+        std::thread::scope(|scope| -> Result<()> {
+            let writer_store = &store;
+            let writer = scope.spawn(move || {
+                let finish = std::iter::from_fn(|| {
+                    staged.send(()).unwrap();
+                    resumed.recv().unwrap();
+                    None
+                });
+                writer_store.reconcile_snapshot("TEST", [Ok(fresh)].into_iter().chain(finish))
+            });
+            staging.recv_timeout(Duration::from_secs(5))?;
+            let reader = scope.spawn(|| -> Result<()> {
+                let result = store.query_view()?.run(|| -> Result<_> {
+                    Ok((
+                        store.object_count()?,
+                        store.first("aut-num", "AS64496", &["TEST".into()])?,
+                    ))
+                });
+                observed.send(result)?;
+                Ok(())
+            });
+            // Release the writer even if a future regression blocks public reads.
+            let result = observation.recv_timeout(Duration::from_secs(2));
+            resume.send(())?;
+            writer.join().unwrap()?;
+            reader.join().unwrap()?;
+            let (count, object) = result??;
+            assert_eq!(count, 5);
+            assert_eq!(object, Some(old[0].clone()));
+            Ok(())
+        })?;
+        assert_eq!(store.verify()?, 2);
+        Ok(())
+    }
+
+    #[test]
     fn reconciliation_preserves_pinned_queries_until_the_commit_is_visible() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(&dir.path().join("registry.redb"))?;
