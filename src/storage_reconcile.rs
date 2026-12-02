@@ -7,6 +7,28 @@ const MAX_IDENTITIES: u64 = 10_000_000;
 const MAX_IDENTITY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHANGED_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+enum ReconcileMode<'a> {
+    SnapshotOnly,
+    RepairNrtm3 {
+        serial: u64,
+        classes: &'a HashSet<String>,
+        max_changes: u64,
+    },
+}
+
+impl ReconcileMode<'_> {
+    fn check_changes(self, report: &ReconcileReport) -> Result<()> {
+        if let Self::RepairNrtm3 { max_changes, .. } = self {
+            ensure!(
+                report.inserted + report.modified + report.deleted <= max_changes,
+                "same-serial repair exceeds the acknowledged change limit"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     /// Refresh a snapshot-only mirror in one commit, retaining unchanged rows.
     /// Input uses the same parsed canonical identities as ordinary imports.
@@ -23,10 +45,53 @@ impl Store {
         self.reconcile_snapshot_if(source, objects, || true)
     }
 
+    /// Repair confirmed drift on an inactive filtered mirror at its exact cursor.
+    /// The caller independently verifies snapshot provenance at the same serial.
+    /// The stored cursor and class filter remain unchanged. The bounded change
+    /// acknowledgement includes insertions, modifications and deletions.
+    pub fn repair_nrtm3_snapshot(
+        &self,
+        source: &str,
+        expected_serial: u64,
+        classes: &HashSet<String>,
+        max_changes: u64,
+        objects: impl IntoIterator<Item = Result<Object>>,
+    ) -> Result<ReconcileReport> {
+        ensure!(
+            (1..=4096).contains(&max_changes),
+            "same-serial repair change limit must be between 1 and 4096"
+        );
+        self.reconcile_inner(
+            source,
+            objects,
+            ReconcileMode::RepairNrtm3 {
+                serial: expected_serial,
+                classes,
+                max_changes,
+            },
+            || true,
+        )
+    }
+
     pub(crate) fn reconcile_snapshot_if(
         &self,
         source: &str,
         objects: impl IntoIterator<Item = Result<Object>>,
+        should_continue: impl FnMut() -> bool,
+    ) -> Result<ReconcileReport> {
+        self.reconcile_inner(
+            source,
+            objects,
+            ReconcileMode::SnapshotOnly,
+            should_continue,
+        )
+    }
+
+    fn reconcile_inner(
+        &self,
+        source: &str,
+        objects: impl IntoIterator<Item = Result<Object>>,
+        mode: ReconcileMode<'_>,
         mut should_continue: impl FnMut() -> bool,
     ) -> Result<ReconcileReport> {
         let source = canonical_source(source)?;
@@ -48,21 +113,78 @@ impl Store {
         {
             reject_nrtm4_source(&write, &source)?;
             reject_authoritative_source(&write, &source)?;
-            ensure!(
-                write.open_table(SERIALS)?.get(source.as_str())?.is_none()
-                    && write
-                        .open_table(MIRROR_FILTERS)?
-                        .get(source.as_str())?
-                        .is_none(),
-                "snapshot reconciliation requires a source without an NRTM cursor"
-            );
-            let mut seen = seen_write.open_table(SEEN)?;
             let mut records = write.open_table(OBJECTS)?;
+            match mode {
+                ReconcileMode::SnapshotOnly => {
+                    ensure!(
+                        write.open_table(SERIALS)?.get(source.as_str())?.is_none()
+                            && write
+                                .open_table(MIRROR_FILTERS)?
+                                .get(source.as_str())?
+                                .is_none(),
+                        "snapshot reconciliation requires a source without an NRTM cursor"
+                    );
+                }
+                ReconcileMode::RepairNrtm3 {
+                    serial, classes, ..
+                } => {
+                    ensure!(
+                        !classes.is_empty()
+                            && classes.len() <= 22
+                            && classes
+                                .iter()
+                                .all(|class| crate::rpsl::supported_class(class)),
+                        "same-serial repair requires an explicit supported class filter"
+                    );
+                    ensure!(
+                        write
+                            .open_table(SERIALS)?
+                            .get(source.as_str())?
+                            .is_some_and(|value| value.value() == serial),
+                        "same-serial repair cursor changed or is absent"
+                    );
+                    let mut policy = classes.iter().map(String::as_str).collect::<Vec<_>>();
+                    policy.sort_unstable();
+                    let policy = policy.join(",");
+                    ensure!(
+                        write
+                            .open_table(MIRROR_FILTERS)?
+                            .get(source.as_str())?
+                            .is_some_and(|value| value.value() == policy),
+                        "same-serial repair class policy changed or is absent"
+                    );
+                    ensure!(
+                        write
+                            .open_table(JOURNAL)?
+                            .range((source.as_str(), 0)..=(source.as_str(), u64::MAX))?
+                            .next()
+                            .transpose()?
+                            .is_none(),
+                        "same-serial repair cannot retain a downstream journal"
+                    );
+                    ensure!(
+                        check_source_classes(
+                            &records,
+                            &source,
+                            |class| classes.contains(class),
+                            "same-serial repair source contains a class outside its policy",
+                        )?,
+                        "same-serial repair requires an existing nonempty mirror"
+                    );
+                }
+            }
+            let mut seen = seen_write.open_table(SEEN)?;
             let mut indexes = WriteIndexes::open(&write)?;
             for object in objects {
                 ensure!(should_continue(), "snapshot reconciliation cancelled");
                 let object = object?;
                 let identity = validate_identity(&source, &object)?;
+                if let ReconcileMode::RepairNrtm3 { classes, .. } = mode {
+                    ensure!(
+                        classes.contains(&object.class),
+                        "same-serial repair snapshot contains a class outside its policy"
+                    );
+                }
                 report.objects += 1;
                 identity_bytes = identity_bytes
                     .checked_add((object.class.len() + object.key.len()) as u64)
@@ -103,6 +225,7 @@ impl Store {
                 } else {
                     report.inserted += 1;
                 }
+                mode.check_changes(&report)?;
             }
             ensure!(report.objects > 0, "snapshot has no objects");
             let next_source = format!("{source}\0");
@@ -132,6 +255,7 @@ impl Store {
                 let (identity, text) = entry?;
                 indexes.remove(identity.value(), text.value())?;
                 report.deleted += 1;
+                mode.check_changes(&report)?;
             }
             ensure!(should_continue(), "snapshot reconciliation cancelled");
         }
@@ -160,6 +284,251 @@ mod tests {
         store.replace_source("TEST", old.iter().cloned().map(Ok))?;
         store.replace_source("OTHER", [Ok(parse("aut-num: AS64496\nsource: OTHER\n"))])?;
         Ok(old)
+    }
+
+    fn repair_fixture(store: &Store) -> Result<(Vec<Object>, HashSet<String>)> {
+        let objects = seed(store)?;
+        let classes = ["aut-num", "route", "inetnum", "as-block", "as-set"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        store.confirm_mirror_base("TEST", 565865, &classes)?;
+        Ok((objects, classes))
+    }
+
+    #[test]
+    fn same_serial_repair_preserves_policy_cursors_and_unrelated_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let (mut objects, classes) = repair_fixture(&store)?;
+        store.apply_nrtm3(
+            "OTHER",
+            (1, 1),
+            Some(0),
+            [Ok(Operation {
+                kind: Kind::Add,
+                serial: 1,
+                object: parse("aut-num: AS64497\nsource: OTHER\n"),
+            })],
+        )?;
+        let other = store.first("aut-num", "AS64497", &["OTHER".into()])?;
+        let before_policy = store
+            .db
+            .begin_read()?
+            .open_table(MIRROR_FILTERS)?
+            .get("TEST")?
+            .unwrap()
+            .value()
+            .to_owned();
+        objects.push(parse("as-set: AS-REPAIR\nmembers: AS64497\nsource: TEST\n"));
+        let report = store.repair_nrtm3_snapshot(
+            "test",
+            565865,
+            &classes,
+            1,
+            objects.iter().cloned().map(Ok),
+        )?;
+        assert_eq!(
+            report,
+            ReconcileReport {
+                objects: 5,
+                inserted: 1,
+                unchanged: 4,
+                ..ReconcileReport::default()
+            }
+        );
+        assert_eq!(store.source_serial("TEST")?, Some(565865));
+        assert_eq!(store.source_serial("OTHER")?, Some(1));
+        assert_eq!(store.first("aut-num", "AS64497", &["OTHER".into()])?, other);
+        let read = store.db.begin_read()?;
+        assert_eq!(
+            read.open_table(MIRROR_FILTERS)?
+                .get("TEST")?
+                .unwrap()
+                .value(),
+            before_policy
+        );
+        assert_eq!(read.open_table(JOURNAL)?.len()?, 1);
+        assert!(read.open_table(JOURNAL)?.get(("OTHER", 1))?.is_some());
+        assert_eq!(store.verify()?, 7);
+        let retry = store.repair_nrtm3_snapshot(
+            "TEST",
+            565865,
+            &classes,
+            1,
+            objects.iter().cloned().map(Ok),
+        )?;
+        assert_eq!(
+            retry,
+            ReconcileReport {
+                objects: 5,
+                unchanged: 5,
+                ..ReconcileReport::default()
+            }
+        );
+        assert!(
+            store
+                .reconcile_snapshot("TEST", objects.into_iter().map(Ok))
+                .is_err()
+        );
+        assert_eq!(store.source_serial("TEST")?, Some(565865));
+        Ok(())
+    }
+
+    #[test]
+    fn same_serial_repair_pins_cursor_filter_and_change_acknowledgement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let (old, classes) = repair_fixture(&store)?;
+        assert!(
+            store
+                .repair_nrtm3_snapshot("TEST", 565864, &classes, 1, old.iter().cloned().map(Ok))
+                .is_err()
+        );
+        let mut other_policy = classes.clone();
+        other_policy.insert("route6".into());
+        assert!(
+            store
+                .repair_nrtm3_snapshot(
+                    "TEST",
+                    565865,
+                    &other_policy,
+                    1,
+                    old.iter().cloned().map(Ok)
+                )
+                .is_err()
+        );
+        for limit in [0, 4097] {
+            assert!(
+                store
+                    .repair_nrtm3_snapshot(
+                        "TEST",
+                        565865,
+                        &classes,
+                        limit,
+                        old.iter().cloned().map(Ok)
+                    )
+                    .is_err()
+            );
+        }
+        let asset = parse("as-set: AS-REPAIR\nmembers: AS64497\nsource: TEST\n");
+        let mut too_many = old.clone();
+        too_many[0] = parse("aut-num: AS64496\nas-name: CHANGED\nsource: TEST\n");
+        too_many.push(asset.clone());
+        assert!(
+            store
+                .repair_nrtm3_snapshot("TEST", 565865, &classes, 1, too_many.into_iter().map(Ok))
+                .is_err()
+        );
+        let mut with_deletion = old[..3].to_vec();
+        with_deletion.push(asset);
+        assert!(
+            store
+                .repair_nrtm3_snapshot(
+                    "TEST",
+                    565865,
+                    &classes,
+                    1,
+                    with_deletion.into_iter().map(Ok)
+                )
+                .is_err()
+        );
+        assert_eq!(store.verify()?, 5);
+        assert_eq!(
+            store.first("aut-num", "AS64496", &["TEST".into()])?,
+            Some(old[0].clone())
+        );
+        assert!(
+            store
+                .first("as-set", "AS-REPAIR", &["TEST".into()])?
+                .is_none()
+        );
+        assert_eq!(store.source_serial("TEST")?, Some(565865));
+        Ok(())
+    }
+
+    #[test]
+    fn same_serial_repair_rolls_back_terminal_errors_and_forbidden_input() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let (old, classes) = repair_fixture(&store)?;
+        let asset = parse("as-set: AS-REPAIR\nsource: TEST\n");
+        let cases = [
+            vec![
+                Ok(asset.clone()),
+                Err(anyhow::anyhow!("truncated snapshot")),
+            ],
+            vec![
+                Ok(asset.clone()),
+                Ok(parse("as-set: as-repair\nsource: TEST\n")),
+            ],
+            vec![
+                Ok(asset.clone()),
+                Ok(parse("aut-num: AS64497\nsource: OTHER\n")),
+            ],
+            vec![
+                Ok(asset),
+                Ok(parse(
+                    "route6: 2001:db8::/32\norigin: AS64497\nsource: TEST\n",
+                )),
+            ],
+            vec![],
+        ];
+        for objects in cases {
+            assert!(
+                store
+                    .repair_nrtm3_snapshot("TEST", 565865, &classes, 1, objects)
+                    .is_err()
+            );
+            assert_eq!(store.verify()?, 5);
+            assert_eq!(
+                store.first("aut-num", "AS64496", &["TEST".into()])?,
+                Some(old[0].clone())
+            );
+            assert!(
+                store
+                    .first("as-set", "AS-REPAIR", &["TEST".into()])?
+                    .is_none()
+            );
+            assert_eq!(store.source_serial("TEST")?, Some(565865));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_serial_repair_rejects_downstream_journals_and_absent_policy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let (old, classes) = repair_fixture(&store)?;
+        let write = store.db.begin_write()?;
+        write.open_table(JOURNAL)?.insert(
+            ("TEST", 565865),
+            (true, "aut-num", "AS64496", old[0].text.as_str()),
+        )?;
+        write.commit()?;
+        let error = store
+            .repair_nrtm3_snapshot("TEST", 565865, &classes, 1, old.iter().cloned().map(Ok))
+            .unwrap_err();
+        assert!(error.to_string().contains("downstream journal"));
+        assert!(
+            store
+                .db
+                .begin_read()?
+                .open_table(JOURNAL)?
+                .get(("TEST", 565865))?
+                .is_some()
+        );
+        let write = store.db.begin_write()?;
+        write.open_table(JOURNAL)?.remove(("TEST", 565865))?;
+        write.open_table(MIRROR_FILTERS)?.remove("TEST")?;
+        write.commit()?;
+        let error = store
+            .repair_nrtm3_snapshot("TEST", 565865, &classes, 1, old.into_iter().map(Ok))
+            .unwrap_err();
+        assert!(error.to_string().contains("class policy"));
+        assert_eq!(store.verify()?, 5);
+        assert_eq!(store.source_serial("TEST")?, Some(565865));
+        Ok(())
     }
 
     #[test]
@@ -270,6 +639,19 @@ mod tests {
         let serial = store.source_local_serial("TEST")?;
         assert!(store.reconcile_snapshot("TEST", [Ok(object)]).is_err());
         assert_eq!(store.source_local_serial("TEST")?, serial);
+        assert!(
+            store
+                .repair_nrtm3_snapshot(
+                    "TEST",
+                    565865,
+                    &["aut-num".into()].into(),
+                    1,
+                    [Ok(parse("aut-num: AS64496\nsource: TEST\n"))]
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("authoritative")
+        );
         let state =
             crate::nrtm4_state::fixture_state("FOUR", "52bfd73d-3309-43ee-93c7-3d28698284f0", 1);
         let write = store.db.begin_write()?;
@@ -283,6 +665,19 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.nrtm4_state("FOUR")?, Some(state));
+        assert!(
+            store
+                .repair_nrtm3_snapshot(
+                    "FOUR",
+                    565865,
+                    &["aut-num".into()].into(),
+                    1,
+                    [Ok(parse("aut-num: AS64496\nsource: FOUR\n"))]
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("NRTMv4")
+        );
         Ok(())
     }
 
