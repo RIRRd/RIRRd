@@ -33,6 +33,7 @@ const MAX_EXPORT: u64 = 384 * 1024 * 1024;
 const MAX_SLURM: u64 = 1024 * 1024;
 pub(crate) const STATUS_PATH: &str = "/v1/rpki/status";
 pub(crate) const VALIDATE_PATH: &str = "/v1/rpki/validate";
+pub(crate) const ORIGIN_PATH: &str = "/v1/rpki/roas";
 pub(crate) const ASPA_PATH: &str = "/v1/rpki/aspa";
 
 #[derive(Clone, Deserialize)]
@@ -154,9 +155,10 @@ fn parse(config: &Config, bytes: &[u8], instant: i64) -> Result<RoaExport> {
 
 // Each prefix length has a sorted dense array. A covering lookup probes only
 // occupied lengths and never builds a list of all covering entries.
+#[derive(Clone)]
 struct Bucket {
     len: u8,
-    rows: Vec<(u128, u32, u8, u16)>,
+    rows: Vec<(u128, u32, u8, u16, i64)>,
 }
 pub(crate) struct Snapshot {
     built: i64,
@@ -165,6 +167,10 @@ pub(crate) struct Snapshot {
     anchors: Vec<String>,
     counts: BTreeMap<String, usize>,
     aspas: Aspas,
+    aspa_expires: BTreeMap<u32, i64>,
+    // Fixed-width locators into the same immutable prefix buckets.
+    origins: Vec<(u32, u8, u8, u32)>,
+    revision: String,
     vrps: usize,
     unsynced_repositories: Option<u64>,
 }
@@ -197,7 +203,13 @@ impl Snapshot {
             buckets
                 .entry((row.prefix.v6, row.prefix.len))
                 .or_insert_with(Vec::new)
-                .push((row.prefix.net, row.asn, row.max_length, id));
+                .push((
+                    row.prefix.net,
+                    row.asn,
+                    row.max_length,
+                    id,
+                    row.expires.unwrap_or(i64::MAX),
+                ));
         }
         if let Some(end) = export.aspa_expires.values().min() {
             expires = expires.min(*end);
@@ -214,9 +226,128 @@ impl Snapshot {
             anchors: names,
             counts,
             aspas: export.aspas,
+            aspa_expires: export.aspa_expires,
+            origins: Vec::new(),
+            revision: String::new(),
             vrps,
             unsynced_repositories: None,
-        })
+        }
+        .index_origins())
+    }
+
+    fn index_origins(mut self) -> Self {
+        self.revision = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string();
+        self.origins.reserve(self.vrps);
+        for (family, buckets) in self.by_family.iter().enumerate() {
+            for (i, bucket) in buckets.iter().enumerate() {
+                // At most 129 lengths and fewer than 2^32 records in a bounded export.
+                self.origins.extend(
+                    bucket
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(j, row)| (row.1, family as u8, i as u8, j as u32)),
+                );
+            }
+        }
+        self.origins.sort_unstable();
+        self
+    }
+
+    // Expiring one signing chain must not withdraw the entire RTR table.
+    // Work from the last good view even if the on-disk feed has since failed.
+    fn surviving(&self, instant: i64, max_age: u32) -> Option<Self> {
+        let mut expires = self.built + i64::from(max_age);
+        if expires <= instant {
+            return None;
+        }
+        let mut by_family = self.by_family.clone();
+        let mut totals = vec![0usize; self.anchors.len()];
+        for buckets in &mut by_family {
+            for bucket in buckets.iter_mut() {
+                bucket.rows.retain(|row| {
+                    if row.4 <= instant {
+                        return false;
+                    }
+                    totals[row.3 as usize] += 1;
+                    expires = expires.min(row.4);
+                    true
+                });
+            }
+            buckets.retain(|bucket| !bucket.rows.is_empty());
+        }
+        let vrps = totals.iter().sum();
+        if vrps == 0 {
+            return None;
+        }
+        let counts = self
+            .anchors
+            .iter()
+            .cloned()
+            .zip(totals)
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        let mut aspas = self.aspas.clone();
+        let mut aspa_expires = self.aspa_expires.clone();
+        aspa_expires.retain(|customer, end| {
+            if *end <= instant {
+                aspas.remove(customer);
+                return false;
+            }
+            expires = expires.min(*end);
+            true
+        });
+        Some(
+            Self {
+                built: self.built,
+                expires,
+                by_family,
+                anchors: self.anchors.clone(),
+                counts,
+                aspas,
+                aspa_expires,
+                origins: Vec::new(),
+                revision: String::new(),
+                vrps,
+                unsynced_repositories: self.unsynced_repositories,
+            }
+            .index_origins(),
+        )
+    }
+
+    fn origin_page(&self, q: OriginInput) -> Result<Value, StatusCode> {
+        if (q.offset > 0 || q.revision.is_some()) && q.revision.as_deref() != Some(&self.revision) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let first = self.origins.partition_point(|row| row.0 < q.asn);
+        let last = self.origins.partition_point(|row| row.0 <= q.asn);
+        let count = last - first;
+        if q.offset > count {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let end = (q.offset + 100).min(count);
+        let mut rows = Vec::with_capacity(end - q.offset);
+        for &(_, family, i, j) in &self.origins[first + q.offset..first + end] {
+            let bucket = &self.by_family[family as usize][i as usize];
+            let (net, asn, max_len, ta, expiry) = bucket.rows[j as usize];
+            let prefix = Prefix {
+                net,
+                v6: family == 1,
+                len: bucket.len,
+            };
+            rows.push(
+                json!({"prefix":prefix.to_string(),"asn":asn,"maxLength":max_len,
+                "ta":self.anchors[ta as usize],"expires":(expiry!=i64::MAX).then_some(expiry)}),
+            );
+        }
+        Ok(
+            json!({"asn":q.asn,"providers":self.aspas.get(&q.asn),"generated":self.built,"revision":self.revision,
+            "offset":q.offset,"next_offset":(end<count).then_some(end),"total":count,"roas":rows}),
+        )
     }
 
     pub(crate) fn current(&self) -> bool {
@@ -238,7 +369,7 @@ impl Snapshot {
             }
             let cover = prefix.truncate(bucket.len);
             let start = bucket.rows.partition_point(|row| row.0 < cover.net);
-            for &(_, asn, max_len, anchor) in bucket.rows[start..]
+            for &(_, asn, max_len, anchor, expiry) in bucket.rows[start..]
                 .iter()
                 .take_while(|row| row.0 == cover.net)
             {
@@ -253,7 +384,7 @@ impl Snapshot {
                 if let Some(rows) = evidence.as_deref_mut()
                     && rows.len() < 100
                 {
-                    rows.push(json!({"prefix":cover.to_string(),"asn":asn,"maxLength":max_len,"ta":self.anchors[anchor as usize]}));
+                    rows.push(json!({"prefix":cover.to_string(),"asn":asn,"maxLength":max_len,"ta":self.anchors[anchor as usize],"expires":(expiry!=i64::MAX).then_some(expiry)}));
                 }
             }
         }
@@ -288,7 +419,7 @@ impl Snapshot {
         let mut values = Vec::with_capacity(self.vrps);
         for (index, buckets) in self.by_family.iter().enumerate() {
             for bucket in buckets {
-                values.extend(bucket.rows.iter().map(|&(net, asn, max_len, _)| Vrp {
+                values.extend(bucket.rows.iter().map(|&(net, asn, max_len, _, _)| Vrp {
                     prefix: Prefix {
                         net,
                         len: bucket.len,
@@ -539,6 +670,33 @@ fn version(cfg: &Config) -> Result<Version> {
     Ok(Version(files))
 }
 
+async fn expire(
+    active: &mut Option<Arc<Snapshot>>,
+    store: &Arc<Store>,
+    rtr: &Option<Arc<Cache>>,
+    age: u32,
+) -> Result<()> {
+    let Some(old) = active.take() else {
+        return Ok(());
+    };
+    let cache = rtr.clone();
+    let registry = store.clone();
+    *active = tokio::task::spawn_blocking(move || {
+        let next = old.surviving(now(), age).map(Arc::new);
+        if let Some(cache) = cache {
+            if let Some(snapshot) = &next {
+                cache.update(snapshot.rtr_values(), snapshot.aspas.clone());
+            } else {
+                cache.update(Vec::new(), Aspas::new());
+            }
+        }
+        registry.publish_rpki(next.clone());
+        next
+    })
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn serve(
     cfg: Config,
     store: Arc<Store>,
@@ -556,9 +714,15 @@ pub(crate) async fn serve(
         None
     };
     let mut loaded = None;
-    let mut until: Option<i64> = None;
+    let mut active: Option<Arc<Snapshot>> = None;
     loop {
+        if active.as_ref().is_some_and(|s| !s.current()) {
+            expire(&mut active, &store, &rtr, cfg.max_age_seconds).await?;
+            loaded = None;
+        }
+        let until = active.as_ref().map(|s| s.expires);
         let reload_seconds = cfg.reload_seconds;
+        let age = cfg.max_age_seconds;
         let cfg = cfg.clone();
         let previous = loaded.take();
         let reload = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -581,18 +745,9 @@ pub(crate) async fn serve(
             biased;
             _=stop.changed()=>return Ok(()),
             _=tokio::time::sleep(delay), if until.is_some()=> {
-                if let Some(cache)=&rtr {
-                    let cache=cache.clone();
-                    tokio::task::spawn_blocking(move||cache.update(Vec::new(),Aspas::new())).await?;
-                }
-                store.publish_rpki(None);
-                until=None;
+                expire(&mut active,&store,&rtr,age).await?;
                 let result=reload.await?;
-                if let Ok((_,None))=result {
-                    // The file stayed the same but individual payloads expired.
-                    // Reparse it so those records disappear from both services.
-                    continue;
-                }
+                if let Ok((_,None))=result {continue;}
                 result
             }
             outcome=&mut reload=>outcome.context("RPKI snapshot loader stopped")?,
@@ -601,7 +756,8 @@ pub(crate) async fn serve(
             Ok((identity, Some(snapshot))) => {
                 let cache = rtr.clone();
                 let registry = store.clone();
-                let expiry = snapshot.expires;
+                let snapshot = Arc::new(snapshot);
+                let published = snapshot.clone();
                 let result = tokio::task::spawn_blocking(move || -> Result<()> {
                     if let Some(old) = registry.current_rpki() {
                         check_replacement(&old, &snapshot)?;
@@ -613,12 +769,12 @@ pub(crate) async fn serve(
                     if let Some(cache) = cache {
                         cache.update(snapshot.rtr_values(), snapshot.aspas.clone());
                     }
-                    registry.publish_rpki(Some(Arc::new(snapshot)));
+                    registry.publish_rpki(Some(snapshot));
                     Ok(())
                 })
                 .await?;
                 if result.is_ok() {
-                    until = Some(expiry);
+                    active = Some(published);
                     loaded = Some(identity);
                 }
                 result
@@ -632,17 +788,10 @@ pub(crate) async fn serve(
         if let Err(error) = updated {
             tracing::warn!(%error,"RPKI reload deferred");
         }
-        if until.is_some_and(|end| end <= now()) {
-            if let Some(cache) = &rtr {
-                let cache = cache.clone();
-                tokio::task::spawn_blocking(move || cache.update(Vec::new(), Aspas::new())).await?;
-            }
-            store.publish_rpki(None);
-            until = None;
-            loaded = None;
+        let remaining = active.as_ref().map_or(i64::MAX, |s| s.expires - now());
+        if remaining <= 0 {
             continue;
         }
-        let remaining = until.map_or(i64::MAX, |end| end - now());
         let wait = Duration::from_secs(remaining.clamp(1, i64::from(reload_seconds)) as u64);
         tokio::select! {
             _=stop.changed()=>return Ok(()),
@@ -661,6 +810,23 @@ struct RouteInput {
 #[serde(deny_unknown_fields)]
 struct Customer {
     asn: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginInput {
+    asn: u32,
+    #[serde(default)]
+    offset: usize,
+    revision: Option<String>,
+}
+async fn origins(
+    State(store): State<Arc<Store>>,
+    Query(q): Query<OriginInput>,
+) -> Result<Json<Value>, StatusCode> {
+    let snapshot = store
+        .current_rpki()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    snapshot.origin_page(q).map(Json)
 }
 async fn status(State(store): State<Arc<Store>>) -> Json<Value> {
     Json(store.current_rpki().map_or_else(
@@ -701,6 +867,7 @@ pub(crate) fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route(STATUS_PATH, get(status))
         .route(VALIDATE_PATH, get(validate))
+        .route(ORIGIN_PATH, get(origins))
         .route(ASPA_PATH, get(aspa))
         .with_state(store)
 }
@@ -747,6 +914,52 @@ mod tests {
         assert_eq!(report["unsynced_repositories"], 2);
         data["rirrd_unsynced_repositories"] = 0.into();
         assert_eq!(install(&cfg, data)?.report()["degraded"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn individual_expiry_preserves_other_payloads_and_invalidates_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let t = now();
+        let mut data = publication(64496, t);
+        data["roas"][0]["expires"] = (t + 30).into();
+        data["aspas"][0]["expires"] = (t + 35).into();
+        for i in 0..101 {
+            data["roas"].as_array_mut().unwrap().push(
+                json!({"prefix":format!("10.0.{i}.0/24"),"asn":64496,"ta":"test","maxLength":24}),
+            );
+        }
+        let s = install(&cfg, data)?;
+        let query = |offset, revision| OriginInput {
+            asn: 64496,
+            offset,
+            revision,
+        };
+        let first = s.origin_page(query(0, None)).unwrap();
+        assert_eq!(first["total"], 102);
+        assert_eq!(first["next_offset"], 100);
+        let last = s.origin_page(query(100, Some(s.revision.clone()))).unwrap();
+        assert_eq!(last["roas"].as_array().unwrap().len(), 2);
+        assert!(last["next_offset"].is_null());
+        let kept = s.surviving(t + 30, cfg.max_age_seconds).unwrap();
+        assert_eq!(kept.vrps, s.vrps - 1);
+        assert_eq!(kept.expires, t + 35);
+        assert_eq!(kept.status("192.0.2.0/24", 64496), Some("not_found"));
+        assert_eq!(s.status("192.0.2.0/24", 64496), Some("valid"));
+        assert_eq!(
+            kept.origin_page(query(100, Some(s.revision.clone())))
+                .unwrap_err(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(kept.origin_page(query(0, None)).unwrap()["total"], 101);
+        let next = kept.surviving(t + 36, cfg.max_age_seconds).unwrap();
+        assert!(next.aspas.is_empty());
+        assert_eq!(next.vrps, kept.vrps);
+        assert!(
+            next.surviving(t + i64::from(cfg.max_age_seconds), cfg.max_age_seconds)
+                .is_none()
+        );
         Ok(())
     }
 

@@ -502,15 +502,31 @@
     }
   }
 
+  let validationPage;
+  let validationRequest = 0;
   function updateValidationMode() {
+    validationRequest++;
+    validationPage = undefined;
+    el('rpki-pages').hidden = true;
+    el('rpki-cover').hidden = true;
+    el('rpki-submit').disabled = false;
+    text('rpki-result', '');
     const route = el('rpki-prefix').value.trim();
-    el('rpki-submit').textContent = route ? 'Check origin' : 'Find providers';
-    document.querySelector('label[for="rpki-asn"]').textContent = route ? 'Origin ASN' : 'Customer ASN';
+    el('rpki-submit').textContent = route ? 'Check origin' : 'Look up ASN';
+    document.querySelector('label[for="rpki-asn"]').textContent = route ? 'Origin ASN' : 'ASN';
   }
   el('rpki-prefix').addEventListener('input', updateValidationMode);
+  el('rpki-asn').addEventListener('input', updateValidationMode);
   updateValidationMode();
-  el('rpki-form').addEventListener('submit', async event => {
+  el('rpki-form').addEventListener('submit', event => {
     event.preventDefault();
+    lookupValidation();
+  });
+  el('rpki-next').addEventListener('click', () => lookupValidation(validationPage.next_offset, validationPage.revision));
+  el('rpki-prev').addEventListener('click', () => lookupValidation(Math.max(0, validationPage.offset - 100), validationPage.revision));
+  async function lookupValidation(offset = 0, revision) {
+    const request = ++validationRequest;
+    el('rpki-pages').hidden = true;
     const prefix = el('rpki-prefix').value.trim();
     const asn = el('rpki-asn').value.trim().replace(/^AS/i, '');
     el('rpki-cover').hidden = true;
@@ -521,44 +537,60 @@
     }
     const query = new URLSearchParams({asn});
     if (prefix) query.set('prefix', prefix);
+    if (revision) {
+      query.set('offset', offset);
+      query.set('revision', revision);
+    }
     el('rpki-submit').disabled = true;
     text('rpki-result', 'Checking the current publication...');
     try {
-      const result = await json('/v1/rpki/' + (prefix ? 'validate?' : 'aspa?') + query);
+      const result = await json('/v1/rpki/' + (prefix ? 'validate?' : 'roas?') + query);
+      if (request !== validationRequest) return;
+      const rows = prefix ? result.covering : result.roas;
+      text('rpki-column', prefix ? 'Covering prefix' : 'Authorized prefix');
       if (!prefix) {
-        if (result.providers?.length === 1 && result.providers[0] === 0) {
-          text('rpki-result', 'AS' + asn + ' declares no providers.');
-          return;
-        }
-        text('rpki-result', result.providers
-          ? 'AS' + asn + ' authorizes ' + result.providers.map(provider => 'AS' + provider).join(', ') + '.'
-          : 'No provider authorization in this feed for AS' + asn + '.');
-        return;
+        const providers = !result.providers
+          ? 'No provider authorization in this feed for AS' + asn + '.'
+          : result.providers.length === 1 && result.providers[0] === 0
+            ? 'AS' + asn + ' declares no providers.'
+            : 'AS' + asn + ' authorizes ' + result.providers.map(provider => 'AS' + provider).join(', ') + '.';
+        const range = rows.length
+          ? ' Showing ' + count(offset + 1) + ' to ' + count(offset + rows.length) + ' of ' + count(result.total) + ' route authorizations.'
+          : ' No route authorizations for this ASN.';
+        text('rpki-result', providers + range);
+        validationPage = result;
+        el('rpki-prev').disabled = offset === 0;
+        el('rpki-next').disabled = result.next_offset === null;
+        el('rpki-pages').hidden = result.total <= 100;
+      } else {
+        const reason = {
+          authorized: 'Valid. A covering ROA permits this origin and prefix length.',
+          invalid_asn: 'Invalid origin. No covering ROA permits this ASN.',
+          invalid_length: 'Invalid length. The announcement is more specific than permitted.',
+          no_covering_roa: 'Not found. No ROA covers this prefix.'
+        };
+        text('rpki-result', reason[result.reason] + (result.truncated ? ' Showing 100 of ' + count(result.covering_count) + ' covering records.' : ''));
       }
-      const reason = {
-        authorized: 'Valid. A covering ROA permits this origin and prefix length.',
-        invalid_asn: 'Invalid origin. No covering ROA permits this ASN.',
-        invalid_length: 'Invalid length. The announcement is more specific than permitted.',
-        no_covering_roa: 'Not found. No ROA covers this prefix.'
-      };
-      text('rpki-result', reason[result.reason] + (result.truncated ? ' Showing 100 of ' + count(result.covering_count) + ' covering records.' : ''));
-      for (const row of result.covering) {
+      for (const row of rows) {
         const tr = document.createElement('tr');
-        for (const value of [row.prefix, 'AS' + row.asn, row.maxLength, row.ta]) {
+        for (const value of [row.prefix, 'AS' + row.asn, row.maxLength, row.expires ? new Date(row.expires * 1000).toLocaleString() : 'Unspecified', row.ta]) {
           const cell = document.createElement('td');
           cell.textContent = value;
           tr.append(cell);
         }
         el('rpki-rows').append(tr);
       }
-      el('rpki-cover').hidden = !result.covering.length;
+      el('rpki-cover').hidden = !rows.length;
     } catch (error) {
-      text('rpki-result', error.message);
+      if (request === validationRequest) text('rpki-result', error.message.includes('HTTP 409')
+        ? 'The publication changed. Submit the ASN again to start from the first page.' : error.message);
     } finally {
-      el('rpki-submit').disabled = false;
-      refreshValidation();
+      if (request === validationRequest) {
+        el('rpki-submit').disabled = false;
+        refreshValidation();
+      }
     }
-  });
+  }
   el('query-form').addEventListener('submit', query); el('refresh').addEventListener('click', () => refresh(true));
   el('copy-result').addEventListener('click', copyResult); el('copy-command').addEventListener('click', event => copy(command, event.currentTarget));
   el('download-result').addEventListener('click', downloadResult);

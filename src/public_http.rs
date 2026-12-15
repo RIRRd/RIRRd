@@ -320,6 +320,7 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
             crate::rpki::STATUS_PATH,
             crate::rpki::VALIDATE_PATH,
             crate::rpki::ASPA_PATH,
+            crate::rpki::ORIGIN_PATH,
         ]
         .contains(&path))
         || (request.method() == Method::POST

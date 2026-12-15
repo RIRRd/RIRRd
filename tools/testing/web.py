@@ -199,7 +199,8 @@ class Console(unittest.TestCase):
             feed = registry.root/'roas.json'
             feed.write_text(json.dumps({
                 'metadata':{'generated':int(time.time())}, 'rirrd_unsynced_repositories':2,
-                'roas':[{'prefix':'192.0.2.0/24','maxLength':25,'asn':64496,'ta':'<test>'}],
+                'roas':[{'prefix':'192.0.2.0/24','maxLength':25,'asn':64496,'ta':'<test>'}]+[
+                    {'prefix':f'10.0.{n}.0/24','maxLength':24,'asn':64496,'ta':'test'} for n in range(101)],
                 'aspas':[{'customer_asid':64496,'providers':[0]},
                          {'customer_asid':64497,'providers':[64500,64501]}]}))
             registry.config.write_text(registry.config.read_text()+'\n[rpki]\nexport='+json.dumps(str(feed))+'\n')
@@ -221,7 +222,14 @@ class Console(unittest.TestCase):
                 self.browser.wait('document.getElementById("rpki-result").textContent.includes('+json.dumps(message)+')')
                 if message=='Valid.':
                     self.assertEqual(self.browser.js('document.querySelector("#rpki-rows td:last-child").textContent'),'<test>')
-                if not prefix:
+                if not prefix and asn=='64496':
+                    self.assertEqual(self.browser.js('document.querySelectorAll("#rpki-rows tr").length'),100)
+                    self.browser.js('document.getElementById("rpki-next").click()')
+                    self.browser.wait('document.querySelectorAll("#rpki-rows tr").length === 2')
+                    self.assertTrue(self.browser.js('document.getElementById("rpki-next").disabled'))
+                    self.browser.js('document.getElementById("rpki-prev").click()')
+                    self.browser.wait('document.querySelectorAll("#rpki-rows tr").length === 100')
+                elif not prefix:
                     self.assertTrue(self.browser.js('document.getElementById("rpki-cover").hidden'))
         finally:
             registry.close()

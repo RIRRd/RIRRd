@@ -12,7 +12,7 @@ selects other states. See the [WHOIS and GraphQL contract](../compatibility/RPKI
 
 ## Choose an input
 
-For native validation on Linux, install `rsync` and provision the trusted RIR
+For native validation on Linux, provision the trusted RIR
 TALs and matching constraints under a root-managed directory. Verify the trust
 material and terms with the issuers. Use a dedicated empty cache. **The validator
 prunes files in this cache.** Never point it at your IRR store or a shared folder.
@@ -88,13 +88,18 @@ their own publisher instead of the refresh command. Reload intervals are 1 to
 ## Query
 
 Use **Registry explorer** on the dashboard. Enter a prefix and origin for
-covering authorizations, or leave the prefix blank to look up an ASPA customer.
+covering authorizations, or leave the prefix blank to page through authorized prefixes and see the ASPA providers.
 
 ```sh
 curl --fail http://127.0.0.1:8080/v1/rpki/status
 curl --fail 'http://127.0.0.1:8080/v1/rpki/validate?prefix=1.0.0.0%2F24&asn=13335'
+curl --fail 'http://127.0.0.1:8080/v1/rpki/roas?asn=13335'
 curl --fail 'http://127.0.0.1:8080/v1/rpki/aspa?asn=13335'
 ```
+
+The ROA browser returns up to 100 rows per page. Send the same ASN with the
+returned `revision` and `offset` set to the prior `next_offset`. Stop on a null
+next offset. HTTP 409 means the snapshot changed, so restart at page one.
 
 Substitute your HTTP listener. Status includes totals and trust-anchor counts.
 Validation returns `valid`, `invalid` or `not_found`, the reason, and up to

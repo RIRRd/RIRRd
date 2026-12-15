@@ -34,7 +34,7 @@ reverse proxy. Disable HTTP authoritative updates. The proxy must overwrite
 `X-RIRRd-Client` with its immediate client address and expose only GET
 `/v1/whois/`, GET `/v1/irr/objects` and POST `/graphql/`. A development build
 with RPKI configured also permits the exact GET paths `/v1/rpki/status`,
-`/v1/rpki/validate` and `/v1/rpki/aspa`; proxy only the capabilities you enable.
+`/v1/rpki/validate`, `/v1/rpki/roas` and `/v1/rpki/aspa`; proxy only the capabilities you enable.
 Never expose `/ui/*`.
 Local monitoring without the forwarded header is excluded from the public budget.
 

@@ -76,10 +76,14 @@
           <div><label for="rpki-asn">Origin ASN</label><input id="rpki-asn" placeholder="AS64496" required maxlength="12" autocomplete="off" spellcheck="false"></div>
           <button type="submit" id="rpki-submit">Check origin</button>
         </form>
-        <p class="fine">Leave the prefix blank to look up the AS provider authorization (ASPA).</p>
+        <p class="fine">Leave the prefix blank to browse authorized prefixes and AS provider authorizations (ASPAs).</p>
         <p id="rpki-result" role="status" aria-live="polite"></p>
         <div class="table-wrap" id="rpki-cover" hidden>
-          <table><thead><tr><th>Covering prefix</th><th>Origin</th><th>Max length</th><th>Trust anchor</th></tr></thead><tbody id="rpki-rows"></tbody></table>
+          <table><thead><tr><th id="rpki-column">Prefix</th><th>Origin</th><th>Max length</th><th>Expires</th><th>Trust anchor</th></tr></thead><tbody id="rpki-rows"></tbody></table>
+        </div>
+        <div id="rpki-pages" hidden>
+          <button type="button" class="secondary" id="rpki-prev">Previous page</button>
+          <button type="button" class="secondary" id="rpki-next">Next page</button>
         </div>
       </article>
     </section>

@@ -140,7 +140,7 @@ These endpoints expose aggregate source health, object counts and observed node
 resource usage, not query contents or client identities. Historical samples have
 explicit gaps when no measurement is available. The tagged beta.5 release
 provides IRR queries only. Development builds optionally expose GET
-`/v1/rpki/status`, `/v1/rpki/validate` and `/v1/rpki/aspa`, report-only
+`/v1/rpki/status`, `/v1/rpki/validate`, `/v1/rpki/roas` and `/v1/rpki/aspa`, report-only
 WHOIS/GraphQL status and an explicitly configured RTR listener. These require
 configuration and a usable validator publication; availability must be checked
 separately from IRR source freshness. See [RPKI operation](RPKI.md) and
