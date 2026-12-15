@@ -25,6 +25,41 @@ pub struct Status {
     pub interval_seconds: u64,
     pub object_class_filter: Vec<String>,
     pub transport_authenticated: bool,
+    pub consecutive_failures: u32,
+    pub next_retry_unix_seconds: Option<u64>,
+}
+
+/// Failure delays are independent of peer admission and writer ownership.
+struct RetryBackoff {
+    failures: u32,
+    entropy: u64,
+}
+
+impl RetryBackoff {
+    fn new(entropy: u64) -> Self {
+        Self {
+            failures: 0,
+            entropy: entropy | 1,
+        }
+    }
+
+    fn delay(&mut self, failed: bool, interval: Duration) -> Duration {
+        if !failed {
+            self.failures = 0;
+            return interval;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let ceiling = interval.max(Duration::from_secs(3600));
+        let factor = 1u32 << self.failures.saturating_sub(1).min(16);
+        let base = interval.saturating_mul(factor).min(ceiling);
+        // A private non-cryptographic sequence spreads failed source polls.
+        self.entropy ^= self.entropy << 13;
+        self.entropy ^= self.entropy >> 7;
+        self.entropy ^= self.entropy << 17;
+        let extra_ms = base.as_millis() * u128::from(self.entropy % 101) / 1000;
+        base.saturating_add(Duration::from_millis(extra_ms as u64))
+            .min(ceiling)
+    }
 }
 
 fn timestamp() -> u64 {
@@ -55,6 +90,16 @@ pub async fn run(
         "invalid NRTMv3 mirror limits"
     );
 
+    use std::hash::{Hash, Hasher};
+    let mut seed = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut seed);
+    config.endpoint.hash(&mut seed);
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .hash(&mut seed);
+    let mut backoff = RetryBackoff::new(seed.finish());
     let mut status = Status {
         state: "starting",
         checked_at_unix_seconds: timestamp(),
@@ -63,6 +108,8 @@ pub async fn run(
         interval_seconds: config.interval_seconds,
         object_class_filter: config.object_class_filter.iter().cloned().collect(),
         transport_authenticated: false,
+        consecutive_failures: 0,
+        next_retry_unix_seconds: None,
     };
     status.object_class_filter.sort_unstable();
     store.set_mirror_status(source.clone(), status.clone());
@@ -145,7 +192,7 @@ pub async fn run(
         if stopped(&shutdown) {
             break;
         }
-        match result {
+        let failed = match result {
             Ok(serial) => {
                 status.state = "following";
                 status.last_success_unix_seconds = Some(timestamp());
@@ -155,18 +202,30 @@ pub async fn run(
                 if let Some(serial) = serial {
                     tracing::info!(%source, serial, "scheduled NRTMv3 mirror advanced");
                 }
+                false
             }
             Err(_) => {
                 status.state = "error";
-                tracing::warn!(%source, "scheduled NRTMv3 mirror failed; will retry");
+                true
             }
-        }
+        };
+        let wait = backoff.delay(failed, interval);
+        status.consecutive_failures = backoff.failures;
         status.checked_at_unix_seconds = timestamp();
+        status.next_retry_unix_seconds = Some(
+            status
+                .checked_at_unix_seconds
+                .saturating_add(wait.as_secs()),
+        );
+        if failed {
+            tracing::warn!(%source, failures=backoff.failures, retry_seconds=wait.as_secs_f64(),
+                "scheduled NRTMv3 mirror failed; backing off");
+        }
         store.set_mirror_status(source.clone(), status.clone());
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopped| *stopped) => break,
-            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
     Ok(())
@@ -403,6 +462,41 @@ mod tests {
         }
         text.push_str("%END TEST\n");
         text.into_bytes()
+    }
+
+    #[test]
+    fn failure_backoff_is_bounded_jittered_and_resets_on_success() {
+        let interval = Duration::from_secs(60);
+        let mut retry = RetryBackoff::new(47);
+        assert_eq!(retry.delay(false, interval), interval);
+        for failure in 1u32..=100 {
+            let delay = retry.delay(true, interval);
+            let base = interval
+                .saturating_mul(1 << (failure - 1).min(16))
+                .min(Duration::from_secs(3600));
+            assert!(delay >= base);
+            assert!(delay <= base.mul_f64(1.1));
+            assert!(delay <= Duration::from_secs(3600));
+        }
+        assert_eq!(retry.failures, 100);
+        assert_eq!(retry.delay(false, interval), interval);
+        assert_eq!(retry.failures, 0);
+        assert!(retry.delay(true, interval) < Duration::from_secs(67));
+        let samples: std::collections::HashSet<_> = (1..32)
+            .map(|seed| RetryBackoff::new(seed).delay(true, interval))
+            .collect();
+        assert!(samples.len() > 1);
+    }
+
+    #[test]
+    fn backoff_preserves_long_configured_intervals_and_saturates_counters() {
+        let interval = Duration::from_secs(86400);
+        let mut retry = RetryBackoff::new(0);
+        retry.failures = u32::MAX;
+        assert_eq!(retry.delay(true, interval), interval);
+        assert_eq!(retry.failures, u32::MAX);
+        assert_eq!(retry.delay(false, interval), interval);
+        assert_eq!(retry.failures, 0);
     }
 
     #[test]
@@ -692,6 +786,60 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert_eq!(store.source_serial("TEST")?, None);
+        assert_eq!(store.verify()?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_backoff_after_releasing_peer_and_query_admission() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            request(&listener, "-g TEST:3:10-LAST\n")?.write_all(b"%ERROR denied\n")?;
+            Ok(())
+        });
+        let slots = Arc::new(Semaphore::new(1));
+        let (stop, shutdown) = watch::channel(false);
+        let worker = tokio::spawn(run(
+            store.clone(),
+            "TEST".into(),
+            MirrorConfig {
+                endpoint,
+                interval_seconds: 86400,
+                base_serial: Some(9),
+                encoding: Default::default(),
+                object_class_filter: Default::default(),
+            },
+            4096,
+            Duration::from_secs(3),
+            slots.clone(),
+            shutdown,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store
+                    .mirror_status()
+                    .get("TEST")
+                    .is_some_and(|s| s.consecutive_failures == 1)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let status = store.mirror_status();
+        assert_eq!(status["TEST"].state, "error");
+        assert!(status["TEST"].next_retry_unix_seconds.is_some());
+        assert_eq!(slots.available_permits(), 1);
+        let gate = store.query_gate().clone().try_write_owned()?;
+        drop(gate);
+        assert_eq!(store.source_serial("TEST")?, None);
+        stop.send(true)?;
+        tokio::time::timeout(Duration::from_secs(2), worker).await???;
+        peer.join().unwrap()?;
         assert_eq!(store.verify()?, 1);
         Ok(())
     }
