@@ -22,6 +22,7 @@
     <a href="#sources" data-page="sources"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg>Sources</a>
     <a id="validation-link" href="#validation" data-page="validation" hidden><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6zM8 12l3 3 5-6"/></svg>Validation</a>
     <span class="nav-label nav-divider">Tools</span>
+    <a id="filters-link" href="#filters" data-page="filters" hidden><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg>Filter builder</a>
     <a href="#api" data-page="api"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 3l-4 18"/></svg>API &amp; commands</a>
     <a href="#connect" data-page="connect"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="6" rx="1.5"/><rect x="2" y="16" width="8" height="5" rx="1.5"/><rect x="14" y="16" width="8" height="5" rx="1.5"/><path d="M12 9v4H6v3m6-3h6v3"/></svg>BIRD &amp; FRR</a>
     <a href="#system" data-page="system"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 19h18M5 15v-4m7 4V4m7 11V8"/></svg>Resource usage</a>
@@ -168,6 +169,34 @@
       <div class="page-heading"><div><p class="eyebrow">For developers</p><h1>API &amp; commands</h1><p class="muted">Working examples for IPv4, IPv6, AS-set membership and automation.</p></div></div>
       <div id="command-examples" class="command-grid"></div>
       <article class="panel"><div class="panel-heading"><h2>GraphQL workbench</h2><button id="load-schema" class="secondary" type="button">Inspect schema</button></div><form id="graphql-form"><label for="graphql-query">Read-only GraphQL query</label><textarea id="graphql-query" rows="5" spellcheck="false">{ databaseStatus { source serialNewestMirror } }</textarea><button id="graphql-submit" type="submit">Run GraphQL</button></form><p id="graphql-status" role="status"></p><pre id="graphql-result" class="result compact"></pre><details><summary>Running schema</summary><pre id="schema-result" class="result compact">Use “Inspect schema” to load the current schema.</pre></details></article>
+    </section>
+
+    <section id="page-filters" class="page" hidden>
+      <div class="page-heading"><div><p class="eyebrow">Router configuration</p><h1>Filter builder</h1><p class="muted">Generate a prefix list or AS-path filter from this registry. Review it before use.</p></div></div>
+      <article class="panel">
+        <form id="filter-form">
+          <div class="form-grid">
+            <div><label for="filter-target">ASN or AS-set</label><input id="filter-target" placeholder="AS3333 or AS-RIPENCC" maxlength="50" required spellcheck="false" autocomplete="off"></div>
+            <div><label for="filter-mode">Filter</label><select id="filter-mode"><option value="v4">IPv4 prefixes</option><option value="v6">IPv6 prefixes</option><option value="as-path-in">Inbound AS paths</option><option value="as-path-out">Outbound AS paths</option></select></div>
+            <div><label for="filter-vendor">Output format</label><select id="filter-vendor" required></select></div>
+            <div><label for="filter-source">IRR sources</label><select id="filter-source"><option value="">Node defaults</option></select></div>
+            <div><label for="filter-name">List name</label><input id="filter-name" value="NN" maxlength="64" required autocomplete="off" spellcheck="false"></div>
+            <div id="filter-merge"><label for="filter-aggregate">Adjacent prefixes</label><select id="filter-aggregate"><option value="true">Aggregate</option><option value="false">Keep separate</option></select></div>
+            <div id="filter-path" hidden><label for="filter-peer">Peer ASN</label><input id="filter-peer" placeholder="Required for sets" maxlength="12" spellcheck="false"></div>
+          </div>
+          <p class="fine" id="filter-policy" role="status">Reading node policy...</p>
+          <div class="inline-command"><div><span class="eyebrow">HTTP request</span><pre id="filter-url"></pre></div><button type="button" id="filter-url-copy" class="secondary" disabled>Copy URL</button></div>
+          <div class="filter-actions"><button id="filter-run" type="submit" disabled>Generate filter</button>
+            <button id="filter-stop" type="button" class="secondary" hidden>Cancel</button>
+          </div>
+        </form>
+      </article>
+      <article class="panel">
+        <div class="panel-heading"><h2>Generated configuration</h2>
+          <div class="filter-actions"><button type="button" class="secondary" id="filter-copy" disabled>Copy</button><button type="button" class="secondary" id="filter-download" disabled>Download</button></div></div>
+        <p id="filter-status" role="status" class="fine"></p>
+        <pre class="result" id="filter-result" tabindex="0">Your result will appear here.</pre>
+      </article>
     </section>
 
     <section id="page-connect" class="page" hidden>

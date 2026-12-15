@@ -113,6 +113,7 @@
     });
     const title = document.querySelector('[data-page="' + key + '"]').textContent;
     text('breadcrumb', title); document.title = 'RIRRd · ' + title;
+    if (key === 'filters') loadFilters();
     if (metadata) refresh();
     window.scrollTo({top: 0});
   }
@@ -296,6 +297,7 @@
     const selected = selectedPage();
     if (['query','validation','overview'].includes(selected) && metadata.rpki) refreshValidation();
     if (selected === 'validation' && metadata.bgp) refreshCollector();
+    if (selected === 'filters' && force && !filterConfig) loadFilters();
     if (loading) return;
     if (!force && !['overview', 'sources', 'system'].includes(selected)) return;
     loading = true; el('refresh').disabled = true; text('refresh', 'Refreshing…');
@@ -548,6 +550,11 @@
   async function initialize() {
     try {
       metadata = await json('meta.json');
+      if (metadata.prefix_lists === true) {
+        pages.push('filters');
+        el('filters-link').hidden = false;
+        if (location.hash === '#filters') page();
+      }
       if (metadata.rpki || metadata.bgp) {
         pages.push('validation');
         el('validation-link').hidden = false;
@@ -614,6 +621,129 @@
       row.insertCell().textContent = reasons[item.category] || 'Unknown';
     }
   }
+  let filterConfig, filterRequest, filterOutput, filterBlobUrl, filterUrl, loadingFilters;
+  function clearFilter() {
+    filterRequest?.abort();
+    filterRequest = filterOutput = filterUrl = null;
+    if (filterBlobUrl) URL.revokeObjectURL(filterBlobUrl);
+    filterBlobUrl = null;
+    text('filter-result','Your result will appear here.');
+    text('filter-status','');
+    el('filter-stop').hidden = true;
+    el('filter-copy').disabled = el('filter-download').disabled = el('filter-url-copy').disabled = true;
+  }
+  async function loadFilters() {
+    if (loadingFilters || filterConfig) return;
+    loadingFilters = true;
+    try {
+      const config = await json('/api/prefix-lists');
+      if (config.enabled !== true || !config.vendors?.length) throw new Error('This node does not offer filter generation.');
+      const select = el('filter-source');
+      if (config.allow_source_override) {
+        if (config.available_sources.length > 1) select.add(new Option('All visible sources', '*'));
+        for (const name of config.available_sources) select.add(new Option(name, name));
+      }
+      select.disabled = !config.allow_source_override;
+      select.options[0].disabled = !config.sources.length;
+      if (!config.sources.length) select.selectedIndex = 1;
+      for (const key of config.vendors) el('filter-vendor').add(new Option(key, key));
+      if (config.vendors.includes('bird')) el('filter-vendor').value = 'bird';
+      filterConfig = config;
+      updateFilter();
+    } catch (error) {
+      text('filter-policy', error.message);
+    } finally { loadingFilters = false; }
+  }
+  function updateFilter() {
+    clearFilter();
+    if (!filterConfig) return;
+    const target = el('filter-target').value.trim().toUpperCase(), name = el('filter-name').value.trim();
+    const mode = el('filter-mode').value, paths = mode.startsWith('as-path');
+    const sources = el('filter-source').value;
+    const vendor = el('filter-vendor');
+    for (const option of vendor.options) {
+      option.disabled = paths ? ['arista','eos','routeros6','routeros7','srlinux'].includes(option.value) ||
+          (mode === 'as-path-out' && ['bird','json'].includes(option.value))
+        : mode === 'v6' && option.value === 'ext-acl';
+    }
+    if (vendor.selectedOptions[0]?.disabled) vendor.value = 'cisco';
+    const plain = vendor.value === 'junos-prefix-list';
+    el('filter-path').hidden = !paths;
+    el('filter-merge').hidden = paths || plain;
+    const peer = el('filter-peer').value.trim();
+    const params = new URLSearchParams({name});
+    if (!paths && !plain) params.set('aggregate',el('filter-aggregate').value);
+    if (paths && peer) params.set('asn',peer);
+    const selected = sources === '*' ? filterConfig.available_sources : sources ? [sources] : filterConfig.sources;
+    if (sources) params.set('sources', selected.join(','));
+    const policy = paths ? 'AS-path filters use the target AS or the members of its set.'
+      : 'Maximum length /' + filterConfig.limits[mode] + '. ' +
+        (filterConfig.rpki ? 'Invalid origins excluded. A current validator feed is required.' : 'No RPKI filter on this node.');
+    text('filter-policy', policy + ' Sources in order: ' + selected.join(', ') + '.');
+    const valid = /^[A-Z0-9:_-]{3,50}$/.test(target) && /^[a-z0-9._-]{1,64}$/i.test(name) &&
+      (!paths || (peer ? /^(AS)?[0-9]{1,10}$/i.test(peer) : /^AS[0-9]+$/.test(target)));
+    if (valid) filterUrl = '/' + vendor.value + '/' + mode + '/' + target + '?' + params;
+    text('filter-url', valid ? location.origin + filterUrl : 'Enter a valid target and list name.' + (paths ? ' AS-sets require a peer ASN.' : ''));
+    el('filter-run').disabled = el('filter-url-copy').disabled = !valid;
+  }
+  el('filter-form').addEventListener('input',updateFilter);
+  el('filter-url-copy').addEventListener('click',event => {
+    if (filterUrl) copy(location.origin + filterUrl, event.currentTarget);
+  });
+  el('filter-stop').addEventListener('click',() => filterRequest?.abort('user'));
+  el('filter-form').addEventListener('submit',async event => {
+    event.preventDefault();
+    if (!filterUrl || filterRequest) return;
+    const request = new AbortController();
+    filterRequest = request;
+    const timer = setTimeout(() => request.abort('timeout'), 75000);
+    el('filter-run').disabled = true;
+    el('filter-stop').hidden = false;
+    el('filter-copy').disabled = el('filter-download').disabled = true;
+    filterOutput = null;
+    text('filter-result', '');
+    text('filter-status','Generating filter...');
+    try {
+      const response = await fetch(filterUrl,{signal:request.signal,cache:'no-store'});
+      if (!response.ok) throw new Error(response.status === 400 ? 'Check the target, source order and output format.' : httpFailure(response.status));
+      const result = await receiveResult(response, false, request.signal);
+      if (request !== filterRequest) return;
+      const rpki = response.headers.get('X-RIRRd-RPKI');
+      const label = rpki === 'invalid-excluded' ? ' RPKI-invalid routes excluded.' : rpki === 'disabled' ? ' RPKI filtering disabled.' : '';
+      text('filter-result',result.preview || 'No entries were generated.');
+      text('filter-status', count(result.blob.size) + ' bytes received.' + label + (result.large ? ' Preview only. Download the complete result.' : ''));
+      if (result.blob.size) {
+        filterOutput = result.blob;
+        el('filter-download').disabled = false;
+        el('filter-copy').disabled = result.large;
+      }
+    } catch (error) {
+      if (request === filterRequest) text('filter-status',request.signal.reason === 'user' ? 'Cancelled.' : request.signal.aborted ? 'Timed out.' : error.message);
+    } finally {
+      clearTimeout(timer);
+      if (request === filterRequest) {
+        filterRequest = null;
+        el('filter-stop').hidden = true;
+        el('filter-run').disabled = false;
+      }
+    }
+  });
+  el('filter-copy').addEventListener('click',async event => {
+    const blob = filterOutput, button = event.currentTarget;
+    if (!blob) return;
+    const result = await blob.text();
+    if (blob === filterOutput) copy(result,button);
+  });
+  el('filter-download').addEventListener('click',() => {
+    if (!filterOutput) return;
+    if (filterBlobUrl) URL.revokeObjectURL(filterBlobUrl);
+    filterBlobUrl = URL.createObjectURL(filterOutput);
+    const link = document.createElement('a');
+    link.href = filterBlobUrl;
+    link.download = el('filter-vendor').value === 'json' ? 'rirrd-filter.json' : 'rirrd-filter.txt';
+    link.click();
+  });
+  window.addEventListener('pagehide',clearFilter);
   function renderValidation(state) {
     const valid = state?.available === true;
     el('overview-validation').classList.toggle('degraded', !valid || state.degraded === true);

@@ -216,6 +216,41 @@ class Console(unittest.TestCase):
                     for metric in metrics:
                         self.assertEqual(metric['lines'],1,(width,metric))
                         self.assertTrue(metric['fits'],(width,metric))
+    def test_native_filter_preview_download_and_edited_target(self):
+        self.assertTrue(self.browser.js('document.getElementById("filters-link").hidden'))
+        registry = Registry(ARGS.binary)
+        self.addCleanup(registry.close)
+        registry.start('--prefix-lists')
+        url='http://'+registry.http[0]+':'+str(registry.http[1])+'/ui/#filters'
+        b=self.browser
+        b.call('Page.navigate',{'url':url},True)
+        b.wait('document.getElementById("filter-vendor")?.options.length===19')
+        self.assertTrue(b.js('document.querySelector("#page-filters").offsetHeight>0'))
+        b.js('''document.getElementById("filter-target").value="AS64496";
+            document.getElementById("filter-source").value="EXAMPLE";
+            document.getElementById("filter-source").dispatchEvent(new Event("input",{bubbles:true}));
+            document.getElementById("filter-form").requestSubmit()''')
+        b.wait('!document.getElementById("filter-download").disabled')
+        self.assertIn('192.0.2.0/24',b.js('document.getElementById("filter-result").textContent'))
+        rendered=urlsplit(b.js('document.getElementById("filter-url").textContent'))
+        self.assertEqual(rendered.path,'/bird/v4/AS64496')
+        status,body,_=registry.request(rendered.path+'?'+rendered.query)
+        self.assertEqual(status,200)
+        b.js('document.getElementById("filter-download").click()')
+        deadline=time.monotonic()+10
+        path=self.downloads/'rirrd-filter.txt'
+        while not path.exists() and time.monotonic()<deadline:
+            time.sleep(.025)
+        self.assertEqual(path.read_bytes(),body)
+        b.js('''document.getElementById("filter-mode").value="as-path-out";
+            document.getElementById("filter-mode").dispatchEvent(new Event("input",{bubbles:true}))''')
+        self.assertTrue(b.js('document.getElementById("filter-download").disabled'))
+        self.assertEqual(b.js('document.getElementById("filter-vendor").value'),'cisco')
+        self.assertNotIn('192.0.2.0/24',b.js('document.getElementById("filter-result").textContent'))
+        for width in (320,390,900,1440):
+            b.call('Emulation.setDeviceMetricsOverride',{'width':width,'height':860,'deviceScaleFactor':1,'mobile':width<650},True)
+            self.assertTrue(b.js('document.documentElement.scrollWidth<=innerWidth'),width)
+
     def test_validation_form_and_degraded_feed(self):
         self.assertTrue(self.browser.js('document.getElementById("rpki-panel").hidden'))
         registry = Registry(ARGS.binary)
