@@ -14,9 +14,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use async_graphql::{
-    Error, ErrorExtensions, Request, Value,
+    Error, ErrorExtensions, Name, Request, Value,
     dynamic::{
-        Field, FieldFuture, FieldValue, InputValue, Interface, InterfaceField,
+        Enum, EnumItem, Field, FieldFuture, FieldValue, InputValue, Interface, InterfaceField,
         Object as GraphqlObject, ResolverContext, Scalar, Schema, SchemaBuilder, TypeRef,
     },
 };
@@ -174,6 +174,7 @@ enum Output {
     Text,
     RoutePrefix,
     RouteOrigin,
+    RpkiStatus,
     First(&'static str),
     AsnText(&'static str),
     Repeated(&'static str),
@@ -242,6 +243,7 @@ fn class_fields(class: &str) -> &'static [(&'static str, Output)] {
         ],
         "route" | "route6" => &[
             ("origin", Output::RouteOrigin),
+            ("rpkiStatus", Output::RpkiStatus),
             ("descr", Output::Repeated("descr")),
             ("memberOf", Output::CommaList("member-of")),
         ],
@@ -367,6 +369,7 @@ struct HttpLimits {
 
 struct VisibleObject {
     object: Object,
+    rpki_status: Option<&'static str>,
     text: String,
     attributes: OnceLock<HashMap<String, Vec<String>>>,
 }
@@ -385,6 +388,7 @@ impl VisibleObject {
         };
         Self {
             object,
+            rpki_status: None,
             text,
             attributes: OnceLock::new(),
         }
@@ -437,6 +441,7 @@ impl Output {
     fn graphql_type(self) -> TypeRef {
         match self {
             Self::Repeated(_) | Self::CommaList(_) => TypeRef::named_nn_list(TypeRef::STRING),
+            Self::RpkiStatus => TypeRef::named("RPKIStatus"),
             _ => TypeRef::named(TypeRef::STRING),
         }
     }
@@ -447,6 +452,9 @@ impl Output {
             Self::Class => Some(FieldValue::value(parent.object.class.clone())),
             Self::Source => Some(FieldValue::value(parent.object.source.clone())),
             Self::Text => Some(FieldValue::value(parent.text.clone())),
+            Self::RpkiStatus => parent
+                .rpki_status
+                .map(|status| FieldValue::value(Value::Enum(Name::new(status)))),
             Self::RoutePrefix => parent
                 .object
                 .key
@@ -583,6 +591,28 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
         ));
     }
 
+    let statuses = ctx
+        .args
+        .get("rpkiStatus")
+        .filter(|value| !value.is_null())
+        .map(|value| -> async_graphql::Result<Vec<String>> {
+            let values = value.list()?;
+            if values.len() > MAX_FILTER_VALUES {
+                return Err(query_error(
+                    QueryFailure::Limit,
+                    "Too many values for rpkiStatus.",
+                ));
+            }
+            let mut statuses = Vec::new();
+            for value in values.iter() {
+                let status = value.enum_name()?.to_owned();
+                if !statuses.contains(&status) {
+                    statuses.push(status);
+                }
+            }
+            Ok(statuses)
+        })
+        .transpose()?;
     let classes = list_filter(&ctx, "objectClass")?;
     let sources = source_filter(&ctx, &lookup.sources)?;
 
@@ -607,6 +637,7 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
         || sources.is_empty()
         || classes.as_ref().is_some_and(Vec::is_empty)
         || limit == 0
+        || statuses.as_ref().is_some_and(Vec::is_empty)
     {
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
@@ -617,21 +648,41 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
             ctx.data_opt::<crate::storage::QueryControl>().cloned(),
             move |store| {
                 let classes = classes.unwrap_or_default();
-                if filters.is_empty() {
-                    store.exact_objects(&keys.unwrap_or_default(), &sources, &classes, limit)
+                let records = if let Some(statuses) = statuses {
+                    store.filtered_objects_rpki(
+                        keys.as_deref(),
+                        &sources,
+                        &classes,
+                        &filters,
+                        &statuses,
+                        limit,
+                    )?
+                } else if filters.is_empty() {
+                    store.exact_objects(&keys.unwrap_or_default(), &sources, &classes, limit)?
                 } else {
-                    store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)
-                }
+                    store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)?
+                };
+                // Capture status beside each record under the same pinned
+                // database/validator view, never during later field rendering.
+                Ok(records
+                    .into_iter()
+                    .map(|record| {
+                        let status = store.rpki_status(&record.class, &record.key);
+                        (record, status)
+                    })
+                    .collect::<Vec<_>>())
             },
         )
         .await?;
 
     let objects = records
         .into_iter()
-        .map(|record| {
+        .map(|(record, status)| {
             let class = type_name(&record.class)
                 .ok_or_else(|| Error::new("Unknown stored object class."))?;
-            Ok(FieldValue::owned_any(VisibleObject::new(record)).with_type(class))
+            let mut object = VisibleObject::new(record);
+            object.rpki_status = status;
+            Ok(FieldValue::owned_any(object).with_type(class))
         })
         .collect::<async_graphql::Result<Vec<_>>>()?;
     Ok(Some(FieldValue::list(objects)))
@@ -1138,6 +1189,76 @@ async fn recursive_set_members(
     )))
 }
 
+struct OriginValidation {
+    prefix: String,
+    asn: u32,
+    enabled: bool,
+    status: Option<&'static str>,
+}
+
+fn origin_validation_type() -> GraphqlObject {
+    GraphqlObject::new("OriginValidation")
+        .field(Field::new("prefix", TypeRef::named_nn("IP"), |ctx| {
+            FieldFuture::new(async move {
+                let row = ctx.parent_value.try_downcast_ref::<OriginValidation>()?;
+                Ok(Some(FieldValue::value(row.prefix.clone())))
+            })
+        }))
+        .field(Field::new("asn", TypeRef::named_nn("ASN"), |ctx| {
+            FieldFuture::new(async move {
+                let row = ctx.parent_value.try_downcast_ref::<OriginValidation>()?;
+                Ok(Some(FieldValue::value(row.asn)))
+            })
+        }))
+        .field(Field::new(
+            "enabled",
+            TypeRef::named_nn(TypeRef::BOOLEAN),
+            |ctx| {
+                FieldFuture::new(async move {
+                    let row = ctx.parent_value.try_downcast_ref::<OriginValidation>()?;
+                    Ok(Some(FieldValue::value(row.enabled)))
+                })
+            },
+        ))
+        .field(Field::new("status", TypeRef::named("RPKIStatus"), |ctx| {
+            FieldFuture::new(async move {
+                let row = ctx.parent_value.try_downcast_ref::<OriginValidation>()?;
+                Ok(row
+                    .status
+                    .map(|status| FieldValue::value(Value::Enum(Name::new(status)))))
+            })
+        }))
+}
+
+async fn validate_origin(
+    ctx: ResolverContext<'_>,
+) -> async_graphql::Result<Option<FieldValue<'_>>> {
+    let value = ctx.args.try_get("prefix")?.string()?;
+    if value.len() > MAX_FILTER_BYTES {
+        return Err(Error::new("Invalid origin validation prefix."));
+    }
+    let prefix = crate::rpsl::canonical_prefix(value, value.contains(':'))
+        .map_err(|_| Error::new("Invalid origin validation prefix."))?;
+    let asn = asn_value(ctx.args.try_get("asn")?.as_value())
+        .ok_or_else(|| Error::new("Invalid origin validation ASN."))?;
+    let lookup = ctx.data::<Lookup>()?;
+    let value = lookup
+        .run(
+            ctx.data::<QueryView>()?.clone(),
+            ctx.data_opt::<crate::storage::QueryControl>().cloned(),
+            move |store| {
+                Ok(OriginValidation {
+                    status: store.validate_origin(&prefix, asn),
+                    enabled: store.rpki_enabled(),
+                    prefix,
+                    asn,
+                })
+            },
+        )
+        .await?;
+    Ok(Some(FieldValue::owned_any(value)))
+}
+
 struct DatabaseStatus {
     source: String,
     alias: Option<Vec<String>>,
@@ -1352,12 +1473,25 @@ fn schema_builder(
     .argument(InputValue::new("rpslPk", list.clone()))
     .argument(InputValue::new("objectClass", list.clone()))
     .argument(InputValue::new("sources", list.clone()))
-    .argument(InputValue::new("recordLimit", TypeRef::named(TypeRef::INT)));
+    .argument(InputValue::new("recordLimit", TypeRef::named(TypeRef::INT)))
+    .argument(InputValue::new(
+        "rpkiStatus",
+        TypeRef::named_nn_list("RPKIStatus"),
+    ));
     for &(argument, _) in INVERSE_FILTERS {
         object_query = object_query.argument(InputValue::new(argument, list.clone()));
     }
     let root = GraphqlObject::new("Query")
         .field(object_query)
+        .field(
+            Field::new(
+                "validateOrigin",
+                TypeRef::named("OriginValidation"),
+                |ctx| FieldFuture::new(validate_origin(ctx)),
+            )
+            .argument(InputValue::new("prefix", TypeRef::named_nn("IP")))
+            .argument(InputValue::new("asn", TypeRef::named_nn("ASN"))),
+        )
         .field(
             Field::new(
                 "databaseStatus",
@@ -1437,6 +1571,13 @@ fn schema_builder(
         .limit_directives(4)
         .register(root)
         .register(database_status_type())
+        .register(origin_validation_type())
+        .register(
+            Enum::new("RPKIStatus")
+                .item(EnumItem::new("valid"))
+                .item(EnumItem::new("invalid"))
+                .item(EnumItem::new("not_found")),
+        )
         .register(interface)
         .register(Scalar::new("ASN").validator(|value| asn_value(value).is_some()))
         .register(Scalar::new("IP").validator(|value| matches!(value, Value::String(_))))
@@ -1679,6 +1820,219 @@ mod tests {
                 database_cache_mib: 64,
             },
         }
+    }
+
+    fn validator_snapshot(
+        directory: &std::path::Path,
+        asn: u32,
+        generated: u64,
+    ) -> Result<Arc<crate::rpki::Snapshot>> {
+        let file = directory.join("roas.json");
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&json!({
+                "metadata":{"generated":generated},
+                "roas":[{"asn":asn,"prefix":"192.0.2.0/24","maxLength":24,"ta":"test"},
+                        {"asn":asn,"prefix":"2001:db8::/32","maxLength":48,"ta":"test"}]
+            }))?,
+        )?;
+        let cfg: crate::rpki::Config = toml::from_str(&format!(
+            "export = {:?}\nmax_age_seconds=60",
+            file.to_str().unwrap()
+        ))?;
+        Ok(Arc::new(crate::rpki::read_snapshot(&cfg)?))
+    }
+
+    #[tokio::test]
+    async fn reports_rpki_without_default_hiding_and_filters_before_record_limit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("rpki.redb"))?.with_rpki(true));
+        let records = [
+            "route: 192.0.2.0/24\norigin: AS64496\nsource: TEST\n",
+            "route: 192.0.2.0/25\norigin: AS64497\nsource: TEST\n",
+            "route: 198.51.100.0/24\norigin: AS64496\nsource: TEST\n",
+            "route6: 2001:db8::/32\norigin: AS64496\nsource: TEST\n",
+            "aut-num: AS64496\nsource: TEST\n",
+        ]
+        .map(|text| crate::rpsl::parse(text).map_err(anyhow::Error::msg));
+        store.replace_source("TEST", records)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        store.publish_rpki(Some(validator_snapshot(directory.path(), 64496, now)?));
+        let schema = make_schema(store.clone(), vec!["TEST".into()], HashSet::new())?;
+        let query = "query Status($keys:[String!],$statuses:[RPKIStatus!],$limit:Int){rpslObjects(rpslPk:$keys,rpkiStatus:$statuses,recordLimit:$limit){rpslPk ... on RPSLRoute{rpkiStatus} ... on RPSLRoute6{rpkiStatus}}}";
+        let keys = json!([
+            "192.0.2.0/24AS64496",
+            "192.0.2.0/25AS64497",
+            "198.51.100.0/24AS64496",
+            "2001:DB8::/32AS64496",
+            "AS64496"
+        ]);
+        let request = |statuses: JsonValue, limit: usize| {
+            Request::new(query).variables(async_graphql::Variables::from_json(
+                json!({"keys":keys,"statuses":statuses,"limit":limit}),
+            ))
+        };
+        let all = schema.execute(request(JsonValue::Null, 8)).await;
+        assert!(all.errors.is_empty(), "{:?}", all.errors);
+        let rows = all.data.into_json()?["rpslObjects"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows.iter()
+                .filter_map(|row| row["rpkiStatus"].as_str())
+                .collect::<Vec<_>>(),
+            ["valid", "invalid", "not_found", "valid"]
+        );
+        let invalid = schema.execute(request(json!(["invalid"]), 1)).await;
+        assert!(invalid.errors.is_empty(), "{:?}", invalid.errors);
+        assert_eq!(
+            invalid.data.into_json()?,
+            json!({"rpslObjects":[{"rpslPk":"192.0.2.0/25AS64497","rpkiStatus":"invalid"}]})
+        );
+        let absent = schema.execute(request(json!(["not_found"]), 8)).await;
+        assert!(absent.errors.is_empty());
+        assert_eq!(
+            absent.data.into_json()?["rpslObjects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        for statuses in [
+            json!([]),
+            json!(["unknown"]),
+            json!(vec!["valid"; MAX_FILTER_VALUES + 1]),
+        ] {
+            let response = schema.execute(request(statuses.clone(), 8)).await;
+            if statuses == json!([]) {
+                assert_eq!(response.data.into_json()?, json!({"rpslObjects":[]}));
+            } else {
+                assert!(!response.errors.is_empty());
+            }
+        }
+        assert!(
+            !schema
+                .execute("{rpslObjects(rpkiStatus:[invalid]){rpslPk}}")
+                .await
+                .errors
+                .is_empty()
+        );
+        let check =
+            r#"{validateOrigin(prefix:"192.0.2.0/24",asn:64496){prefix asn enabled status}}"#;
+        let response = schema.execute(check).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json()?,
+            json!({"validateOrigin":{"prefix":"192.0.2.0/24","asn":64496,"enabled":true,"status":"valid"}})
+        );
+        for bad in [
+            r#"{validateOrigin(prefix:"nonsense",asn:64496){status}}"#,
+            r#"{validateOrigin(prefix:"192.0.2.0/24",asn:4294967296){status}}"#,
+        ] {
+            assert!(!schema.execute(bad).await.errors.is_empty());
+        }
+        store.publish_rpki(None);
+        let unavailable = schema.execute(check).await;
+        assert_eq!(
+            unavailable.data.into_json()?["validateOrigin"]["status"],
+            JsonValue::Null
+        );
+        let filtered = schema.execute(request(json!(["not_found"]), 8)).await;
+        assert!(filtered.errors.is_empty());
+        assert_eq!(filtered.data.into_json()?, json!({"rpslObjects":[]}));
+        let all = schema.execute(request(JsonValue::Null, 8)).await;
+        assert!(all.errors.is_empty());
+        let rows = all.data.into_json()?["rpslObjects"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|row| row["rpkiStatus"].is_null()));
+        // A newly captured request cannot continue presenting an expired view.
+        let expiry_generation = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            - 58;
+        store.publish_rpki(Some(validator_snapshot(
+            directory.path(),
+            64496,
+            expiry_generation,
+        )?));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            schema.execute(check).await.data.into_json()?["validateOrigin"]["enabled"],
+            false
+        );
+        Ok(())
+    }
+
+    struct RefreshValidatorDuringRequest {
+        store: Arc<Store>,
+        next: Mutex<Option<Arc<crate::rpki::Snapshot>>>,
+    }
+    struct RefreshValidatorFactory(Arc<RefreshValidatorDuringRequest>);
+    impl async_graphql::extensions::ExtensionFactory for RefreshValidatorFactory {
+        fn create(&self) -> Arc<dyn async_graphql::extensions::Extension> {
+            self.0.clone()
+        }
+    }
+    #[async_graphql::async_trait::async_trait]
+    impl async_graphql::extensions::Extension for RefreshValidatorDuringRequest {
+        async fn prepare_request(
+            &self,
+            ctx: &async_graphql::extensions::ExtensionContext<'_>,
+            request: Request,
+            next: async_graphql::extensions::NextPrepareRequest<'_>,
+        ) -> async_graphql::ServerResult<Request> {
+            // PrefixLists captured the old view before this extension runs.
+            if let Some(snapshot) = self.next.lock().unwrap().take() {
+                self.store.publish_rpki(Some(snapshot));
+            }
+            next.run(ctx, request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn rpki_status_fields_and_origin_checks_share_one_validator_generation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store =
+            Arc::new(Store::open(&directory.path().join("generation.redb"))?.with_rpki(true));
+        store.replace_source(
+            "TEST",
+            [
+                crate::rpsl::parse("route: 192.0.2.0/24\norigin: AS64496\nsource: TEST\n")
+                    .map_err(anyhow::Error::msg),
+            ],
+        )?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        store.publish_rpki(Some(validator_snapshot(directory.path(), 64496, now)?));
+        let refreshed = validator_snapshot(directory.path(), 64497, now)?;
+        let schema = schema_builder(store.clone(), vec!["TEST".into()], HashSet::new())
+            .extension(RefreshValidatorFactory(Arc::new(
+                RefreshValidatorDuringRequest {
+                    store: store.clone(),
+                    next: Mutex::new(Some(refreshed)),
+                },
+            )))
+            .finish()?;
+        let query = r#"{rpslObjects(rpslPk:["192.0.2.0/24AS64496"]){... on RPSLRoute{rpkiStatus}} validateOrigin(prefix:"192.0.2.0/24",asn:64496){status}}"#;
+        for status in ["valid", "invalid"] {
+            let response = schema.execute(query).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            assert_eq!(
+                response.data.into_json()?,
+                json!({
+                    "rpslObjects":[{"rpkiStatus":status}],"validateOrigin":{"status":status}
+                })
+            );
+        }
+        Ok(())
     }
 
     #[test]

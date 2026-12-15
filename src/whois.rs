@@ -838,7 +838,9 @@ fn execute_inner(
             let Some(object) = store.first(&class, &key, sources)? else {
                 return Ok("D\n".to_owned());
             };
-            Ok(frame_irrd(&normalized_public_text(&object)))
+            Ok(frame_irrd(&normalized_text(query_public_text(
+                &object, store,
+            ))))
         }
         Query::Origin { class, origin } => {
             let prefixes =
@@ -867,7 +869,7 @@ fn execute_inner(
             let routes =
                 store.routes_matching_prefix(class, &prefix, mode, sources, MAX_RESULTS + 1)?;
             if !origins_only || routes.is_empty() || routes.len() > MAX_RESULTS {
-                return Ok(frame_objects(&routes, irrd));
+                return Ok(frame_objects(&routes, irrd, Some(store)));
             }
             let origins = routes
                 .iter()
@@ -884,7 +886,7 @@ fn execute_inner(
         }
         Query::Inverse { field, value, irrd } => {
             let matches = store.inverse(&field, &value, sources, MAX_RESULTS + 1)?;
-            Ok(frame_objects(&matches, irrd))
+            Ok(frame_objects(&matches, irrd, Some(store)))
         }
         Query::Set { name, recursive } => Ok(frame_values(crate::sets::members(
             store, sources, &name, recursive, excluded,
@@ -930,7 +932,7 @@ fn execute_inner(
             }
             let mut response = String::new();
             for object in objects {
-                for line in object.public_text().lines() {
+                for line in query_public_text(&object, store).lines() {
                     response.push_str(line);
                     response.push_str("\r\n");
                 }
@@ -1022,8 +1024,30 @@ fn frame_values(values: Vec<String>) -> String {
 
 /// Match `str::lines().join("\n")` without a line vector or copying ordinary
 /// LF-terminated public records. Keep the shared credential filter on every path.
+#[cfg(test)]
 fn normalized_public_text(object: &crate::rpsl::Object) -> Cow<'_, str> {
+    normalized_text(object.public_text())
+}
+
+fn query_public_text<'a>(object: &'a crate::rpsl::Object, store: &Store) -> Cow<'a, str> {
     let text = object.public_text();
+    let Some(status) = store.rpki_status(&object.class, &object.key) else {
+        return text;
+    };
+    let mut text = text.into_owned();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("rpki-ov-state:  ");
+    text.push_str(status);
+    if status == "not_found" {
+        text.push_str(" # No ROAs found, or RPKI validation not enabled for source");
+    }
+    text.push('\n');
+    Cow::Owned(text)
+}
+
+fn normalized_text(text: Cow<'_, str>) -> Cow<'_, str> {
     if !text.contains('\r') {
         return match text {
             Cow::Borrowed(text) => Cow::Borrowed(text.strip_suffix('\n').unwrap_or(text)),
@@ -1045,7 +1069,7 @@ fn normalized_public_text(object: &crate::rpsl::Object) -> Cow<'_, str> {
     Cow::Owned(normalized)
 }
 
-fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool) -> String {
+fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool, store: Option<&Store>) -> String {
     match (objects.len(), irrd) {
         (0, true) => return "D\n".to_owned(),
         (0, false) => return "%  No entries found for the selected source(s).\n\n\n".to_owned(),
@@ -1056,14 +1080,25 @@ fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool) -> String {
         _ => {}
     }
     if let [object] = objects {
-        let body = normalized_public_text(object);
+        let body = normalized_text(store.map_or_else(
+            || object.public_text(),
+            |store| query_public_text(object, store),
+        ));
         return if irrd {
             frame_irrd(&body)
         } else {
             format!("{body}\n\n\n")
         };
     }
-    let texts: Vec<_> = objects.iter().map(normalized_public_text).collect();
+    let texts: Vec<_> = objects
+        .iter()
+        .map(|object| {
+            normalized_text(store.map_or_else(
+                || object.public_text(),
+                |store| query_public_text(object, store),
+            ))
+        })
+        .collect();
     let bytes = texts.iter().map(|text| text.len()).sum::<usize>() + (texts.len() - 1) * 2;
     let mut response = String::with_capacity(bytes + 32);
     if irrd {
@@ -1658,6 +1693,89 @@ mod tests {
     }
 
     #[test]
+    fn whois_rpki_annotations_are_fresh_report_only_and_never_replicated() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("rpki.redb"))?.with_rpki(true);
+        let route = crate::rpsl::parse(
+            "route: 192.0.2.0/25\norigin: AS64497\nrpki-ov-state: forged-valid\nsource: TEST\n",
+        )
+        .map_err(anyhow::Error::msg)?;
+        store.replace_source(
+            "TEST",
+            [
+                Ok(route.clone()),
+                crate::rpsl::parse("route6: 2001:db8::/32\norigin: AS64496\nsource: TEST\n")
+                    .map_err(anyhow::Error::msg),
+            ],
+        )?;
+        let file = directory.path().join("roas.json");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&serde_json::json!({"metadata":{"generated":now},"roas":[
+                {"prefix":"192.0.2.0/24","asn":64496,"maxLength":24,"ta":"test"},
+                {"prefix":"2001:db8::/32","asn":64496,"maxLength":48,"ta":"test"}
+            ]}))?,
+        )?;
+        let cfg: crate::rpki::Config =
+            toml::from_str(&format!("export = {:?}", file.to_str().unwrap()))?;
+        store.publish_rpki(Some(Arc::new(crate::rpki::read_snapshot(&cfg)?)));
+        let client = Client {
+            access: Arc::new(Access {
+                sources: vec!["TEST".into()].into(),
+                aliases: SourceAliases::new(),
+                defaults: vec!["TEST".into()].into(),
+                nrtm3: HashMap::new(),
+            }),
+            peer: "127.0.0.1".parse()?,
+        };
+        for query in [
+            "!mroute,192.0.2.0/25AS64497",
+            "!r192.0.2.0/25",
+            "-x 192.0.2.0/25",
+            "192.0.2.0/25AS64497",
+        ] {
+            let (_, body) = execute_http(query, &store, &client)?;
+            assert!(body.contains("rpki-ov-state:  invalid"), "{query}: {body}");
+            assert!(!body.contains("forged-valid"));
+            assert_eq!(body.matches("rpki-ov-state:").count(), 1);
+        }
+        let (_, body) = execute_http("!mroute6,2001:DB8::/32AS64496", &store, &client)?;
+        assert!(body.contains("rpki-ov-state:  valid"));
+        let (_, prefixes) = execute_http("!gAS64497", &store, &client)?;
+        assert_eq!(prefixes, "192.0.2.0/25"); // Report-only: invalid routes still participate.
+        store.apply_nrtm3(
+            "TEST",
+            (1, 1),
+            Some(0),
+            [Ok(crate::nrtm3::Operation {
+                kind: crate::nrtm3::Kind::Add,
+                serial: 1,
+                object: route,
+            })],
+        )?;
+        let replication = execute(
+            Query::Nrtm3 {
+                source: "TEST".into(),
+                start: 1,
+                end: Some(1),
+            },
+            &store,
+            &["TEST".into()],
+            &[],
+            &client,
+        )?;
+        assert!(!replication.contains("rpki-ov-state"));
+        store.publish_rpki(None);
+        let (_, body) = execute_http("!mroute,192.0.2.0/25AS64497", &store, &client)?;
+        assert!(!body.contains("rpki-ov-state"));
+        assert!(body.contains("192.0.2.0/25"));
+        Ok(())
+    }
+
+    #[test]
     fn http_unframing_reuses_the_payload_and_rejects_bad_byte_envelopes() -> Result<()> {
         for (frame, irrd, expected) in [
             ("A6\ncafé\nC\n", true, "café"),
@@ -1720,15 +1838,18 @@ mod tests {
             for objects in [vec![object.clone()], vec![object.clone(), object]] {
                 let expected = vec![expected.as_str(); objects.len()].join("\n\n");
                 assert_eq!(
-                    frame_objects(&objects, true),
+                    frame_objects(&objects, true, None),
                     format!("A{}\n{expected}\nC\n", expected.len() + 1)
                 );
-                assert_eq!(frame_objects(&objects, false), format!("{expected}\n\n\n"));
+                assert_eq!(
+                    frame_objects(&objects, false, None),
+                    format!("{expected}\n\n\n")
+                );
             }
         }
         let object = crate::rpsl::parse("aut-num: AS64496\nsource: TEST\n").unwrap();
         assert_eq!(
-            frame_objects(&[object], true),
+            frame_objects(&[object], true, None),
             "A30\naut-num: AS64496\nsource: TEST\nC\n"
         );
     }
