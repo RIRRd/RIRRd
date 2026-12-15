@@ -71,7 +71,7 @@ their own publisher instead of the refresh command. Reload intervals are 1 to
   publication containing native health evidence.
 - JSON exports require `metadata.generated` (Unix seconds) or UTC
   `metadata.buildtime`, and a nonempty usable `roas` array with `prefix`,
-  `asn` and `maxLength`. Expired payloads are removed. Future timestamps
+  `asn`, `ta` and `maxLength`. Expired payloads are removed. Future timestamps
   beyond five minutes are rejected. Input limits are 384 MiB for the export
   and 1 MiB for local SLURM.
 - While there is a current snapshot, refresh rejects older data, a loss of

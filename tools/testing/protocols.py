@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import time
 import unittest
 from urllib.parse import urlencode
@@ -38,6 +39,74 @@ class Protocols(unittest.TestCase):
         status, raw, _ = self.registry.request('/graphql/', 'POST', json.dumps({'query':query}), {'Content-Type':'application/json'})
         self.assertEqual(status, 200)
         return json.loads(raw)
+
+    def test_rtr_individual_expiry_survives_damaged_publication(self):
+        registry = Registry()
+        try:
+            with socket.socket() as reserved:
+                reserved.bind(('127.0.0.1', 0))
+                port = reserved.getsockname()[1]
+            feed = registry.root/'router.json'
+            registry.config.write_text(registry.config.read_text() +
+                '\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed)) +
+                '\nrtr_listen="127.0.0.1:'+str(port)+'"\n')
+            started = int(time.time())
+            feed.write_text(json.dumps({'metadata':{'generated':started}, 'roas':[
+                {'asn':64496,'prefix':'192.0.2.0/24','ta':'test','maxLength':24,'expires':started+8},
+                {'asn':64496,'prefix':'2001:db8::/32','ta':'test','maxLength':48}],
+                'aspas':[{'customer_asid':64496,'providers':[64497]}]}))
+            registry.start()
+            def status():
+                return json.loads(registry.request('/v1/rpki/status')[1])
+            def transfer(version, prior=None):
+                with socket.create_connection(('127.0.0.1',port),timeout=6) as client:
+                    with client.makefile('rb') as stream:
+                        if prior is None:
+                            client.sendall(struct.pack('!BBHI',version,2,0,8))
+                        else:
+                            client.sendall(struct.pack('!BBHII',version,1,prior[0],12,prior[1]))
+                        updates = []
+                        session = None
+                        while True:
+                            v, kind, field, size = struct.unpack('!BBHI',stream.read(8))
+                            self.assertEqual(v,version)
+                            self.assertTrue(8 <= size <= 65535)
+                            data = stream.read(size-8)
+                            self.assertEqual(len(data),size-8)
+                            if session is None:
+                                self.assertEqual(kind,3)
+                                session = field
+                            elif kind == 7:
+                                self.assertEqual(field,session)
+                                self.assertEqual(len(data),4 if version==0 else 16)
+                                return (session,struct.unpack('!I',data[:4])[0]), sorted(updates)
+                            else:
+                                self.assertIn(kind,(4,6,11))
+                                updates.append((kind,data[0] if kind!=11 else None))
+            deadline = time.monotonic()+6
+            while not status()['available'] and time.monotonic()<deadline:
+                time.sleep(.05)
+            self.assertEqual(status()['vrps'],2)
+            pages = json.loads(registry.request('/v1/rpki/roas?asn=64496')[1])
+            self.assertEqual(pages['total'],2)
+            sessions = {}
+            for version in (0,1,2):
+                sessions[version], updates = transfer(version)
+                self.assertEqual(updates,[(4,1),(6,1)]+([(11,None)] if version==2 else []))
+                self.assertEqual(transfer(version,sessions[version]),(sessions[version],[]))
+            feed.write_text('{bad')
+            deadline = time.monotonic()+12
+            while status().get('vrps') != 1 and time.monotonic()<deadline:
+                time.sleep(.05)
+            self.assertEqual(status()['vrps'],1)
+            for version, previous in sessions.items():
+                serial, changes = transfer(version,previous)
+                self.assertEqual(serial,(previous[0],previous[1]+1))
+                self.assertEqual(changes,[(4,0)])
+            self.assertEqual(registry.request('/v1/rpki/roas?asn=64496&offset=1&revision='+pages['revision'])[0],409)
+            self.assertEqual(json.loads(registry.request('/v1/rpki/roas?asn=64496')[1])['roas'][0]['prefix'],'2001:db8::/32')
+        finally:
+            registry.close()
 
     def test_rpki_offline_and_atomic_reload(self):
         registry = Registry()
