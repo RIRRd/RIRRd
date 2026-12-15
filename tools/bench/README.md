@@ -122,3 +122,21 @@ Resume also requires `--resume-reason 'brief public explanation'`. The upstream
 allowlist diagnosis was verified directly: the same GraphQL POST returned 400
 with `Host: localhost` and 200 with the configured endpoint Host. The corrected
 client passed a live request preflight before restarting the query suite.
+
+### Replaying GraphQL against a real registry
+
+Use an isolated copy of a fixed database with all sync jobs disabled. Start
+one release at a time on loopback. Select a source with at least eight
+aut-num objects and an ASN with IPv4 prefixes across the configured sources.
+
+```sh
+python3 tools/bench/registry_graphql.py --port 19880 --source RIPE --asn 13335 --requests 100
+```
+
+The tool checks the first response against the browsing index or validates
+the origin and IPv4 result set. It requires identical response bytes for
+each repetition and reports the initial sample separately from warm timing.
+Alternate the order of releases across runs. Compare the per-query SHA-256
+values across binaries before interpreting medians or p95. This measures
+one HTTP client and includes transport overhead. It does not simulate
+concurrent mirror activity.
