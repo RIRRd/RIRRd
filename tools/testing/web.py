@@ -51,6 +51,30 @@ class Console(unittest.TestCase):
             if event.get('method')=='Network.requestWillBeSent':
                 url=urlsplit(event['params']['request']['url'])
                 if url.scheme in ['http','https']:self.assertIn(url.hostname,['127.0.0.1','localhost'])
+    def test_overview_lookup_and_source_health(self):
+        self.browser.wait('document.querySelectorAll("#health-strip span").length===2')
+        self.browser.js('document.getElementById("lookup").value="64496";document.getElementById("quick-search").requestSubmit()')
+        self.browser.wait('location.hash==="#query" && !document.getElementById("query-submit").disabled')
+        self.assertIn('AS64496',self.browser.js('document.getElementById("query-result").textContent'))
+        self.assertNotIn('64496',self.browser.js('location.href.split("/ui/")[1]'))
+
+    def test_narrow_menu_and_theme_persistence(self):
+        b=self.browser
+        b.call('Emulation.setDeviceMetricsOverride',{'width':360,'height':820,'deviceScaleFactor':1,'mobile':True},True)
+        self.assertTrue(b.js('document.getElementById("console-nav").offsetHeight===0'))
+        b.js('document.getElementById("toggle-menu").click()')
+        self.assertTrue(b.js('document.getElementById("console-nav").offsetHeight>0'))
+        b.js('document.querySelector("[data-page=sources]").click()')
+        b.wait('location.hash==="#sources" && !document.getElementById("console-nav").offsetHeight')
+        self.assertTrue(b.js('document.documentElement.scrollWidth<=innerWidth'))
+        b.js('document.getElementById("theme-switch").click()')
+        self.assertEqual(b.js('localStorage.getItem("rirrd-theme")'),'light')
+        b.call('Page.reload',{},True)
+        b.wait('document.documentElement.dataset.theme==="light" && document.getElementById("theme-switch")')
+        b.js('document.getElementById("theme-switch").click()')
+        self.assertEqual(b.js('document.documentElement.dataset.theme'),'dark')
+        b.js('localStorage.removeItem("rirrd-theme")')
+
     def test_real_counts_and_private_instance_identity(self):
         self.browser.wait('document.getElementById("live-objects").textContent==="6,017"')
         self.assertEqual(self.browser.js('document.getElementById("source-count").textContent'),'2')

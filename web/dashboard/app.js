@@ -34,7 +34,69 @@
     if (!Number.isFinite(seconds)) return 'Unreported';
     return seconds < 60 ? 'Just now' : seconds < 3600 ? Math.floor(seconds / 60) + 'm ago' : seconds < 86400 ? Math.floor(seconds / 3600) + 'h ago' : Math.floor(seconds / 86400) + 'd ago';
   }
+
+  function setTheme(preference) {
+    const light = preference === 'light';
+    document.documentElement.dataset.theme = light ? 'light' : 'dark';
+    const toggle = el('theme-switch');
+    toggle.title = light ? 'Use dark theme' : 'Use light theme';
+    toggle.setAttribute('aria-label', toggle.title);
+    document.querySelector('meta[name="theme-color"]').content = light ? '#e9eff5' : '#0b1324';
+  }
+  let theme;
+  try { theme = localStorage.getItem('rirrd-theme'); } catch { /* Storage can be blocked. */ }
+  setTheme(theme);
+  el('theme-switch').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    setTheme(next);
+    try { localStorage.setItem('rirrd-theme', next); } catch { /* Keep the tab preference. */ }
+  });
+  window.addEventListener('storage', event => {
+    if (event.key === 'rirrd-theme') setTheme(event.newValue);
+  });
+  el('quick-search').addEventListener('submit', event => {
+    event.preventDefault();
+    if (!metadata) return;
+    const value = el('lookup').value.trim();
+    if (!value) { el('lookup').focus(); return; }
+    queryController?.abort('user');
+    el('query-kind').value = 'object';
+    el('query-source').value = '';
+    el('query-value').value = /^[0-9]+$/.test(value) ? 'AS' + value : value;
+    updateCommand();
+    location.hash = 'query';
+    el('query-form').requestSubmit();
+    requestAnimationFrame(() => el('query-value').focus({preventScroll:true}));
+  });
+  document.querySelectorAll('[data-example]').forEach(button => button.addEventListener('click', () => {
+    el('lookup').value = button.dataset.example;
+    el('quick-search').requestSubmit();
+  }));
+  window.addEventListener('keydown', event => {
+    if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey ||
+        event.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
+    if (selectedPage() === 'overview') {
+      event.preventDefault();
+      el('lookup').focus();
+    }
+  });
+
+  const menuButton = el('toggle-menu');
+  function setMenu(open) {
+    menuButton.setAttribute('aria-expanded', String(open));
+  }
+  menuButton.addEventListener('click', () => setMenu(menuButton.getAttribute('aria-expanded') !== 'true'));
+  el('console-nav').addEventListener('click', event => {
+    if (event.target.closest('a')) setMenu(false);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && menuButton.getAttribute('aria-expanded') === 'true') {
+      setMenu(false);
+      menuButton.focus();
+    }
+  });
   function page() {
+    setMenu(false);
     let key = location.hash.slice(1) || 'overview';
     if (key === 'network' && publicMode()) { location.href = '/#nodes'; return; }
     key = selectedPage();
@@ -105,10 +167,17 @@
   function renderSources() {
     const rows = sourceRows(), filter = el('source-search').value.toUpperCase();
     el('source-rows').replaceChildren(); el('overview-sources').replaceChildren();
-    let incremental = 0;
+    let incremental = 0, warnings = 0;
+    const strip = el('health-strip');
+    strip.replaceChildren();
     for (const row of rows) {
       const [mode, warning] = health(row); if (mode === 'Live updates') incremental++;
-      const button = document.createElement('button'); button.type = 'button'; button.textContent = row.source; button.title = mode; button.dataset.warning = String(warning); button.setAttribute('aria-label', row.source + ' · ' + mode);
+      if (warning) warnings++;
+      const kind = warning ? 'warning' : row.mirror ? 'mirror' : 'snapshot';
+      const segment = document.createElement('span');
+      segment.className = kind;
+      strip.append(segment);
+      const button = document.createElement('button'); button.className = kind; button.type = 'button'; button.textContent = row.source; button.title = mode; button.dataset.warning = String(warning); button.setAttribute('aria-label', row.source + ' · ' + mode);
       button.addEventListener('click', () => { el('source-detail').value = row.source; renderDetail(); location.hash = 'sources'; });
       el('overview-sources').append(button);
       if (!row.source.includes(filter)) continue;
@@ -122,8 +191,13 @@
     }
     const names = rows.map(row => row.source);
     fillSelect('source-detail', names); fillSelect('browse-source', names);
-    text('source-count', rows.length); text('source-summary', incremental + ' live feeds · ' + (rows.length - incremental) + ' snapshot / other');
-    text('freshness-summary', incremental + ' sources follow live incremental updates. ' + (rows.length - incremental) + ' use snapshots or another update state. Select a source to check its latest observation.');
+    text('source-count', rows.length);
+    text('source-summary', warnings ? warnings + (warnings === 1 ? ' needs attention' : ' need attention') : 'No alerts reported');
+    el('source-summary').classList.toggle('attention', warnings > 0);
+    const other = rows.length - incremental - warnings;
+    const summary = [incremental + ' following', other + (publicMode() ? ' snapshot' : ' local') + (other === 1 || !publicMode() ? '' : 's')];
+    if (warnings) summary.push(warnings + ' to check');
+    text('freshness-summary', summary.join('  \u00b7  '));
     const retained = latest?.classes || metadata.retained_classes;
     text('sources-state', rows.length + ' configured sources' + (Array.isArray(retained) ? ' · ' + retained.length + ' retained object classes' : '')); renderDetail();
   }
@@ -471,14 +545,15 @@
       text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Beta' : 'Private instance'); text('brand-caption', publicMode() ? 'Public node' : 'Your instance');
       if (publicMode()) { const brand=metadata.node?.environment==='development'?'RIRRd dev':'irrd.tools';document.querySelector('.brand>span:last-child').firstChild.nodeValue = brand; document.querySelector('.mobile-brand').textContent = brand; }
       text('node-name', metadata.node?.name || 'RIRRd instance');
-      text('node-description', publicMode() ? [metadata.node?.location, metadata.node?.provider ? 'Hosted by ' + metadata.node.provider : '', 'Read-only routing tools'].filter(Boolean).join(' · ') : 'Your independently operated Internet Routing Registry.');
+      text('node-description', publicMode() ? [metadata.node?.location, metadata.node?.provider ? 'Hosted by ' + metadata.node.provider : ''].filter(Boolean).join(' · ') : 'Your independently operated Internet Routing Registry.');
       text('instance-label', publicMode() ? 'Public read-only node' : 'Independent self-hosted instance'); el('community-link').hidden = !publicMode();
-      text('mode-notice', publicMode() ? 'Public beta · Read-only queries. Source update times are listed individually.' : 'Self-hosted RIRRd console · Independent of the public community network. No community account or node listing is required.');
+      text('mode-notice', publicMode() ? 'Public beta · Read-only access' : 'Independent instance · Local registry data');
       if (metadata.node?.environment === 'development') {
+        el('mode-notice').classList.add('development');
         text('mode-notice','Development · '+metadata.version+' · Separate mirror database. Check source freshness before use. Not a production endpoint.');
         text('instance-label','Development · separate database');text('brand-caption','Development console');el('community-link').href='https://irrd.tools/';
       }
-      fillSelect('query-source' , metadata.http_sources || metadata.sources, true); commands(); el('query-value').value = sampleASN(); updateCommand(); el('query-submit').disabled = false;
+      fillSelect('query-source' , metadata.http_sources || metadata.sources, true); commands(); el('query-value').value = sampleASN(); updateCommand(); el('query-submit').disabled = false; el('lookup-submit').disabled = false;
       const taskName = new URLSearchParams(location.search).get('task');
       if (['origin4','origin6','recursive','set4','set6','object'].includes(taskName)) task(taskName);
       const presetValue = new URLSearchParams(location.search).get('value'); if (presetValue && presetValue.length <= 256) { el('query-value').value = presetValue; updateCommand(); }
