@@ -1,0 +1,11 @@
+as-set: AS100:AS-DOCS
+members: AS100
+source: DECOY
+
+route: 192.0.2.128/25
+origin: AS100
+source: DECOY
+
+route6: 2001:db8:100:8000::/49
+origin: AS100
+source: DECOY
