@@ -192,6 +192,39 @@ class Console(unittest.TestCase):
                     for metric in metrics:
                         self.assertEqual(metric['lines'],1,(width,metric))
                         self.assertTrue(metric['fits'],(width,metric))
+    def test_validation_form_and_degraded_feed(self):
+        self.assertTrue(self.browser.js('document.getElementById("rpki-panel").hidden'))
+        registry = Registry(ARGS.binary)
+        try:
+            feed = registry.root/'roas.json'
+            feed.write_text(json.dumps({
+                'metadata':{'generated':int(time.time())}, 'rirrd_unsynced_repositories':2,
+                'roas':[{'prefix':'192.0.2.0/24','maxLength':25,'asn':64496,'ta':'<test>'}],
+                'aspas':[{'customer_asid':64496,'providers':[0]},
+                         {'customer_asid':64497,'providers':[64500,64501]}]}))
+            registry.config.write_text(registry.config.read_text()+'\n[rpki]\nexport='+json.dumps(str(feed))+'\n')
+            registry.start()
+            url='http://'+registry.http[0]+':'+str(registry.http[1])+'/ui/#query'
+            self.browser.call('Page.navigate',{'url':url},True)
+            self.browser.wait('document.getElementById("rpki-summary")?.textContent.includes("2 repositories")')
+            self.assertTrue(self.browser.js('document.getElementById("rpki-panel").getBoundingClientRect().height>0'))
+            for prefix, asn, message in [('192.0.2.0/25','AS64496','Valid.'),
+                                         ('192.0.2.0/26','64496','Invalid length.'),
+                                         ('192.0.2.0/24','64497','Invalid origin.'),
+                                         ('203.0.113.0/24','64496','Not found.'),
+                                         ('','64497','AS64500, AS64501'),
+                                         ('','64496','declares no providers'),
+                                         ('','64498','No provider authorization')]:
+                self.browser.js('document.getElementById("rpki-prefix").value='+json.dumps(prefix)+
+                                ';document.getElementById("rpki-asn").value='+json.dumps(asn)+
+                                ';document.getElementById("rpki-form").requestSubmit()')
+                self.browser.wait('document.getElementById("rpki-result").textContent.includes('+json.dumps(message)+')')
+                if message=='Valid.':
+                    self.assertEqual(self.browser.js('document.querySelector("#rpki-rows td:last-child").textContent'),'<test>')
+                if not prefix:
+                    self.assertTrue(self.browser.js('document.getElementById("rpki-cover").hidden'))
+        finally:
+            registry.close()
     def test_retired_and_unknown_sections_show_registry(self):
         for page in ['rpki','nonexistent']:
             self.browser.js('location.hash='+json.dumps(page));self.browser.wait('!document.getElementById("page-overview").hidden')

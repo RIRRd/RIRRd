@@ -39,6 +39,50 @@ class Protocols(unittest.TestCase):
         self.assertEqual(status, 200)
         return json.loads(raw)
 
+    def test_rpki_offline_and_atomic_reload(self):
+        registry = Registry()
+        try:
+            feed = registry.root/'validated.json'
+            sidecar = registry.root/'rpki.toml'
+            sidecar.write_text('export = '+json.dumps(str(feed))+'\nreload_seconds = 1\n')
+            def publish(asn, built):
+                candidate = registry.root/'next.json'
+                candidate.write_text(json.dumps({
+                    'metadata':{'generated':built},
+                    'roas':[{'prefix':'192.0.2.0/24','maxLength':24,'asn':asn,'ta':'test'}],
+                    'aspas':[{'customer_asid':64496,'providers':[64497]}]}))
+                os.replace(candidate,feed)
+            def origin():
+                status, body, _ = registry.request('/v1/rpki/validate?prefix=192.0.2.0%2F24&asn=64496')
+                return json.loads(body)['status'] if status==200 else status
+            def wait_for(expected):
+                deadline = time.monotonic()+8
+                while time.monotonic()<deadline:
+                    if origin()==expected:
+                        return
+                    time.sleep(.05)
+                self.fail('Expected '+str(expected)+' but received '+str(origin()))
+            initial=int(time.time())
+            publish(64496, initial)
+            args=['--rpki-config',str(sidecar)]
+            outcome=registry.cli(*args,'rpki','validate','192.0.2.0/24','64496')
+            self.assertEqual(json.loads(outcome.stdout)['status'],'valid')
+            registry.start(*args)
+            wait_for('valid')
+            self.assertEqual(json.loads(registry.request('/v1/rpki/aspa?asn=64496')[1])['providers'],[64497])
+            self.assertEqual(registry.request('/v1/rpki/validate?prefix=bad&asn=64496')[0],400)
+            publish(64497,initial-1)
+            time.sleep(1.3)
+            self.assertEqual(origin(),'valid')
+            feed.write_text('{broken')
+            time.sleep(1.3)
+            self.assertEqual(origin(),'valid')
+            publish(64497,initial+1)
+            wait_for('invalid')
+            self.assertEqual(json.loads(registry.request('/v1/rpki/status')[1])['generated'],initial+1)
+        finally:
+            registry.close()
+
     def test_filtered_ripe_extensions_sync_cli_rollback_and_restart(self):
         registry = Registry()
         try:
