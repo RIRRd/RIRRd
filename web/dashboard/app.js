@@ -150,6 +150,16 @@
       details.append(title, list); out.append(details);
     }
     const note = document.createElement('p'); note.className = 'fine'; note.textContent = row.mirror ? 'Committed mirror serial: ' + (row.mirror.serial ?? 'Not reported') + '. Last successful check: ' + (row.mirror.last_success_unix_seconds ? new Date(row.mirror.last_success_unix_seconds * 1000).toISOString() : 'Unreported') : (row.snapshot_reconciled_at ? 'Snapshot reconciled: ' + row.snapshot_reconciled_at : 'Snapshot imported: ' + (row.imported_at || 'Unreported')) + '. Publisher timestamps are shown in the receipts below.'; out.append(note);
+    if (row.mirror?.state === 'error' && row.mirror.consecutive_failures > 0) {
+      note.textContent += '. Consecutive failures ' + count(row.mirror.consecutive_failures) + '.';
+      if (row.mirror.next_retry_unix_seconds) {
+        note.textContent += ' Next retry at ' + new Date(row.mirror.next_retry_unix_seconds * 1000).toLocaleString() + '.';
+      }
+    }
+    const batch = row.downloads?.[0]?.native_batch;
+    if (batch) {
+      note.textContent += ' Native HTTPS batch of ' + count(batch.file_count) + ' files, ' + count(batch.network_bytes) + ' bytes received including retries.';
+    }
     for (const file of row.downloads || []) {
       const details = document.createElement('details'), title = document.createElement('summary'), info = document.createElement('p'), hash = document.createElement('pre');
       details.dataset.receipt=file.url;details.open=opened.has(file.url);
@@ -159,6 +169,8 @@
       const peerUpdate = file.mirror_last_update ? ' · peer source updated ' + file.mirror_last_update : '';
       info.className = 'fine';
       info.textContent = file.url + ' · fetched ' + file.fetched_at + ' · ' + (file.transport_authenticated ? 'HTTPS' : 'Unauthenticated FTP') + publication + peerSerial + peerUpdate + (!publication && !peerUpdate ? ' · publisher timestamp unreported' : '');
+      if (Number.isFinite(file.bytes)) info.textContent += ' / ' + count(file.bytes) + ' bytes';
+      if (Number.isFinite(file.attempts)) info.textContent += ' / ' + count(file.attempts) + (file.attempts === 1 ? ' attempt' : ' attempts');
       hash.textContent = 'SHA-256: ' + file.sha256; details.append(title, info, hash); out.append(details);
     }
   }
