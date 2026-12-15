@@ -336,7 +336,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     unframe_http(response, irrd)
 }
 
-fn unframe_http(response: String, irrd: bool) -> Result<(StatusCode, String)> {
+fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)> {
     // The shared resolver generates these exact transport envelopes. Retain
     // its payload while applying the HTTP endpoint's status and body rules.
     if irrd {
@@ -354,7 +354,7 @@ fn unframe_http(response: String, irrd: bool) -> Result<(StatusCode, String)> {
         }
         return match response.as_str() {
             "C\n" | "D\n" => Ok((StatusCode::NO_CONTENT, String::new())),
-            response => {
+            _ => {
                 let (length, framed_body) = response
                     .strip_prefix('A')
                     .and_then(|response| response.split_once('\n'))
@@ -366,7 +366,11 @@ fn unframe_http(response: String, irrd: bool) -> Result<(StatusCode, String)> {
                     length.parse::<usize>()? == body.len() + 1,
                     "invalid internal WHOIS byte count"
                 );
-                Ok((StatusCode::OK, body.to_owned()))
+                let start = response.len() - framed_body.len();
+                let end = start + body.len();
+                response.truncate(end);
+                response.drain(..start);
+                Ok((StatusCode::OK, response))
             }
         };
     }
@@ -381,6 +385,12 @@ fn unframe_http(response: String, irrd: bool) -> Result<(StatusCode, String)> {
             },
             error.trim_end_matches('\n').to_owned(),
         ));
+    }
+    if response.ends_with("\n\n\n")
+        && response != "%  No entries found for the selected source(s).\n\n\n"
+    {
+        response.truncate(response.len() - 3);
+        return Ok((StatusCode::OK, response));
     }
     match response.as_str() {
         "% No entries found\r\n" | "%  No entries found for the selected source(s).\n\n\n" => {
@@ -455,10 +465,17 @@ async fn handle(
     mut permit: ConnectionPermit,
     mut stopped: watch::Receiver<bool>,
 ) {
+    // Persistent sessions exchange small command/reply frames. Do not hold a
+    // complete reply waiting for a preceding segment's acknowledgement.
+    if socket.set_nodelay(true).is_err() {
+        return;
+    }
     let access = &client.access;
     let (read, mut write) = socket.into_split();
     let mut input = BufReader::new(read);
     let mut selected = access.defaults.clone();
+    let mut expanded_selection = selected.clone();
+    let mut physical_sources = access.sources.clone();
     let mut excluded: Arc<[String]> = Arc::new([]);
     let mut persistent = false;
     let mut idle = deadline;
@@ -527,10 +544,19 @@ async fn handle(
                     {
                         "%% ERROR: Access denied\n\n\n".to_owned()
                     } else {
+                        if !Arc::ptr_eq(&selected, &expanded_selection) {
+                            let Some(sources) =
+                                query_sources::expand(&selected, &access.sources, &access.aliases)
+                            else {
+                                return;
+                            };
+                            physical_sources = sources.into();
+                            expanded_selection = selected.clone();
+                        }
                         let Some((response, returned_permit, control)) = lookup(
                             query,
                             store.clone(),
-                            selected.clone(),
+                            physical_sources.clone(),
                             excluded.clone(),
                             client.clone(),
                             deadline,
@@ -721,7 +747,8 @@ async fn lookup(
     let _cancel = control.cancel_on_drop();
     let worker_control = control.clone();
     let lookup = with_query_view(store, move |store| {
-        let result = worker_control.run(|| execute(query, store, &sources, &excluded, &client));
+        let result =
+            worker_control.run(|| execute_resolved(query, store, &sources, &excluded, &client));
         (result, permit)
     });
     let response = match timeout(deadline, lookup).await {
@@ -753,8 +780,20 @@ fn execute(
 ) -> Result<String> {
     let sources = query_sources::expand(sources, &client.access.sources, &client.access.aliases)
         .context("invalid query source selection")?;
+    execute_resolved(query, store, &sources, excluded, client)
+}
+
+// TCP resolves only immutable source configuration when a session changes its
+// selection. Database reads still acquire a fresh query view for every query.
+fn execute_resolved(
+    query: Query,
+    store: &Store,
+    sources: &[String],
+    excluded: &[String],
+    client: &Client,
+) -> Result<String> {
     let irrd = query.uses_irrd_framing();
-    match execute_inner(query, store, &sources, excluded, client) {
+    match execute_inner(query, store, sources, excluded, client) {
         Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => Ok(if irrd {
             "F Large query capacity busy; retry later\n"
         } else {
@@ -816,7 +855,7 @@ fn execute_inner(
             {
                 return Ok("F Too many results\n".to_owned());
             }
-            Ok(frame_irrd(&prefixes.join(" ")))
+            Ok(frame_values(prefixes))
         }
         Query::Route {
             class,
@@ -839,7 +878,9 @@ fn execute_inner(
                         .context("invalid route key in storage")
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(frame_irrd(&origins.join(" ")))
+            Ok(frame_values(
+                origins.into_iter().map(str::to_owned).collect(),
+            ))
         }
         Query::Inverse { field, value, irrd } => {
             let matches = store.inverse(&field, &value, sources, MAX_RESULTS + 1)?;
@@ -968,7 +1009,7 @@ fn frame_values(values: Vec<String>) -> String {
     // payload alongside the final TCP response for multi-million-prefix sets.
     let bytes = values.iter().map(|value| value.len() + 1).sum::<usize>();
     let mut response = String::with_capacity(bytes + 32);
-    response.push_str(&format!("A{bytes}\n"));
+    writeln!(response, "A{bytes}").expect("writing to a String");
     for (index, value) in values.into_iter().enumerate() {
         if index != 0 {
             response.push(' ');
@@ -1022,19 +1063,20 @@ fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool) -> String {
             format!("{body}\n\n\n")
         };
     }
-    let mut body = String::new();
-    for (index, object) in objects.iter().enumerate() {
-        if index != 0 {
-            body.push_str("\n\n");
-        }
-        body.push_str(&normalized_public_text(object));
-    }
+    let texts: Vec<_> = objects.iter().map(normalized_public_text).collect();
+    let bytes = texts.iter().map(|text| text.len()).sum::<usize>() + (texts.len() - 1) * 2;
+    let mut response = String::with_capacity(bytes + 32);
     if irrd {
-        frame_irrd(&body)
-    } else {
-        body.push_str("\n\n\n");
-        body
+        writeln!(response, "A{}", bytes + 1).expect("writing to a String");
     }
+    for (index, text) in texts.iter().enumerate() {
+        if index != 0 {
+            response.push_str("\n\n");
+        }
+        response.push_str(text);
+    }
+    response.push_str(if irrd { "\nC\n" } else { "\n\n\n" });
+    response
 }
 
 #[cfg(test)]
@@ -1616,6 +1658,46 @@ mod tests {
     }
 
     #[test]
+    fn http_unframing_reuses_the_payload_and_rejects_bad_byte_envelopes() -> Result<()> {
+        for (frame, irrd, expected) in [
+            ("A6\ncafé\nC\n", true, "café"),
+            (
+                "aut-num: AS64496\nsource: TEST\n\n\n",
+                false,
+                "aut-num: AS64496\nsource: TEST",
+            ),
+        ] {
+            let frame = frame.to_owned();
+            let allocation = frame.as_ptr();
+            let (status, body) = unframe_http(frame, irrd)?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, expected);
+            assert_eq!(body.as_ptr(), allocation);
+        }
+        for malformed in [
+            "A5\ncafé\nC\n",
+            "A6\ncafé\nD\n",
+            "A6\ncafé\nC",
+            "Ax\ncafé\nC\n",
+        ] {
+            assert!(unframe_http(malformed.into(), true).is_err());
+        }
+        for (frame, irrd) in [
+            ("D\n", true),
+            (
+                "%  No entries found for the selected source(s).\n\n\n",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                unframe_http(frame.into(), irrd)?,
+                (StatusCode::NO_CONTENT, String::new())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn public_record_framing_preserves_line_endings_bytes_and_redaction() {
         for ending in ["", "\n", "\n\n", "\r\n", "\r\n\r\n"] {
             let object = crate::rpsl::Object {
@@ -1708,6 +1790,87 @@ mod tests {
             assert_eq!(parse_query(invalid), None);
         }
         assert_eq!(parse_query(&[b'A'; 513]), None);
+    }
+
+    #[tokio::test]
+    async fn persistent_source_expansion_tracks_session_changes_but_not_database_results()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("session.toml");
+        std::fs::write(
+            &file,
+            "database=\"registry.redb\"\nsources=[\"FIRST\",\"SECOND\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=8\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n[source_aliases]\nGROUP=[\"SECOND\",\"FIRST\"]\nEMPTY=[]\n",
+        )?;
+        let config = Config::load(&file)?;
+        let store = Arc::new(Store::open(&config.database)?);
+        for source in ["FIRST", "SECOND", "HIDDEN"] {
+            let text = format!("aut-num: AS64496\nremarks: {source}\nsource: {source}\n");
+            store.replace_source(
+                source,
+                [crate::rpsl::parse(&text).map_err(anyhow::Error::msg)],
+            )?;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let read_store = store.clone();
+        let server =
+            tokio::spawn(async move { serve(listener, &config, read_store, stopped).await });
+        let mut client = BufReader::new(TcpStream::connect(address).await?);
+        async fn response(client: &mut BufReader<TcpStream>) -> Result<String> {
+            let mut header = String::new();
+            timeout(Duration::from_secs(3), client.read_line(&mut header)).await??;
+            if let Some(length) = header.strip_prefix('A') {
+                let mut body = vec![0; length.trim().parse::<usize>()?];
+                timeout(Duration::from_secs(3), client.read_exact(&mut body)).await??;
+                let mut end = String::new();
+                client.read_line(&mut end).await?;
+                ensure!(end == "C\n", "invalid response trailer");
+                return Ok(String::from_utf8(body)?);
+            }
+            Ok(header)
+        }
+        client
+            .get_mut()
+            .write_all(b"!!\n!maut-num,AS64496\n")
+            .await?;
+        assert!(response(&mut client).await?.contains("source: FIRST"));
+        client
+            .get_mut()
+            .write_all(b"!sGROUP\n!maut-num,AS64496\n")
+            .await?;
+        assert_eq!(response(&mut client).await?, "C\n");
+        assert!(response(&mut client).await?.contains("source: SECOND"));
+        let writer = store.clone();
+        tokio::task::spawn_blocking(move || {
+            writer.replace_source(
+                "SECOND",
+                [
+                    crate::rpsl::parse("aut-num: AS64496\nremarks: after commit\nsource: SECOND\n")
+                        .map_err(anyhow::Error::msg),
+                ],
+            )
+        })
+        .await??;
+        client.get_mut().write_all(b"!maut-num,AS64496\n").await?;
+        assert!(response(&mut client).await?.contains("after commit"));
+        client
+            .get_mut()
+            .write_all(b"!sEMPTY\n!maut-num,AS64496\n!sHIDDEN\n!maut-num,AS64496\n!s-lc\n!q\n")
+            .await?;
+        for expected in [
+            "C\n",
+            "D\n",
+            "F Invalid source selection\n",
+            "D\n",
+            "EMPTY\n",
+        ] {
+            assert_eq!(response(&mut client).await?, expected);
+        }
+        drop(client);
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), server).await???;
+        Ok(())
     }
 
     #[tokio::test]

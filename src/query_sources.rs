@@ -60,11 +60,24 @@ pub(crate) fn expand(
     real: &[String],
     aliases: &SourceAliases,
 ) -> Option<Vec<String>> {
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
+    if requested.is_empty() {
+        return Some(Vec::new());
+    }
+    if requested == real {
+        let mut seen = HashSet::with_capacity(real.len());
+        return Some(
+            real.iter()
+                .filter(|source| seen.insert(source.as_str()))
+                .cloned()
+                .collect(),
+        );
+    }
+    let mut result = Vec::with_capacity(real.len());
+    // Borrow membership keys: each physical source needs only its output copy.
+    let mut seen = HashSet::<&str>::with_capacity(real.len());
     for name in requested {
         if real.contains(name) {
-            if seen.insert(name.clone()) {
+            if seen.insert(name.as_str()) {
                 result.push(name.clone());
             }
         } else {
@@ -72,7 +85,7 @@ pub(crate) fn expand(
                 if !real.contains(member) {
                     return None;
                 }
-                if seen.insert(member.clone()) {
+                if seen.insert(member.as_str()) {
                     result.push(member.clone());
                 }
             }
@@ -84,6 +97,18 @@ pub(crate) fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_selection_fast_path_still_deduplicates_and_rejects_hidden_aliases() {
+        let real = vec!["TEST".into(), "OTHER".into(), "TEST".into()];
+        let aliases = SourceAliases::from([("HIDDEN".into(), vec!["PRIVATE".into()])]);
+        assert_eq!(
+            expand(&real, &real, &aliases),
+            Some(vec!["TEST".into(), "OTHER".into()])
+        );
+        assert!(expand(&["HIDDEN".into()], &real, &aliases).is_none());
+        assert_eq!(expand(&[], &real, &aliases), Some(vec![]));
+    }
 
     #[test]
     fn aliases_preserve_priority_deduplicate_and_cannot_cross_interface_scope() -> Result<()> {

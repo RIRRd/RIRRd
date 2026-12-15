@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     net::IpAddr,
     sync::{
@@ -88,6 +88,83 @@ const OBJECT_TYPES: &[(&str, &str)] = &[
     ("route6", "RPSLRoute6"),
     ("rtr-set", "RPSLRtrSet"),
 ];
+
+// Keep syntax reuse local to one schema: never cache variables, validation,
+// query views or resolved values. Both admission and schema limits run on hits.
+const MAX_PARSED_QUERIES: usize = 64;
+const MAX_PARSED_QUERY_BYTES: usize = 4 * 1024;
+const MAX_PARSED_CACHE_BYTES: usize = 128 * 1024;
+
+type QueryDocument = async_graphql::parser::types::ExecutableDocument;
+
+#[derive(Default)]
+struct ParsedDocuments {
+    documents: HashMap<Arc<str>, Arc<QueryDocument>>,
+    order: VecDeque<Arc<str>>,
+    bytes: usize,
+}
+
+impl ParsedDocuments {
+    fn insert(&mut self, query: &str, document: &QueryDocument) {
+        // Templates with string literals or comments may contain visitor data.
+        // Leave those on the ordinary parser path instead of retaining them.
+        if query.len() > MAX_PARSED_QUERY_BYTES
+            || query.contains(['"', '#'])
+            || self.documents.contains_key(query)
+        {
+            return;
+        }
+        while self.documents.len() >= MAX_PARSED_QUERIES
+            || self.bytes + query.len() > MAX_PARSED_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.bytes -= oldest.len();
+            self.documents.remove(&oldest);
+        }
+        let query: Arc<str> = Arc::from(query);
+        self.bytes += query.len();
+        self.order.push_back(query.clone());
+        self.documents.insert(query, Arc::new(document.clone()));
+    }
+}
+
+#[derive(Default, Clone)]
+struct ParsedQueries(Arc<Mutex<ParsedDocuments>>);
+
+impl async_graphql::extensions::ExtensionFactory for ParsedQueries {
+    fn create(&self) -> Arc<dyn async_graphql::extensions::Extension> {
+        Arc::new(self.clone())
+    }
+}
+
+#[async_graphql::async_trait::async_trait]
+impl async_graphql::extensions::Extension for ParsedQueries {
+    async fn parse_query(
+        &self,
+        ctx: &async_graphql::extensions::ExtensionContext<'_>,
+        query: &str,
+        variables: &async_graphql::Variables,
+        next: async_graphql::extensions::NextParseQuery<'_>,
+    ) -> async_graphql::ServerResult<QueryDocument> {
+        // Clone the Arc under the lock, the document outside it. Contention
+        // falls back to parsing; a cache must never queue admitted requests.
+        let cached = self
+            .0
+            .try_lock()
+            .ok()
+            .and_then(|cache| cache.documents.get(query).cloned());
+        if let Some(document) = cached {
+            return Ok((*document).clone());
+        }
+        let document = next.run(ctx, query, variables).await?;
+        if let Ok(mut cache) = self.0.try_lock() {
+            cache.insert(query, &document);
+        }
+        Ok(document)
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Output {
@@ -453,6 +530,9 @@ fn source_filter(
     ctx: &ResolverContext<'_>,
     configured: &[String],
 ) -> async_graphql::Result<Vec<String>> {
+    if ctx.args.get("sources").is_none_or(|value| value.is_null()) {
+        return Ok(configured.to_vec());
+    }
     let names = source_names(ctx, configured)?;
     query_sources::expand(&names, configured, ctx.data_unchecked::<SourceAliases>())
         .ok_or_else(|| Error::new("Unknown source."))
@@ -1343,6 +1423,7 @@ fn schema_builder(
 
     let mut builder = Schema::build("Query", None, None)
         .extension(PrefixLists)
+        .extension(ParsedQueries::default())
         .data(SourceAliases::new())
         .data(Lookup {
             store,
@@ -1598,6 +1679,124 @@ mod tests {
                 database_cache_mib: 64,
             },
         }
+    }
+
+    #[test]
+    fn parsed_documents_are_bounded_and_do_not_retain_literal_queries() {
+        let document = async_graphql::parser::parse_query("{ __typename }").unwrap();
+        let mut cache = ParsedDocuments::default();
+        for index in 0..100 {
+            let query = format!("query Q{index} {{ __typename }}");
+            cache.insert(&query, &document);
+        }
+        assert_eq!(cache.documents.len(), MAX_PARSED_QUERIES);
+        assert!(!cache.documents.contains_key("query Q0 { __typename }"));
+        assert_eq!(cache.order.len(), cache.documents.len());
+        for index in 0..100 {
+            let query = format!("query Long{index} {{ __typename }}{}", " ".repeat(3900));
+            cache.insert(&query, &document);
+        }
+        assert!(cache.bytes <= MAX_PARSED_CACHE_BYTES);
+        assert_eq!(
+            cache.bytes,
+            cache.documents.keys().map(|key| key.len()).sum::<usize>()
+        );
+        let count = cache.documents.len();
+        for query in [
+            "{ field(value: \"visitor input\") }".to_owned(),
+            "{ __typename } # visitor input".to_owned(),
+            " ".repeat(MAX_PARSED_QUERY_BYTES + 1),
+        ] {
+            cache.insert(&query, &document);
+            assert_eq!(cache.documents.len(), count);
+            assert!(!cache.documents.contains_key(query.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn parsed_templates_revalidate_variables_visibility_and_current_commit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("syntax.redb"))?);
+        let record = |text| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        store.replace_source(
+            "TEST",
+            [
+                record("aut-num: AS64496\nremarks: before\nsource: TEST\n"),
+                record("aut-num: AS64497\nsource: TEST\n"),
+                record("mntner: TEST-MNT\nauth: BCRYPT-PW never-expose\nsource: TEST\n"),
+            ],
+        )?;
+        store.replace_source(
+            "HIDDEN",
+            [record(
+                "aut-num: AS64496\nremarks: hidden\nsource: HIDDEN\n",
+            )],
+        )?;
+        let cache = ParsedQueries::default();
+        let schema = schema_builder(store.clone(), vec!["TEST".into()], HashSet::new())
+            .extension(cache.clone())
+            .finish()?;
+        let query = "query Lookup($keys:[String!],$sources:[String!]) { rpslObjects(rpslPk:$keys,sources:$sources) { rpslPk source objectText } }";
+        let request = |keys: JsonValue, sources: JsonValue| {
+            Request::new(query).variables(async_graphql::Variables::from_json(
+                json!({"keys":keys,"sources":sources}),
+            ))
+        };
+        let first = schema
+            .execute(request(json!(["AS64496"]), json!(["TEST"])))
+            .await;
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert!(first.data.to_string().contains("before"));
+        assert!(cache.0.lock().unwrap().documents.contains_key(query));
+        let second = schema
+            .execute(request(json!(["AS64497"]), json!(["TEST"])))
+            .await;
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert!(second.data.to_string().contains("AS64497"));
+        for invalid in [
+            request(json!(["AS64496"]), json!(["HIDDEN"])),
+            request(
+                json!(["AS64496"]),
+                json!(vec!["TEST"; MAX_FILTER_VALUES + 1]),
+            ),
+            request(json!({"wrong":"type"}), json!(["TEST"])),
+            request(json!(["AS64496"]), json!(["TEST"])).operation_name("Missing"),
+        ] {
+            assert!(!schema.execute(invalid).await.errors.is_empty());
+        }
+        let public = schema
+            .execute(request(json!(["TEST-MNT"]), json!(["TEST"])))
+            .await;
+        assert!(public.errors.is_empty());
+        assert!(!public.data.to_string().contains("never-expose"));
+        let writer = store.clone();
+        spawn_blocking(move || {
+            writer.replace_source(
+                "TEST",
+                [
+                    crate::rpsl::parse("aut-num: AS64496\nremarks: after\nsource: TEST\n")
+                        .map_err(anyhow::Error::msg),
+                ],
+            )
+        })
+        .await??;
+        let after = schema
+            .execute(request(json!(["AS64496"]), json!(["TEST"])))
+            .await;
+        assert!(after.errors.is_empty(), "{:?}", after.errors);
+        assert!(after.data.to_string().contains("after"));
+        assert!(!after.data.to_string().contains("before"));
+        for _ in 0..2 {
+            assert!(
+                !schema
+                    .execute("{ fieldNotInSchema }")
+                    .await
+                    .errors
+                    .is_empty()
+            );
+            assert!(!schema.execute("{ malformed").await.errors.is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]
