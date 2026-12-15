@@ -11,6 +11,7 @@ IRRd 4.5.4 uses PostgreSQL. This branch evaluates embedded storage to reduce the
 | Candidate | Trade-off |
 |---|---|
 | redb | Pure Rust with transactional tables and snapshot readers. Evaluate bulk load, allocator recovery, file amplification and time pinned by readers. |
+| SurrealKV | [Measured against redb](benchmarks/2026-12-15-kv-evaluation.md). Faster mutations with higher peak memory and slower reads on the tested registry sample. Experimental only. |
 | RocksDB | LSM storage and rich bulk-loading controls. Requires more compaction and durability tuning and a native build. |
 | LMDB via a Rust binding | Memory-mapped B-tree and cheap readers. Evaluate map sizing, operational handling of long-lived readers and native binding maintenance. |
 | SQLite | Widely deployed, transactional and operationally familiar. Evaluate WAL/checkpoint interaction with large snapshots and index layout. |
@@ -18,7 +19,9 @@ IRRd 4.5.4 uses PostgreSQL. This branch evaluates embedded storage to reduce the
 
 The object identity tuple is `(source, class, primary key)`. The exact index is updated in the same transaction as object contents. Primary-key matching performs a bounded index read. Imports stream objects into one immediate-durability write transaction. A parse, read, source, or duplicate error aborts replacement. Readers using the same open database can continue to read the previously committed snapshot. Cross-process concurrent opening is outside the current design. Commit errors are indeterminate until reopened and verified. Data-format version suffixes identify tables. A production upgrade and schema-migration policy remains open.
 
-Prefix and inverse indexes will have to publish with their source generation. Measure a sorted prefix range index against an in-memory trie before choosing a design. Origin, maintainer and membership work needs parsed attributes and bounded enumeration. Treat filters and source order as part of query semantics and exercise them in differential tests.
+Prefix, inverse and origin indexes publish in the same transaction as source data. Each query pins a redb read view. Set expansion reuses index handles within that view and caches successful bounded results by query shape, source order and exclusions. Membership and route revisions are sampled alongside the read view. A concurrent commit makes readers bypass the cache during publication. Old in-flight readers cannot supply answers for a newer revision. The cache allows 512 entries, 256 KiB per entry and a 4 MiB estimated payload budget. Cached answers still consume the request budget.
+
+[Origin validation](operations/RPKI.md) lives in an independent immutable snapshot. The server builds sorted IPv4/IPv6 buckets by prefix length outside the async reactor and consults covering prefixes while rendering or explicitly filtering routes. No derived state is written into the registry.
 
 ## Initial threat model
 

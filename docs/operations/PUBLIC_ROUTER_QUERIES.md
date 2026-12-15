@@ -52,9 +52,12 @@ produce text; they do not modify the router.
 
 ## Keep router policy under your control
 
-IRR filters use registered routing policy. Cryptographic origin validation is a
-separate job for a dedicated RPKI validator; RIRRd does not provide RTR or ROA
-validation. No community account is needed to run your own IRR instance.
+IRR filters use registered routing policy and do not establish cryptographic
+origin validity. The tagged beta.5 release supplies IRR queries; development
+builds additionally support [optional RPKI validation and RTR](RPKI.md). Check
+the actual node capabilities and freshness before using them. RPKI status does
+not silently filter the IRR prefix lists generated here. No community account
+is needed to run your own IRR instance.
 
 Check [source health](/dashboard/#sources) before depending on a public node.
 The service is experimental, with seven incremental feeds and twelve scheduled

@@ -1,5 +1,9 @@
 # Development review — 5 November 2026
 
+> Historical checkpoint. The remaining-work and scope statements below describe
+> the recorded revisions. For current development-only RPKI support, see
+> [the operations guide](../operations/RPKI.md) and [development status](../STATUS.md).
+
 Runtime: `6961d0b2a86baf024dfdc3fb65c73c9bdc0466da` (Rust changes in
 `6106a79`, `a09c9ad` and `8bbe1e6`). Baseline:
 `4337ad292bae2e7607c54ccd00a47f8d5649ce7d`. Candidate binary SHA-256:
@@ -96,7 +100,7 @@ private-key/API-key rules and deliberate-secret canaries remain active.
 | Resource use | Synchronous mirror fetching can occupy a blocking worker until timeout; a one-worker pool can delay queries. Further object-table packing/compression needs representative measurements and a compatible migration plan. |
 | Operations and release | Config reload/migration, sustained mixed-load and full-catalog small-host qualification. Existing green packaging/platform checks do not establish those properties. |
 
-RPKI validation and RTR are deliberately outside the current IRR-only scope.
+RPKI validation and RTR were outside the IRR-only scope at this checkpoint.
 The refreshed [upstream inventory](IRRD_ISSUE_BACKLOG.md) records separate issue
 and release observations; it does not change the pinned compatibility baseline.
 

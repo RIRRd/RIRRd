@@ -138,8 +138,13 @@ curl --fail https://irrd.tools/dashboard/history.json
 
 These endpoints expose aggregate source health, object counts and observed node
 resource usage, not query contents or client identities. Historical samples have
-explicit gaps when no measurement is available. RIRRd provides IRR queries only;
-there are no RPKI validation endpoints or RTR listener.
+explicit gaps when no measurement is available. The tagged beta.5 release
+provides IRR queries only. Development builds optionally expose GET
+`/v1/rpki/status`, `/v1/rpki/validate` and `/v1/rpki/aspa`, report-only
+WHOIS/GraphQL status and an explicitly configured RTR listener. These require
+configuration and a usable validator publication; availability must be checked
+separately from IRR source freshness. See [RPKI operation](RPKI.md) and
+[the query contract](../compatibility/RPKI_QUERY_STATUS.md).
 
 Requests and results have bounded sizes, deadlines and shared rate limits.
 Do not treat an HTTP error, timeout or rate limit as an empty routing policy.

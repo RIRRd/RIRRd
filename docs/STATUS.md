@@ -2,7 +2,8 @@
 
 RIRRd is beta software. The compatibility baseline is official IRRd 4.5.4 at
 8e8080dab744a348b7d0e6efcb53f403301dd075. Full parity and release qualification
-remain incomplete. RPKI validation and RTR are deliberately outside this project.
+remain incomplete. The tagged beta.5 release remains IRR-only; optional RPKI
+support described below is currently available only on `dev`.
 
 The implemented profile includes transactional embedded storage, bounded WHOIS,
 HTTP and GraphQL, AS-set traversal, authoritative maintainer checks, NRTMv3
@@ -14,12 +15,27 @@ or releases are published from development. The self-hosted console remains
 public and MIT licensed. Community/project websites and sponsored-node operations
 are maintained in a separate private repository.
 
+## Optional RPKI on development builds
+
+Development adds repository validation or trusted JSON export ingestion, optional
+SLURM, report-only route status, origin/ASPA lookup APIs and an explicitly bound
+RTR listener. Without configuration these features are disabled. A request pins
+one validator generation with its registry view; invalid routes remain visible
+by default. Expired or unavailable validation does not become a `not_found`
+result. This does not restore the retired authoritative ROA-file admission policy
+or implement IRRd pseudo-source, suppression and journal-transition parity.
+See [RPKI operation](operations/RPKI.md) and
+[WHOIS/GraphQL semantics](compatibility/RPKI_QUERY_STATUS.md).
+
 ## Native public HTTP admission
 
 Set `http_public_queries = true` on a loopback HTTP listener behind a trusted
 reverse proxy. Disable HTTP authoritative updates. The proxy must overwrite
 `X-RIRRd-Client` with its immediate client address and expose only GET
-`/v1/whois/`, GET `/v1/irr/objects` and POST `/graphql/`. Never expose `/ui/*`.
+`/v1/whois/`, GET `/v1/irr/objects` and POST `/graphql/`. A development build
+with RPKI configured also permits the exact GET paths `/v1/rpki/status`,
+`/v1/rpki/validate` and `/v1/rpki/aspa`; proxy only the capabilities you enable.
+Never expose `/ui/*`.
 Local monitoring without the forwarded header is excluded from the public budget.
 
 The default policy remains two requests/second with a 20-request burst, grouped by IPv4

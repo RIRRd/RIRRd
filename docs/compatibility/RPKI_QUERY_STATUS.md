@@ -1,5 +1,8 @@
 # Report-only RPKI query status
 
+This interface is available only in development builds; tagged beta.5 packages
+predate it. See [RPKI configuration and operation](../operations/RPKI.md).
+
 RPKI remains opt-in. A request captures one fresh validator snapshot together
 with its registry view. No configured/fresh snapshot means unavailable status;
 no persisted RPSL object, source membership, origin result or set expansion is

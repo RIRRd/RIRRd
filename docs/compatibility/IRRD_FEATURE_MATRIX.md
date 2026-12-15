@@ -1,11 +1,13 @@
 # IRRd 4 compatibility inventory
 
-Current removal, migration and test evidence: [development status](../STATUS.md).
+Current implementation, migration and test evidence: [development status](../STATUS.md).
 
-> Current scope (4 November 2026): RIRRd is an IRR-only daemon. Embedded RPKI,
-> RTR, origin-validation APIs and ROA-file admission were removed for beta.2.
-> Earlier RPKI sections are historical evidence, not current features or backlog.
-> See [beta status](../BETA_STATUS.md) for upgrade behavior and current gaps.
+> Release versus development: experimental embedded RPKI was removed in beta.2
+> on 4 November 2026, and tagged beta.5 remains IRR-only. Development builds now
+> have [optional RPKI validation, query status and RTR](../operations/RPKI.md).
+> Earlier measurements and commands remain historical evidence; they do not
+> qualify the new interface. Authoritative ROA-file admission remains unsupported.
+> See [beta status](../BETA_STATUS.md) for release scope and current gaps.
 
 
 The reference is **IRRd v4.5.4**, released 19 October 2026, at commit
@@ -34,6 +36,13 @@ extensions are tracked separately from upstream behaviour. Each row stays
 open until the stated behaviour and safety checks are demonstrated.
 
 ## Current development
+
+Development-only RPKI support validates repositories or ingests trusted JSON,
+publishes fresh origin/ASPA status and optional RTR, and pins one validator view
+per request. [WHOIS/GraphQL status](RPKI_QUERY_STATUS.md) is report-only by default;
+`rpkiRovFilter` remains false. IRRd pseudo-source records, default ROV suppression,
+authoritative ROA admission, notification and journal transitions are not
+implemented by this interface. See [operation and limits](../operations/RPKI.md).
 
 Beta.5 adds a filtered RIPE NRTMv3 regression for `poem`/`poetic-form`: validate
 framing, source and object structure, exclude the records through the configured
@@ -164,7 +173,8 @@ These checks establish the exercised mirror and query behavior. They do not
 establish full authoritative attribute/reference validation, account workflows,
 OpenPGP or scoped-token authorization, notifications, NRTMv4 server scheduling,
 event streams, complete query parity or sustained-load release qualification.
-RPKI remains deliberately outside the current IRR-only scope.
+RPKI was outside the IRR-only scope for this recorded checkpoint. Current
+development support is described above and does not change its test evidence.
 
 ## Scheduled mirror peer admission — 4 November 2026
 
@@ -278,7 +288,7 @@ includes cases for each behavior. [WHOIS manual][whois] ·
 | Maintainer authorization | [Database changes manual][changes], [object validation][validation], [RFC 2725][2725], [RFC 9580][9580] | Match old/new `mnt-by`, parent and route requirements, overrides, PGP signatures and key-certs, legacy password formats and their configured policy, API key scope and account authentication. | Bound total verification work and hash cost, including legacy stored hashes. Prevent cross-source authorization and strip credentials. | Permission matrix, known hashes, invalid signatures and UUIDs, source isolation and bounded-work tests from v4.5.4 security fixes. | Partial. Bounded bcrypt, old/new maintainer proofs and source isolation are tested locally. Route creation verifies the selected same-source parent and rejects ambiguity. AS-set and route-set creation requires a leading ASN and authenticates against a same-source parent when present. New aut-num creation requires the same-source covering AS-block maintainer and rejects ambiguous or missing allocations. AS-block allocation trust remains operator-configured. Other authentication schemes remain open. |
 | Protected names, references and suspension | [Object validation][validation], [suspension][suspension] | Validate strong and weak references. Protect deleted person, role and maintainer names. Support protected-name override, maintainer suspension and reactivation with status/journal handling. | Enforce operator-only controls and preserve audit history. | Oracle cases for attempted name takeover, in-use deletes, overrides and suspension/reactivation. | Partial. Strong-reference checks protect in-use contacts and maintainers in the supported classes. Deleted contact and maintainer names remain protected across reopen and purge. Suspension remains open. |
 | Notifications and history | [Database changes manual][changes], [web UI][ui], [RFC 5322][5322] | Match submission result format, contact discovery, notification reason, auth redaction and source-scoped change history. | Validate and unfold email headers safely, scope historical access and bound deliveries. | Recipient, malformed mail, multi-address header, cross-source history and repeat-notification tests. | Partial. Offline bounded source-scoped audit history records committed actions and identities. Notifications remain open. |
-| ROA ingestion and ROV | [RPKI integration][rpki], [RFC 6811][6811], [RFC 8481][8481], [RFC 9582][9582] | Periodically ingest validator JSON, atomically recompute valid/invalid/not-found and handle maxLength and ASN 0. Apply source exceptions, pseudo-source `RPKI`, `rpki-ov-state`, update checks and optional notifications. | Validate input and preserve last coherent dataset on fetch or parse failure. Reject a conflicting real `RPKI` source when enabled. | Compare overlaps, IP families, no covering ROA, AS mismatch, ASN 0, maxLength, exclusions, pseudo-objects and outage/recovery. | Deliberately outside the current IRR-only scope. Experimental validator, ROA-file CLI/admission, APIs and RTR were removed in beta.2. `rpkiRovFilter` remains false for schema compatibility; untrusted derived metadata is redacted. Use a separate RPKI validator. Historical validation evidence below predates this scope change. |
+| ROA ingestion and ROV | [RPKI integration][rpki], [RFC 6811][6811], [RFC 8481][8481], [RFC 9582][9582] | Periodically ingest validator JSON, atomically recompute valid/invalid/not-found and handle maxLength and ASN 0. Apply source exceptions, pseudo-source `RPKI`, `rpki-ov-state`, update checks and optional notifications. | Validate input and preserve last coherent dataset on fetch or parse failure. Reject a conflicting real `RPKI` source when enabled. | Compare overlaps, IP families, no covering ROA, AS mismatch, ASN 0, maxLength, exclusions, pseudo-objects and outage/recovery. | Partial, development only. Optional repository validation or trusted JSON ingestion, fresh WHOIS/GraphQL status, explicit indexed status filters, origin/ASPA APIs and RTR are implemented; see [operation](../operations/RPKI.md) and [query tests](RPKI_QUERY_STATUS.md). Tagged beta.5 remains IRR-only. No default suppression, pseudo-source objects, authoritative ROA admission, validation notifications or ROV journal transitions; `rpkiRovFilter` is false. Supplied derived metadata is redacted. Historical validator evidence does not qualify the new interface. |
 | Scope filtering | [Scope filtering][scope] | Apply configured ASN and prefix exclusions with per-source opt-outs. Update status, normal query visibility and journal transitions. | Keep override permission explicit and avoid leaking suppressed data into default exports. | Boundary, source exception and filter change comparisons. | Partial. Indexed prefix and ASN exclusions enforce authoritative route admission. Query suppression and live filter transitions remain open. |
 | Route preference and combined suppression | [Route preference][pref], [suppression overview][suppression] | Resolve conflicting route objects by configured source preferences and apply suppression consistently across query, export and journal surfaces. | Ensure consistent data version and prevent visible journal from diverging from visible objects. | Overlap/tie, preference changes, interaction with ROV/scope and source serial policy comparisons. | Open |
 

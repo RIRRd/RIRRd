@@ -28,9 +28,11 @@ daemon in Rust is not unique, and this project does not claim otherwise. It is
 not intended to take credit from, undermine or detract from other projects.
 We respect their work and welcome different approaches to the same problem.
 
-RIRRd is an independent implementation. No code was copied from another Rust
-IRR project. Protocol compatibility work uses official IRRd as its reference;
-compatibility claims are limited to the documented tests and evidence.
+RIRRd is an independent implementation. Protocol compatibility work uses official
+IRRd as its reference; compatibility claims are limited to the documented tests
+and evidence. The optional development RPKI layer uses attributed, pinned
+validator, export and RTR crates from
+[paradoxnetworks/rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
 
 **Use RIRRd at your own risk and do your own testing.** It remains beta software
 with incomplete IRRd parity. Validate its behaviour, data and generated routing
@@ -57,8 +59,11 @@ maintained separately in a private repository.
 Start with [self-hosting](docs/operations/GETTING_STARTED.md),
 [API commands](docs/operations/API_COMMANDS.md),
 [BIRD/FRR integration](docs/operations/ROUTER_INTEGRATION.md).
-RIRRd focuses on IRR hosting; cryptographic RPKI validation belongs to a separate
-validator chosen by the operator.
+The tagged beta.5 release focuses on IRR hosting. The `dev` branch adds optional
+RPKI repository validation or trusted-export ingestion, report-only query status
+and RTR. These features require explicit configuration and are not in beta.5
+packages. See [RPKI operation](docs/operations/RPKI.md) and
+[query status semantics](docs/compatibility/RPKI_QUERY_STATUS.md).
 
 ## Contributions and AI disclosure
 
@@ -210,6 +215,8 @@ cargo run --locked -- --config examples/irrd.toml export snapshot --source EXAMP
 Export reads one committed view, writes raw objects to a temporary file, then publishes it without overwriting an existing file. You can import the snapshot into a new database configured for that source. This source-level round trip carries the stored RPSL, with blank object separators added as needed. Use the full database backup below when you need replication and recovery metadata.
 
 Use the example on a trusted local machine. Keep database and snapshot files private because stored raw text can contain maintainer credentials. Public WHOIS rendering removes `auth` and supplied `rpki-ov-state` fields.
+On explicitly configured development builds, a fresh validator view can append
+a generated route status; it does not trust the supplied attribute.
 
 ## Full database backup and restore
 
@@ -334,7 +341,11 @@ Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`.
 
 Route creation also checks the same-source parent when one exists. Exact or smallest enclosing address allocations take precedence over the closest strict covering route. Ambiguous equally specific parents reject creation. The authoritative parser requires unambiguous CIDR syntax and rejects AS0, default routes and unspecified host routes. Aggregate policy attributes are outside the supported profile.
 
-Optionally set `authoritative_roa_file = "roas.json"` to reject incoming routes whose origin is invalid against a trusted, validator-produced feed. The daemon loads the file at startup. `authoritative_roa_exempt_sources` can exempt selected authoritative sources. Configure `[authoritative_scope]` with `prefixes`, `asns` or both to reject overlapping routes and excluded origin ranges. Its `exempt_sources` applies only to scope. These policies apply to new and modified authoritative routes. They leave existing and mirrored query results visible.
+Configure `[authoritative_scope]` with `prefixes`, `asns` or both to reject overlapping routes and excluded origin ranges. Its `exempt_sources` applies only to scope. These policies apply to new and modified authoritative routes and leave existing and mirrored query results visible.
+
+The old authoritative ROA-file admission settings are unsupported. Optional
+[development RPKI support](docs/operations/RPKI.md) reports validation status
+without changing authoritative admission, stored objects or default query visibility.
 
 The submission applies atomically. Run `source history --source EXAMPLE` offline to read recent committed identities and actions. The history omits passwords, hashes and object bodies.
 

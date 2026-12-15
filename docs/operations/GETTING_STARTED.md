@@ -82,5 +82,8 @@ refresh automation as described in [source recovery](SOURCE_RECOVERY.md).
 ## Connect routing tools
 
 See [BIRD and FRR examples](/docs/routers/) for public bgpq4 queries and safe
-filter generation. RIRRd is focused on IRR data and queries. Run a separate RPKI
-validator if your routing policy also needs cryptographic origin validation.
+filter generation. The tagged beta.5 release supplies IRR data and queries.
+Development builds can additionally run optional RPKI validation or ingest a
+trusted export and serve report-only query status and RTR. Follow
+[the development RPKI guide](RPKI.md) for configuration, freshness and monitoring;
+these interfaces are not available in beta.5 packages.

@@ -1,0 +1,114 @@
+# Optional origin validation and RTR
+
+This is a development feature. Check that your build has the `rpki` subcommand.
+The tagged beta.5 release predates this interface. Without configuration the server
+does no validation, opens no RTR socket and exposes no RPKI HTTP routes.
+
+A separate process validates repositories or downloads a trusted JSON export.
+The IRR server reads that local publication. Mirror transactions, persisted
+objects, advertised serials and authoritative update policy remain independent.
+In particular, an invalid route is still visible unless a client explicitly
+selects other states. See the [WHOIS and GraphQL contract](../compatibility/RPKI_QUERY_STATUS.md).
+
+## Choose an input
+
+For native validation on Linux, install `rsync` and provision the trusted RIR
+TALs and matching constraints under a root-managed directory. Verify the trust
+material and terms with the issuers. Use a dedicated empty cache. **The validator
+prunes files in this cache.** Never point it at your IRR store or a shared folder.
+Keep the writable publication directory private to the refresh account and grant
+the reader access to the export. New exports are private files by default.
+
+Add to the registry configuration, after all top-level keys,
+
+```toml
+[rpki]
+export = "/var/lib/rirrd-rpki/export.json"
+tal_dir = "/etc/rirrd-rpki/tals"
+cache_dir = "/var/lib/rirrd-rpki/cache"
+max_age_seconds = 10800
+reload_seconds = 30
+validator_parallel = 4
+validator_timeout_seconds = 1800
+# max_unsynced_repositories = 0
+# slurm = "/etc/rirrd-rpki/slurm.json"
+# rtr_listen = "127.0.0.1:19323"
+```
+
+Alternatively put the same keys **without** the `[rpki]` header in an independent
+file and pass `--rpki-config /etc/rirrd-rpki/rpki.toml` to the server and validation
+commands. This preserves the configuration and digest of a managed IRR generation.
+Use one configuration method at a time.
+
+For an operator-supplied JSON file, omit `tal_dir` and `cache_dir`. Publish it
+by atomic replacement on the same filesystem. For HTTPS downloads, set `roa_url`
+instead of the two directories and run `rpki refresh`. Use the final HTTPS URL.
+Proxy discovery, redirects and user information are disabled. Remote JSON must
+come from a validator you trust. Downloading JSON does not verify certificates.
+
+## Operate and monitor
+
+```sh
+rust-irrd --config /etc/rirrd/irrd.toml config check
+rust-irrd --config /etc/rirrd/irrd.toml rpki refresh
+rust-irrd --config /etc/rirrd/irrd.toml rpki status
+rust-irrd --config /etc/rirrd/irrd.toml rpki validate 1.0.0.0/24 13335
+rust-irrd --config /etc/rirrd/irrd.toml server
+```
+
+Run the refresh command under a timer, for example every 30 minutes, with separate
+CPU, memory and wall-time limits. It never opens the IRR database. The server
+monitors the local export and optional SLURM v1 file. File-only deployments use
+their own publisher instead of the refresh command. Reload intervals are 1 to
+3,600 seconds and the maximum age is 60 to 86,400 seconds. Default values are
+60 and 86,400 seconds respectively. Refresh is serialized per export and cache.
+
+- Native RRDP/rsync validation requires every configured trust anchor to produce
+  VRPs. An unsynced repository can still leave incomplete coverage. Inspect
+  `unsynced_repositories` and `degraded`. Null means the information is absent.
+  Use `max_unsynced_repositories` for a hard ceiling on native runs. Zero
+  requires complete synchronization. A strict deployment must start with a
+  publication containing native health evidence.
+- JSON exports require `metadata.generated` (Unix seconds) or UTC
+  `metadata.buildtime`, and a nonempty usable `roas` array with `prefix`,
+  `asn` and `maxLength`. Expired payloads are removed. Future timestamps
+  beyond five minutes are rejected. Input limits are 384 MiB for the export
+  and 1 MiB for local SLURM.
+- While there is a current snapshot, refresh rejects older data, a loss of
+  more than 20% of total VRPs or more than half of a named trust anchor's
+  VRPs. Investigate the publisher and local filters before intentionally
+  replacing a trust set. Check error logs and the export timestamp after a
+  failed refresh. An unchanged successful timestamp can conceal repeated failures.
+- The server retains the last usable snapshot on reload failure. `valid_until`
+  is the next expiry boundary. At expiry it re-evaluates individual payloads.
+  Without a fresh snapshot it withdraws RTR payloads, omits generated WHOIS
+  states and returns unavailable validation. IRR queries continue. Avoid
+  interpreting stale, unavailable or partial coverage as a routing decision.
+
+## Query
+
+Use **Registry explorer** on the dashboard. Enter a prefix and origin for
+covering authorizations, or leave the prefix blank to look up an ASPA customer.
+
+```sh
+curl --fail http://127.0.0.1:8080/v1/rpki/status
+curl --fail 'http://127.0.0.1:8080/v1/rpki/validate?prefix=1.0.0.0%2F24&asn=13335'
+curl --fail 'http://127.0.0.1:8080/v1/rpki/aspa?asn=13335'
+```
+
+Substitute your HTTP listener. Status includes totals and trust-anchor counts.
+Validation returns `valid`, `invalid` or `not_found`, the reason, and up to
+100 covering records. Invalid origin and excessive prefix length are distinct.
+ASN zero cannot authorize an announcement. A missing ASPA returns null providers.
+A sole provider of zero means the customer declares no providers. This is a
+customer lookup, not AS-path verification. A configured but unavailable
+publication yields `available: false` and HTTP 503 for validation and ASPA.
+
+RTR is optional. Bind only on an explicit trusted address, restrict access and
+keep the unencrypted transport off the public Internet. The server supplies
+IPv4 and IPv6 VRPs in protocol versions 0, 1 and 2, and ASPAs in version 2.
+Router keys and BGP session management are outside this interface.
+
+The validator, export parsing and RTR protocol crates are pinned to
+[paradoxnetworks/rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
+Review versions and license notices when packaging or updating dependencies.

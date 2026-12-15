@@ -48,16 +48,26 @@ The recorded 100,000-object benchmark uses historical tested commits, IRR-only
 profiles and synthetic data. It does not establish current release capacity. Linux x86-64 and ARM64 checks must be assessed
 at the commits and environments documented in the source repository.
 
-## Deliberate IRR-only scope
+## Release scope and development RPKI
 
-RIRRd does not bundle an RPKI validator, ROA-file checker, origin-validation API
-or RTR service. These experimental components were removed in beta.2 to focus
-on lightweight IRR hosting. Operators can use a separate established validator.
-Old `[rpki]`, `authoritative_roa_file` and `authoritative_roa_exempt_sources`
-settings are rejected; remove them before upgrading. Stored IRR objects and
-mirror serials are preserved. The compatibility field `rpkiRovFilter` is always
-false. Mirrored `rpki-ov-state` attributes are stripped from public object output
-and rejected in authoritative updates rather than trusted as validation results.
+The tagged beta.5 release is IRR-only. Earlier experimental RPKI components were
+removed in beta.2; beta.5 rejects their configuration. That release history does
+not describe the current `dev` interface.
+
+Development builds add optional repository validation, trusted JSON export
+ingestion, report-only WHOIS/GraphQL status, origin-validation HTTP queries and
+RTR. They are disabled without explicit configuration and are not in beta.5
+packages. Follow the [current RPKI guide](operations/RPKI.md), rather than old
+validator commands or authoritative ROA-file admission settings. Those admission
+settings remain unsupported.
+
+Stored IRR objects, mirror serials, authoritative admission and default route
+visibility remain independent of validation. `rpkiRovFilter` remains false.
+Supplied `rpki-ov-state` attributes are stripped from public output and rejected
+in authoritative updates. A configured development build generates WHOIS route
+status from a fresh validator view, and supports explicit GraphQL status filters;
+unavailable validation is distinct from `not_found`. See the
+[query contract](compatibility/RPKI_QUERY_STATUS.md).
 
 ## Report a problem
 
