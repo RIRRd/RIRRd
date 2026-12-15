@@ -271,6 +271,7 @@ pub struct AuditEntry {
 }
 
 pub struct Store {
+    pub(crate) bgp: std::sync::OnceLock<irrd_bgp::BgpView>,
     pub(crate) rpki_configured: bool,
     rpki: std::sync::RwLock<Option<Arc<crate::rpki::Snapshot>>>,
     pub(crate) set_cache: crate::sets::cache::Cache,
@@ -455,6 +456,7 @@ impl Store {
             query_gate: Arc::new(RwLock::new(())),
             set_cache: Default::default(),
             rpki: Default::default(),
+            bgp: Default::default(),
             rpki_configured: false,
             legacy_md5_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),

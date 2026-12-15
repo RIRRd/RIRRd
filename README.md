@@ -58,7 +58,7 @@ maintained separately in a private repository.
 
 Start with [self-hosting](docs/operations/GETTING_STARTED.md),
 [API commands](docs/operations/API_COMMANDS.md),
-[local monitoring](docs/operations/MONITORING.md), and
+[local monitoring](docs/operations/MONITORING.md), [passive BGP observations](docs/operations/BGP_OBSERVATIONS.md), and
 [BIRD/FRR integration](docs/operations/ROUTER_INTEGRATION.md).
 The tagged beta.5 release focuses on IRR hosting. The `dev` branch adds optional
 RPKI repository validation or trusted-export ingestion, report-only query status

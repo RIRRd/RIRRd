@@ -19,6 +19,7 @@ clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 futures = "0.3"
 fs2 = "=0.4.3"
+irrd-bgp = { git = "https://github.com/paradoxnetworks/rust-irrd.git", rev = "4a473e98d2eb18e6b7591c396af3873e48b5296c" }
 irrd-core = { git = "https://github.com/paradoxnetworks/rust-irrd.git", rev = "4a473e98d2eb18e6b7591c396af3873e48b5296c" }
 irrd-rtr = { git = "https://github.com/paradoxnetworks/rust-irrd.git", rev = "4a473e98d2eb18e6b7591c396af3873e48b5296c" }
 tokio-util = { version = "0.7", features = ["rt"] }

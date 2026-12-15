@@ -3,6 +3,7 @@
 mod authoritative;
 mod authoritative_validation;
 mod backup;
+mod bgp;
 mod config;
 mod dashboard;
 mod graphql;
@@ -1008,6 +1009,11 @@ async fn serve(
         .as_deref()
         .map(snapshot_control::bind)
         .transpose()?;
+    let bgp_cancel = tokio_util::sync::CancellationToken::new();
+    let _bgp_guard = bgp_cancel.clone().drop_guard();
+    if let Some(collector) = &config.bgp {
+        collector.start(&store, bgp_cancel.clone())?;
+    }
     let (stop, stopped) = watch::channel(false);
     let mut services = JoinSet::new();
     if let Some(rpki) = config.rpki.clone() {
@@ -1119,6 +1125,7 @@ async fn serve(
         },
     };
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    bgp_cancel.cancel();
     let _ = stop.send(true);
     while let Some(service) = services.join_next().await {
         result = result.and_then(|()| service?);

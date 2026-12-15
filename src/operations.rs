@@ -29,6 +29,7 @@ struct Monitor {
 }
 
 pub fn router(store: Arc<Store>, sources: Vec<String>, http: Option<Arc<PublicHttp>>) -> Router {
+    let bgp = crate::bgp::router(store.clone());
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(readiness))
@@ -40,6 +41,7 @@ pub fn router(store: Arc<Store>, sources: Vec<String>, http: Option<Arc<PublicHt
             slots: Arc::new(Semaphore::new(2)),
             started: Instant::now(),
         }))
+        .merge(bgp)
         .layer(middleware::from_fn(local))
 }
 
@@ -156,6 +158,23 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
     mirror!("consecutive_failures", s => Some(s.consecutive_failures));
     mirror!("last_success_timestamp_seconds", s => s.last_success_unix_seconds);
     mirror!("next_retry_timestamp_seconds", s => s.next_retry_unix_seconds);
+    if let Some(view) = m.store.bgp.get() {
+        let rib = view.try_read().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let sessions = rib.sessions();
+        gauge!("bgp_sessions", sessions.len());
+        gauge!(
+            "bgp_established",
+            sessions
+                .iter()
+                .filter(|s| s.state.name() == "established")
+                .count()
+        );
+        gauge!(
+            "bgp_paths",
+            sessions.iter().map(|s| s.prefixes).sum::<usize>()
+        );
+        gauge!("bgp_estimated_bytes", rib.bytes());
+    }
     let cache = m.store.set_cache.statistics();
     gauge!("set_cache_entries", cache.entries);
     gauge!("set_cache_bytes", cache.bytes);

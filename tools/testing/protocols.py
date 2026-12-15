@@ -40,6 +40,77 @@ class Protocols(unittest.TestCase):
         self.assertEqual(status, 200)
         return json.loads(raw)
 
+    def test_passive_bgp_peer_origin_validation_and_withdrawal(self):
+        self.assertEqual(self.registry.request('/v1/bgp/status')[0],404)
+        registry=Registry()
+        self.addCleanup(registry.close)
+        with socket.socket() as reserve:
+            reserve.bind(('127.0.0.1',0))
+            port=reserve.getsockname()[1]
+        feed=registry.root/'roas.json'
+        feed.write_text(json.dumps({'metadata':{'generated':int(time.time())},
+            'roas':[{'prefix':'192.0.2.0/24','maxLength':24,'asn':64496,'ta':'test'}],
+            'aspas':[{'customer_asid':64496,'providers':[64497]}]}))
+        registry.config.write_text(registry.config.read_text()+f'''
+[rpki]
+export={json.dumps(str(feed))}
+[bgp]
+listen=["127.0.0.1:{port}"]
+local_as=64498
+router_id="192.0.2.1"
+max_prefixes=10
+max_rib_mib=8
+[[bgp.neighbors]]
+name="lab"
+address="127.0.0.1"
+remote_as=64497
+''')
+        registry.start()
+        self.assertTrue(json.loads(registry.request('/ui/meta.json')[1])['bgp'])
+        self.assertEqual(registry.request('/v1/bgp/status',headers={'X-RIRRd-Client':'192.0.2.1'})[0],404)
+        for bad in ('','asn=64496&prefix=192.0.2.0/24','asn=0','asn=10&limit=101','prefix=wrong'):
+            self.assertEqual(registry.request('/v1/bgp/routes?'+bad)[0],400)
+        def wait(query,expected):
+            until=time.monotonic()+5
+            while True:
+                status,body,_=registry.request('/v1/bgp/'+query)
+                if status==200 and expected(json.loads(body)):
+                    return json.loads(body)
+                if time.monotonic()>until:self.fail((query,status,body))
+                time.sleep(.04)
+        def pack(kind,data=b''):
+            return b'\xff'*16+struct.pack('!HB',19+len(data),kind)+data
+        def read(stream):
+            header=stream.read(19)
+            self.assertEqual(header[:16],b'\xff'*16)
+            size,kind=struct.unpack('!HB',header[16:])
+            self.assertTrue(19<=size<=4096)
+            return kind,stream.read(size-19)
+        def announce(origin):
+            # ORIGIN, two-octet AS_SEQUENCE and NEXT_HOP for an IPv4 documentation prefix.
+            attrs=bytes.fromhex('40010100 400206 0202')+struct.pack('!HH',64497,origin)+bytes.fromhex('400304 c0000202')
+            return pack(2,struct.pack('!HH',0,len(attrs))+attrs+bytes.fromhex('18c00002'))
+        wait('status',lambda s:s['sessions'][0]['state']=='idle')
+        with socket.create_connection(('127.0.0.1',port),timeout=5) as peer,peer.makefile('rb') as stream:
+            self.assertEqual(read(stream)[0],1)
+            peer.sendall(pack(1,struct.pack('!BHH4sB',4,64497,90,socket.inet_aton('192.0.2.2'),0)))
+            self.assertEqual(read(stream)[0],4)
+            peer.sendall(pack(4)+announce(64496))
+            row=wait('routes?asn=64496',lambda v:v['total']==1 and v['rpki_available'])['routes'][0]
+            self.assertEqual((row['session'],row['origin'],row['prefix'],row['rpki_status']),('lab',64496,'192.0.2.0/24','valid'))
+            self.assertEqual((row['adjacent_as'],row['listed_provider']),(64497,True))
+            self.assertIn(b'rirrd_bgp_paths 1\n',registry.request('/metrics')[1])
+            peer.sendall(announce(64499))
+            changed=wait('routes?prefix=192.0.2.0%2F24',lambda v:v['routes'][0]['origin']==64499)
+            self.assertEqual(changed['routes'][0]['rpki_status'],'invalid')
+            self.assertIsNone(changed['routes'][0]['listed_provider'])
+            peer.sendall(pack(2,bytes.fromhex('0004 18c00002 0000')))
+            wait('routes?asn=64499',lambda v:v['total']==0)
+            peer.sendall(announce(64496))
+            wait('routes?asn=64496',lambda v:v['total']==1)
+        wait('status',lambda s:s['sessions'][0]['state']=='idle')
+        wait('routes?asn=64496',lambda v:v['total']==0)
+
     def test_rtr_individual_expiry_survives_damaged_publication(self):
         registry = Registry()
         try:
