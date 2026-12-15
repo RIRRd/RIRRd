@@ -1,0 +1,337 @@
+{
+  "scope": "Synthetic loopback protocol microbenchmark; concurrent host load, not production capacity",
+  "baseline_sha256": "9dbd1a6516fc90d90da0982c97fc7944c9862de6fb286028f60296a2beb6ad0b",
+  "candidate_sha256": "bffb1eb23cca138c4245a6f41551af2c89dfd6f1bb3e9d604dc856bdd9f93a33",
+  "queries": 500,
+  "rounds": 3,
+  "sources": 21,
+  "routes": 4096,
+  "results": [
+    {
+      "round": 0,
+      "binary": "baseline",
+      "results": {
+        "tcp_exact": {
+          "queries": 500,
+          "qps": 12097.215348538693,
+          "p50_ms": 0.079436,
+          "p95_ms": 0.092581,
+          "server_cpu_ms_per_query": 0.06,
+          "response_bytes": 32760,
+          "response_sha256": "78eb89df2c2bf931d4b6573c6554b24b41cac331d20f3efe171b9be83f337461"
+        },
+        "tcp_origin": {
+          "queries": 500,
+          "qps": 509.1088872058294,
+          "p50_ms": 1.8096935,
+          "p95_ms": 1.841439,
+          "server_cpu_ms_per_query": 1.78,
+          "response_bytes": 28560000,
+          "response_sha256": "f09ec822afe86d6f46dd85345350622bce421a396b35ee9ecfb5476af00ca458"
+        },
+        "http_bulk": {
+          "queries": 500,
+          "qps": 2194.722331309922,
+          "p50_ms": 0.276904,
+          "p95_ms": 0.30954,
+          "server_cpu_ms_per_query": 0.18000000000000016,
+          "response_bytes": 33771000,
+          "response_sha256": "1aa1ae896d1e953e837e4712b07b8a4c26ca073a40be126396242e298075cba4"
+        },
+        "graphql_template": {
+          "queries": 500,
+          "qps": 4123.349918081806,
+          "p50_ms": 0.23910949999999997,
+          "p95_ms": 0.251804,
+          "server_cpu_ms_per_query": 0.13999999999999968,
+          "response_bytes": 58760,
+          "response_sha256": "5aa0476a242f31651e3ebc5cc5c8603df6b5bb3cdfdecf82479eaab13e5a4917"
+        }
+      }
+    },
+    {
+      "round": 0,
+      "binary": "candidate",
+      "results": {
+        "tcp_exact": {
+          "queries": 500,
+          "qps": 12750.162606629725,
+          "p50_ms": 0.07577600000000001,
+          "p95_ms": 0.084894,
+          "server_cpu_ms_per_query": 0.06,
+          "response_bytes": 32760,
+          "response_sha256": "78eb89df2c2bf931d4b6573c6554b24b41cac331d20f3efe171b9be83f337461"
+        },
+        "tcp_origin": {
+          "queries": 500,
+          "qps": 504.8836589148419,
+          "p50_ms": 1.8142515000000001,
+          "p95_ms": 1.87311,
+          "server_cpu_ms_per_query": 1.7999999999999998,
+          "response_bytes": 28560000,
+          "response_sha256": "f09ec822afe86d6f46dd85345350622bce421a396b35ee9ecfb5476af00ca458"
+        },
+        "http_bulk": {
+          "queries": 500,
+          "qps": 2268.1059257955135,
+          "p50_ms": 0.2674285,
+          "p95_ms": 0.289257,
+          "server_cpu_ms_per_query": 0.18000000000000016,
+          "response_bytes": 33771000,
+          "response_sha256": "1aa1ae896d1e953e837e4712b07b8a4c26ca073a40be126396242e298075cba4"
+        },
+        "graphql_template": {
+          "queries": 500,
+          "qps": 4104.485927265773,
+          "p50_ms": 0.237213,
+          "p95_ms": 0.260576,
+          "server_cpu_ms_per_query": 0.13999999999999968,
+          "response_bytes": 58760,
+          "response_sha256": "5aa0476a242f31651e3ebc5cc5c8603df6b5bb3cdfdecf82479eaab13e5a4917"
+        }
+      }
+    },
+    {
+      "round": 1,
+      "binary": "candidate",
+      "results": {
+        "tcp_exact": {
+          "queries": 500,
+          "qps": 12257.026838618394,
+          "p50_ms": 0.0798695,
+          "p95_ms": 0.088959,
+          "server_cpu_ms_per_query": 0.06,
+          "response_bytes": 32760,
+          "response_sha256": "78eb89df2c2bf931d4b6573c6554b24b41cac331d20f3efe171b9be83f337461"
+        },
+        "tcp_origin": {
+          "queries": 500,
+          "qps": 492.97145412378717,
+          "p50_ms": 1.85114,
+          "p95_ms": 1.953234,
+          "server_cpu_ms_per_query": 1.82,
+          "response_bytes": 28560000,
+          "response_sha256": "f09ec822afe86d6f46dd85345350622bce421a396b35ee9ecfb5476af00ca458"
+        },
+        "http_bulk": {
+          "queries": 500,
+          "qps": 2180.045662411634,
+          "p50_ms": 0.26866650000000003,
+          "p95_ms": 0.390814,
+          "server_cpu_ms_per_query": 0.18000000000000016,
+          "response_bytes": 33771000,
+          "response_sha256": "1aa1ae896d1e953e837e4712b07b8a4c26ca073a40be126396242e298075cba4"
+        },
+        "graphql_template": {
+          "queries": 500,
+          "qps": 3931.8634495665347,
+          "p50_ms": 0.236464,
+          "p95_ms": 0.333511,
+          "server_cpu_ms_per_query": 0.1599999999999997,
+          "response_bytes": 58760,
+          "response_sha256": "5aa0476a242f31651e3ebc5cc5c8603df6b5bb3cdfdecf82479eaab13e5a4917"
+        }
+      }
+    },
+    {
+      "round": 1,
+      "binary": "baseline",
+      "results": {
+        "tcp_exact": {
+          "queries": 500,
+          "qps": 12275.546836475176,
+          "p50_ms": 0.0794845,
+          "p95_ms": 0.088077,
+          "server_cpu_ms_per_query": 0.06,
+          "response_bytes": 32760,
+          "response_sha256": "78eb89df2c2bf931d4b6573c6554b24b41cac331d20f3efe171b9be83f337461"
+        },
+        "tcp_origin": {
+          "queries": 500,
+          "qps": 498.95724228831347,
+          "p50_ms": 1.843267,
+          "p95_ms": 1.920634,
+          "server_cpu_ms_per_query": 1.7999999999999998,
+          "response_bytes": 28560000,
+          "response_sha256": "f09ec822afe86d6f46dd85345350622bce421a396b35ee9ecfb5476af00ca458"
+        },
+        "http_bulk": {
+          "queries": 500,
+          "qps": 2243.4688192107565,
+          "p50_ms": 0.2696705,
+          "p95_ms": 0.295121,
+          "server_cpu_ms_per_query": 0.18000000000000016,
+          "response_bytes": 33771000,
+          "response_sha256": "1aa1ae896d1e953e837e4712b07b8a4c26ca073a40be126396242e298075cba4"
+        },
+        "graphql_template": {
+          "queries": 500,
+          "qps": 4000.0548519265276,
+          "p50_ms": 0.242039,
+          "p95_ms": 0.273986,
+          "server_cpu_ms_per_query": 0.11999999999999966,
+          "response_bytes": 58760,
+          "response_sha256": "5aa0476a242f31651e3ebc5cc5c8603df6b5bb3cdfdecf82479eaab13e5a4917"
+        }
+      }
+    },
+    {
+      "round": 2,
+      "binary": "baseline",
+      "results": {
+        "tcp_exact": {
+          "queries": 500,
+          "qps": 12881.09557578174,
+          "p50_ms": 0.07590150000000001,
+          "p95_ms": 0.084805,
+          "server_cpu_ms_per_query": 0.06,
+          "response_bytes": 32760,
+          "response_sha256": "78eb89df2c2bf931d4b6573c6554b24b41cac331d20f3efe171b9be83f337461"
+        },
+        "tcp_origin": {
+          "queries": 500,
+          "qps": 507.2791530475714,
+          "p50_ms": 1.8094295,
+          "p95_ms": 1.858945,
+          "server_cpu_ms_per_query": 1.7999999999999998,
+          "response_bytes": 28560000,
+          "response_sha256": "f09ec822afe86d6f46dd85345350622bce421a396b35ee9ecfb5476af00ca458"
+        },
+        "http_bulk": {
+          "queries": 500,
+          "qps": 2188.367783153033,
+          "p50_ms": 0.27079549999999997,
+          "p95_ms": 0.344145,
+          "server_cpu_ms_per_query": 0.18000000000000016,
+          "response_bytes": 33771000,
+          "response_sha256": "1aa1ae896d1e953e837e4712b07b8a4c26ca073a40be126396242e298075cba4"
+        },
+        "graphql_template": {
+          "queries": 500,
+          "qps": 3996.2892046097395,
+          "p50_ms": 0.24804150000000003,
+          "p95_ms": 0.272078,
+          "server_cpu_ms_per_query": 0.13999999999999968,
+          "response_bytes": 58760,
+          "response_sha256": "5aa0476a242f31651e3ebc5cc5c8603df6b5bb3cdfdecf82479eaab13e5a4917"
+        }
+      }
+    },
+    {
+      "round": 2,
+      "binary": "candidate",
+      "results": {
+        "tcp_exact": {
+          "queries": 500,
+          "qps": 13095.371244649601,
+          "p50_ms": 0.07526050000000001,
+          "p95_ms": 0.082105,
+          "server_cpu_ms_per_query": 0.06,
+          "response_bytes": 32760,
+          "response_sha256": "78eb89df2c2bf931d4b6573c6554b24b41cac331d20f3efe171b9be83f337461"
+        },
+        "tcp_origin": {
+          "queries": 500,
+          "qps": 500.17479955515216,
+          "p50_ms": 1.8288885000000001,
+          "p95_ms": 1.877303,
+          "server_cpu_ms_per_query": 1.8199999999999998,
+          "response_bytes": 28560000,
+          "response_sha256": "f09ec822afe86d6f46dd85345350622bce421a396b35ee9ecfb5476af00ca458"
+        },
+        "http_bulk": {
+          "queries": 500,
+          "qps": 2282.921106788906,
+          "p50_ms": 0.26320449999999995,
+          "p95_ms": 0.283603,
+          "server_cpu_ms_per_query": 0.16000000000000014,
+          "response_bytes": 33771000,
+          "response_sha256": "1aa1ae896d1e953e837e4712b07b8a4c26ca073a40be126396242e298075cba4"
+        },
+        "graphql_template": {
+          "queries": 500,
+          "qps": 4157.148736182704,
+          "p50_ms": 0.23428149999999998,
+          "p95_ms": 0.249699,
+          "server_cpu_ms_per_query": 0.13999999999999968,
+          "response_bytes": 58760,
+          "response_sha256": "5aa0476a242f31651e3ebc5cc5c8603df6b5bb3cdfdecf82479eaab13e5a4917"
+        }
+      }
+    }
+  ],
+  "summary": {
+    "tcp_exact": {
+      "qps": {
+        "baseline_median": 12275.546836475176,
+        "candidate_median": 12750.162606629725
+      },
+      "p50_ms": {
+        "baseline_median": 0.079436,
+        "candidate_median": 0.07577600000000001
+      },
+      "p95_ms": {
+        "baseline_median": 0.088077,
+        "candidate_median": 0.084894
+      },
+      "server_cpu_ms_per_query": {
+        "baseline_median": 0.06,
+        "candidate_median": 0.06
+      }
+    },
+    "tcp_origin": {
+      "qps": {
+        "baseline_median": 507.2791530475714,
+        "candidate_median": 500.17479955515216
+      },
+      "p50_ms": {
+        "baseline_median": 1.8096935,
+        "candidate_median": 1.8288885000000001
+      },
+      "p95_ms": {
+        "baseline_median": 1.858945,
+        "candidate_median": 1.877303
+      },
+      "server_cpu_ms_per_query": {
+        "baseline_median": 1.7999999999999998,
+        "candidate_median": 1.8199999999999998
+      }
+    },
+    "http_bulk": {
+      "qps": {
+        "baseline_median": 2194.722331309922,
+        "candidate_median": 2268.1059257955135
+      },
+      "p50_ms": {
+        "baseline_median": 0.27079549999999997,
+        "candidate_median": 0.2674285
+      },
+      "p95_ms": {
+        "baseline_median": 0.30954,
+        "candidate_median": 0.289257
+      },
+      "server_cpu_ms_per_query": {
+        "baseline_median": 0.18000000000000016,
+        "candidate_median": 0.18000000000000016
+      }
+    },
+    "graphql_template": {
+      "qps": {
+        "baseline_median": 4000.0548519265276,
+        "candidate_median": 4104.485927265773
+      },
+      "p50_ms": {
+        "baseline_median": 0.242039,
+        "candidate_median": 0.236464
+      },
+      "p95_ms": {
+        "baseline_median": 0.272078,
+        "candidate_median": 0.260576
+      },
+      "server_cpu_ms_per_query": {
+        "baseline_median": 0.13999999999999968,
+        "candidate_median": 0.13999999999999968
+      }
+    }
+  }
+}
