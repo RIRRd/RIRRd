@@ -36,6 +36,9 @@ use crate::{
 #[path = "storage_maintenance.rs"]
 mod maintenance;
 
+#[path = "storage_graphql_journal.rs"]
+pub(crate) mod graphql_journal;
+
 #[path = "storage_reconcile.rs"]
 mod reconcile;
 

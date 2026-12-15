@@ -59,6 +59,9 @@ pub struct Config {
     /// Public reverse-proxy admission; the native listener remains loopback-only.
     #[serde(default)]
     pub http_public_queries: bool,
+    /// Private GraphQL journal ACL. Only local, HTTP-visible authorities.
+    #[serde(default)]
+    pub graphql_journal_sources: Vec<String>,
     /// Finite admission budgets for requests forwarded by the trusted proxy.
     #[serde(default)]
     pub http_public_policy: PublicHttpPolicy,
@@ -316,6 +319,13 @@ impl Config {
                 .is_subset(&config.authoritative_sources),
             "authoritative_rpki_sources must be authoritative sources"
         );
+        crate::graphql::journal::validate(
+            &config.graphql_journal_sources,
+            config.http_sources.as_deref().unwrap_or(&config.sources),
+            &config.authoritative_sources,
+            config.http_listen,
+            config.http_public_queries,
+        )?;
         ensure!(
             !config.http_public_queries
                 || (config.http_listen.is_some() && !config.http_authoritative_updates),

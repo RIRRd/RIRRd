@@ -1141,6 +1141,7 @@ async fn serve(
                 timeout,
                 whois_sources: config.http_whois_sources.clone(),
                 public_queries: config.http_public_queries,
+                journal_sources: config.graphql_journal_sources.clone(),
                 public_policy: config.http_public_policy,
                 prefix_lists: config.prefix_lists.clone(),
                 dashboard: dashboard::Metadata {

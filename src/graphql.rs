@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "graphql_journal.rs"]
+pub(crate) mod journal;
+
 use anyhow::{Context, Result};
 use async_graphql::{
     Error, ErrorExtensions, Name, Request, Value,
@@ -391,6 +394,7 @@ struct Lookup {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueryFailure {
+    Journal,
     RpkiUnavailable,
     Limit,
     Capacity,
@@ -399,6 +403,7 @@ enum QueryFailure {
 impl QueryFailure {
     fn code(self) -> &'static str {
         match self {
+            Self::Journal => "RIRRD_JOURNAL_DENIED",
             Self::RpkiUnavailable => "RIRRD_RPKI_UNAVAILABLE",
             Self::Limit => "RIRRD_RESOURCE_LIMIT",
             Self::Capacity => "RIRRD_CAPACITY",
@@ -418,6 +423,7 @@ fn server_query_error(kind: QueryFailure, message: &str) -> async_graphql::Serve
 }
 fn query_failure(error: &async_graphql::ServerError) -> Option<QueryFailure> {
     match error.extensions.as_ref()?.get("code")? {
+        Value::String(code) if code == QueryFailure::Journal.code() => Some(QueryFailure::Journal),
         Value::String(code) if code == QueryFailure::RpkiUnavailable.code() => {
             Some(QueryFailure::RpkiUnavailable)
         }
@@ -478,11 +484,13 @@ impl Lookup {
 
 #[derive(Clone)]
 struct HttpLimits {
+    journal_sources: Arc<HashSet<String>>,
     slots: Arc<Semaphore>,
     timeout: Duration,
 }
 
 struct VisibleObject {
+    journal: Option<Box<[crate::storage::graphql_journal::Entry]>>,
     object: Object,
     rpki_status: Option<&'static str>,
     text: String,
@@ -504,6 +512,7 @@ impl VisibleObject {
         Self {
             object,
             rpki_status: None,
+            journal: None,
             text,
             attributes: OnceLock::new(),
         }
@@ -738,6 +747,27 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     let classes = list_filter(&ctx, "objectClass")?;
     let sources = source_filter(&ctx, &lookup.sources)?;
 
+    // Derive the projection from validated field names, including fragment
+    // selections. Aliases do not change the underlying name. Every other
+    // field keeps the normal materialization and public text redaction.
+    let fields = if filters.is_empty()
+        && statuses.is_none()
+        && ctx.field().selection_set().all(|field| {
+            matches!(
+                field.name(),
+                "rpslPk" | "objectClass" | "source" | "__typename"
+            )
+        }) {
+        ExactFields::Identity
+    } else {
+        ExactFields::Complete
+    };
+    let journal = if fields == ExactFields::Identity {
+        None
+    } else {
+        journal::request(&ctx, &sources, statuses.is_some())?
+    };
+
     let limit = ctx
         .args
         .get("recordLimit")
@@ -764,22 +794,7 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
 
-    // Derive the projection from validated field names, including fragment
-    // selections. Aliases do not change the underlying name. Every other
-    // field keeps the normal materialization and public text redaction.
-    let fields = if filters.is_empty()
-        && statuses.is_none()
-        && ctx.field().selection_set().all(|field| {
-            matches!(
-                field.name(),
-                "rpslPk" | "objectClass" | "source" | "__typename"
-            )
-        }) {
-        ExactFields::Identity
-    } else {
-        ExactFields::Complete
-    };
-    let records = lookup
+    let (records, histories) = lookup
         .run(
             ctx.data::<QueryView>()?.clone(),
             ctx.data_opt::<crate::storage::QueryControl>().cloned(),
@@ -805,9 +820,13 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                 } else {
                     store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)?
                 };
+                let histories = journal
+                    .map(|(budget, copies)| store.graphql_journal(&records, &budget, copies))
+                    .transpose()?
+                    .unwrap_or_default();
                 // Capture status beside each record under the same pinned
                 // database/validator view, never during later field rendering.
-                Ok(records
+                let records = records
                     .into_iter()
                     .map(|record| {
                         let status = match fields {
@@ -816,11 +835,13 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                         };
                         (record, status)
                     })
-                    .collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                Ok((records, histories))
             },
         )
         .await?;
 
+    let mut histories = histories.into_iter();
     let objects = records
         .into_iter()
         .map(|(record, status)| {
@@ -828,6 +849,7 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                 .ok_or_else(|| Error::new("Unknown stored object class."))?;
             let mut object = VisibleObject::new(record);
             object.rpki_status = status;
+            object.journal = histories.next();
             Ok(FieldValue::owned_any(object).with_type(class))
         })
         .collect::<async_graphql::Result<Vec<_>>>()?;
@@ -900,6 +922,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
         next: async_graphql::extensions::NextExecute<'_>,
     ) -> async_graphql::Response {
         let mut response = next.run(ctx, operation_name).await;
+        journal::bound_response(ctx.data_opt::<journal::Access>(), &mut response);
         // Never expose another alias's completed prefixes alongside a failed
         // bounded routing result. Clients must receive a complete answer or an
         // explicit error, not a plausible partial configuration.
@@ -1738,7 +1761,8 @@ fn schema_builder(
                 TypeRef::named(TypeRef::BOOLEAN),
             )),
         );
-    let mut interface = Interface::new(OBJECT_INTERFACE);
+    let mut interface = Interface::new(OBJECT_INTERFACE)
+        .field(InterfaceField::new("journal", journal::journal_type()));
     for &(name, output) in COMMON_FIELDS {
         interface = interface.field(InterfaceField::new(name, output.graphql_type()));
     }
@@ -1758,6 +1782,7 @@ fn schema_builder(
         .limit_recursive_depth(MAX_DEPTH + 4)
         .limit_directives(4)
         .register(root)
+        .register(journal::entry_type())
         .register(database_status_type())
         .register(origin_validation_type())
         .register(
@@ -1774,7 +1799,9 @@ fn schema_builder(
         .register(set_members_type());
 
     for &(class, name) in OBJECT_TYPES {
-        let mut object = GraphqlObject::new(name).implement(OBJECT_INTERFACE);
+        let mut object = GraphqlObject::new(name)
+            .implement(OBJECT_INTERFACE)
+            .field(journal::field());
         for &(field, output) in COMMON_FIELDS.iter().chain(class_fields(class)) {
             object = object.field(output.field(field));
         }
@@ -1843,6 +1870,9 @@ async fn bound_http(
     let Ok(_permit) = limits.slots.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if let Some(access) = journal::Access::direct(&req, &limits.journal_sources) {
+        req.extensions_mut().insert(access);
+    }
     let control = crate::storage::QueryControl::new(limits.timeout);
     let _cancel = control.cancel_on_drop();
     req.extensions_mut().insert(control.clone());
@@ -1864,6 +1894,7 @@ async fn bound_http(
 async fn execute(
     State(schema): State<Schema>,
     Extension(control): Extension<crate::storage::QueryControl>,
+    access: Option<Extension<journal::Access>>,
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
     let runtime = tokio::runtime::Handle::current();
@@ -1871,6 +1902,11 @@ async fn execute(
         let _worker = GraphqlWorker::enter();
         // The request extension already owns a fresh result budget. Encode on
         // this same worker so a large JSON response never stalls an I/O task.
+        let request = if let Some(Extension(access)) = access {
+            request.data(access)
+        } else {
+            request
+        };
         let response = runtime.block_on(schema.execute(request.data(control)));
         graphql_response(response)
     })
@@ -1920,6 +1956,7 @@ pub struct HttpServiceConfig {
     pub dashboard: crate::dashboard::Metadata,
     pub whois_sources: Option<Vec<String>>,
     pub public_queries: bool,
+    pub journal_sources: Vec<String>,
     pub public_policy: crate::config::PublicHttpPolicy,
     pub prefix_lists: crate::prefix_lists::Config,
 }
@@ -1939,9 +1976,17 @@ pub async fn serve(
         dashboard,
         whois_sources,
         public_queries,
+        journal_sources,
         public_policy,
         prefix_lists,
     } = config;
+    journal::validate(
+        &journal_sources,
+        &sources,
+        &authoritative_sources,
+        Some(listener.local_addr()?),
+        public_queries,
+    )?;
     let schema = schema_builder(store.clone(), sources.clone(), authoritative_sources)
         .data(query_sources::visible(&sources, &source_aliases))
         .finish()
@@ -1952,6 +1997,7 @@ pub async fn serve(
         .layer(DefaultBodyLimit::max(MAX_HTTP_BYTES))
         .layer(middleware::from_fn_with_state(
             HttpLimits {
+                journal_sources: Arc::new(journal_sources.into_iter().collect()),
                 slots: Arc::new(Semaphore::new(MAX_HTTP_REQUESTS)),
                 timeout,
             },
@@ -2000,10 +2046,13 @@ pub async fn serve(
         bound_host,
     ));
     tracing::info!(address = %listener.local_addr()?, "GraphQL listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serving GraphQL")
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .context("serving GraphQL")
 }
 
 #[cfg(test)]
@@ -2058,6 +2107,7 @@ mod tests {
             let response = execute(
                 State(schema.clone()),
                 Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
+                None,
                 Json(request),
             )
             .await
@@ -2073,7 +2123,7 @@ mod tests {
         Ok(())
     }
 
-    fn test_http_config(
+    pub(super) fn test_http_config(
         address: std::net::SocketAddr,
         update_sources: Option<HashSet<String>>,
     ) -> HttpServiceConfig {
@@ -2085,6 +2135,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             whois_sources: None,
             public_queries: false,
+            journal_sources: Vec::new(),
             public_policy: Default::default(),
             prefix_lists: crate::prefix_lists::Config::default(),
             dashboard: crate::dashboard::Metadata {
@@ -2099,7 +2150,7 @@ mod tests {
         }
     }
 
-    fn validator_snapshot(
+    pub(super) fn validator_snapshot(
         directory: &std::path::Path,
         asn: u32,
         generated: u64,
@@ -2809,6 +2860,7 @@ mod tests {
         let response = execute(
             State(schema),
             Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
+            None,
             Json(Request::new(query)),
         )
         .await
