@@ -109,6 +109,10 @@ def canonical(kind, raw):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--reference', type=Path, required=True)
+    parser.add_argument('--native-reference', action='store_true',
+                        help='compare a second RIRRd build using its own fresh redb store')
+    parser.add_argument('--graphql-only', action='store_true',
+                        help='measure just the GraphQL exact and origin workloads')
     parser.add_argument('--candidate', type=Path, required=True)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--report', type=Path, required=True)
@@ -140,15 +144,19 @@ def main():
             self.wfile.write(fixture)
         def log_message(self, *args):
             pass
-    upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
-    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
-    thread.start()
+    native = {'candidate': data/'registry.redb'}
+    if args.native_reference:
+        native['reference'] = data/'baseline.redb'
+    else:
+        upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
     ports = {name: (free_port(), free_port()) for name in ('reference', 'candidate')}
     configs = {}
     for name, binary in [('reference', args.reference), ('candidate', args.candidate)]:
         whois_port, http_port = ports[name]
         config = data/(name+'.toml')
-        if name == 'reference':
+        if name not in native:
             text = f'''[server]
 whois_listen = ["127.0.0.1:{whois_port}"]
 http_listen = "127.0.0.1:{http_port}"
@@ -174,7 +182,7 @@ snapshot_url = ["http://127.0.0.1:{upstream.server_port}/fixture.rpsl"]
 snapshot_refresh_interval_hours = 0
 '''
         else:
-            text = f'''database = "{data/'registry.redb'}"
+            text = f'''database = "{native[name]}"
 sources = ["TEST"]
 listen = "127.0.0.1:{whois_port}"
 http_listen = "127.0.0.1:{http_port}"
@@ -187,29 +195,35 @@ io_timeout_seconds = 30
 '''
         config.write_text(text)
         configs[name] = config
-    imported = subprocess.run([str(args.candidate), '--config', str(configs['candidate']), 'import', 'snapshot', '--source', 'TEST', '--file', str(data/'fixture.rpsl')], capture_output=True, timeout=90)
-    if imported.returncode:
-        raise RuntimeError(imported.stderr.decode()[-1000:])
-    log = (data/'reference-bootstrap.log').open('wb')
-    child = subprocess.Popen([str(args.reference), '--config', str(configs['reference'])], stdout=log, stderr=log, env={**os.environ, 'TOKIO_WORKER_THREADS':'2'})
-    try:
-        wait_ready(child, ports['reference'][0])
-    finally:
-        stop(child)
-        log.close()
-    configs['reference'].write_text(configs['reference'].read_text().replace('enabled = true', 'enabled = false'))
-    upstream.shutdown()
-    upstream.server_close()
+        if name in native:
+            imported = subprocess.run(
+                [str(binary), '--config', str(config), 'import', 'snapshot', '--source', 'TEST',
+                 '--file', str(data/'fixture.rpsl')], capture_output=True, timeout=90)
+            if imported.returncode:
+                raise RuntimeError(imported.stderr.decode()[-1000:])
+    if not args.native_reference:
+        log = (data/'reference-bootstrap.log').open('wb')
+        child = subprocess.Popen([str(args.reference), '--config', str(configs['reference'])], stdout=log, stderr=log, env={**os.environ, 'TOKIO_WORKER_THREADS':'2'})
+        try:
+            wait_ready(child, ports['reference'][0])
+        finally:
+            stop(child)
+            log.close()
+        configs['reference'].write_text(configs['reference'].read_text().replace('enabled = true', 'enabled = false'))
+        upstream.shutdown()
+        upstream.server_close()
     expected = {}
     records = []
     cases = ('tcp_exact', 'tcp_origin', 'tcp_set', 'graphql_exact', 'graphql_origin')
+    if args.graphql_only:
+        cases = ('graphql_exact', 'graphql_origin')
     binaries = {'reference': args.reference, 'candidate': args.candidate}
     for round_index in range(args.rounds):
         order = ['reference', 'candidate'] if round_index % 2 == 0 else ['candidate', 'reference']
         for name in order:
             log = (data/(name+f'-round-{round_index}.log')).open('wb')
             command = [str(binaries[name]), '--config', str(configs[name])]
-            if name == 'candidate':
+            if name in native:
                 command.append('server')
             child = subprocess.Popen(command, stdout=log, stderr=log, env={**os.environ,'TOKIO_WORKER_THREADS':'2'})
             try:
@@ -226,7 +240,7 @@ io_timeout_seconds = 30
                             wire.sendall((query+'\n').encode())
                             return frame(stream)
                         query = '{rpslObjects(rpslPk:["AS64496"],sources:["TEST"],objectClass:["aut-num"]){rpslPk source objectClass}}' if kind == 'graphql_exact' else '{asnPrefixes(asns:[64496],ipVersion:4,sources:["TEST"]){asn prefixes}}'
-                        conn.request('POST', '/graphql' if name == 'reference' else '/graphql/', json.dumps({'query':query}), {'Content-Type':'application/json'})
+                        conn.request('POST', '/graphql/' if name in native else '/graphql', json.dumps({'query':query}), {'Content-Type':'application/json'})
                         response = conn.getresponse()
                         raw = response.read()
                         if response.status != 200:
@@ -272,9 +286,18 @@ io_timeout_seconds = 30
             finally:
                 stop(child)
                 log.close()
+    if args.native_reference:
+        for kind in cases:
+            digests = {row['wire_sha256'] for row in records if row['workload'] == kind}
+            if len(digests) != 1:
+                raise AssertionError(('native response bytes differ', kind))
     summary = {kind:{name:{metric:statistics.median(row[metric] for row in records if row['workload']==kind and row['implementation']==name) for metric in ('qps','p50_ms','p95_ms','server_cpu_ms_per_query')} for name in binaries} for kind in cases}
     report = {'scope':'single-client warmed synthetic loopback microbenchmark; no external networking or serving data','objects':4105,'routes':4096,'fixture_sha256':hashlib.sha256(fixture).hexdigest(),'reference_sha256':sha(args.reference),'candidate_sha256':sha(args.candidate),'uid':os.geteuid(),'network_interfaces':[name for _,name in socket.if_nameindex()],'queries':args.queries,'rounds':args.rounds,'records':records,'summary':summary}
-    report['database_files'] = {name:{'file_count':len(files),'logical_bytes':sum(p.stat().st_size for p in files),'allocated_bytes':sum(p.stat().st_blocks*512 for p in files)} for name,files in {'reference':[p for p in (data/'rocksdb').rglob('*') if p.is_file()], 'candidate':[data/'registry.redb']}.items() if all(p.is_file() for p in files)}
+    report['native_reference'] = args.native_reference
+    stores = {name: [path] for name, path in native.items()}
+    if not args.native_reference:
+        stores['reference'] = [p for p in (data/'rocksdb').rglob('*') if p.is_file()]
+    report['database_files'] = {name:{'file_count':len(files),'logical_bytes':sum(p.stat().st_size for p in files),'allocated_bytes':sum(p.stat().st_blocks*512 for p in files)} for name,files in stores.items() if all(p.is_file() for p in files)}
     args.report.write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps({'summary':summary,'report':str(args.report)}),flush=True)
 
