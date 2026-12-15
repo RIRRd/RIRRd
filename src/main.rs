@@ -58,6 +58,9 @@ use crate::{config::Config, route_policy::RoutePolicy, storage::Store};
 struct Cli {
     #[arg(long, global = true, default_value = "irrd.toml")]
     config: PathBuf,
+    /// Optional independent RPKI settings for a managed IRR generation.
+    #[arg(long, global = true)]
+    rpki_config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -315,7 +318,17 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    let config = Config::load(&cli.config)?;
+    let mut config = Config::load(&cli.config)?;
+    if let Some(path) = cli.rpki_config {
+        ensure!(
+            config.rpki.is_none(),
+            "specify either [rpki] or --rpki-config"
+        );
+        let settings: rpki::Config =
+            toml::from_str(&fs::read_to_string(&path)?).context("invalid RPKI settings")?;
+        settings.check(&config.database)?;
+        config.rpki = Some(settings);
+    }
     match cli.command {
         Command::Rpki { command } => rpki::execute(
             config.rpki.as_ref().context("configure [rpki] first")?,

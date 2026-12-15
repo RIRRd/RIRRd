@@ -452,6 +452,10 @@
   async function initialize() {
     try {
       metadata = await json('meta.json');
+      if (metadata.rpki) {
+        el('rpki-panel').hidden = false;
+        refreshValidation();
+      }
       if (publicMode() && location.hash === '#network') { location.replace('/#nodes'); return; }
       text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Beta' : 'Private instance'); text('brand-caption', publicMode() ? 'Public node' : 'Your instance');
       if (publicMode()) { const brand=metadata.node?.environment==='development'?'RIRRd dev':'irrd.tools';document.querySelector('.brand>span:last-child').firstChild.nodeValue = brand; document.querySelector('.mobile-brand').textContent = brand; }
@@ -486,6 +490,75 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   document.querySelectorAll('[data-task]').forEach(button => button.addEventListener('click', () => task(button.dataset.task)));
   ['query-value', 'query-kind', 'query-source', 'query-family'].forEach(id => el(id).addEventListener(id === 'query-value' ? 'input' : 'change', updateCommand));
+  async function refreshValidation() {
+    try {
+      const state = await json('/v1/rpki/status');
+      text('rpki-summary', state.available
+        ? count(state.vrps) + ' validated route authorizations and ' + count(state.aspas) + ' ASPAs. Published ' + new Date(state.generated * 1000).toLocaleString() + '.'
+          + (state.degraded ? ' Partial coverage. ' + count(state.unsynced_repositories) + ' repositories did not sync.' : '')
+        : 'Awaiting a current validation feed.');
+    } catch (error) {
+      text('rpki-summary', error.message);
+    }
+  }
+
+  function updateValidationMode() {
+    const route = el('rpki-prefix').value.trim();
+    el('rpki-submit').textContent = route ? 'Check origin' : 'Find providers';
+    document.querySelector('label[for="rpki-asn"]').textContent = route ? 'Origin ASN' : 'Customer ASN';
+  }
+  el('rpki-prefix').addEventListener('input', updateValidationMode);
+  updateValidationMode();
+  el('rpki-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const prefix = el('rpki-prefix').value.trim();
+    const asn = el('rpki-asn').value.trim().replace(/^AS/i, '');
+    el('rpki-cover').hidden = true;
+    el('rpki-rows').replaceChildren();
+    if (!/^[0-9]{1,10}$/.test(asn) || Number(asn) > 4294967295) {
+      text('rpki-result', 'Enter an ASN between 0 and 4294967295.');
+      return;
+    }
+    const query = new URLSearchParams({asn});
+    if (prefix) query.set('prefix', prefix);
+    el('rpki-submit').disabled = true;
+    text('rpki-result', 'Checking the current publication...');
+    try {
+      const result = await json('/v1/rpki/' + (prefix ? 'validate?' : 'aspa?') + query);
+      if (!prefix) {
+        if (result.providers?.length === 1 && result.providers[0] === 0) {
+          text('rpki-result', 'AS' + asn + ' declares no providers.');
+          return;
+        }
+        text('rpki-result', result.providers
+          ? 'AS' + asn + ' authorizes ' + result.providers.map(provider => 'AS' + provider).join(', ') + '.'
+          : 'No provider authorization in this feed for AS' + asn + '.');
+        return;
+      }
+      const reason = {
+        authorized: 'Valid. A covering ROA permits this origin and prefix length.',
+        invalid_asn: 'Invalid origin. No covering ROA permits this ASN.',
+        invalid_length: 'Invalid length. The announcement is more specific than permitted.',
+        no_covering_roa: 'Not found. No ROA covers this prefix.'
+      };
+      text('rpki-result', reason[result.reason] + (result.truncated ? ' Showing 100 of ' + count(result.covering_count) + ' covering records.' : ''));
+      for (const row of result.covering) {
+        const tr = document.createElement('tr');
+        for (const value of [row.prefix, 'AS' + row.asn, row.maxLength, row.ta]) {
+          const cell = document.createElement('td');
+          cell.textContent = value;
+          tr.append(cell);
+        }
+        el('rpki-rows').append(tr);
+      }
+      el('rpki-cover').hidden = !result.covering.length;
+    } catch (error) {
+      text('rpki-result', error.message);
+    } finally {
+      el('rpki-submit').disabled = false;
+      refreshValidation();
+    }
+  });
   el('query-form').addEventListener('submit', query); el('refresh').addEventListener('click', () => refresh(true));
   el('copy-result').addEventListener('click', copyResult); el('copy-command').addEventListener('click', event => copy(command, event.currentTarget));
   el('download-result').addEventListener('click', downloadResult);

@@ -50,6 +50,7 @@ pub(crate) struct Config {
     pub reload_seconds: u32,
     #[serde(default = "default_parallel")]
     pub validator_parallel: usize,
+    pub max_unsynced_repositories: Option<u64>,
     #[serde(default = "default_timeout")]
     pub validator_timeout_seconds: u32,
 }
@@ -89,6 +90,10 @@ impl Config {
             self.tal_dir.is_some() == self.cache_dir.is_some()
                 && !(self.tal_dir.is_some() && self.roa_url.is_some()),
             "choose one RPKI source, tal_dir with cache_dir, or roa_url"
+        );
+        ensure!(
+            self.max_unsynced_repositories.is_none() || self.tal_dir.is_some(),
+            "max_unsynced_repositories requires native validation"
         );
         if let Some(url) = &self.roa_url {
             let uri: ureq::http::Uri = url.parse().context("invalid RPKI URL")?;
@@ -161,6 +166,7 @@ pub(crate) struct Snapshot {
     counts: BTreeMap<String, usize>,
     aspas: Aspas,
     vrps: usize,
+    unsynced_repositories: Option<u64>,
 }
 impl Snapshot {
     fn build(export: RoaExport, age: u32) -> Result<Self> {
@@ -209,6 +215,7 @@ impl Snapshot {
             counts,
             aspas: export.aspas,
             vrps,
+            unsynced_repositories: None,
         })
     }
 
@@ -264,7 +271,12 @@ impl Snapshot {
         Some(self.evaluate(Prefix::parse(prefix)?, asn, None).0)
     }
     fn report(&self) -> Value {
-        json!({"generated": self.built, "valid_until":self.expires,"vrps":self.vrps,"aspas":self.aspas.len(),"trust_anchors":self.counts})
+        json!({
+            "generated": self.built, "valid_until":self.expires,
+            "vrps":self.vrps,"aspas":self.aspas.len(),"trust_anchors":self.counts,
+            "unsynced_repositories":self.unsynced_repositories,
+            "degraded":self.unsynced_repositories.map(|n|n!=0)
+        })
     }
     fn explain(&self, prefix: Prefix, origin: u32) -> Value {
         let mut evidence = Vec::new();
@@ -291,11 +303,31 @@ impl Snapshot {
     }
 }
 
+// Carry the native fetch outcome in the same atomic rename as the payloads.
+// Unknown fields are ignored by standard JSON export consumers.
+fn fetch_health(bytes: &[u8], limit: Option<u64>) -> Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Health {
+        rirrd_unsynced_repositories: Option<u64>,
+    }
+    let count = serde_json::from_slice::<Health>(bytes)?.rirrd_unsynced_repositories;
+    if let Some(limit) = limit {
+        let actual = count.context("missing native repository health")?;
+        ensure!(
+            actual <= limit,
+            "{actual} unsynced repositories exceed limit {limit}"
+        );
+    }
+    Ok(count)
+}
+
 pub(crate) fn read_snapshot(cfg: &Config) -> Result<Snapshot> {
     let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
     let export = parse(cfg, &bytes, now())?;
+    let health = fetch_health(&bytes, cfg.max_unsynced_repositories)?;
     drop(bytes);
-    let snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
+    let mut snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
+    snapshot.unsynced_repositories = health;
     ensure!(snapshot.current(), "RPKI payload expired during loading");
     Ok(snapshot)
 }
@@ -398,7 +430,14 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
     );
     let summary = json!({"mode":"validator","unsynced_repositories":run.fetch.unsynced_repositories(),
         "cache_bytes":run.cache_bytes,"anchors":run.ta_counts(),"elapsed_seconds":run.elapsed.as_secs()});
-    Ok((run.json, summary))
+    let mut data = run.json;
+    ensure!(data.first() == Some(&b'{'), "unexpected validator output");
+    let header = format!(
+        r#""rirrd_unsynced_repositories":{},"#,
+        run.fetch.unsynced_repositories()
+    );
+    data.splice(1..1, header.bytes());
+    Ok((data, summary))
 }
 #[cfg(not(target_os = "linux"))]
 fn validate_repositories(_: &Config) -> Result<(Vec<u8>, Value)> {
@@ -450,7 +489,8 @@ fn refresh(cfg: &Config) -> Result<Value> {
         data.len() as u64 <= MAX_EXPORT,
         "validator result too large"
     );
-    let new = Snapshot::build(parse(cfg, &data, now())?, cfg.max_age_seconds)?;
+    let mut new = Snapshot::build(parse(cfg, &data, now())?, cfg.max_age_seconds)?;
+    new.unsynced_repositories = fetch_health(&data, cfg.max_unsynced_repositories)?;
     if cfg.export.try_exists()? {
         let previous = read_bounded(&cfg.export, MAX_EXPORT)?;
         // Check the destination is an actual validator export, even after expiry.
@@ -460,8 +500,13 @@ fn refresh(cfg: &Config) -> Result<Value> {
             .context("existing file is not a timestamped RPKI publication")?;
         ensure!(new.built >= prior_time, "refusing older RPKI publication");
         if prior_time > now() - i64::from(cfg.max_age_seconds) {
-            drop(prior);
-            let old = Snapshot::build(parse(cfg, &previous, now())?, cfg.max_age_seconds)?;
+            let comparable = if cfg.slurm.is_some() {
+                drop(prior);
+                parse(cfg, &previous, now())?
+            } else {
+                prior
+            };
+            let old = Snapshot::build(comparable, cfg.max_age_seconds)?;
             check_replacement(&old, &new)?;
         }
     }
@@ -477,12 +522,19 @@ fn refresh(cfg: &Config) -> Result<Value> {
 }
 
 #[derive(PartialEq, Eq)]
-struct Version(Vec<(SystemTime, u64)>);
+struct Version(Vec<(SystemTime, u64, u64, u64)>);
 fn version(cfg: &Config) -> Result<Version> {
     let mut files = Vec::new();
     for path in std::iter::once(&cfg.export).chain(cfg.slurm.iter()) {
         let meta = path.metadata()?;
-        files.push((meta.modified()?, meta.len()));
+        #[cfg(unix)]
+        let (device, inode) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (device, inode) = (0, 0);
+        files.push((meta.modified()?, meta.len(), device, inode));
     }
     Ok(Version(files))
 }
@@ -504,7 +556,7 @@ pub(crate) async fn serve(
         None
     };
     let mut loaded = None;
-    let mut until = None;
+    let mut until: Option<i64> = None;
     loop {
         let reload_seconds = cfg.reload_seconds;
         let cfg = cfg.clone();
@@ -521,29 +573,69 @@ pub(crate) async fn serve(
             );
             Ok((current, Some(next)))
         });
-        let updated = reload
-            .await
-            .context("RPKI snapshot loader stopped")?
-            .and_then(|(identity, next)| {
-                if let Some(snapshot) = next {
-                    if let Some(old) = store.current_rpki() {
+        let mut reload = reload;
+        let delay = until
+            .map(|end| Duration::from_secs((end - now()).max(0) as u64))
+            .unwrap_or_default();
+        let loaded_snapshot = tokio::select! {
+            biased;
+            _=stop.changed()=>return Ok(()),
+            _=tokio::time::sleep(delay), if until.is_some()=> {
+                if let Some(cache)=&rtr {
+                    let cache=cache.clone();
+                    tokio::task::spawn_blocking(move||cache.update(Vec::new(),Aspas::new())).await?;
+                }
+                store.publish_rpki(None);
+                until=None;
+                let result=reload.await?;
+                if let Ok((_,None))=result {
+                    // The file stayed the same but individual payloads expired.
+                    // Reparse it so those records disappear from both services.
+                    continue;
+                }
+                result
+            }
+            outcome=&mut reload=>outcome.context("RPKI snapshot loader stopped")?,
+        };
+        let updated = match loaded_snapshot {
+            Ok((identity, Some(snapshot))) => {
+                let cache = rtr.clone();
+                let registry = store.clone();
+                let expiry = snapshot.expires;
+                let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                    if let Some(old) = registry.current_rpki() {
                         check_replacement(&old, &snapshot)?;
                     }
-                    until = Some(snapshot.expires);
-                    if let Some(cache) = &rtr {
+                    ensure!(
+                        snapshot.current(),
+                        "RPKI payloads expired before activation"
+                    );
+                    if let Some(cache) = cache {
                         cache.update(snapshot.rtr_values(), snapshot.aspas.clone());
                     }
-                    store.publish_rpki(Some(Arc::new(snapshot)));
+                    registry.publish_rpki(Some(Arc::new(snapshot)));
+                    Ok(())
+                })
+                .await?;
+                if result.is_ok() {
+                    until = Some(expiry);
+                    loaded = Some(identity);
                 }
+                result
+            }
+            Ok((identity, None)) => {
                 loaded = Some(identity);
                 Ok(())
-            });
+            }
+            Err(error) => Err(error),
+        };
         if let Err(error) = updated {
             tracing::warn!(%error,"RPKI reload deferred");
         }
         if until.is_some_and(|end| end <= now()) {
             if let Some(cache) = &rtr {
-                cache.update(Vec::new(), Aspas::new());
+                let cache = cache.clone();
+                tokio::task::spawn_blocking(move || cache.update(Vec::new(), Aspas::new())).await?;
             }
             store.publish_rpki(None);
             until = None;
@@ -635,6 +727,27 @@ mod tests {
     fn install(cfg: &Config, data: Value) -> Result<Snapshot> {
         std::fs::write(&cfg.export, data.to_string())?;
         read_snapshot(cfg)
+    }
+
+    #[test]
+    fn native_health_is_atomic_and_strict_mode_requires_evidence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let mut data = publication(64496, now());
+        assert!(install(&cfg, data.clone())?.report()["degraded"].is_null());
+        cfg.tal_dir = Some(dir.path().into());
+        cfg.cache_dir = Some(dir.path().join("cache"));
+        cfg.max_unsynced_repositories = Some(0);
+        assert!(install(&cfg, data.clone()).is_err());
+        data["rirrd_unsynced_repositories"] = 2.into();
+        assert!(install(&cfg, data.clone()).is_err());
+        cfg.max_unsynced_repositories = Some(2);
+        let report = install(&cfg, data.clone())?.report();
+        assert_eq!(report["degraded"], true);
+        assert_eq!(report["unsynced_repositories"], 2);
+        data["rirrd_unsynced_repositories"] = 0.into();
+        assert_eq!(install(&cfg, data)?.report()["degraded"], false);
+        Ok(())
     }
 
     #[test]

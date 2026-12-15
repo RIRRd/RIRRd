@@ -42,6 +42,10 @@ async fn headers(request: Request, next: Next) -> Response {
 }
 
 pub fn router(metadata: Metadata, store: std::sync::Arc<crate::storage::Store>) -> Result<Router> {
+    let mut metadata = serde_json::to_value(metadata)?;
+    if store.rpki_configured {
+        metadata["rpki"] = true.into();
+    }
     let metadata = Bytes::from(serde_json::to_vec(&metadata)?);
     Ok(Router::new()
         .route(

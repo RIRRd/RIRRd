@@ -69,6 +69,19 @@
         <div class="inline-command"><div><span class="eyebrow">Equivalent HTTP request</span><pre id="query-command">Choose a query to see its command.</pre></div><button id="copy-command" class="secondary" type="button">Copy command</button></div>
       </article>
       <article class="panel"><div class="panel-heading"><div><h2>Results <span id="result-count" class="count-tag"></span></h2><p id="query-status" role="status" aria-live="polite">Choose an example above, or enter your own query.</p></div><div class="quick-actions" role="group" aria-label="Complete query result"><button id="copy-result" class="secondary" type="button" disabled>Copy results</button><button id="download-result" class="secondary" type="button" disabled>Download complete</button></div></div><p id="result-preview-note" class="fine" hidden></p><pre id="query-result" class="result" tabindex="0" aria-describedby="result-preview-note">No query submitted.</pre><p class="fine">Large responses show a preview of at most 1,000 items or 64 KiB. Downloads retain the complete original response. Expansion has service limits; an error or timeout is not an empty routing policy.</p></article>
+      <article id="rpki-panel" class="panel" hidden>
+        <div class="panel-heading"><div><h2>RPKI validation</h2><p id="rpki-summary" class="muted" role="status"></p></div></div>
+        <form id="rpki-form" class="form-grid">
+          <div><label for="rpki-prefix">Route prefix</label><input id="rpki-prefix" placeholder="192.0.2.0/24" maxlength="64" autocomplete="off" spellcheck="false"></div>
+          <div><label for="rpki-asn">Origin ASN</label><input id="rpki-asn" placeholder="AS64496" required maxlength="12" autocomplete="off" spellcheck="false"></div>
+          <button type="submit" id="rpki-submit">Check origin</button>
+        </form>
+        <p class="fine">Leave the prefix blank to look up the AS provider authorization (ASPA).</p>
+        <p id="rpki-result" role="status" aria-live="polite"></p>
+        <div class="table-wrap" id="rpki-cover" hidden>
+          <table><thead><tr><th>Covering prefix</th><th>Origin</th><th>Max length</th><th>Trust anchor</th></tr></thead><tbody id="rpki-rows"></tbody></table>
+        </div>
+      </article>
     </section>
 
     <section id="page-sources" class="page" hidden>
