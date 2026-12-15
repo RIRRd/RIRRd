@@ -221,3 +221,10 @@ revision at build time. The newer schema permits null alias values for
 and `synchronisedSerials`. RIRRd follows this contract. For 4.5.4 the tests
 require the older error on the reference and a null value on the candidate.
 Those five cases are compatibility checks with a known difference.
+
+## Signed NRTMv4 publications
+
+The [IRRd 4.5.6 interoperability check](NRTMV4_INTEROP.md) runs a disposable
+upstream publisher and verifies the Rust client's snapshot import, delta
+catch-up, signing key rotation, failure recovery and session rollover. It
+uses private loopback and runs independently of the WHOIS stack.
