@@ -575,7 +575,7 @@ fn coverage_improved(previous: (u64, u64), retry: (u64, u64)) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
+fn validate_repositories(cfg: &Config) -> Result<Publication> {
     use std::sync::atomic::AtomicBool;
     let tal_dir = cfg
         .tal_dir
@@ -592,7 +592,7 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
     )));
     options.max_parallel = cfg.validator_parallel;
     let started = std::time::Instant::now();
-    let mut run = irrd_rpki::run(&options, now(), &AtomicBool::new(false))
+    let run = irrd_rpki::run(&options, now(), &AtomicBool::new(false))
         .context("RPKI repository validation")?;
     ensure!(run.fetch.panics == 0, "RPKI repository worker failed");
     let tals = std::fs::read_dir(tal_dir)?
@@ -638,13 +638,39 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
                             ),
                         ) =>
                 {
-                    run = second;
-                    retry = "improved";
+                    let candidate = prepare_run(cfg, second, first_failures, "improved", started);
+                    return prefer_retry(candidate, || {
+                        prepare_run(cfg, run, first_failures, "rejected", started)
+                    });
                 }
                 Ok(_) => {}
             }
         }
     }
+    prepare_run(cfg, run, first_failures, retry, started)
+}
+
+// Never lose a usable first pass just because the second fetched more hosts.
+// The caller holds the publication lock while both candidates are checked.
+#[cfg(any(test, target_os = "linux"))]
+fn prefer_retry(
+    candidate: Result<Publication>,
+    first: impl FnOnce() -> Result<Publication>,
+) -> Result<Publication> {
+    candidate.or_else(|error| {
+        tracing::warn!(%error, "RPKI retry rejected, checking original validation pass");
+        first()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_run(
+    cfg: &Config,
+    run: irrd_rpki::Run,
+    first_failures: u64,
+    retry: &str,
+    started: std::time::Instant,
+) -> Result<Publication> {
     let repositories = health::Repositories::from_fetch(&run.fetch)?;
     let unsynced = run.fetch.unsynced_repositories();
     if unsynced != 0 {
@@ -672,10 +698,10 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
         serde_json::to_string(&repositories)?
     );
     data.splice(1..1, header.bytes());
-    Ok((data, summary))
+    prepare_publication(cfg, data, summary)
 }
 #[cfg(not(target_os = "linux"))]
-fn validate_repositories(_: &Config) -> Result<(Vec<u8>, Value)> {
+fn validate_repositories(_: &Config) -> Result<Publication> {
     anyhow::bail!(
         "native repository validation requires Linux; configure a validated JSON file or HTTPS feed"
     )
@@ -708,18 +734,13 @@ fn check_replacement(old: &Snapshot, new: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-fn refresh(cfg: &Config) -> Result<Value> {
-    let parent = cfg
-        .export
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let _lock = lock(&cfg.export.with_extension("json.lock"))?;
-    let (data, mut result) = if let Some(url) = &cfg.roa_url {
-        (download(url)?, json!({"mode":"https"}))
-    } else {
-        validate_repositories(cfg)?
-    };
+struct Publication {
+    data: Vec<u8>,
+    summary: Value,
+    snapshot: Snapshot,
+}
+
+fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Publication> {
     ensure!(
         data.len() as u64 <= MAX_EXPORT,
         "validator result too large"
@@ -747,6 +768,30 @@ fn refresh(cfg: &Config) -> Result<Value> {
             check_replacement(&old, &new)?;
         }
     }
+    ensure!(new.current(), "RPKI publication already expired");
+    Ok(Publication {
+        data,
+        summary,
+        snapshot: new,
+    })
+}
+
+fn refresh(cfg: &Config) -> Result<Value> {
+    let parent = cfg
+        .export
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let _lock = lock(&cfg.export.with_extension("json.lock"))?;
+    let Publication {
+        data,
+        summary: mut result,
+        snapshot: new,
+    } = if let Some(url) = &cfg.roa_url {
+        prepare_publication(cfg, download(url)?, json!({"mode":"https"}))?
+    } else {
+        validate_repositories(cfg)?
+    };
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(&data)?;
     file.as_file().sync_all()?;
@@ -1000,6 +1045,47 @@ mod tests {
     fn install(cfg: &Config, data: Value) -> Result<Snapshot> {
         std::fs::write(&cfg.export, data.to_string())?;
         read_snapshot(cfg)
+    }
+
+    #[test]
+    fn retry_checks_publication_before_discarding_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let built = now();
+        let data =
+            |n: u32, unsynced: u32| {
+                let roas: Vec<_> = (0..n).map(|i| json!({
+                "prefix":format!("192.0.2.{i}/32"), "asn":64496, "maxLength":32, "ta":"test"
+            })).collect();
+                json!({"metadata":{"generated":built}, "roas":roas,
+                "rirrd_unsynced_repositories":unsynced})
+                .to_string()
+                .into_bytes()
+            };
+        let old = data(100, 4);
+        std::fs::write(&cfg.export, &old)?;
+        let first = data(99, 6);
+        let retry = data(70, 5);
+        let chosen = prefer_retry(
+            prepare_publication(&cfg, retry.clone(), Value::Null),
+            || prepare_publication(&cfg, first.clone(), Value::Null),
+        )?;
+        assert_eq!(chosen.snapshot.vrps, 99);
+        assert_eq!(chosen.snapshot.unsynced_repositories, Some(6));
+        assert_eq!(chosen.data, first);
+        let better = prefer_retry(prepare_publication(&cfg, data(98, 5), Value::Null), || {
+            panic!("accepted retry should skip the first pass")
+        })?;
+        assert_eq!(better.snapshot.vrps, 98);
+        cfg.max_unsynced_repositories = Some(5);
+        assert!(
+            prefer_retry(prepare_publication(&cfg, retry, Value::Null), || {
+                prepare_publication(&cfg, first, Value::Null)
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&cfg.export)?, old);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

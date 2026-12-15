@@ -183,7 +183,9 @@ a schedule with adequate headroom. The second result must have all configured
 trust anchors, no worker panic, no major per-anchor drop, at least as many
 repositories and fewer unsynced outcomes. The publisher still applies normal
 age, count, rollback, SLURM and strict coverage checks to one complete
-snapshot. The CLI reports `first_pass_unsynced`, `retry`, the selected
+snapshot. If the retry fails those checks, the publisher reports
+`retry = "rejected"` and checks the complete first pass against the same
+rules. If both fail, the previous file stays in place. The CLI reports `first_pass_unsynced`, `retry`, the selected
 publication and total elapsed time. A better count alone cannot establish
 that a specific publisher recovered. Compare the failed host list as well.
 
