@@ -25,6 +25,7 @@ mod prefix_lists;
 mod public_http;
 mod query_sources;
 mod route_policy;
+mod rov_filter;
 mod rpki;
 mod rpsl;
 mod scope;
@@ -96,6 +97,9 @@ enum Command {
         /// Enable native read-only HTTP prefix-list and AS-path generation.
         #[arg(long)]
         prefix_lists: bool,
+        /// Suppress RPKI-invalid registrations in public read queries.
+        #[arg(long)]
+        rpki_rov_filter: bool,
         /// Build a separate verified candidate from a stable read snapshot while serving.
         #[arg(long)]
         repack_to: Option<PathBuf>,
@@ -389,6 +393,12 @@ fn main() -> Result<()> {
         config.authoritative_rpki_sources.is_empty() || config.rpki.is_some(),
         "authoritative_rpki_sources requires [rpki] or --rpki-config"
     );
+    if matches!(cli.command, Command::Config { .. }) {
+        ensure!(
+            !config.rpki_rov_filter || config.rpki.is_some(),
+            "rpki_rov_filter requires [rpki] or --rpki-config"
+        );
+    }
     match cli.command {
         Command::Source {
             command: SourceCommand::FetchSnapshots { .. },
@@ -681,9 +691,15 @@ fn main() -> Result<()> {
 
         Command::Server {
             prefix_lists,
+            rpki_rov_filter,
             repack_to,
             repack_cache_mib,
         } => {
+            config.rpki_rov_filter |= rpki_rov_filter;
+            ensure!(
+                !config.rpki_rov_filter || config.rpki.is_some(),
+                "rpki_rov_filter requires [rpki] or --rpki-config"
+            );
             if prefix_lists {
                 config.prefix_lists.enabled = true;
                 config.check_prefix_lists()?;
@@ -707,7 +723,8 @@ fn main() -> Result<()> {
                 )?
                 .with_legacy_md5_sources(config.legacy_md5_sources.clone())
                 .with_route_policy(route_policy)
-                .with_rpki(config.rpki.is_some()),
+                .with_rpki(config.rpki.is_some())
+                .with_rpki_filter(config.rpki_rov_filter),
             );
             let mut runtime = tokio::runtime::Builder::new_multi_thread();
             if let Some(threads) = config.worker_threads {

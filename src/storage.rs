@@ -105,6 +105,7 @@ pub struct ReconcileReport {
 /// not hold ordinary queries behind their mutation gate.
 #[derive(Clone)]
 pub(crate) struct QueryView {
+    visibility: crate::rov_filter::Visibility,
     rpki: Option<Arc<crate::rpki::Snapshot>>,
     set_revision: Option<crate::sets::cache::Revision>,
     registry: Arc<RwLock<()>>,
@@ -273,6 +274,7 @@ pub struct AuditEntry {
 pub struct Store {
     pub(crate) bgp: std::sync::OnceLock<irrd_bgp::BgpView>,
     pub(crate) rpki_configured: bool,
+    pub(crate) rpki_rov_filter: bool,
     rpki: std::sync::RwLock<Option<Arc<crate::rpki::Snapshot>>>,
     pub(crate) set_cache: crate::sets::cache::Cache,
     db: Database,
@@ -458,6 +460,7 @@ impl Store {
             rpki: Default::default(),
             bgp: Default::default(),
             rpki_configured: false,
+            rpki_rov_filter: false,
             legacy_md5_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -471,6 +474,7 @@ impl Store {
         let (transaction, set_revision) =
             self.set_cache.snapshot(|| Ok(self.db.begin_read()?))?;
         Ok(QueryView {
+            visibility: Default::default(),
             rpki: self.current_rpki(),
             registry: self.query_gate.clone(),
             transaction: Arc::new(transaction),
@@ -478,6 +482,38 @@ impl Store {
             #[cfg(test)]
             lifetime: Arc::new(()),
         })
+    }
+
+    /// Only public query entry points opt into suppression. Normal read
+    /// snapshots, exports, authorisation, journals and imports remain raw.
+    pub(crate) fn public_query_view(&self) -> Result<QueryView> {
+        let mut view = self.query_view()?;
+        if self.rpki_rov_filter {
+            view.visibility = crate::rov_filter::Visibility::filtered(view.rpki.clone());
+            // Set cache revisions track IRR commits but cannot identify
+            // concurrent validator publications or expiry.
+            view.set_revision = None;
+        }
+        Ok(view)
+    }
+
+    pub(crate) fn visibility(&self) -> crate::rov_filter::Visibility {
+        if !self.rpki_rov_filter {
+            return Default::default();
+        }
+        QUERY_VIEW.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .filter(|view| Arc::ptr_eq(&view.registry, &self.query_gate))
+                .map(|view| view.visibility.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn with_rpki_filter(mut self, enabled: bool) -> Self {
+        self.rpki_rov_filter = enabled;
+        self
     }
 
     pub(crate) fn with_rpki(mut self, configured: bool) -> Self {
@@ -610,6 +646,10 @@ impl Store {
         limit: usize,
     ) -> Result<(Vec<String>, bool)> {
         ensure!(limit > 0 && limit <= 100, "object page limit must be 1–100");
+        let visibility = self.visibility();
+        if matches!(class, "route" | "route6") {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let upper = format!("{class}\0");
@@ -617,15 +657,18 @@ impl Store {
             std::ops::Bound::Excluded((source, class, key))
         });
         let mut keys = Vec::new();
-        for entry in records
-            .range((
-                lower,
-                std::ops::Bound::Excluded((source, upper.as_str(), "")),
-            ))?
-            .take(limit + 1)
-        {
+        for entry in records.range((
+            lower,
+            std::ops::Bound::Excluded((source, upper.as_str(), "")),
+        ))? {
             let (key, _) = entry?;
-            keys.push(key.value().2.to_owned());
+            let value = key.value().2;
+            if visibility.object(class, value)? {
+                keys.push(value.to_owned());
+                if keys.len() > limit {
+                    break;
+                }
+            }
         }
         let more = keys.len() > limit;
         keys.truncate(limit);
@@ -1551,6 +1594,13 @@ impl Store {
         if limit == 0 || sources.is_empty() {
             return Ok(Vec::new());
         }
+        let visibility = self.visibility();
+        if classes
+            .iter()
+            .any(|class| matches!(class.as_str(), "route" | "route6"))
+        {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let mut objects = Vec::new();
@@ -1561,9 +1611,14 @@ impl Store {
             for key in keys {
                 for source in sources {
                     check_query_deadline()?;
-                    if let Some(object) =
-                        read_query_object(&records, source, class, &key, &mut remaining_bytes)?
-                    {
+                    if let Some(object) = read_visible_object(
+                        &records,
+                        source,
+                        class,
+                        &key,
+                        &mut remaining_bytes,
+                        &visibility,
+                    )? {
                         objects.push(object);
                         if objects.len() == limit {
                             return Ok(objects);
@@ -1579,7 +1634,9 @@ impl Store {
                 for entry in exact.get((source.as_str(), key.as_str()))? {
                     let entry = entry?;
                     let class = entry.value();
-                    if classes.is_empty() || classes.iter().any(|filter| filter == class) {
+                    if (classes.is_empty() || classes.iter().any(|filter| filter == class))
+                        && visibility.object(class, &key)?
+                    {
                         let object =
                             read_query_object(&records, source, class, &key, &mut remaining_bytes)?
                                 .context("exact lookup index points to a missing object")?;
@@ -1611,6 +1668,7 @@ impl Store {
             return self.routes_by_origin(&value, sources, limit);
         }
         let next_value = format!("{value}\0");
+        let visibility = self.visibility();
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let inverse = read.open_table(INVERSE)?;
@@ -1620,15 +1678,18 @@ impl Store {
             let source = source.as_str();
             let lower = (source, field.as_str(), value.as_str(), "", "");
             let upper = (source, field.as_str(), next_value.as_str(), "", "");
-            for entry in inverse.range(lower..upper)?.take(limit - objects.len()) {
+            for entry in inverse.range(lower..upper)? {
                 let (identity, _) = entry?;
                 let (source, _, _, class, key) = identity.value();
+                if !visibility.object(class, key)? {
+                    continue;
+                }
                 let object = read_query_object(&records, source, class, key, &mut remaining_bytes)?
                     .context("inverse lookup index points to a missing object")?;
                 objects.push(object);
-            }
-            if objects.len() == limit {
-                break;
+                if objects.len() == limit {
+                    return Ok(objects);
+                }
             }
         }
         Ok(objects)
@@ -1640,6 +1701,8 @@ impl Store {
         sources: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let origins = read.open_multimap_table(ORIGINS)?;
@@ -1647,19 +1710,19 @@ impl Store {
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
             for class in ["route", "route6"] {
-                for prefix in origins
-                    .get((source.as_str(), class, origin))?
-                    .take(limit - routes.len())
-                {
+                for prefix in origins.get((source.as_str(), class, origin))? {
                     let prefix = prefix?;
+                    if !visibility.route(prefix.value(), origin)? {
+                        continue;
+                    }
                     let key = format!("{}{origin}", prefix.value());
                     let route =
                         read_query_object(&records, source, class, &key, &mut remaining_bytes)?
                             .context("route origin index points to a missing route")?;
                     routes.push(route);
-                }
-                if routes.len() == limit {
-                    return Ok(routes);
+                    if routes.len() == limit {
+                        return Ok(routes);
+                    }
                 }
             }
         }
@@ -1668,13 +1731,22 @@ impl Store {
 
     /// Find the first object of the specified class and canonical key in source order.
     pub fn first(&self, class: &str, key: &str, sources: &[String]) -> Result<Option<Object>> {
+        let visibility = self.visibility();
+        if matches!(class, "route" | "route6") {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
-            if let Some(object) =
-                read_query_object(&records, source, class, key, &mut remaining_bytes)?
-            {
+            if let Some(object) = read_visible_object(
+                &records,
+                source,
+                class,
+                key,
+                &mut remaining_bytes,
+                &visibility,
+            )? {
                 return Ok(Some(object));
             }
         }
@@ -1684,6 +1756,7 @@ impl Store {
     pub(crate) fn set_reader(&self) -> Result<SetReader> {
         let read = self.read_transaction()?;
         Ok(SetReader {
+            visibility: self.visibility(),
             records: read.open_table(OBJECTS)?,
             read,
             inverse: Default::default(),
@@ -1705,6 +1778,8 @@ impl Store {
         }
         let start = format!("{prefix}AS");
         let end = format!("{prefix}AT");
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let mut routes = Vec::new();
@@ -1712,9 +1787,12 @@ impl Store {
         for source in sources {
             let lower = (source.as_str(), class, start.as_str());
             let upper = (source.as_str(), class, end.as_str());
-            for entry in records.range(lower..upper)?.take(limit - routes.len()) {
+            for entry in records.range(lower..upper)? {
                 let (identity, text) = entry?;
                 let (source, class, key) = identity.value();
+                if !visibility.object(class, key)? {
+                    continue;
+                }
                 routes.push(materialize_query_object(
                     source,
                     class,
@@ -1722,9 +1800,9 @@ impl Store {
                     text.value(),
                     &mut remaining_bytes,
                 )?);
-            }
-            if routes.len() == limit {
-                break;
+                if routes.len() == limit {
+                    return Ok(routes);
+                }
             }
         }
         Ok(routes)
@@ -1754,6 +1832,10 @@ impl Store {
             return Ok(Vec::new());
         }
 
+        let visibility = self.visibility();
+        if routes {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let prefixes = routes.then(|| read.open_table(PREFIXES)).transpose()?;
@@ -1784,6 +1866,9 @@ impl Store {
                         let (identity, _) = entry?;
                         let origin = identity.value().4;
                         let key = route_key(class, network, length, origin)?;
+                        if !visibility.object(class, &key)? {
+                            continue;
+                        }
                         objects.push(
                             read_query_object(&records, source, class, &key, &mut remaining_bytes)?
                                 .context("route prefix index points to a missing route")?,
@@ -1854,20 +1939,28 @@ impl Store {
             return self.covering_resources(class, prefix, sources, &[class.to_owned()], limit);
         }
         let prefix = RoutePrefix::parse(class, prefix)?;
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let prefixes = read.open_table(PREFIXES)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         let mut collect = |range: RangeInclusive<PrefixKey<'_>>| -> Result<usize> {
-            for entry in prefixes.range(range)?.take(limit - routes.len()) {
+            for entry in prefixes.range(range)? {
                 let (index_key, _) = entry?;
                 let (source, class, network, length, origin) = index_key.value();
                 let key = route_key(class, network, length, origin)?;
+                if !visibility.object(class, &key)? {
+                    continue;
+                }
                 let object =
                     read_query_object(&records, source, class, &key, &mut remaining_bytes)?
                         .context("route prefix index points to a missing route")?;
                 routes.push(object);
+                if routes.len() == limit {
+                    break;
+                }
             }
             Ok(routes.len())
         };
@@ -1922,31 +2015,39 @@ impl Store {
         if limit == 0 || sources.is_empty() {
             return Ok(Vec::new());
         }
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let origins = read.open_multimap_table(ORIGINS)?;
         // Values are already unique and ordered inside one source. A common
         // single-source query needs neither a hash set nor duplicate strings.
         if let [source] = sources {
-            return origins
-                .get((source.as_str(), class, origin))?
-                .take(limit)
-                .map(|prefix| {
-                    check_query_deadline()?;
-                    Ok(prefix?.value().to_ascii_lowercase())
-                })
-                .collect();
+            let mut result = Vec::new();
+            for prefix in origins.get((source.as_str(), class, origin))? {
+                check_query_deadline()?;
+                let prefix = prefix?;
+                if visibility.route(prefix.value(), origin)? {
+                    result.push(prefix.value().to_ascii_lowercase());
+                    if result.len() == limit {
+                        break;
+                    }
+                }
+            }
+            return Ok(result);
         }
         let mut seen = HashSet::new();
         let mut prefixes = Vec::new();
         let mut remaining_scans = 2_000_000usize;
         for source in sources {
-            // Each source has unique prefixes, so at most the current number of
-            // results can repeat. Inspecting `limit` entries suffices to fill the cap.
-            for prefix in origins.get((source.as_str(), class, origin))?.take(limit) {
+            // A source's first visible entry may come after many invalid registrations.
+            for prefix in origins.get((source.as_str(), class, origin))? {
                 check_query_deadline()?;
                 remaining_scans = remaining_scans.checked_sub(1).ok_or(QueryScanLimit)?;
                 let prefix = prefix?;
-                if !seen.contains(prefix.value()) && seen.insert(prefix.value().to_owned()) {
+                if visibility.route(prefix.value(), origin)?
+                    && !seen.contains(prefix.value())
+                    && seen.insert(prefix.value().to_owned())
+                {
                     prefixes.push(prefix.value().to_ascii_lowercase());
                     if prefixes.len() == limit {
                         return Ok(prefixes);
@@ -1969,7 +2070,7 @@ impl Store {
     ) -> Result<()> {
         let read = self.read_transaction()?;
         let origins = read.open_multimap_table(ORIGINS)?;
-        visit_prefixes(&origins, class, origin, sources, visit)
+        visit_prefixes(&origins, class, origin, sources, &self.visibility(), visit)
     }
 
     /// Write raw RPSL from one committed source snapshot, including any sensitive attributes.
@@ -2174,6 +2275,7 @@ impl Store {
 /// A recursive traversal opens each index at most once, on one snapshot.
 /// Lazy handles avoid opening route or inverse indexes for simple AS sets.
 pub(crate) struct SetReader {
+    visibility: crate::rov_filter::Visibility,
     read: Arc<ReadTransaction>,
     records: redb::ReadOnlyTable<Identity<'static>, &'static str>,
     inverse: std::cell::OnceCell<redb::ReadOnlyTable<InverseKey, ()>>,
@@ -2260,7 +2362,7 @@ impl SetReader {
                         }
                     }
                 }
-                if !allowed {
+                if !allowed || !self.visibility.object(class, member_key)? {
                     continue;
                 }
                 let member = if as_set {
@@ -2299,7 +2401,7 @@ impl SetReader {
             let table = self.read.open_multimap_table(ORIGINS)?;
             self.origins.get_or_init(|| table)
         };
-        visit_prefixes(origins, class, origin, sources, visit)
+        visit_prefixes(origins, class, origin, sources, &self.visibility, visit)
     }
 }
 
@@ -2308,13 +2410,18 @@ fn visit_prefixes(
     class: &str,
     origin: &str,
     sources: &[String],
+    visibility: &crate::rov_filter::Visibility,
     mut visit: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
+    visibility.require_snapshot()?;
     check_query_deadline()?;
     for source in sources {
         for prefix in origins.get((source.as_str(), class, origin))? {
             check_query_deadline()?;
-            visit(prefix?.value())?;
+            let prefix = prefix?;
+            if visibility.route(prefix.value(), origin)? {
+                visit(prefix.value())?;
+            }
         }
     }
     Ok(())
@@ -3166,6 +3273,23 @@ fn materialize_query_object(
     })
 }
 
+fn read_visible_object(
+    records: &impl ReadableTable<Identity<'static>, &'static str>,
+    source: &str,
+    class: &str,
+    key: &str,
+    remaining_bytes: &mut usize,
+    visibility: &crate::rov_filter::Visibility,
+) -> Result<Option<Object>> {
+    let Some(text) = records.get((source, class, key))? else {
+        return Ok(None);
+    };
+    if !visibility.object(class, key)? {
+        return Ok(None);
+    }
+    materialize_query_object(source, class, key, text.value(), remaining_bytes).map(Some)
+}
+
 pub(crate) fn read_query_object(
     records: &impl ReadableTable<Identity<'static>, &'static str>,
     source: &str,
@@ -3173,10 +3297,14 @@ pub(crate) fn read_query_object(
     key: &str,
     remaining_bytes: &mut usize,
 ) -> Result<Option<Object>> {
-    let Some(text) = records.get((source, class, key))? else {
-        return Ok(None);
-    };
-    materialize_query_object(source, class, key, text.value(), remaining_bytes).map(Some)
+    read_visible_object(
+        records,
+        source,
+        class,
+        key,
+        remaining_bytes,
+        &Default::default(),
+    )
 }
 
 fn read_object(

@@ -391,6 +391,7 @@ struct Lookup {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueryFailure {
+    RpkiUnavailable,
     Limit,
     Capacity,
     Deadline,
@@ -398,6 +399,7 @@ enum QueryFailure {
 impl QueryFailure {
     fn code(self) -> &'static str {
         match self {
+            Self::RpkiUnavailable => "RIRRD_RPKI_UNAVAILABLE",
             Self::Limit => "RIRRD_RESOURCE_LIMIT",
             Self::Capacity => "RIRRD_CAPACITY",
             Self::Deadline => "RIRRD_QUERY_TIMEOUT",
@@ -416,6 +418,9 @@ fn server_query_error(kind: QueryFailure, message: &str) -> async_graphql::Serve
 }
 fn query_failure(error: &async_graphql::ServerError) -> Option<QueryFailure> {
     match error.extensions.as_ref()?.get("code")? {
+        Value::String(code) if code == QueryFailure::RpkiUnavailable.code() => {
+            Some(QueryFailure::RpkiUnavailable)
+        }
         Value::String(code) if code == QueryFailure::Limit.code() => Some(QueryFailure::Limit),
         Value::String(code) if code == QueryFailure::Capacity.code() => {
             Some(QueryFailure::Capacity)
@@ -450,6 +455,9 @@ impl Lookup {
         .context("GraphQL lookup worker failed")
         .and_then(|result| result)
         .map_err(|error| {
+            if error.is::<crate::rov_filter::Unavailable>() {
+                return query_error(QueryFailure::RpkiUnavailable, "RPKI validation unavailable.");
+            }
             if error.is::<crate::storage::HeavyQueryBusy>() {
                 return query_error(QueryFailure::Capacity, "Large query capacity busy; retry later.");
             }
@@ -896,7 +904,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .and_then(|value| value.downcast_ref::<Lookup>())
             .unwrap_or_else(|| ctx.data_unchecked::<Lookup>());
         let store = lookup.store.clone();
-        let view = query_work(move || store.query_view())
+        let view = query_work(move || store.public_query_view())
             .await
             .context("GraphQL snapshot worker failed")
             .and_then(|result| result)
@@ -1409,6 +1417,7 @@ async fn validate_origin(
 
 struct DatabaseStatus {
     source: String,
+    rpki_rov_filter: bool,
     alias: Option<Vec<String>>,
     authoritative: bool,
     serial: Option<u64>,
@@ -1448,7 +1457,10 @@ fn database_status_type() -> GraphqlObject {
                 .then(|| Value::from(status.authoritative))
         }),
         ("rpkiRovFilter", boolean.clone(), |status| {
-            status.alias.is_none().then(|| Value::from(false))
+            status
+                .alias
+                .is_none()
+                .then(|| Value::from(status.rpki_rov_filter))
         }),
         ("scopefilterEnabled", boolean.clone(), |status| {
             status.alias.is_none().then(|| Value::from(false))
@@ -1561,6 +1573,7 @@ async fn database_status(
                         if let Some(members) = aliases.get(&source) {
                             return Ok(DatabaseStatus {
                                 source,
+                                rpki_rov_filter: false,
                                 alias: Some(members.clone()),
                                 authoritative: false,
                                 serial: None,
@@ -1578,6 +1591,7 @@ async fn database_status(
                             .map(|state| (state.session_id, state.version));
                         Ok(DatabaseStatus {
                             source,
+                            rpki_rov_filter: store.rpki_rov_filter,
                             alias: None,
                             authoritative,
                             serial,
@@ -1845,11 +1859,12 @@ async fn execute(
 }
 
 fn graphql_response(response: async_graphql::Response) -> Response {
-    let status = if response
-        .errors
-        .iter()
-        .any(|error| query_failure(error) == Some(QueryFailure::Capacity))
-    {
+    let status = if response.errors.iter().any(|error| {
+        matches!(
+            query_failure(error),
+            Some(QueryFailure::Capacity | QueryFailure::RpkiUnavailable)
+        )
+    }) {
         StatusCode::SERVICE_UNAVAILABLE
     } else if response
         .errors
@@ -2077,6 +2092,75 @@ mod tests {
             file.to_str().unwrap()
         ))?;
         Ok(Arc::new(crate::rpki::read_snapshot(&cfg)?))
+    }
+
+    #[tokio::test]
+    async fn rov_filter_defaults_explicit_status_and_unavailable_snapshot_are_consistent()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(
+            Store::open(&directory.path().join("rov.redb"))?
+                .with_rpki(true)
+                .with_rpki_filter(true),
+        );
+        let input = [
+            "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: TEST-MNT\nsource: TEST",
+            "route: 192.0.2.0/24\norigin: AS64497\nmnt-by: TEST-MNT\nsource: TEST",
+            "route: 198.51.100.0/24\norigin: AS64496\nsource: TEST",
+            "as-set: AS-DEMO\nmembers: AS64496\nsource: TEST",
+        ];
+        store.replace_source(
+            "TEST",
+            input.map(|r| crate::rpsl::parse(r).map_err(anyhow::Error::msg)),
+        )?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let schema = make_schema(store.clone(), vec!["TEST".into()], HashSet::new())?;
+        let query = r#"{
+            exact:rpslObjects(objectClass:["route"],rpslPk:["192.0.2.0/24AS64496","192.0.2.0/24AS64497"],recordLimit:1){rpslPk}
+            inverse:rpslObjects(mntBy:["TEST-MNT"],recordLimit:1){rpslPk}
+            invalid:rpslObjects(mntBy:["TEST-MNT"],rpkiStatus:[invalid]) {rpslPk}
+            asnPrefixes(asns:[64496]) {prefixes}
+            asSetPrefixes(setNames:["AS-DEMO"]){prefixes}
+            databaseStatus {rpkiRovFilter}
+        }"#;
+        for expected in [64497, 64496] {
+            store.publish_rpki(Some(validator_snapshot(directory.path(), expected, now)?));
+            let result = schema.execute(query).await;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let data = result.data.into_json()?;
+            let visible = json!([{"rpslPk":format!("192.0.2.0/24AS{expected}")}]);
+            assert_eq!(data["exact"], visible);
+            assert_eq!(data["inverse"], visible);
+            let other = if expected == 64496 { 64497 } else { 64496 };
+            assert_eq!(
+                data["invalid"][0]["rpslPk"],
+                format!("192.0.2.0/24AS{other}")
+            );
+            let prefixes = if expected == 64497 {
+                json!(["198.51.100.0/24"])
+            } else {
+                json!(["192.0.2.0/24", "198.51.100.0/24"])
+            };
+            assert_eq!(data["asnPrefixes"][0]["prefixes"], prefixes);
+            assert_eq!(data["asSetPrefixes"][0]["prefixes"], prefixes);
+            assert_eq!(data["databaseStatus"][0]["rpkiRovFilter"], true);
+        }
+        store.publish_rpki(None);
+        let failed = schema.execute(query).await;
+        assert_eq!(failed.data, Value::Null);
+        assert!(
+            failed
+                .errors
+                .iter()
+                .any(|error| query_failure(error) == Some(QueryFailure::RpkiUnavailable))
+        );
+        assert_eq!(
+            graphql_response(failed).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        Ok(())
     }
 
     #[tokio::test]

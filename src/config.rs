@@ -24,6 +24,8 @@ pub struct Config {
     pub bgp: Option<crate::bgp::Config>,
     pub rpki: Option<crate::rpki::Config>,
     #[serde(default)]
+    pub rpki_rov_filter: bool,
+    #[serde(default)]
     pub prefix_lists: crate::prefix_lists::Config,
     #[serde(default)]
     pub node: NodeConfig,

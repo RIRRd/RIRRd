@@ -54,6 +54,7 @@ struct Access {
 struct Client {
     access: Arc<Access>,
     peer: IpAddr,
+    include_invalid: bool,
 }
 
 impl Client {
@@ -185,6 +186,7 @@ pub fn http_router_with_aliases(
                 defaults,
                 nrtm3: HashMap::new(),
             }),
+            include_invalid: false,
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         },
         store,
@@ -252,6 +254,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
                 defaults: selected.into(),
                 nrtm3: HashMap::new(),
             }),
+            include_invalid: false,
             peer: state.client.peer,
         }
     } else {
@@ -263,7 +266,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
     let control = crate::storage::QueryControl::new(state.deadline);
     let _cancel = control.cancel_on_drop();
     let response_control = control.clone();
-    let worker = with_query_view(state.store, move |store| {
+    let worker = with_query_view(state.store, false, move |store| {
         let _permit = permit;
         control.run(|| execute_http(query.trim(), store, &client))
     });
@@ -349,7 +352,10 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
     if irrd {
         if let Some(error) = response.strip_prefix("F ") {
             return Ok((
-                if error == "Large query capacity busy; retry later\n" {
+                if matches!(
+                    error,
+                    "Large query capacity busy; retry later\n" | "RPKI validation unavailable\n"
+                ) {
                     StatusCode::SERVICE_UNAVAILABLE
                 } else if error == "Query timed out\n" {
                     StatusCode::GATEWAY_TIMEOUT
@@ -383,7 +389,10 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
     }
     if let Some(error) = response.strip_prefix("%% ERROR: ") {
         return Ok((
-            if error.trim() == "Large query capacity busy; retry later" {
+            if matches!(
+                error.trim(),
+                "Large query capacity busy; retry later" | "RPKI validation unavailable"
+            ) {
                 StatusCode::SERVICE_UNAVAILABLE
             } else if error.trim() == "Query timed out" {
                 StatusCode::GATEWAY_TIMEOUT
@@ -453,7 +462,7 @@ pub async fn serve(
                 if let Some(permit) = admit(
                     &slots, &mut peers, ip, peer_limit, config.max_connections,
                 ) {
-                    let client = Client { access: access.clone(), peer: ip };
+                    let client = Client { access: access.clone(), peer: ip, include_invalid: false };
                     clients.spawn(handle(socket, store.clone(), client, deadline, permit, stopped.clone()));
                 }
             }
@@ -467,7 +476,7 @@ pub async fn serve(
 async fn handle(
     socket: TcpStream,
     store: Arc<Store>,
-    client: Client,
+    mut client: Client,
     deadline: Duration,
     mut permit: ConnectionPermit,
     mut stopped: watch::Receiver<bool>,
@@ -513,6 +522,10 @@ async fn handle(
         let mut response_control = None;
         let response = match prepared.and_then(session_command) {
             Some(SessionCommand::Quit) => return,
+            Some(SessionCommand::IncludeInvalid) => {
+                client.include_invalid = true;
+                "C\n".to_owned()
+            }
             Some(SessionCommand::Persistent) => {
                 persistent = true;
                 continue;
@@ -606,6 +619,7 @@ async fn handle(
 
 enum SessionCommand<'a> {
     Quit,
+    IncludeInvalid,
     Persistent,
     ListSources,
     SelectSources(&'a str),
@@ -619,6 +633,7 @@ enum SessionCommand<'a> {
 fn session_command(command: &str) -> Option<SessionCommand<'_>> {
     match command {
         "!!" => Some(SessionCommand::Persistent),
+        "!fno-rpki-filter" | "!fno-rpki-mode-filter" => Some(SessionCommand::IncludeInvalid),
         "!q" | "!Q" => Some(SessionCommand::Quit),
         "!s-lc" => Some(SessionCommand::ListSources),
         "!s-*" => Some(SessionCommand::Noop),
@@ -755,10 +770,15 @@ fn parse_set_name(value: &str) -> Option<String> {
 /// the worker's snapshot early; it is dropped before response delivery begins.
 async fn with_query_view<T: Send + 'static>(
     store: Arc<Store>,
+    include_invalid: bool,
     work: impl FnOnce(&Store) -> T + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(move || {
-        let view = store.query_view()?;
+        let view = if include_invalid {
+            store.query_view()?
+        } else {
+            store.public_query_view()?
+        };
         Ok(view.run(|| work(&store)))
     })
     .await?
@@ -779,7 +799,14 @@ async fn lookup(
     let control = crate::storage::QueryControl::new(deadline);
     let _cancel = control.cancel_on_drop();
     let worker_control = control.clone();
-    let lookup = with_query_view(store, move |store| {
+    // Database diagnostics are scoped to this connection. IRRd's origin,
+    // set and prefix expansion commands always retain suppression.
+    let diagnostic = client.include_invalid
+        && matches!(
+            query,
+            Query::Text { .. } | Query::Object { .. } | Query::Route { .. } | Query::Inverse { .. }
+        );
+    let lookup = with_query_view(store, diagnostic, move |store| {
         let result =
             worker_control.run(|| execute_resolved(query, store, &sources, &excluded, &client));
         (result, permit)
@@ -827,6 +854,12 @@ fn execute_resolved(
 ) -> Result<String> {
     let irrd = query.uses_irrd_framing();
     match execute_inner(query, store, sources, excluded, client) {
+        Err(error) if error.is::<crate::rov_filter::Unavailable>() => Ok(if irrd {
+            "F RPKI validation unavailable\n"
+        } else {
+            "%% ERROR: RPKI validation unavailable\n\n\n"
+        }
+        .to_owned()),
         Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => Ok(if irrd {
             "F Large query capacity busy; retry later\n"
         } else {
@@ -1434,8 +1467,10 @@ mod tests {
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (finish_tx, finish_rx) = std::sync::mpsc::channel();
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            let pending =
-                tokio::spawn(with_query_view(store.clone(), move |store| -> Result<()> {
+            let pending = tokio::spawn(with_query_view(
+                store.clone(),
+                false,
+                move |store| -> Result<()> {
                     let before = store.first("aut-num", "AS64496", &["TEST".into()])?;
                     let lifetime = store
                         .active_query_view_lifetime()
@@ -1445,7 +1480,8 @@ mod tests {
                     let after = store.first("aut-num", "AS64496", &["TEST".into()])?;
                     let _ = done_tx.send((before, after));
                     Ok(())
-                }));
+                },
+            ));
             let lifetime = timeout(Duration::from_secs(3), started_rx).await??;
             pending.abort();
             assert!(pending.await.unwrap_err().is_cancelled());
@@ -1477,7 +1513,7 @@ mod tests {
             })
             .await?;
 
-            let (text, lifetime) = with_query_view(store.clone(), |store| -> Result<_> {
+            let (text, lifetime) = with_query_view(store.clone(), false, |store| -> Result<_> {
                 let object = store
                     .first("aut-num", "AS64496", &["TEST".into()])?
                     .context("missing updated object")?;
@@ -1820,6 +1856,7 @@ mod tests {
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
             }),
+            include_invalid: false,
             peer: "127.0.0.1".parse()?,
         };
         let query = |q| execute_http(q, &store, &client);
@@ -2005,6 +2042,7 @@ mod tests {
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
             }),
+            include_invalid: false,
             peer: "127.0.0.1".parse()?,
         };
         for query in [

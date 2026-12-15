@@ -62,6 +62,15 @@ impl Store {
             !filters.is_empty() || (keys.is_some() && !statuses.is_empty()),
             "missing indexed query filter"
         );
+        let visibility = self.visibility();
+        if !statuses.is_empty()
+            || classes
+                .iter()
+                .any(|class| matches!(class.as_str(), "route" | "route6"))
+            || filters.iter().any(|filter| filter.field == "origin")
+        {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let inverse = read.open_table(INVERSE)?;
@@ -189,6 +198,10 @@ impl Store {
                 if !matched {
                     return Ok(false);
                 }
+            }
+            // Explicit GraphQL statuses override only default visibility.
+            if statuses.is_empty() && !visibility.object(class, key)? {
+                return Ok(false);
             }
             if !statuses.is_empty()
                 && !self

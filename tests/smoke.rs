@@ -3592,3 +3592,134 @@ max_snapshot_bytes = 65536
     let uncovered = v6.replace("db8:1:", "db8:100:");
     assert_eq!(request(&uncovered)["summary"]["successful_create"], 1);
 }
+
+#[test]
+fn rov_filter_is_connection_scoped_for_diagnostics_and_reloads_without_irr_writes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    let export = workspace.path().join("validator.json");
+    let base = r#"database = "registry.redb"
+sources = ["TEST"]
+listen = "127.0.0.1:0"
+http_listen = "127.0.0.1:0"
+max_connections = 8
+io_timeout_seconds = 5
+max_snapshot_bytes = 65536
+rpki_rov_filter = true
+"#;
+    fs::write(&config, base).unwrap();
+    let missing = cli(&config).args(["config", "check"]).output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("rpki_rov_filter requires"));
+    fs::write(
+        &config,
+        format!(
+            "{base}\n[rpki]\nexport = {:?}\nreload_seconds = 1\n",
+            export.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let fixture = workspace.path().join("snapshot.rpsl");
+    fs::write(
+        &fixture,
+        concat!(
+            "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: TEST-MNT\nsource: TEST\n\n",
+            "route6: 2001:db8::/32\norigin: AS64496\nsource: TEST\n\n",
+            "as-set: AS-ROOT\nmembers: AS64496\nsource: TEST\n\n",
+            "route-set: RS-DEMO\nmembers: AS64496\nsource: TEST\n\n"
+        ),
+    )
+    .unwrap();
+    successful(
+        cli(&config)
+            .args(["import", "snapshot", "--file"])
+            .arg(fixture)
+            .args(["--source", "TEST"])
+            .output()
+            .unwrap(),
+    );
+    let publish = |asn| {
+        let generated = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let data = serde_json::json!({
+            "metadata":{"generated":generated},
+            "roas":[
+                {"prefix":"192.0.2.0/24","asn":asn,"maxLength":24,"ta":"test"},
+                {"prefix":"2001:db8::/32","asn":asn,"maxLength":48,"ta":"test"}
+            ]
+        });
+        fs::write(
+            &export,
+            format!("{data}{}", if asn == 64496 { "\n" } else { "" }),
+        )
+        .unwrap();
+    };
+    let wait = |ready: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(12);
+        while !ready() {
+            assert!(Instant::now() < until, "RPKI result did not change");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    {
+        let (_server, tcp) = Server::start(&config);
+        assert_eq!(
+            whois(tcp, b"!gAS64496\n"),
+            "F RPKI validation unavailable\n"
+        );
+        publish(64497);
+        wait(&|| whois(tcp, b"!gAS64496\n") == "D\n");
+        let exact = b"!mroute,192.0.2.0/24AS64496\n";
+        for disable in ["!fno-rpki-filter", "!fno-rpki-mode-filter"] {
+            assert_eq!(whois(tcp, exact), "D\n");
+            let command = format!("!!\n{disable}\n!mroute,192.0.2.0/24AS64496\n!q\n");
+            let response = whois(tcp, command.as_bytes());
+            assert!(response.starts_with("C\nA"), "{response}");
+            assert!(response.contains("rpki-ov-state:  invalid"), "{response}");
+            assert_eq!(whois(tcp, exact), "D\n");
+            for query in ["!gAS64496", "!6AS64496", "!a4AS-ROOT", "!iRS-DEMO,1"] {
+                let filtered = whois(tcp, format!("!!\n{disable}\n{query}\n!q\n").as_bytes());
+                assert!(
+                    !filtered.contains("192.0.2.") && !filtered.contains("2001:db8"),
+                    "{query} {filtered}"
+                );
+                assert!(
+                    filtered.starts_with("C\n") && !filtered.contains("F "),
+                    "{query} {filtered}"
+                );
+            }
+        }
+        assert!(!whois(tcp, b"-i mnt-by TEST-MNT\n").contains("192.0.2.0/24"));
+        assert!(
+            whois(tcp, b"!!\n!fno-rpki-filter\n-i mnt-by TEST-MNT\n!q\n").contains("192.0.2.0/24")
+        );
+        publish(64496);
+        wait(&|| whois(tcp, b"!a4AS-ROOT\n").contains("192.0.2.0/24"));
+        assert!(whois(tcp, exact).contains("rpki-ov-state:  valid"));
+        publish(64497);
+        wait(&|| whois(tcp, b"!a4AS-ROOT\n") == "D\n");
+    }
+    {
+        fs::remove_file(&export).unwrap();
+        let (_server, http) = Server::start_listener(&config, "GraphQL listening");
+        let get = |path: &str| {
+            whois(
+                http,
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+        };
+        let whois_origin = "/v1/whois/?q=%21gAS64496";
+        let browse = "/v1/irr/objects?source=TEST&class=route";
+        assert!(get(whois_origin).starts_with("HTTP/1.1 503"));
+        assert!(get(browse).starts_with("HTTP/1.1 503"));
+        assert!(get("/v1/whois/?q=%21fno-rpki-filter").starts_with("HTTP/1.1 400"));
+        publish(64497);
+        wait(&|| get(whois_origin).starts_with("HTTP/1.1 204"));
+        assert!(get(browse).contains("\"keys\":[]"));
+        publish(64496);
+        wait(&|| get(browse).contains("192.0.2.0/24AS64496"));
+    }
+}

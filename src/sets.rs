@@ -265,6 +265,7 @@ pub(crate) fn routes_for_as_set_with_budget(
     excluded: &[String],
     budget: Option<Arc<ResultBudget>>,
 ) -> Result<Vec<String>> {
+    store.visibility().require_snapshot()?;
     let name = name.to_uppercase();
     let request = Request::new(store, sources, &name, excluded, Mode::Routes(family));
     if let Some(request) = &request
