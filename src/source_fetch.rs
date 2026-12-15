@@ -423,9 +423,14 @@ fn attempt(
             .and_then(|v| v.to_str().ok())
             .filter(|value| value.len() <= 2048)
             .map(str::to_owned);
-        let mut output = File::options()
-            .write(true)
-            .create_new(true)
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options
             .open(path)
             .map_err(|_| Failure::new("disk_io", false))?;
         let mut reader = response.body_mut().as_reader();
@@ -551,6 +556,9 @@ fn fetch_inner(urls: &[String], output: &Path, limits: Limits, policy: Policy) -
         Err(_) => return Err(Failure::new("disk_io", false)),
     }
     let parent_metadata = fs::metadata(&parent).map_err(|_| Failure::new("disk_io", false))?;
+    if !parent_metadata.is_dir() {
+        return Err(Failure::new("invalid_argument", false));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -558,8 +566,14 @@ fn fetch_inner(urls: &[String], output: &Path, limits: Limits, policy: Policy) -
             return Err(Failure::new("invalid_argument", false));
         }
     }
-    let stage = tempfile::Builder::new()
-        .prefix(".snapshot-fetch-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".snapshot-fetch-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let stage = builder
         .tempdir_in(&parent)
         .map_err(|_| Failure::new("disk_io", false))?;
     #[cfg(unix)]
@@ -670,4 +684,357 @@ fn fetch_inner(urls: &[String], output: &Path, limits: Limits, policy: Policy) -
         downloads,
         network_bytes: budget.bytes.load(Ordering::Acquire),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+    };
+
+    fn private_root() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("snapshot-test-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        builder.tempdir().unwrap()
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            max_file_bytes: 1024,
+            max_total_bytes: 4096,
+            timeout: Duration::from_secs(3),
+            parallel: 2,
+        }
+    }
+
+    // Every fixture owns its loopback socket, has finite reads/accepts, and is joined.
+    fn server(responses: Vec<&'static str>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(4);
+            for response in responses {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < end =>
+                        {
+                            std::thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(_) => return,
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (endpoint, handle)
+    }
+
+    #[test]
+    fn strict_https_and_redirect_hops() {
+        for url in [
+            "http://example.test/a",
+            "ftp://example.test/a",
+            "https://user:secret@example.test/a",
+            "https://example.test/a#b",
+            "https://example.test:0/a",
+            "https://example.test/a\r\nHeader: injected",
+        ] {
+            assert!(parse_uri(url, Policy::Https).is_err());
+        }
+        let base = parse_uri("https://example.test/a/b/file.gz?q=old", Policy::Https).unwrap();
+        for (relative, expected) in [
+            ("../other.gz", "https://example.test/a/other.gz"),
+            ("/snap/latest.gz", "https://example.test/snap/latest.gz"),
+            ("?q=new", "https://example.test/a/b/file.gz?q=new"),
+            (
+                "https://cdn.example.test/x.gz",
+                "https://cdn.example.test/x.gz",
+            ),
+        ] {
+            assert_eq!(
+                redirect_uri(&base, relative, Policy::Https)
+                    .unwrap()
+                    .to_string(),
+                expected
+            );
+        }
+        assert!(redirect_uri(&base, "http://example.test/a", Policy::Https).is_err());
+        assert!(
+            redirect_uri(
+                &base,
+                "https://user:secret@cdn.example.test/x",
+                Policy::Https
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_all_http_date_forms() {
+        let current = time::Date::from_calendar_date(1994, time::Month::November, 6)
+            .unwrap()
+            .with_hms(8, 49, 37)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        for value in [
+            "120",
+            "Sun, 06 Nov 1994 08:51:37 GMT",
+            "Sunday, 06-Nov-94 08:51:37 GMT",
+            "Sun Nov  6 08:51:37 1994",
+        ] {
+            assert_eq!(retry_after(value, current), Some(120), "{value}");
+        }
+        assert_eq!(
+            retry_after("Sun, 06 Nov 1994 08:48:37 GMT", current),
+            Some(0)
+        );
+        assert_eq!(retry_after("-1", current), None);
+        assert_eq!(retry_after("bogus", current), None);
+        assert_eq!(
+            retry_after("999999999999999999999999999", current),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn successful_batch_hashes_exact_bodies_and_publishes_ordered_files() {
+        let (endpoint, task) = server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\none",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo",
+        ]);
+        let root = private_root();
+        let output = root.path().join("batch");
+        let urls = vec![format!("{endpoint}/first"), format!("{endpoint}/second")];
+        // The server is ordered by accepted connection; force one worker here.
+        let report = fetch_inner(
+            &urls,
+            &output,
+            Limits {
+                parallel: 1,
+                ..limits()
+            },
+            Policy::LoopbackHttp,
+        )
+        .unwrap();
+        task.join().unwrap();
+        assert_eq!(report.network_bytes, 6);
+        assert_eq!(
+            report
+                .downloads
+                .iter()
+                .map(|r| r.url.clone())
+                .collect::<Vec<_>>(),
+            urls
+        );
+        assert_eq!(fs::read(output.join("0.gz")).unwrap(), b"one");
+        assert_eq!(fs::read(output.join("1.gz")).unwrap(), b"two");
+        assert_eq!(report.downloads[0].sha256.len(), 64);
+        assert_eq!(report.downloads[0].attempts, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(output.join("0.gz"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn two_workers_pull_concurrently_without_reordering_receipts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut streams = Vec::new();
+            while streams.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let body = {
+                            let mut reader = BufReader::new(&stream);
+                            let mut first = String::new();
+                            reader.read_line(&mut first).unwrap();
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                    break;
+                                }
+                            }
+                            if first.contains("/one ") {
+                                "one"
+                            } else {
+                                "two"
+                            }
+                        };
+                        streams.push((stream, body));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("loopback fixture failed: {e}"),
+                }
+            }
+            assert_eq!(
+                streams.len(),
+                2,
+                "first response waits for the second connection"
+            );
+            for (mut stream, body) in streams.into_iter().rev() {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        let root = private_root();
+        let output = root.path().join("batch");
+        let urls = vec![format!("{endpoint}/one"), format!("{endpoint}/two")];
+        let report = fetch_inner(&urls, &output, limits(), Policy::LoopbackHttp).unwrap();
+        task.join().unwrap();
+        assert_eq!(
+            report
+                .downloads
+                .iter()
+                .map(|r| r.url.clone())
+                .collect::<Vec<_>>(),
+            urls
+        );
+        assert_eq!(fs::read(output.join("0.gz")).unwrap(), b"one");
+        assert_eq!(fs::read(output.join("1.gz")).unwrap(), b"two");
+    }
+
+    #[test]
+    fn failed_second_piece_cleans_the_entire_private_batch() {
+        let (endpoint, task) = server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\none",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        let root = private_root();
+        let output = root.path().join("batch");
+        let error = fetch_inner(
+            &[format!("{endpoint}/first"), format!("{endpoint}/bad")],
+            &output,
+            Limits {
+                parallel: 1,
+                ..limits()
+            },
+            Policy::LoopbackHttp,
+        )
+        .unwrap_err();
+        task.join().unwrap();
+        assert_eq!(error.code, "http_status");
+        assert!(!error.retryable);
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn refused_retry_after_beyond_deadline_never_retries_early() {
+        let (endpoint, task) = server(vec![
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        let root = private_root();
+        let error = fetch_inner(
+            &[endpoint],
+            &root.path().join("batch"),
+            limits(),
+            Policy::LoopbackHttp,
+        )
+        .unwrap_err();
+        task.join().unwrap();
+        assert!(error.refused);
+        assert_eq!(error.retry_after_seconds, Some(120));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn zero_retry_after_allows_bounded_transient_retry() {
+        let (endpoint, task) = server(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\none",
+        ]);
+        let root = private_root();
+        let report = fetch_inner(
+            &[endpoint],
+            &root.path().join("batch"),
+            limits(),
+            Policy::LoopbackHttp,
+        )
+        .unwrap();
+        task.join().unwrap();
+        assert_eq!(report.downloads[0].attempts, 2);
+        assert_eq!(report.network_bytes, 3);
+    }
+
+    #[test]
+    fn byte_caps_and_existing_outputs_are_never_overwritten() {
+        let (endpoint, task) = server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlong",
+        ]);
+        let root = private_root();
+        let output = root.path().join("batch");
+        let error = fetch_inner(
+            &[endpoint],
+            &output,
+            Limits {
+                max_file_bytes: 3,
+                ..limits()
+            },
+            Policy::LoopbackHttp,
+        )
+        .unwrap_err();
+        task.join().unwrap();
+        assert_eq!(error.code, "file_byte_limit");
+        assert!(!output.exists());
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("keep"), b"untouched").unwrap();
+        assert!(fetch(&["https://example.invalid/file".into()], &output, limits()).is_err());
+        assert_eq!(fs::read(output.join("keep")).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn tls_diagnostics_cannot_escape_the_machine_error() {
+        let error = transport_error(ureq::Error::Tls("private diagnostic"));
+        assert_eq!(error.code, "tls");
+        assert!(!error.retryable);
+        assert!(
+            !serde_json::to_string(&error)
+                .unwrap()
+                .contains("private diagnostic")
+        );
+    }
 }
