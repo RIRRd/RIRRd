@@ -394,3 +394,5 @@ and [live deployment guide](docs/STATUS.md). Public IPv4/IPv6 and AS-set command
 `sources`. TCP uses the full source list. This supports per-source distribution
 requirements. The current public deployment exposes all twenty-one loaded
 sources, including ARIN, through TCP WHOIS, HTTP WHOIS and GraphQL.
+
+Track upcoming changes in the [public beta release checklist](docs/PUBLIC_BETA_CHECKLIST.md).
