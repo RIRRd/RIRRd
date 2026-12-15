@@ -14,7 +14,11 @@ curl --fail http://127.0.0.1:8080/metrics
 - **Liveness** returns 200 and `ok` without touching the database. Use it
   to check the HTTP process.
 - **Readiness** returns 200 when every configured HTTP source has at least
-  one committed object. A 503 names empty sources in `waiting_for`, or
+  one committed object and any required ROV filter has a current publication.
+  When `rpki_rov_filter` is enabled, a missing or expired publication returns
+  503 with an explicit error and sets `rirrd_ready` to zero. Report-only
+  deployments can still serve IRR queries without a publication.
+  A 503 also names empty sources in `waiting_for`, or
   reports that counters could not be read. A deliberately empty authoritative
   source will keep this check unready. Use liveness for restarts.
 - **Metrics** returns Prometheus text format 0.0.4. The counts are one
@@ -22,7 +26,7 @@ curl --fail http://127.0.0.1:8080/metrics
   text to satisfy a probe. At most two blocking reads are outstanding across
   readiness and metrics, with a five-second response deadline.
 
-Readiness measures dataset presence. Monitor freshness separately. A
+Monitor mirror freshness separately from readiness. A
 successful poll can leave a serial unchanged, and an archived snapshot
 can still answer queries. The source inventory and publisher receipts
 describe which feeds have journals and when snapshots were fetched.

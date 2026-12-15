@@ -3796,11 +3796,17 @@ rpki_rov_filter = true
         };
         let whois_origin = "/v1/whois/?q=%21gAS64496";
         let browse = "/v1/irr/objects?source=TEST&class=route";
+        let readiness = get("/readyz");
+        assert!(readiness.starts_with("HTTP/1.1 503"));
+        assert!(readiness.contains("RPKI validation unavailable"));
+        assert!(get("/metrics").contains("rirrd_ready 0\n"));
         assert!(get(whois_origin).starts_with("HTTP/1.1 503"));
         assert!(get(browse).starts_with("HTTP/1.1 503"));
         assert!(get("/v1/whois/?q=%21fno-rpki-filter").starts_with("HTTP/1.1 400"));
         publish(64497);
         wait(&|| get(whois_origin).starts_with("HTTP/1.1 204"));
+        assert!(get("/readyz").starts_with("HTTP/1.1 200"));
+        assert!(get("/metrics").contains("rirrd_ready 1\n"));
         assert!(get(browse).contains("\"keys\":[]"));
         publish(64496);
         wait(&|| get(browse).contains("192.0.2.0/24AS64496"));

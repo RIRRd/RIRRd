@@ -59,6 +59,7 @@ async fn local(req: Request, next: Next) -> Response {
 struct Counts {
     objects: Vec<u64>,
     ready: bool,
+    rpki: Option<Arc<crate::rpki::Snapshot>>,
 }
 
 impl Monitor {
@@ -76,8 +77,13 @@ impl Monitor {
                 .iter()
                 .map(|s| table.get(s).map_or(0, |classes| classes.values().sum()))
                 .collect();
+            // Use the same current publication for readiness and the entire scrape.
+            let rpki = monitor.store.current_rpki();
             Ok(Counts {
-                ready: !objects.is_empty() && !objects.contains(&0),
+                ready: !objects.is_empty()
+                    && !objects.contains(&0)
+                    && (!monitor.store.rpki_rov_filter || rpki.is_some()),
+                rpki,
                 objects,
             })
         });
@@ -107,11 +113,11 @@ async fn readiness(State(m): State<Arc<Monitor>>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        Json(json!({"ready":counts.ready,"waiting_for":waiting})),
-    )
-        .into_response()
+    let mut body = json!({"ready":counts.ready,"waiting_for":waiting});
+    if m.store.rpki_rov_filter && counts.rpki.is_none() {
+        body["error"] = json!("RPKI validation unavailable");
+    }
+    (status, Json(body)).into_response()
 }
 
 async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> {
@@ -190,7 +196,7 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
         cache.misses
     )
     .unwrap();
-    let rpki = m.store.current_rpki();
+    let rpki = counts.rpki;
     gauge!("rpki_configured", u8::from(m.store.rpki_configured));
     gauge!("rpki_available", u8::from(rpki.is_some()));
     if let Some(snapshot) = rpki {
