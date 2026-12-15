@@ -63,6 +63,13 @@ their own publisher instead of the refresh command. Reload intervals are 1 to
 3,600 seconds and the maximum age is 60 to 86,400 seconds. Default values are
 60 and 86,400 seconds respectively. Refresh is serialized per export and cache.
 
+Native refresh on Linux locks the cache directory itself. Use a local
+filesystem that supports exclusive directory locks. Stop older validators
+before upgrading. Existing marked caches still work. Some older builds left
+`.rirrd-validation.lock` in an otherwise empty directory after a failed first
+run. If the cache has no `.irrd-rpki-cache` marker, point `cache_dir` at a new
+empty directory. Never add a marker to bypass the validator's safety check.
+
 - Native RRDP/rsync validation requires every configured trust anchor to produce
   VRPs. An unsynced repository can still leave incomplete coverage. Inspect
   `unsynced_repositories` and `degraded`. Null means the information is absent.

@@ -518,6 +518,39 @@ fn download(url: &str) -> Result<Vec<u8>> {
         .read_to_vec()?)
 }
 
+// The validator insists that an unmarked cache is empty and prunes files it
+// does not own. Locking a file inside the cache breaks both a cold start and
+// mutual exclusion after pruning. Linux flock works on the directory inode,
+// including when two export paths use different aliases for the same cache.
+#[cfg(target_os = "linux")]
+fn lock_cache(path: &Path) -> Result<(File, Option<File>)> {
+    std::fs::create_dir_all(path)?;
+    let directory = File::open(path)?;
+    fs2::FileExt::try_lock_exclusive(&directory).context("RPKI cache is already in use")?;
+
+    // An older process may already be writing this cache. Respect its lock
+    // while it exists. Never create a file or mark an unknown cache as safe.
+    let legacy_path = path.join(".rirrd-validation.lock");
+    let legacy = match legacy_path.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && meta.len() == 0,
+                "unexpected legacy RPKI lock"
+            );
+            let file = File::open(&legacy_path)?;
+            fs2::FileExt::try_lock_exclusive(&file).context("legacy RPKI refresh is running")?;
+            ensure!(
+                path.join(irrd_rpki::fetch::CACHE_MARKER).is_file(),
+                "unmarked RPKI cache contains a legacy lock; use a dedicated empty cache"
+            );
+            Some(file)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok((directory, legacy))
+}
+
 #[cfg(target_os = "linux")]
 fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
     use std::sync::atomic::AtomicBool;
@@ -529,8 +562,7 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
         .cache_dir
         .as_ref()
         .context("missing RPKI cache directory")?;
-    std::fs::create_dir_all(cache_dir)?;
-    let _cache_lock = lock(&cache_dir.join(".rirrd-validation.lock"))?;
+    let _cache_lock = lock_cache(cache_dir)?;
     let mut options = irrd_rpki::Config::new(tal_dir, cache_dir);
     options.limits = irrd_rpki::fetch::Limits::with_timeout(Duration::from_secs(u64::from(
         cfg.validator_timeout_seconds,
@@ -906,6 +938,52 @@ mod tests {
     fn install(cfg: &Config, data: Value) -> Result<Snapshot> {
         std::fs::write(&cfg.export, data.to_string())?;
         read_snapshot(cfg)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_lock_preserves_empty_directory_and_excludes_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let alias = dir.path().join("alias");
+        let held = lock_cache(&cache)?;
+        assert!(std::fs::read_dir(&cache)?.next().is_none());
+        std::os::unix::fs::symlink(&cache, &alias)?;
+        assert!(lock_cache(&cache).is_err());
+        assert!(lock_cache(&alias).is_err());
+        drop(held);
+        let _held = lock_cache(&alias)?;
+        assert!(std::fs::read_dir(&cache)?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_lock_respects_legacy_holder_and_preserves_unmarked_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path();
+        let marker = cache.join(irrd_rpki::fetch::CACHE_MARKER);
+        let legacy = cache.join(".rirrd-validation.lock");
+        let unrelated = cache.join("unrelated");
+        std::fs::write(&unrelated, b"private data")?;
+        let previous = lock(&legacy)?;
+        assert!(lock_cache(cache).is_err());
+        drop(previous);
+        assert!(lock_cache(cache).is_err());
+        assert!(!marker.exists() && legacy.is_file());
+        assert_eq!(std::fs::read(&unrelated)?, b"private data");
+        std::fs::write(&marker, b"")?;
+        let previous = lock(&legacy)?;
+        assert!(lock_cache(cache).is_err());
+        drop(previous);
+        let held = lock_cache(cache)?;
+        assert!(lock(&legacy).is_err());
+        std::fs::remove_file(&legacy)?;
+        assert!(lock_cache(cache).is_err());
+        drop(held);
+        let _next = lock_cache(cache)?;
+        assert!(!legacy.exists());
+        Ok(())
     }
 
     #[test]
