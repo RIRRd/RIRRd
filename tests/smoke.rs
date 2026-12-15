@@ -3446,3 +3446,149 @@ burst = 100
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP-visible"));
 }
+
+#[test]
+fn authoritative_rpki_rejects_invalid_batches_but_never_blocks_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("irrd.toml");
+    let feed = dir.path().join("validated.json");
+    let file = dir.path().join("fixture.rpsl");
+    let config = r#"database = "registry.redb"
+sources = ["TEST", "SECOND"]
+authoritative_sources = ["TEST"]
+authoritative_rpki_sources = ["TEST"]
+listen = "127.0.0.1:0"
+http_listen = "127.0.0.1:0"
+http_authoritative_updates = true
+database_cache_mib = 8
+max_connections = 4
+io_timeout_seconds = 2
+max_snapshot_bytes = 65536
+"#;
+    let complete = format!(
+        "{config}\n[rpki]\nexport = '{}'\nreload_seconds = 1\n",
+        feed.display()
+    );
+    for bad in [
+        config.to_owned(),
+        complete.replace("rpki_sources = [\"TEST\"]", "rpki_sources = [\"SECOND\"]"),
+    ] {
+        fs::write(&cfg, bad).unwrap();
+        assert!(
+            !cli(&cfg)
+                .args(["config", "check"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(&cfg, complete).unwrap();
+    let hash = bcrypt::hash_with_salt("test credential", 4, [4; 16]).unwrap();
+    fs::write(&file,format!("mntner: ROOT-MNT\nadmin-c: ADMIN-TEST\nupd-to: noc@example.com\nauth: BCRYPT-PW {hash}\nmnt-by: ROOT-MNT\nsource: TEST\n\ninetnum: 192.0.2.0 - 192.0.2.255\nmnt-by: ROOT-MNT\nsource: TEST\n\ninet6num: 2001:db8::/32\nmnt-by: ROOT-MNT\nsource: TEST\n\naut-num: AS64496\nmnt-by: ROOT-MNT\nsource: TEST\n")).unwrap();
+    successful(
+        cli(&cfg)
+            .args([
+                "import",
+                "snapshot",
+                "--source",
+                "TEST",
+                "--authoritative-restore",
+                "--file",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap(),
+    );
+    let history = || {
+        let out = successful(
+            cli(&cfg)
+                .args(["source", "history", "--source", "TEST"])
+                .output()
+                .unwrap(),
+        );
+        serde_json::from_slice::<Vec<Value>>(&out).unwrap().len()
+    };
+    let submit = |body: &str, delete: bool| {
+        fs::write(&file, body).unwrap();
+        let mut command = cli(&cfg);
+        command
+            .args(["update", "--source", "TEST", "--file"])
+            .arg(&file);
+        if delete {
+            command.arg("--delete");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"test credential\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let v4 = "route: 192.0.2.0/25\norigin: AS64496\nmnt-by: ROOT-MNT\nsource: TEST\n";
+    let v6 = "route6: 2001:db8:1::/48\norigin: AS64496\nmnt-by: ROOT-MNT\nsource: TEST\n";
+    let batch = format!("{v4}\n{v6}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let publish = |time: u64, asn: u32, max: u8| {
+        let data = serde_json::json!({"metadata":{"generated":time},"roas":[
+            {"asn":64496,"prefix":"192.0.2.0/24","maxLength":25,"ta":"test"},
+            {"asn":asn,"prefix":"2001:db8::/40","maxLength":max,"ta":"test"}]});
+        fs::write(&feed, data.to_string()).unwrap();
+    };
+    assert!(!submit(&batch, false).status.success());
+    publish(now - 100000, 64496, 48);
+    assert!(!submit(&batch, false).status.success());
+    for (asn, max) in [(64497, 48), (64496, 47), (0, 48)] {
+        publish(now, asn, max);
+        let failed = submit(&batch, false);
+        assert!(!failed.status.success());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr)
+                .contains("conflicts with the authoritative RPKI policy"),
+            "{failed:?}"
+        );
+        assert_eq!(history(), 0);
+    }
+    publish(now, 64496, 48);
+    successful(submit(&batch, false));
+    assert_eq!(history(), 2);
+    publish(now, 64497, 48);
+    assert!(!submit(v6, false).status.success());
+    fs::remove_file(&feed).unwrap();
+    successful(submit(&batch, true));
+    assert_eq!(history(), 4);
+    publish(now, 64497, 48);
+    let (_server, http) = Server::start_listener(&cfg, "GraphQL listening");
+    let deadline = Instant::now() + IO_DEADLINE;
+    while !whois(
+        http,
+        b"GET /v1/rpki/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .contains("\"available\":true")
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let request = |route: &str| {
+        let body =
+            serde_json::json!({"objects":[{"object_text":route}],"passwords":["test credential"]})
+                .to_string();
+        let raw=whois(http,format!("POST /v1/submit/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes());
+        assert!(!raw.contains("test credential"));
+        serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    assert_eq!(request(v6)["summary"]["failed"], 1);
+    assert_eq!(request(v4)["summary"]["successful_create"], 1);
+    // No covering authorization, unlike the more specific invalid route above.
+    let uncovered = v6.replace("db8:1:", "db8:100:");
+    assert_eq!(request(&uncovered)["summary"]["successful_create"], 1);
+}

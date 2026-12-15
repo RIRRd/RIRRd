@@ -61,8 +61,9 @@ packages. Follow the [current RPKI guide](operations/RPKI.md), rather than old
 validator commands or authoritative ROA-file admission settings. Those admission
 settings remain unsupported.
 
-Stored IRR objects, mirror serials, authoritative admission and default route
-visibility remain independent of validation. `rpkiRovFilter` remains false.
+Stored IRR objects, mirror serials and default route visibility remain independent
+of validation. An operator can require a current publication for authoritative
+route writes on selected sources using `authoritative_rpki_sources`. `rpkiRovFilter` remains false.
 Supplied `rpki-ov-state` attributes are stripped from public output and rejected
 in authoritative updates. A configured development build generates WHOIS route
 status from a fresh validator view, and supports explicit GraphQL status filters;

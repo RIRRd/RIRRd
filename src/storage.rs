@@ -1232,6 +1232,7 @@ impl Store {
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut actions = Vec::new();
+        let mut admission = None;
         {
             reject_nrtm4_source(&write, &source)?;
             let serials = write.open_table(SERIALS)?;
@@ -1267,7 +1268,13 @@ impl Store {
                         .strip_prefix("AS")
                         .context("invalid route origin")?
                         .parse()?;
-                    self.route_policy.validate(&source, prefix, origin)?;
+                    // Only route upserts depend on the validator. Pin the same
+                    // publication for every such object in this transaction.
+                    if admission.is_none() && self.route_policy.requires_rpki(&source) {
+                        admission = self.current_rpki();
+                    }
+                    self.route_policy
+                        .validate(&source, prefix, origin, admission.as_deref())?;
                 }
             }
 
@@ -1376,6 +1383,14 @@ impl Store {
             )?;
             local_serials.insert(source.as_str(), local_serial)?;
             set_changes = indexes.changes;
+        }
+        // A reload or expiry during hashing or staging invalidates admission.
+        // Do not block publication on a filesystem sync.
+        if let Some(view) = admission {
+            ensure!(
+                self.current_rpki().is_some_and(|v| Arc::ptr_eq(&v, &view)),
+                "authoritative RPKI publication changed during update"
+            );
         }
         self.commit_source_write(&source, write, set_changes)?;
         Ok(actions)

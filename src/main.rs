@@ -385,6 +385,10 @@ fn main() -> Result<()> {
         settings.check(&config.database)?;
         config.rpki = Some(settings);
     }
+    ensure!(
+        config.authoritative_rpki_sources.is_empty() || config.rpki.is_some(),
+        "authoritative_rpki_sources requires [rpki] or --rpki-config"
+    );
     match cli.command {
         Command::Source {
             command: SourceCommand::FetchSnapshots { .. },
@@ -916,6 +920,13 @@ fn main() -> Result<()> {
             let passwords = read_update_passwords()?;
             let route_policy = RoutePolicy::load(&config)?;
             let store = open_source(&config, &source)?.with_route_policy(route_policy);
+            if config.authoritative_rpki_sources.contains(&source)
+                && changes.iter().any(|change| matches!(change,
+                    authoritative::Change::Upsert(object) if matches!(object.class.as_str(),"route"|"route6")))
+            {
+                let cfg = config.rpki.as_ref().context("missing authoritative RPKI configuration")?;
+                store.publish_rpki(Some(Arc::new(rpki::read_snapshot(cfg)?)));
+            }
             let changed = store.apply_authoritative(&source, changes, &passwords)?;
             println!(
                 "{}",

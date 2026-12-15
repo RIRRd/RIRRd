@@ -6,7 +6,8 @@ does no validation, opens no RTR socket and exposes no RPKI HTTP routes.
 
 A separate process validates repositories or downloads a trusted JSON export.
 The IRR server reads that local publication. Mirror transactions, persisted
-objects, advertised serials and authoritative update policy remain independent.
+objects and advertised serials remain independent. Authoritative updates use
+RPKI only on sources explicitly selected for admission checks.
 In particular, an invalid route is still visible unless a client explicitly
 selects other states. See the [WHOIS and GraphQL contract](../compatibility/RPKI_QUERY_STATUS.md).
 
@@ -179,3 +180,32 @@ age, count, rollback, SLURM and strict coverage checks to one complete
 snapshot. The CLI reports `first_pass_unsynced`, `retry`, the selected
 publication and total elapsed time. A better count alone cannot establish
 that a specific publisher recovered. Compare the failed host list as well.
+
+## Optional authoritative route checks
+
+For a source you operate, set both lists before any TOML sections.
+
+```toml
+authoritative_sources = ["EXAMPLE"]
+authoritative_rpki_sources = ["EXAMPLE"]
+```
+
+Configure a validator publication with `[rpki]` or `--rpki-config`. The
+second list defaults to empty and must be a subset of the first. This
+policy applies to authenticated CLI and HTTP submissions. It does not
+enable writers, change credentials or apply to restoration or mirroring.
+
+On a selected source each new or modified route or route6 must be valid or
+have no covering ROA. Invalid origin, excessive length, an unavailable or
+expired publication, or a change of the pinned view during staging rejects
+the entire submission before commit. HTTP rejection stays generic. The
+daemon uses its current in-memory view and rechecks it before handing the
+transaction to storage. The CLI reads the local export once per submission.
+A degraded but fresh publication remains usable within the configured
+`max_unsynced_repositories` threshold. Set that threshold to zero when
+complete repository coverage is required.
+
+Authorized withdrawals and updates without route upserts remain possible
+during a validation outage. Later ROA changes do not delete existing routes,
+alter journal history or send notifications. Validate a copy of the database
+and provision a working refresh timer before enabling this on a writer.

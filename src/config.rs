@@ -46,6 +46,9 @@ pub struct Config {
     pub http_whois_sources: Option<Vec<String>>,
     #[serde(default)]
     pub authoritative_sources: HashSet<String>,
+    /// Require a current RPKI view and reject invalid route upserts for these writers.
+    #[serde(default)]
+    pub authoritative_rpki_sources: HashSet<String>,
     #[serde(default)]
     pub legacy_md5_sources: HashSet<String>,
     pub authoritative_scope: Option<ScopeConfig>,
@@ -274,6 +277,12 @@ impl Config {
                 .iter()
                 .all(|source| seen.contains(source)),
             "authoritative_sources must be configured in sources"
+        );
+        ensure!(
+            config
+                .authoritative_rpki_sources
+                .is_subset(&config.authoritative_sources),
+            "authoritative_rpki_sources must be authoritative sources"
         );
         ensure!(
             !config.http_public_queries
