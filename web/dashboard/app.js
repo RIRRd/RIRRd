@@ -211,7 +211,19 @@
   }
   function renderDetail() {
     const row = sourceRows().find(row => row.source === el('source-detail').value); if (!row) return;
-    const out = el('source-detail-content'); const opened=new Set(out.dataset.source===row.source?[...out.querySelectorAll('details[open]')].map(item=>item.dataset.receipt):[]);out.dataset.source=row.source;out.replaceChildren();
+    const out = el('source-detail-content');
+    const same = out.dataset.source === row.source;
+    const opened = new Set(same ? [...out.querySelectorAll('details[open]')].map(item => item.dataset.section) : []);
+    const focused = same && out.contains(document.activeElement)
+      ? document.activeElement.closest('details')?.dataset.section : null;
+    function restore(details, key) {
+      details.dataset.section = key;
+      details.open = opened.has(key);
+      out.append(details);
+      if (focused === key) details.querySelector('summary').focus({preventScroll:true});
+    }
+    out.dataset.source = row.source;
+    out.replaceChildren();
     const summary = document.createElement('p'); summary.textContent = row.source + ' · ' + health(row)[0] + (row.provider ? ' · ' + row.provider : ''); out.append(summary);
     for (const message of [row.source_note, row.sync_note]) { if (message) { const note = document.createElement('p'); note.className = 'fine'; note.textContent = message; out.append(note); } }
     const grid = document.createElement('div'); grid.className = 'class-grid';
@@ -229,7 +241,7 @@
       const details = document.createElement('details'), title = document.createElement('summary'), list = document.createElement('ul');
       title.textContent = label + ' · ' + count(values.reduce((sum, [, value]) => sum + value, 0));
       for (const [name, value] of values) { const item = document.createElement('li'); item.textContent = name + ': ' + count(value); list.append(item); }
-      details.append(title, list); out.append(details);
+      details.append(title, list); restore(details, field);
     }
     const note = document.createElement('p'); note.className = 'fine'; note.textContent = row.mirror ? 'Committed mirror serial: ' + (row.mirror.serial ?? 'Not reported') + '. Last successful check: ' + (row.mirror.last_success_unix_seconds ? new Date(row.mirror.last_success_unix_seconds * 1000).toISOString() : 'Unreported') : (row.snapshot_reconciled_at ? 'Snapshot reconciled: ' + row.snapshot_reconciled_at : 'Snapshot imported: ' + (row.imported_at || 'Unreported')) + '. Publisher timestamps are shown in the receipts below.'; out.append(note);
     if (row.mirror?.state === 'error' && row.mirror.consecutive_failures > 0) {
@@ -244,7 +256,7 @@
     }
     for (const file of row.downloads || []) {
       const details = document.createElement('details'), title = document.createElement('summary'), info = document.createElement('p'), hash = document.createElement('pre');
-      details.dataset.receipt=file.url;details.open=opened.has(file.url);
+      details.dataset.receipt = file.url;
       title.textContent = 'Publication receipt · ' + (file.url.split('/').pop() || row.source);
       const publication = file.last_modified ? ' · publisher snapshot modified ' + file.last_modified : '';
       const peerSerial = file.mirror_serial != null ? ' · peer serial ' + file.mirror_serial : '';
@@ -253,7 +265,7 @@
       info.textContent = file.url + ' · fetched ' + file.fetched_at + ' · ' + (file.transport_authenticated ? 'HTTPS' : 'Unauthenticated FTP') + publication + peerSerial + peerUpdate + (!publication && !peerUpdate ? ' · publisher timestamp unreported' : '');
       if (Number.isFinite(file.bytes)) info.textContent += ' / ' + count(file.bytes) + ' bytes';
       if (Number.isFinite(file.attempts)) info.textContent += ' / ' + count(file.attempts) + (file.attempts === 1 ? ' attempt' : ' attempts');
-      hash.textContent = 'SHA-256: ' + file.sha256; details.append(title, info, hash); out.append(details);
+      hash.textContent = 'SHA-256: ' + file.sha256; details.append(title, info, hash); restore(details, 'receipt:' + file.url);
     }
   }
   function renderHistory() {
