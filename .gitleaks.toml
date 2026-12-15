@@ -60,3 +60,11 @@ condition = "AND"
 paths = ['''(^|/)tools/oracle/query_scope_fixture\.py$''']
 regexTarget = "match"
 regexes = ['''^key-cert: PGPKEY-A1B2C3D4\\n$''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Synthetic RPSL public key ID from tests/fixtures/key-cert-public.json"
+condition = "AND"
+paths = ['''(^|/)tests/authoritative_allocations\.rs$''', '''(^|/)src/authoritative_validation/key_cert\.rs$''']
+regexTarget = "match"
+regexes = ['''^key-cert: PGPKEY-0783A18D(?:\\n|")$''']
