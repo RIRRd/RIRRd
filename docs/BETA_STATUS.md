@@ -12,8 +12,9 @@ of full IRRd parity, security qualification or production readiness.
   AS-set traversal and policy object browsing.
 - NRTMv3 mirroring with atomic updates and source serial tracking.
 - Snapshot import/export, verified backup/restore and bounded authoritative updates.
-- Authenticated updates for 18 standard classes, including IPv4/IPv6 allocations
-  and IRT contacts; `key-cert`/OpenPGP authoring remains unsupported.
+- Beta.5 has authenticated updates for 18 standard classes, including IPv4/IPv6
+  allocations and IRT contacts. Development builds also support a bounded
+  [public key-cert profile](compatibility/AUTHORITATIVE_KEY_CERT.md).
 - Coherent query snapshots during mirror commits, finite large-result budgets and
   explicit failures instead of successful partial routing lists.
 - Independent self-hosted console and separate community website at irrd.tools.
@@ -38,7 +39,7 @@ operator safeguards and the distinction between a successful poll and fresh data
 ## Known gaps
 
 Accounts, scoped API tokens, override/suspension controls, maintainer provisioning,
-`key-cert`/OpenPGP, remaining attribute/reference behavior, mail submission and
+OpenPGP-signed updates, remaining attribute/reference behavior, mail submission and
 notification workflows need further parity work. Support for a class does not
 mean every upstream attribute or lifecycle is implemented. NRTMv4
 publication, scheduling, rollover, retention, recovery and bidirectional upstream

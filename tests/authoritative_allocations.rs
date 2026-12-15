@@ -284,3 +284,102 @@ fn allocations_and_irt_authorize_atomically_and_protect_parent_and_contact_state
     .unwrap();
     assert_eq!(status["local_serial"], 15);
 }
+
+#[test]
+fn authenticated_key_cert_lifecycle_preserves_authorization_and_atomicity() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = setup(directory.path());
+    let initial = export(&config);
+    let data: Value = serde_json::from_str(include_str!("fixtures/key-cert-public.json")).unwrap();
+    let make = |variant: &str, mnt: &str| {
+        let certif = data[variant]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|l| format!("certif: {l}\n"))
+            .collect::<String>();
+        format!(
+            "key-cert: PGPKEY-0783A18D\nowner: Fake User\nmethod: FAKE\nfingerpr: forged\n{certif}admin-c: BOOT-TEST\nmnt-by: {mnt}\nsource: TEST\n"
+        )
+    };
+    let serial = || {
+        let status = success(
+            cli(&config)
+                .args(["source", "status", "--source", "TEST"])
+                .output()
+                .unwrap(),
+        );
+        serde_json::from_slice::<Value>(&status).unwrap()["local_serial"]
+            .as_u64()
+            .unwrap()
+    };
+    let primary = make("primary", "OWNER-MNT");
+    let replacement = make("replacement", "PARENT-MNT");
+    let substitution = make("other", "OWNER-MNT");
+    let identity = "key-cert: PGPKEY-0783A18D\nsource: TEST\n";
+    for passwords in [&[][..], &[PARENT], &["PGPKEY-0783A18D"]] {
+        assert!(!update(&config, &primary, passwords, false).status.success());
+    }
+    for invalid in [
+        primary.replace("0783A18D", "DEADBEEF"),
+        primary.replace("BOOT-TEST", "MISSING-TEST"),
+        primary.replace("PUBLIC KEY", "PRIVATE KEY"),
+        primary.replace("admin-c:", "unexpected: invalid\nadmin-c:"),
+    ] {
+        assert!(!update(&config, &invalid, &[OWNER], false).status.success());
+    }
+    success(update(&config, &primary, &[OWNER], false));
+    let before = export(&config);
+    let text = std::str::from_utf8(&before).unwrap();
+    assert!(text.contains("method: PGP\nowner: Synthetic Registry <example@example.invalid>\nfingerpr: 26E2 533C 130C C1A5 C4C0  733F 99F5 DB0D 0783 A18D\n"));
+    assert!(!text.contains("Fake User"));
+    let contact = "person: New Contact\naddress: Example Road\nphone: +1 202 555 0100\ne-mail: contact@example.invalid\nnic-hdl: ADDED-TEST\nmnt-by: OWNER-MNT\nsource: TEST\n";
+    let bad_batch = format!("{contact}\n{substitution}");
+    assert!(
+        !update(&config, &bad_batch, &[OWNER], false)
+            .status
+            .success()
+    );
+    assert!(
+        !update(&config, &substitution, &[OWNER], true)
+            .status
+            .success()
+    );
+    assert!(!update(&config, identity, &[PARENT], true).status.success());
+    assert_eq!(export(&config), before);
+    assert_eq!(serial(), 1);
+
+    let (server, address) = Server::start(&config);
+    for password in [OWNER, PARENT] {
+        submit(address, &[&replacement], &[password], false, "failed");
+    }
+    submit(
+        address,
+        &[&replacement],
+        &[OWNER, PARENT],
+        false,
+        "successful_modify",
+    );
+    submit(address, &[identity], &[OWNER], true, "failed");
+    drop(server);
+    assert_eq!(serial(), 2);
+    let replaced = export(&config);
+    let text = std::str::from_utf8(&replaced).unwrap();
+    assert!(text.contains("owner: Additional Identity <other@example.invalid>"));
+    assert_eq!(text.matches("key-cert: PGPKEY-0783A18D").count(), 1);
+    success(update(&config, identity, &[PARENT], true));
+    assert_eq!(export(&config), initial);
+    assert_eq!(serial(), 3);
+    let history = success(
+        cli(&config)
+            .args(["source", "history", "--source", "TEST"])
+            .output()
+            .unwrap(),
+    );
+    let entries: Vec<Value> = serde_json::from_slice(&history).unwrap();
+    assert_eq!(entries.len(), 3);
+    for (entry, action) in entries.iter().zip(["delete", "update", "create"]) {
+        assert_eq!(entry["action"], action);
+        assert_eq!(entry["key"], "PGPKEY-0783A18D");
+    }
+}

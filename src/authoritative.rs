@@ -52,6 +52,7 @@ pub fn authorize(
             matches!(
                 object.class.as_str(),
                 "person"
+                    | "key-cert"
                     | "role"
                     | "mntner"
                     | "route"

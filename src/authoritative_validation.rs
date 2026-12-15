@@ -13,6 +13,8 @@ use crate::rpsl::{
     parse,
 };
 
+pub(crate) mod key_cert;
+
 const MAX_MAINTAINERS: usize = 64;
 const ROUTE_OPTIONAL: &[&str] = &[
     "descr",
@@ -70,6 +72,12 @@ struct Attribute<'a> {
 /// Validate a new or replacement authoritative object.
 pub fn validate(object: &Object) -> Result<()> {
     let (required, optional): (&[&str], &[&str]) = match object.class.as_str() {
+        "key-cert" => (
+            &["key-cert", "certif", "mnt-by", "source"],
+            &[
+                "method", "owner", "fingerpr", "remarks", "admin-c", "tech-c", "notify", "changed",
+            ],
+        ),
         "person" => (
             &[
                 "person", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
@@ -226,6 +234,9 @@ pub fn validate(object: &Object) -> Result<()> {
             && matches!(
                 name,
                 "person"
+                    | "key-cert"
+                    | "method"
+                    | "fingerpr"
                     | "as-block"
                     | "domain"
                     | "refer"
@@ -263,6 +274,9 @@ pub fn validate(object: &Object) -> Result<()> {
         }
         match name {
             "mnt-by" => {} // Validate the full list after collecting all occurrences.
+            // A blank certif line separates armor headers from the payload.
+            // Key material is verified only after maintainer authorization.
+            "certif" => {}
             "inet6num" => {
                 // Allocation prefixes share the pinned IPv6 syntax, but may
                 // include ::/0 or ::/128: route-only prohibitions do not apply.

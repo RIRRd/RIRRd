@@ -1353,6 +1353,10 @@ impl Store {
                 }
             }
 
+            crate::authoritative_validation::key_cert::prepare(&mut changes, |key| {
+                read_object(&records, &source, "key-cert", key)
+            })?;
+
             // Authentication and all admission checks precede expensive replacement
             // hashing. No placeholder credential can enter storage or a journal.
             for change in &mut changes {

@@ -18,3 +18,8 @@ bgpq4 1.12 port in irrd-core. The [BSD licence](licenses/ParadoxNetworks-BSD-2-C
 and [upstream notices](licenses/ParadoxNetworks-third-party-notices.md) accompany
 these dependencies. The upstream notices also describe components outside the
 RIRRd binary.
+
+The authoritative public key validator uses
+[rPGP](https://github.com/rpgp/rpgp/tree/eb05aadd5744d8e633cdffa7c34293e7fb99a147)
+and [RustCrypto RSA](https://github.com/RustCrypto/RSA), each dual licensed
+under MIT or Apache-2.0. The exact revisions are recorded in Cargo.lock.
