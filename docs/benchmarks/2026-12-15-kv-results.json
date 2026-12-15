@@ -1,0 +1,1803 @@
+{
+  "schema_version": 1,
+  "corpus": {
+    "schema_version": 1,
+    "records": 60000,
+    "bytes": 36244256,
+    "sha256": "97464a3fd04ad789dd447e40a08a669186c9a72c62962af284e1cbfaa2d703dc",
+    "receipts": [
+      {
+        "source": "APNIC",
+        "url": "https://ftp.apnic.net/apnic/whois/apnic.db.route.gz",
+        "encoding": "utf-8",
+        "objects_seen": 10000,
+        "compressed_bytes_read": 131082,
+        "compressed_prefix_sha256": "96adf035e928e1b6fb14450ed9f8e9eb248b811b8f1e65ef11a1db0fdec182d8",
+        "decoded_bytes_read": 3083939,
+        "last_modified": "Mon, 14 Dec 2026 15:02:45 GMT",
+        "captured_at": "2026-12-15T14:37:36Z",
+        "full_gzip_verified": false,
+        "note": "Intentional whole-object prefix sample; not a complete snapshot or publisher-authenticity proof"
+      },
+      {
+        "source": "APNIC",
+        "url": "https://ftp.apnic.net/apnic/whois/apnic.db.aut-num.gz",
+        "encoding": "utf-8",
+        "objects_seen": 10000,
+        "compressed_bytes_read": 1048586,
+        "compressed_prefix_sha256": "ebcc47b30750c2b06016de8e1b8b625f44ffba7fc381904423f7593f88ef7f10",
+        "decoded_bytes_read": 5611885,
+        "last_modified": "Mon, 14 Dec 2026 15:02:27 GMT",
+        "captured_at": "2026-12-15T14:37:39Z",
+        "full_gzip_verified": false,
+        "note": "Intentional whole-object prefix sample; not a complete snapshot or publisher-authenticity proof"
+      },
+      {
+        "source": "APNIC",
+        "url": "https://ftp.apnic.net/apnic/whois/apnic.db.route6.gz",
+        "encoding": "utf-8",
+        "objects_seen": 10000,
+        "compressed_bytes_read": 131082,
+        "compressed_prefix_sha256": "706a34af401a48fd9e3b8ab673202752cd87e7352d42ccb3d20387e3db4f1a52",
+        "decoded_bytes_read": 3196383,
+        "last_modified": "Mon, 14 Dec 2026 15:02:42 GMT",
+        "captured_at": "2026-12-15T14:37:41Z",
+        "full_gzip_verified": false,
+        "note": "Intentional whole-object prefix sample; not a complete snapshot or publisher-authenticity proof"
+      },
+      {
+        "source": "RIPE",
+        "url": "https://ftp.ripe.net/ripe/dbase/split/ripe.db.route.gz",
+        "encoding": "iso-8859-1",
+        "objects_seen": 10000,
+        "compressed_bytes_read": 524298,
+        "compressed_prefix_sha256": "e483dfb509ba87a1648662f672566b8b73af7e6b355a3d5cc8c04ce1ed41cbbf",
+        "decoded_bytes_read": 6585085,
+        "last_modified": "Mon, 14 Dec 2026 23:21:07 GMT",
+        "captured_at": "2026-12-15T14:37:41Z",
+        "full_gzip_verified": false,
+        "note": "Intentional whole-object prefix sample; not a complete snapshot or publisher-authenticity proof"
+      },
+      {
+        "source": "ARIN",
+        "url": "https://ftp.arin.net/pub/rr/arin.db.gz",
+        "encoding": "utf-8",
+        "objects_seen": 10000,
+        "compressed_bytes_read": 1048586,
+        "compressed_prefix_sha256": "302ffba9c9ada44b68ffc0871c36c0fd924f2033aed737c24a5df43e1967f17b",
+        "decoded_bytes_read": 5411130,
+        "last_modified": "Tue, 15 Dec 2026 14:00:20 GMT",
+        "captured_at": "2026-12-15T14:37:43Z",
+        "full_gzip_verified": false,
+        "note": "Intentional whole-object prefix sample; not a complete snapshot or publisher-authenticity proof"
+      },
+      {
+        "source": "RADB",
+        "url": "ftp://ftp.radb.net/radb/dbase/radb.db.gz",
+        "encoding": "utf-8",
+        "objects_seen": 10000,
+        "compressed_bytes_read": 262166,
+        "compressed_prefix_sha256": "717e2be817531298e67a58ec1a8fc5ad79d8d295ee0c634050dd51b144433140",
+        "decoded_bytes_read": 2676773,
+        "last_modified": null,
+        "captured_at": "2026-12-15T14:37:44Z",
+        "full_gzip_verified": false,
+        "note": "Intentional whole-object prefix sample; not a complete snapshot or publisher-authenticity proof"
+      }
+    ],
+    "class_counts": {
+      "APNIC:aut-num": 10000,
+      "APNIC:route": 10000,
+      "APNIC:route6": 10000,
+      "ARIN:as-set": 5542,
+      "ARIN:aut-num": 4458,
+      "RADB:route": 10000,
+      "RIPE:route": 10000
+    }
+  },
+  "filesystems": {
+    "ext4": {
+      "manifest": {
+        "kind": "isolated-kv-bench",
+        "created_at": "2026-12-15T14:38:56.598014+00:00",
+        "corpus_sha256": "97464a3fd04ad789dd447e40a08a669186c9a72c62962af284e1cbfaa2d703dc",
+        "binary_sha256": "f384f8a565eadc99e8cc9dac41989482eba4e150d0648861f4681e1f04f0dad5",
+        "filesystem": "ext4",
+        "rounds": 3
+      },
+      "summary": {
+        "redb": {
+          "atomic_load_ms": {
+            "median": 2103.809971,
+            "min": 2036.5852360000001,
+            "max": 2167.473305
+          },
+          "point_ms": {
+            "median": 231.366896,
+            "min": 222.18321999999998,
+            "max": 231.431249
+          },
+          "range_ms": {
+            "median": 51.780706,
+            "min": 49.798942,
+            "max": 52.13905
+          },
+          "update_ms": {
+            "median": 359.284579,
+            "min": 341.223928,
+            "max": 415.776416
+          },
+          "delete_ms": {
+            "median": 138.488144,
+            "min": 137.411952,
+            "max": 257.247349
+          },
+          "single_commit_ms": {
+            "median": 198.880569,
+            "min": 188.978486,
+            "max": 235.31834099999998
+          },
+          "close_ms": {
+            "median": 24.190986000000002,
+            "min": 24.142862,
+            "max": 121.07725900000001
+          },
+          "reopen_ms": {
+            "median": 2.032585,
+            "min": 1.881281,
+            "max": 2.073722
+          },
+          "reopen_point_ms": {
+            "median": 229.544078,
+            "min": 226.95510199999998,
+            "max": 236.677985
+          },
+          "main_process_vm_hwm_kib": {
+            "median": 286468,
+            "min": 286452,
+            "max": 286696
+          },
+          "closed_logical_file_bytes_median": 270020608,
+          "closed_allocated_file_bytes_median": 185184256
+        },
+        "surrealkv": {
+          "atomic_load_ms": {
+            "median": 2157.4688499999997,
+            "min": 1997.8005830000002,
+            "max": 2492.373
+          },
+          "point_ms": {
+            "median": 267.747638,
+            "min": 247.654536,
+            "max": 273.71975999999995
+          },
+          "range_ms": {
+            "median": 56.858235,
+            "min": 55.267228,
+            "max": 57.715119
+          },
+          "update_ms": {
+            "median": 384.052166,
+            "min": 87.201007,
+            "max": 642.886844
+          },
+          "delete_ms": {
+            "median": 40.097507,
+            "min": 36.417964,
+            "max": 42.800292
+          },
+          "single_commit_ms": {
+            "median": 152.485977,
+            "min": 97.491118,
+            "max": 154.485746
+          },
+          "close_ms": {
+            "median": 300.35837799999996,
+            "min": 132.314906,
+            "max": 506.16673099999997
+          },
+          "reopen_ms": {
+            "median": 27.434922,
+            "min": 12.104809,
+            "max": 28.224576000000003
+          },
+          "reopen_point_ms": {
+            "median": 269.77568099999996,
+            "min": 268.887794,
+            "max": 276.492129
+          },
+          "main_process_vm_hwm_kib": {
+            "median": 554244,
+            "min": 552184,
+            "max": 554612
+          },
+          "closed_logical_file_bytes_median": 54510915,
+          "closed_allocated_file_bytes_median": 54525952
+        },
+        "surrealkv-zstd": {
+          "atomic_load_ms": {
+            "median": 2009.5568620000001,
+            "min": 1982.775824,
+            "max": 2022.628948
+          },
+          "point_ms": {
+            "median": 287.513774,
+            "min": 282.792239,
+            "max": 290.585303
+          },
+          "range_ms": {
+            "median": 56.953789,
+            "min": 56.127142,
+            "max": 57.226386999999995
+          },
+          "update_ms": {
+            "median": 87.159536,
+            "min": 86.60941299999999,
+            "max": 174.542022
+          },
+          "delete_ms": {
+            "median": 38.270601,
+            "min": 31.005553000000003,
+            "max": 39.431546
+          },
+          "single_commit_ms": {
+            "median": 88.420383,
+            "min": 86.446565,
+            "max": 136.625793
+          },
+          "close_ms": {
+            "median": 149.74894899999998,
+            "min": 148.04555,
+            "max": 234.730758
+          },
+          "reopen_ms": {
+            "median": 17.597806000000002,
+            "min": 16.742955000000002,
+            "max": 230.360814
+          },
+          "reopen_point_ms": {
+            "median": 299.38737199999997,
+            "min": 281.656075,
+            "max": 309.358021
+          },
+          "main_process_vm_hwm_kib": {
+            "median": 558404,
+            "min": 555536,
+            "max": 559000
+          },
+          "closed_logical_file_bytes_median": 7238373,
+          "closed_allocated_file_bytes_median": 7254016
+        }
+      },
+      "rounds": [
+        {
+          "after_close": {
+            "allocated_file_bytes": 185184256,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "after_load": {
+            "allocated_file_bytes": 87707648,
+            "files": 1,
+            "logical_file_bytes": 135278592
+          },
+          "atomic_load_ms": 2103.809971,
+          "before_close": {
+            "allocated_file_bytes": 184135680,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 121.07725900000001,
+          "delete_ms": 137.411952,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "redb",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 185184256,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 286452,
+          "open_ms": 9.092453,
+          "point_ms": 222.18321999999998,
+          "point_queries": 100000,
+          "range_ms": 49.798942,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 1.881281,
+          "reopen_point_ms": 226.95510199999998,
+          "scan_limit": 100,
+          "single_commit_ms": 188.978486,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 9891.886042999999,
+          "update_ms": 341.223928,
+          "update_objects": 2000,
+          "round": 0,
+          "wall_seconds": 11.138512728968635,
+          "disk_sample_max": {
+            "logical_file_bytes": 270020608,
+            "allocated_file_bytes": 185184256
+          },
+          "disk_samples": 111,
+          "disk_largest_gap_seconds": 0.10067169996909797
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 54525952,
+            "files": 4,
+            "logical_file_bytes": 54510298
+          },
+          "after_load": {
+            "allocated_file_bytes": 52240384,
+            "files": 4,
+            "logical_file_bytes": 52224760
+          },
+          "atomic_load_ms": 2492.373,
+          "before_close": {
+            "allocated_file_bytes": 54882304,
+            "files": 4,
+            "logical_file_bytes": 54858897
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 300.35837799999996,
+          "delete_ms": 40.097507,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 54530048,
+            "files": 5,
+            "logical_file_bytes": 54510915
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 554612,
+          "open_ms": 90.088268,
+          "point_ms": 247.654536,
+          "point_queries": 100000,
+          "range_ms": 55.267228,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 27.434922,
+          "reopen_point_ms": 268.887794,
+          "scan_limit": 100,
+          "single_commit_ms": 154.485746,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10975.445801,
+          "update_ms": 642.886844,
+          "update_objects": 2000,
+          "round": 0,
+          "wall_seconds": 12.329596241004765,
+          "disk_sample_max": {
+            "logical_file_bytes": 110684250,
+            "allocated_file_bytes": 110702592
+          },
+          "disk_samples": 117,
+          "disk_largest_gap_seconds": 0.5259381858631968
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 7249920,
+            "files": 4,
+            "logical_file_bytes": 7237748
+          },
+          "after_load": {
+            "allocated_file_bytes": 6840320,
+            "files": 4,
+            "logical_file_bytes": 6829956
+          },
+          "atomic_load_ms": 1982.775824,
+          "before_close": {
+            "allocated_file_bytes": 9482240,
+            "files": 4,
+            "logical_file_bytes": 9464093
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 234.730758,
+          "delete_ms": 38.270601,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv-zstd",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 7254016,
+            "files": 5,
+            "logical_file_bytes": 7238373
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 559000,
+          "open_ms": 36.642770999999996,
+          "point_ms": 287.513774,
+          "point_queries": 100000,
+          "range_ms": 56.127142,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 230.360814,
+          "reopen_point_ms": 299.38737199999997,
+          "scan_limit": 100,
+          "single_commit_ms": 136.625793,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10603.455534,
+          "update_ms": 174.542022,
+          "update_objects": 2000,
+          "round": 0,
+          "wall_seconds": 11.85776736587286,
+          "disk_sample_max": {
+            "logical_file_bytes": 65289446,
+            "allocated_file_bytes": 65302528
+          },
+          "disk_samples": 114,
+          "disk_largest_gap_seconds": 0.46615762589499354
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 54521856,
+            "files": 4,
+            "logical_file_bytes": 54510298
+          },
+          "after_load": {
+            "allocated_file_bytes": 52236288,
+            "files": 4,
+            "logical_file_bytes": 52224760
+          },
+          "atomic_load_ms": 2157.4688499999997,
+          "before_close": {
+            "allocated_file_bytes": 54878208,
+            "files": 4,
+            "logical_file_bytes": 54858897
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 506.16673099999997,
+          "delete_ms": 42.800292,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 54525952,
+            "files": 5,
+            "logical_file_bytes": 54510915
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 552184,
+          "open_ms": 26.480172,
+          "point_ms": 273.71975999999995,
+          "point_queries": 100000,
+          "range_ms": 57.715119,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 28.224576000000003,
+          "reopen_point_ms": 269.77568099999996,
+          "scan_limit": 100,
+          "single_commit_ms": 152.485977,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 11021.890238,
+          "update_ms": 384.052166,
+          "update_objects": 2000,
+          "round": 1,
+          "wall_seconds": 12.300210885936394,
+          "disk_sample_max": {
+            "logical_file_bytes": 110684250,
+            "allocated_file_bytes": 110698496
+          },
+          "disk_samples": 119,
+          "disk_largest_gap_seconds": 0.3976237140595913
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 7249920,
+            "files": 4,
+            "logical_file_bytes": 7237748
+          },
+          "after_load": {
+            "allocated_file_bytes": 6840320,
+            "files": 4,
+            "logical_file_bytes": 6829956
+          },
+          "atomic_load_ms": 2009.5568620000001,
+          "before_close": {
+            "allocated_file_bytes": 9482240,
+            "files": 4,
+            "logical_file_bytes": 9464093
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 149.74894899999998,
+          "delete_ms": 39.431546,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv-zstd",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 7254016,
+            "files": 5,
+            "logical_file_bytes": 7238373
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 555536,
+          "open_ms": 11.914533,
+          "point_ms": 282.792239,
+          "point_queries": 100000,
+          "range_ms": 57.226386999999995,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 16.742955000000002,
+          "reopen_point_ms": 281.656075,
+          "scan_limit": 100,
+          "single_commit_ms": 86.446565,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10004.843013,
+          "update_ms": 87.159536,
+          "update_objects": 2000,
+          "round": 1,
+          "wall_seconds": 11.33654001308605,
+          "disk_sample_max": {
+            "logical_file_bytes": 63766422,
+            "allocated_file_bytes": 63778816
+          },
+          "disk_samples": 112,
+          "disk_largest_gap_seconds": 0.10192649811506271
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 185184256,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "after_load": {
+            "allocated_file_bytes": 87707648,
+            "files": 1,
+            "logical_file_bytes": 135278592
+          },
+          "atomic_load_ms": 2036.5852360000001,
+          "before_close": {
+            "allocated_file_bytes": 184135680,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 24.190986000000002,
+          "delete_ms": 257.247349,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "redb",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 185184256,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 286696,
+          "open_ms": 8.613146,
+          "point_ms": 231.366896,
+          "point_queries": 100000,
+          "range_ms": 51.780706,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 2.032585,
+          "reopen_point_ms": 236.677985,
+          "scan_limit": 100,
+          "single_commit_ms": 235.31834099999998,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10191.157287,
+          "update_ms": 415.776416,
+          "update_objects": 2000,
+          "round": 1,
+          "wall_seconds": 11.423728921916336,
+          "disk_sample_max": {
+            "logical_file_bytes": 270020608,
+            "allocated_file_bytes": 185184256
+          },
+          "disk_samples": 113,
+          "disk_largest_gap_seconds": 0.10193631192669272
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 7249920,
+            "files": 4,
+            "logical_file_bytes": 7237748
+          },
+          "after_load": {
+            "allocated_file_bytes": 6840320,
+            "files": 4,
+            "logical_file_bytes": 6829956
+          },
+          "atomic_load_ms": 2022.628948,
+          "before_close": {
+            "allocated_file_bytes": 9482240,
+            "files": 4,
+            "logical_file_bytes": 9464093
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 148.04555,
+          "delete_ms": 31.005553000000003,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv-zstd",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 7254016,
+            "files": 5,
+            "logical_file_bytes": 7238373
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 558404,
+          "open_ms": 5.552622,
+          "point_ms": 290.585303,
+          "point_queries": 100000,
+          "range_ms": 56.953789,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 17.597806000000002,
+          "reopen_point_ms": 309.358021,
+          "scan_limit": 100,
+          "single_commit_ms": 88.420383,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10099.344322,
+          "update_ms": 86.60941299999999,
+          "update_objects": 2000,
+          "round": 2,
+          "wall_seconds": 11.333164065144956,
+          "disk_sample_max": {
+            "logical_file_bytes": 65289446,
+            "allocated_file_bytes": 65302528
+          },
+          "disk_samples": 112,
+          "disk_largest_gap_seconds": 0.10219119908288121
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 185184256,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "after_load": {
+            "allocated_file_bytes": 87703552,
+            "files": 1,
+            "logical_file_bytes": 135278592
+          },
+          "atomic_load_ms": 2167.473305,
+          "before_close": {
+            "allocated_file_bytes": 184135680,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 24.142862,
+          "delete_ms": 138.488144,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "redb",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 185184256,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 286468,
+          "open_ms": 8.558333,
+          "point_ms": 231.431249,
+          "point_queries": 100000,
+          "range_ms": 52.13905,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 2.073722,
+          "reopen_point_ms": 229.544078,
+          "scan_limit": 100,
+          "single_commit_ms": 198.880569,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 9986.194088999999,
+          "update_ms": 359.284579,
+          "update_objects": 2000,
+          "round": 2,
+          "wall_seconds": 11.242572844028473,
+          "disk_sample_max": {
+            "logical_file_bytes": 270020608,
+            "allocated_file_bytes": 185184256
+          },
+          "disk_samples": 111,
+          "disk_largest_gap_seconds": 0.10225981893017888
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 54521856,
+            "files": 4,
+            "logical_file_bytes": 54510298
+          },
+          "after_load": {
+            "allocated_file_bytes": 52236288,
+            "files": 4,
+            "logical_file_bytes": 52224760
+          },
+          "atomic_load_ms": 1997.8005830000002,
+          "before_close": {
+            "allocated_file_bytes": 54878208,
+            "files": 4,
+            "logical_file_bytes": 54858897
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 132.314906,
+          "delete_ms": 36.417964,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 54525952,
+            "files": 5,
+            "logical_file_bytes": 54510915
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 554244,
+          "open_ms": 5.594385,
+          "point_ms": 267.747638,
+          "point_queries": 100000,
+          "range_ms": 56.858235,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 12.104809,
+          "reopen_point_ms": 276.492129,
+          "scan_limit": 100,
+          "single_commit_ms": 97.491118,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 9798.367247,
+          "update_ms": 87.201007,
+          "update_objects": 2000,
+          "round": 2,
+          "wall_seconds": 11.065285556949675,
+          "disk_sample_max": {
+            "logical_file_bytes": 110684250,
+            "allocated_file_bytes": 110698496
+          },
+          "disk_samples": 109,
+          "disk_largest_gap_seconds": 0.10281882481649518
+        }
+      ],
+      "redb_maintenance": [
+        {
+          "allocated_file_bytes_after": 133226496,
+          "changed": true,
+          "compact_ms": 1199.071434,
+          "logical_file_bytes_after": 133222400,
+          "logical_file_bytes_before": 270020608,
+          "logical_sha256_after": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "logical_sha256_before": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "round": 0
+        },
+        {
+          "allocated_file_bytes_after": 133226496,
+          "changed": true,
+          "compact_ms": 1210.782569,
+          "logical_file_bytes_after": 133222400,
+          "logical_file_bytes_before": 270020608,
+          "logical_sha256_after": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "logical_sha256_before": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "round": 1
+        },
+        {
+          "allocated_file_bytes_after": 133226496,
+          "changed": true,
+          "compact_ms": 1278.036417,
+          "logical_file_bytes_after": 133222400,
+          "logical_file_bytes_before": 270020608,
+          "logical_sha256_after": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "logical_sha256_before": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "round": 2
+        }
+      ]
+    },
+    "btrfs": {
+      "manifest": {
+        "kind": "isolated-kv-bench",
+        "created_at": "2026-12-15T14:41:33.555616+00:00",
+        "corpus_sha256": "97464a3fd04ad789dd447e40a08a669186c9a72c62962af284e1cbfaa2d703dc",
+        "binary_sha256": "f384f8a565eadc99e8cc9dac41989482eba4e150d0648861f4681e1f04f0dad5",
+        "filesystem": "btrfs",
+        "rounds": 3
+      },
+      "summary": {
+        "redb": {
+          "atomic_load_ms": {
+            "median": 2472.7893280000003,
+            "min": 2346.342634,
+            "max": 2561.984858
+          },
+          "point_ms": {
+            "median": 220.13764999999998,
+            "min": 218.797815,
+            "max": 222.763229
+          },
+          "range_ms": {
+            "median": 50.877747,
+            "min": 48.876889999999996,
+            "max": 51.140999
+          },
+          "update_ms": {
+            "median": 519.679798,
+            "min": 407.414082,
+            "max": 524.306683
+          },
+          "delete_ms": {
+            "median": 206.607638,
+            "min": 190.716806,
+            "max": 215.252032
+          },
+          "single_commit_ms": {
+            "median": 343.916746,
+            "min": 340.854778,
+            "max": 410.24378299999995
+          },
+          "close_ms": {
+            "median": 44.532665,
+            "min": 29.086487,
+            "max": 53.998881999999995
+          },
+          "reopen_ms": {
+            "median": 5.43381,
+            "min": 4.308732,
+            "max": 5.46865
+          },
+          "reopen_point_ms": {
+            "median": 223.15329,
+            "min": 222.885627,
+            "max": 229.05710100000002
+          },
+          "main_process_vm_hwm_kib": {
+            "median": 287764,
+            "min": 287064,
+            "max": 291184
+          },
+          "closed_logical_file_bytes_median": 270020608,
+          "closed_allocated_file_bytes_median": 185180160,
+          "compsize_data_disk_bytes_median": 31186944
+        },
+        "surrealkv": {
+          "atomic_load_ms": {
+            "median": 1786.778706,
+            "min": 1779.3430859999999,
+            "max": 1793.20842
+          },
+          "point_ms": {
+            "median": 245.345267,
+            "min": 232.03115799999998,
+            "max": 251.57110100000003
+          },
+          "range_ms": {
+            "median": 55.086057000000004,
+            "min": 55.0133,
+            "max": 57.970009000000005
+          },
+          "update_ms": {
+            "median": 114.091878,
+            "min": 97.408761,
+            "max": 151.752694
+          },
+          "delete_ms": {
+            "median": 41.168794,
+            "min": 38.335228,
+            "max": 53.051976
+          },
+          "single_commit_ms": {
+            "median": 180.5225,
+            "min": 149.182547,
+            "max": 182.121307
+          },
+          "close_ms": {
+            "median": 127.15862,
+            "min": 122.022511,
+            "max": 160.621791
+          },
+          "reopen_ms": {
+            "median": 12.8928,
+            "min": 12.408125,
+            "max": 15.229175
+          },
+          "reopen_point_ms": {
+            "median": 252.700953,
+            "min": 240.544754,
+            "max": 255.99552599999998
+          },
+          "main_process_vm_hwm_kib": {
+            "median": 560556,
+            "min": 559112,
+            "max": 561016
+          },
+          "closed_logical_file_bytes_median": 54510915,
+          "closed_allocated_file_bytes_median": 54525952,
+          "compsize_data_disk_bytes_median": 7979402
+        },
+        "surrealkv-zstd": {
+          "atomic_load_ms": {
+            "median": 1819.7998289999998,
+            "min": 1789.567693,
+            "max": 1865.0105919999999
+          },
+          "point_ms": {
+            "median": 287.827247,
+            "min": 278.008449,
+            "max": 291.05691099999996
+          },
+          "range_ms": {
+            "median": 56.382359,
+            "min": 55.156915,
+            "max": 60.680889
+          },
+          "update_ms": {
+            "median": 117.626263,
+            "min": 113.467292,
+            "max": 147.08643099999998
+          },
+          "delete_ms": {
+            "median": 44.344661,
+            "min": 41.706531999999996,
+            "max": 45.3133
+          },
+          "single_commit_ms": {
+            "median": 192.41619500000002,
+            "min": 164.168282,
+            "max": 219.425555
+          },
+          "close_ms": {
+            "median": 194.828907,
+            "min": 152.024003,
+            "max": 199.322429
+          },
+          "reopen_ms": {
+            "median": 8.264893,
+            "min": 6.608293000000001,
+            "max": 11.671963
+          },
+          "reopen_point_ms": {
+            "median": 277.70941500000004,
+            "min": 266.946909,
+            "max": 284.55098899999996
+          },
+          "main_process_vm_hwm_kib": {
+            "median": 560924,
+            "min": 559008,
+            "max": 561156
+          },
+          "closed_logical_file_bytes_median": 7238373,
+          "closed_allocated_file_bytes_median": 7254016,
+          "compsize_data_disk_bytes_median": 7242151
+        }
+      },
+      "rounds": [
+        {
+          "after_close": {
+            "allocated_file_bytes": 185180160,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "after_load": {
+            "allocated_file_bytes": 87703552,
+            "files": 1,
+            "logical_file_bytes": 135278592
+          },
+          "atomic_load_ms": 2561.984858,
+          "before_close": {
+            "allocated_file_bytes": 184131584,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 29.086487,
+          "delete_ms": 190.716806,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "redb",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 185180160,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 287764,
+          "open_ms": 10.311045,
+          "point_ms": 222.763229,
+          "point_queries": 100000,
+          "range_ms": 50.877747,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 5.46865,
+          "reopen_point_ms": 222.885627,
+          "scan_limit": 100,
+          "single_commit_ms": 343.916746,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10554.167212,
+          "update_ms": 407.414082,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 31186944,
+          "compsize_output": "Processed 1 file, 1655 regular extents (1664 refs), 0 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       16%     31186944     186314752    185180160   \nnone       100%     176128       176128       176128      \nzstd        16%     31010816     186138624    185004032   \n",
+          "round": 0,
+          "wall_seconds": 11.847821502946317,
+          "disk_sample_max": {
+            "logical_file_bytes": 270020608,
+            "allocated_file_bytes": 185180160
+          },
+          "disk_samples": 118,
+          "disk_largest_gap_seconds": 0.1032749000005424
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 54521856,
+            "files": 4,
+            "logical_file_bytes": 54510298
+          },
+          "after_load": {
+            "allocated_file_bytes": 52236288,
+            "files": 4,
+            "logical_file_bytes": 52224760
+          },
+          "atomic_load_ms": 1779.3430859999999,
+          "before_close": {
+            "allocated_file_bytes": 54874112,
+            "files": 4,
+            "logical_file_bytes": 54858897
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 127.15862,
+          "delete_ms": 38.335228,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 54525952,
+            "files": 5,
+            "logical_file_bytes": 54510915
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 559112,
+          "open_ms": 10.397906,
+          "point_ms": 232.03115799999998,
+          "point_queries": 100000,
+          "range_ms": 55.086057000000004,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 12.408125,
+          "reopen_point_ms": 240.544754,
+          "scan_limit": 100,
+          "single_commit_ms": 149.182547,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 9409.195254,
+          "update_ms": 97.408761,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 7979402,
+          "compsize_output": "Processed 5 files, 415 regular extents (415 refs), 3 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       14%     7979402      54514375     54514375    \nnone       100%     323591       323591       323591      \nzstd        14%     7655811      54190784     54190784    \n",
+          "round": 0,
+          "wall_seconds": 10.684999900171533,
+          "disk_sample_max": {
+            "logical_file_bytes": 109536991,
+            "allocated_file_bytes": 109551616
+          },
+          "disk_samples": 106,
+          "disk_largest_gap_seconds": 0.10133962286636233
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 7249920,
+            "files": 4,
+            "logical_file_bytes": 7237748
+          },
+          "after_load": {
+            "allocated_file_bytes": 6840320,
+            "files": 4,
+            "logical_file_bytes": 6829956
+          },
+          "atomic_load_ms": 1865.0105919999999,
+          "before_close": {
+            "allocated_file_bytes": 9478144,
+            "files": 4,
+            "logical_file_bytes": 9464093
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 194.828907,
+          "delete_ms": 45.3133,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv-zstd",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 7254016,
+            "files": 5,
+            "logical_file_bytes": 7238373
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 559008,
+          "open_ms": 25.530918,
+          "point_ms": 291.05691099999996,
+          "point_queries": 100000,
+          "range_ms": 56.382359,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 8.264893,
+          "reopen_point_ms": 284.55098899999996,
+          "scan_limit": 100,
+          "single_commit_ms": 219.425555,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10078.979835,
+          "update_ms": 147.08643099999998,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 7242151,
+          "compsize_output": "Processed 5 files, 15 regular extents (15 refs), 3 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       99%     7242151      7242447      7242447     \nnone       100%     7241735      7241735      7241735     \nzstd        58%     416          712          712         \n",
+          "round": 0,
+          "wall_seconds": 11.296008378034458,
+          "disk_sample_max": {
+            "logical_file_bytes": 63733759,
+            "allocated_file_bytes": 63746048
+          },
+          "disk_samples": 112,
+          "disk_largest_gap_seconds": 0.10158961801789701
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 54521856,
+            "files": 4,
+            "logical_file_bytes": 54510298
+          },
+          "after_load": {
+            "allocated_file_bytes": 52236288,
+            "files": 4,
+            "logical_file_bytes": 52224760
+          },
+          "atomic_load_ms": 1793.20842,
+          "before_close": {
+            "allocated_file_bytes": 54874112,
+            "files": 4,
+            "logical_file_bytes": 54858897
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 160.621791,
+          "delete_ms": 53.051976,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 54525952,
+            "files": 5,
+            "logical_file_bytes": 54510915
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 561016,
+          "open_ms": 22.636277,
+          "point_ms": 251.57110100000003,
+          "point_queries": 100000,
+          "range_ms": 57.970009000000005,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 15.229175,
+          "reopen_point_ms": 255.99552599999998,
+          "scan_limit": 100,
+          "single_commit_ms": 182.121307,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 9595.240025000001,
+          "update_ms": 151.752694,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 7979402,
+          "compsize_output": "Processed 5 files, 415 regular extents (415 refs), 3 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       14%     7979402      54514375     54514375    \nnone       100%     323591       323591       323591      \nzstd        14%     7655811      54190784     54190784    \n",
+          "round": 1,
+          "wall_seconds": 10.903987689875066,
+          "disk_sample_max": {
+            "logical_file_bytes": 106650802,
+            "allocated_file_bytes": 106663936
+          },
+          "disk_samples": 108,
+          "disk_largest_gap_seconds": 0.10157352103851736
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 7249920,
+            "files": 4,
+            "logical_file_bytes": 7237748
+          },
+          "after_load": {
+            "allocated_file_bytes": 6840320,
+            "files": 4,
+            "logical_file_bytes": 6829956
+          },
+          "atomic_load_ms": 1819.7998289999998,
+          "before_close": {
+            "allocated_file_bytes": 9478144,
+            "files": 4,
+            "logical_file_bytes": 9464093
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 152.024003,
+          "delete_ms": 44.344661,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv-zstd",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 7254016,
+            "files": 5,
+            "logical_file_bytes": 7238373
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 561156,
+          "open_ms": 13.055979,
+          "point_ms": 287.827247,
+          "point_queries": 100000,
+          "range_ms": 60.680889,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 6.608293000000001,
+          "reopen_point_ms": 266.946909,
+          "scan_limit": 100,
+          "single_commit_ms": 164.168282,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 9873.897003,
+          "update_ms": 113.467292,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 7242156,
+          "compsize_output": "Processed 5 files, 15 regular extents (15 refs), 3 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       99%     7242156      7242447      7242447     \nnone       100%     7241735      7241735      7241735     \nzstd        59%     421          712          712         \n",
+          "round": 1,
+          "wall_seconds": 11.125469653867185,
+          "disk_sample_max": {
+            "logical_file_bytes": 64937068,
+            "allocated_file_bytes": 64950272
+          },
+          "disk_samples": 110,
+          "disk_largest_gap_seconds": 0.1019035258796066
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 185180160,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "after_load": {
+            "allocated_file_bytes": 87703552,
+            "files": 1,
+            "logical_file_bytes": 135278592
+          },
+          "atomic_load_ms": 2346.342634,
+          "before_close": {
+            "allocated_file_bytes": 184131584,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 44.532665,
+          "delete_ms": 206.607638,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "redb",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 185180160,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 291184,
+          "open_ms": 40.033514,
+          "point_ms": 218.797815,
+          "point_queries": 100000,
+          "range_ms": 48.876889999999996,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 4.308732,
+          "reopen_point_ms": 223.15329,
+          "scan_limit": 100,
+          "single_commit_ms": 340.854778,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10603.893648,
+          "update_ms": 519.679798,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 31186944,
+          "compsize_output": "Processed 1 file, 1655 regular extents (1664 refs), 0 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       16%     31186944     186314752    185180160   \nnone       100%     176128       176128       176128      \nzstd        16%     31010816     186138624    185004032   \n",
+          "round": 1,
+          "wall_seconds": 11.915526466909796,
+          "disk_sample_max": {
+            "logical_file_bytes": 270020608,
+            "allocated_file_bytes": 185180160
+          },
+          "disk_samples": 118,
+          "disk_largest_gap_seconds": 0.10233466699719429
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 7249920,
+            "files": 4,
+            "logical_file_bytes": 7237748
+          },
+          "after_load": {
+            "allocated_file_bytes": 6840320,
+            "files": 4,
+            "logical_file_bytes": 6829956
+          },
+          "atomic_load_ms": 1789.567693,
+          "before_close": {
+            "allocated_file_bytes": 9478144,
+            "files": 4,
+            "logical_file_bytes": 9464093
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 199.322429,
+          "delete_ms": 41.706531999999996,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv-zstd",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 7254016,
+            "files": 5,
+            "logical_file_bytes": 7238373
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 560924,
+          "open_ms": 21.678646999999998,
+          "point_ms": 278.008449,
+          "point_queries": 100000,
+          "range_ms": 55.156915,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 11.671963,
+          "reopen_point_ms": 277.70941500000004,
+          "scan_limit": 100,
+          "single_commit_ms": 192.41619500000002,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 9849.029228,
+          "update_ms": 117.626263,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 7242151,
+          "compsize_output": "Processed 5 files, 15 regular extents (15 refs), 3 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       99%     7242151      7242447      7242447     \nnone       100%     7241735      7241735      7241735     \nzstd        58%     416          712          712         \n",
+          "round": 2,
+          "wall_seconds": 11.055361279984936,
+          "disk_sample_max": {
+            "logical_file_bytes": 64396856,
+            "allocated_file_bytes": 64409600
+          },
+          "disk_samples": 109,
+          "disk_largest_gap_seconds": 0.10223538521677256
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 185180160,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "after_load": {
+            "allocated_file_bytes": 87703552,
+            "files": 1,
+            "logical_file_bytes": 135278592
+          },
+          "atomic_load_ms": 2472.7893280000003,
+          "before_close": {
+            "allocated_file_bytes": 184131584,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 53.998881999999995,
+          "delete_ms": 215.252032,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "redb",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 185180160,
+            "files": 1,
+            "logical_file_bytes": 270020608
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 287064,
+          "open_ms": 17.437577,
+          "point_ms": 220.13764999999998,
+          "point_queries": 100000,
+          "range_ms": 51.140999,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 5.43381,
+          "reopen_point_ms": 229.05710100000002,
+          "scan_limit": 100,
+          "single_commit_ms": 410.24378299999995,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 10818.713786,
+          "update_ms": 524.306683,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 31186944,
+          "compsize_output": "Processed 1 file, 1655 regular extents (1664 refs), 0 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       16%     31186944     186314752    185180160   \nnone       100%     176128       176128       176128      \nzstd        16%     31010816     186138624    185004032   \n",
+          "round": 2,
+          "wall_seconds": 12.062346095917746,
+          "disk_sample_max": {
+            "logical_file_bytes": 270020608,
+            "allocated_file_bytes": 185180160
+          },
+          "disk_samples": 119,
+          "disk_largest_gap_seconds": 0.10241039516404271
+        },
+        {
+          "after_close": {
+            "allocated_file_bytes": 54521856,
+            "files": 4,
+            "logical_file_bytes": 54510298
+          },
+          "after_load": {
+            "allocated_file_bytes": 52236288,
+            "files": 4,
+            "logical_file_bytes": 52224760
+          },
+          "atomic_load_ms": 1786.778706,
+          "before_close": {
+            "allocated_file_bytes": 54874112,
+            "files": 4,
+            "logical_file_bytes": 54858897
+          },
+          "cache_bytes": 67108864,
+          "checks": {
+            "acknowledged_commit_process_exit": true,
+            "full_model_and_all_indexes": true,
+            "pinned_snapshot": true,
+            "read_own_writes": true,
+            "reopen": true,
+            "rollback": true,
+            "uncommitted_process_exit": true,
+            "uncommitted_visibility": true
+          },
+          "close_ms": 122.022511,
+          "delete_ms": 41.168794,
+          "delete_objects": 1000,
+          "durability": "Immediate/fsync every commit",
+          "engine": "surrealkv",
+          "final_keys": 261146,
+          "final_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "final_space": {
+            "allocated_file_bytes": 54525952,
+            "files": 5,
+            "logical_file_bytes": 54510915
+          },
+          "initial_keys": 263457,
+          "initial_sha256": "5c6d903f9f13b2a6dd82be1966e823dad03a26533e9e9a33a82ea0f3e28d78fd",
+          "ipv4_prefix_queries": 1499,
+          "ipv6_prefix_queries": 501,
+          "main_process_vm_hwm_kib": 560556,
+          "open_ms": 23.998889,
+          "point_ms": 245.345267,
+          "point_queries": 100000,
+          "range_ms": 55.0133,
+          "range_queries": 4000,
+          "records": 60000,
+          "reopen_ms": 12.8928,
+          "reopen_point_ms": 252.700953,
+          "scan_limit": 100,
+          "single_commit_ms": 180.5225,
+          "single_commit_objects": 100,
+          "surreal_memtable_arena_bytes": 33554432,
+          "total_ms": 9415.250161,
+          "update_ms": 114.091878,
+          "update_objects": 2000,
+          "compsize_data_disk_bytes": 7979402,
+          "compsize_output": "Processed 5 files, 415 regular extents (415 refs), 3 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       14%     7979402      54514375     54514375    \nnone       100%     323591       323591       323591      \nzstd        14%     7655811      54190784     54190784    \n",
+          "round": 2,
+          "wall_seconds": 10.677898679859936,
+          "disk_sample_max": {
+            "logical_file_bytes": 99723244,
+            "allocated_file_bytes": 99737600
+          },
+          "disk_samples": 105,
+          "disk_largest_gap_seconds": 0.10352256591431797
+        }
+      ],
+      "redb_maintenance": [
+        {
+          "allocated_file_bytes_after": 133222400,
+          "changed": true,
+          "compact_ms": 1706.1116410000002,
+          "logical_file_bytes_after": 133222400,
+          "logical_file_bytes_before": 270020608,
+          "logical_sha256_after": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "logical_sha256_before": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "round": 0,
+          "compsize_data_disk_bytes_after": 43433984
+        },
+        {
+          "allocated_file_bytes_after": 133222400,
+          "changed": true,
+          "compact_ms": 1512.315906,
+          "logical_file_bytes_after": 133222400,
+          "logical_file_bytes_before": 270020608,
+          "logical_sha256_after": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "logical_sha256_before": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "round": 1,
+          "compsize_data_disk_bytes_after": 51412992
+        },
+        {
+          "allocated_file_bytes_after": 133222400,
+          "changed": true,
+          "compact_ms": 1743.8243519999999,
+          "logical_file_bytes_after": 133222400,
+          "logical_file_bytes_before": 270020608,
+          "logical_sha256_after": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "logical_sha256_before": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+          "round": 2,
+          "compsize_data_disk_bytes_after": 51761152
+        }
+      ]
+    }
+  },
+  "final_logical_sha256": "be939ce8690f8caba2d5c4336f6a2fccc88fcca0b28911bf30945482b23fddc1",
+  "measured_binary_sha256": "f384f8a565eadc99e8cc9dac41989482eba4e150d0648861f4681e1f04f0dad5",
+  "rounds_passed": 18,
+  "environment": {
+    "date": "2026-12-15",
+    "core_base_commit": "c1fe0c4a4296e6208df84143beee878c4ea21a68",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "kernel": "Linux 6.12.118+deb13-amd64",
+    "logical_cpus": 8,
+    "memtotal_kib": 32872668,
+    "limits": {
+      "cpu_quota_percent": 200,
+      "memory_max_bytes": 5368709120,
+      "memory_swap_max": 0,
+      "cargo_jobs": 2,
+      "nice": 15,
+      "io_weight": 10
+    },
+    "production_database_access": false,
+    "cold_read_note": "application engine caches reset on reopen; OS page cache intentionally not dropped"
+  }
+}
