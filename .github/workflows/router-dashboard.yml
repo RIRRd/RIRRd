@@ -11,6 +11,7 @@ on:
       - 'src/**'
       - 'web/**'
       - 'tools/router-integration/**'
+      - 'tools/rtr-integration/**'
       - 'tools/check_dashboard.py'
       - 'examples/routers/**'
 permissions:
@@ -56,3 +57,5 @@ jobs:
           python3 tools/check_dashboard.py --url http://127.0.0.1:9180/ui/ --mode live --browser "$browser"
       - name: Receive an isolated BIRD session and validate both address families
         run: sh tools/router-integration/collector.sh
+      - name: Check RTR updates, reset and expiry with BIRD
+        run: tools/rtr-integration/run.sh target/release/rust-irrd
