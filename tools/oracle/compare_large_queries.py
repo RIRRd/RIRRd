@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare complete large prefix/set answers; never accept partial success."""
 import argparse
+import oracle_release as pin
 from collections import Counter
 import hashlib
 import json
@@ -187,7 +188,7 @@ def main():
         fixture_hash.update(record.encode())
         fixture_classes[record.split(':', 1)[0]] += 1
     report = {
-        'oracle': 'IRRd 4.5.4 at 8e8080dab744a348b7d0e6efcb53f403301dd075',
+        'oracle': pin.LABEL,
         'status': 'failed' if failures else 'passed', 'checks': dict(checks),
         'total_passed': sum(checks.values()), 'failures': failures,
         'fixture': {'source': SOURCE, 'objects': sum(fixture_classes.values()),

@@ -10,7 +10,7 @@ Current implementation, migration and test evidence: [development status](../STA
 > See [beta status](../BETA_STATUS.md) for release scope and current gaps.
 
 
-The reference is **IRRd v4.5.4**, released 19 October 2026, at commit
+The historical reference is **IRRd v4.5.4**, released 19 October 2026, at commit
 `8e8080dab744a348b7d0e6efcb53f403301dd075`. On 3 November 2026, GitHub's
 latest-release API, PyPI and the stable manual agreed on the version, and
 `git ls-remote --tags` and the checked-out tag agreed on the commit. Pin the
@@ -36,6 +36,13 @@ extensions are tracked separately from upstream behaviour. Each row stays
 open until the stated behaviour and safety checks are demonstrated.
 
 ## Current development
+
+The [comparison matrix](../../tools/oracle/README.md) includes
+[IRRd v4.5.6](https://github.com/irrdnet/irrd/releases/tag/v4.5.6) alongside
+4.5.4. GraphQL `databaseStatus` now returns null for five inapplicable alias
+flags, matching 4.5.6. In 4.5.4 those fields caused errors. Physical sources
+still report explicit flags. Updates can opt into the new
+`authoritative_rpki_sources` check. The retired file settings remain invalid.
 
 Development-only RPKI support validates repositories or ingests trusted JSON,
 publishes fresh origin/ASPA status and optional RTR, and pins one validator view

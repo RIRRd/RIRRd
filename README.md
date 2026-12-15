@@ -61,8 +61,8 @@ Start with [self-hosting](docs/operations/GETTING_STARTED.md),
 [local monitoring](docs/operations/MONITORING.md), [passive BGP observations](docs/operations/BGP_OBSERVATIONS.md), and
 [BIRD/FRR integration](docs/operations/ROUTER_INTEGRATION.md).
 The tagged beta.5 release focuses on IRR hosting. The `dev` branch adds optional
-RPKI repository validation or trusted-export ingestion, report-only query status
-and RTR. These features require explicit configuration and are not in beta.5
+RPKI repository validation or trusted-export ingestion, optional invalid-route
+filtering, selected authoritative route checks and RTR. These features require explicit configuration and are not in beta.5
 packages. See [RPKI operation](docs/operations/RPKI.md) and
 [query status semantics](docs/compatibility/RPKI_QUERY_STATUS.md).
 
@@ -92,6 +92,11 @@ Its node directory and submission service are deployed separately from the daemo
 Start with [the small-host profile](examples/small-host/irrd.toml),
 [small-host operation](docs/operations/SMALL_HOSTS.md), and the
 [tested BIRD/FRR guide](docs/operations/ROUTER_INTEGRATION.md).
+
+The console includes light and dark themes, source receipts and optional
+validation views. Enable [native prefix lists](docs/operations/NATIVE_PREFIX_LISTS.md)
+for configuration previews and downloads. Check the
+[public beta checklist](docs/PUBLIC_BETA_CHECKLIST.md) for remaining release gates.
 
 ## Automated verification
 

@@ -1436,7 +1436,9 @@ fn status_int(serial: Option<u64>) -> Option<Value> {
 
 fn database_status_type() -> GraphqlObject {
     let string = TypeRef::named_nn(TypeRef::STRING);
-    let boolean = TypeRef::named_nn(TypeRef::BOOLEAN);
+    // IRRd 4.5.6 permits null flags for aliases. A physical source
+    // still returns a Boolean, including explicit false.
+    let boolean = TypeRef::named(TypeRef::BOOLEAN);
     let int = TypeRef::named(TypeRef::INT);
     type StatusValue = fn(&DatabaseStatus) -> Option<Value>;
     let fields: [(&str, TypeRef, StatusValue); 12] = [

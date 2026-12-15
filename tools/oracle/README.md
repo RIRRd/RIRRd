@@ -199,3 +199,25 @@ this fixture into the same isolated query candidate and preserves the small JSON
 reports even when a comparison fails. Raw generated fixtures remain outside Git.
 Two additional HTTP checks verify an aggregate GraphQL alias budget rejects the
 whole oversized response and that a subsequent valid origin query recovers.
+
+## Two upstream releases
+
+CI runs the same fixtures in separate jobs against 4.5.4 and
+[4.5.6](https://github.com/irrdnet/irrd/releases/tag/v4.5.6). The default is
+4.5.4 for historical comparisons. To select the newer version, export both
+variables before building, running and comparing. Use a clean, independent
+Compose project and database for each version. The historical project name
+in the workflow is a local namespace on a fresh runner. The installed
+package version is checked in the reference container before any requests.
+
+```sh
+export IRRD_ORACLE_VERSION=4.5.6
+export IRRD_ORACLE_REVISION=9ed2efcd952c34b60cacd4b24c0df06f60774e32
+```
+
+The [wheel pin](oracle_release.py) fixes the SHA-256 and rejects a mismatched
+revision at build time. The newer schema permits null alias values for
+`authoritative`, `rpkiRovFilter`, `scopefilterEnabled`, `localJournalKept`
+and `synchronisedSerials`. RIRRd follows this contract. For 4.5.4 the tests
+require the older error on the reference and a null value on the candidate.
+Those five cases are compatibility checks with a known difference.

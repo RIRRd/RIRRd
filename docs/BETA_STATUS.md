@@ -55,7 +55,7 @@ removed in beta.2; beta.5 rejects their configuration. That release history does
 not describe the current `dev` interface.
 
 Development builds add optional repository validation, trusted JSON export
-ingestion, report-only WHOIS/GraphQL status, origin-validation HTTP queries and
+ingestion, configurable WHOIS/GraphQL status and filtering, origin-validation HTTP queries and
 RTR. They are disabled without explicit configuration and are not in beta.5
 packages. Follow the [current RPKI guide](operations/RPKI.md), rather than old
 validator commands or authoritative ROA-file admission settings. Those admission
@@ -63,7 +63,9 @@ settings remain unsupported.
 
 Stored IRR objects, mirror serials and default route visibility remain independent
 of validation. An operator can require a current publication for authoritative
-route writes on selected sources using `authoritative_rpki_sources`. `rpkiRovFilter` remains false.
+route writes on selected sources using `authoritative_rpki_sources`. For queries,
+`rpkiRovFilter` reports the configured policy on physical sources. Alias
+flags are nullable as in IRRd 4.5.6.
 Supplied `rpki-ov-state` attributes are stripped from public output and rejected
 in authoritative updates. A configured development build generates WHOIS route
 status from a fresh validator view, and supports explicit GraphQL status filters;

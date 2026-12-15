@@ -22,8 +22,9 @@ SLURM, route status and optional invalid-route suppression, origin/ASPA lookup A
 RTR listener. Without configuration these features are disabled. A request pins
 one validator generation with its registry view. Invalid routes remain visible
 by default. Expired or unavailable validation does not become a `not_found`
-result. This does not restore the retired authoritative ROA-file admission policy
-or implement IRRd pseudo-source and journal-transition parity.
+result. An independent, opt-in `authoritative_rpki_sources` policy checks
+new or changed routes against a current publication. The retired raw file
+settings, IRRd pseudo-source and journal transitions remain unsupported.
 See [RPKI operation](operations/RPKI.md) and
 [WHOIS/GraphQL semantics](compatibility/RPKI_QUERY_STATUS.md).
 

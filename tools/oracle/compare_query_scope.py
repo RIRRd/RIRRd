@@ -6,6 +6,7 @@ Collections are sorted without removing duplicates; TCP framing is checked exact
 This is data-result compatibility, not a claim of identical ordering/error prose.
 """
 import argparse
+import oracle_release as pin
 from collections import Counter
 import hashlib
 import json
@@ -222,7 +223,7 @@ def main():
                             'reference_data': reference['data']})
 
     report = {
-        'oracle': 'IRRd 4.5.4 at 8e8080dab744a348b7d0e6efcb53f403301dd075',
+        'oracle': pin.LABEL,
         'status': 'passed', 'checks': dict(checked), 'total': sum(checked.values()),
         'fixtures': {source: {'objects': 27, 'classes': 19,
                      'sha256': hashlib.sha256(('\n'.join(records(source))+'\n').encode()).hexdigest()}
