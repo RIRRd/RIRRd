@@ -51,6 +51,57 @@ class Console(unittest.TestCase):
             if event.get('method')=='Network.requestWillBeSent':
                 url=urlsplit(event['params']['request']['url'])
                 if url.scheme in ['http','https']:self.assertIn(url.hostname,['127.0.0.1','localhost'])
+    def test_blocked_browser_storage_still_allows_switching(self):
+        b=self.browser
+        script=b.call('Page.addScriptToEvaluateOnNewDocument',{'source':'''
+            Object.defineProperty(window, 'localStorage', {
+                get(){throw new DOMException('Storage disabled','SecurityError')}
+            });'''},True)
+        try:
+            b.call('Page.reload',{'ignoreCache':True},True)
+            b.wait('document.getElementById("query-submit") && !document.getElementById("query-submit").disabled')
+            b.js('document.getElementById("theme-switch").click()')
+            self.assertEqual(b.js('document.documentElement.dataset.theme'),'light')
+            b.js('document.querySelector("[data-page=query]").click()')
+            b.wait('document.getElementById("page-query").offsetHeight>0')
+        finally:
+            b.call('Page.removeScriptToEvaluateOnNewDocument',script,True)
+
+    def test_collector_without_validator_and_invalid_search_recovery(self):
+        import socket
+        registry=Registry(ARGS.binary)
+        self.addCleanup(registry.close)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0))
+            port=sock.getsockname()[1]
+        with registry.config.open('a') as output:
+            output.write(f'''
+[bgp]
+listen = ["127.0.0.1:{port}"]
+router_id = "192.0.2.1"
+local_as = 64498
+max_prefixes = 32
+max_rib_mib = 16
+[[bgp.neighbors]]
+name = "bird"
+address = "127.0.0.2"
+remote_as = 64496
+''')
+        registry.start()
+        b=self.browser
+        url=f'http://{registry.http[0]}:{registry.http[1]}/ui/#validation'
+        b.call('Page.navigate',{'url':url},True)
+        b.wait('document.getElementById("bgp-sessions")?.textContent.includes("idle")')
+        self.assertTrue(b.js('document.getElementById("bgp-observations").offsetHeight>0'))
+        self.assertTrue(b.js('document.getElementById("rpki-panel").hidden'))
+        for value,valid in (('not-a-prefix',False),('AS64496',True)):
+            b.js(f'''document.getElementById("bgp-key").value="{value}";
+                document.getElementById("bgp-form").requestSubmit()''')
+            b.wait('!document.getElementById("bgp-note").textContent.includes("Looking up")')
+            result=b.js('document.getElementById("bgp-note").textContent')
+            self.assertTrue(result)
+            self.assertEqual('0 of 0 paths' in result,valid,result)
+
     def test_overview_lookup_and_source_health(self):
         self.browser.wait('document.querySelectorAll("#health-strip span").length===2')
         self.browser.js('document.getElementById("lookup").value="64496";document.getElementById("quick-search").requestSubmit()')
@@ -220,20 +271,24 @@ class Console(unittest.TestCase):
         self.assertTrue(self.browser.js('document.getElementById("filters-link").hidden'))
         registry = Registry(ARGS.binary)
         self.addCleanup(registry.close)
+        # bgpq4 deliberately elides documentation ASNs from direct targets.
+        fixture=registry.root/'preview.rpsl'
+        fixture.write_text('route: 192.0.2.0/24\norigin: AS13335\nsource: EXAMPLE\n')
+        registry.cli('import','snapshot','--source','EXAMPLE','--file',str(fixture))
         registry.start('--prefix-lists')
         url='http://'+registry.http[0]+':'+str(registry.http[1])+'/ui/#filters'
         b=self.browser
         b.call('Page.navigate',{'url':url},True)
         b.wait('document.getElementById("filter-vendor")?.options.length===19')
         self.assertTrue(b.js('document.querySelector("#page-filters").offsetHeight>0'))
-        b.js('''document.getElementById("filter-target").value="AS64496";
+        b.js('''document.getElementById("filter-target").value="AS13335";
             document.getElementById("filter-source").value="EXAMPLE";
             document.getElementById("filter-source").dispatchEvent(new Event("input",{bubbles:true}));
             document.getElementById("filter-form").requestSubmit()''')
         b.wait('!document.getElementById("filter-download").disabled')
         self.assertIn('192.0.2.0/24',b.js('document.getElementById("filter-result").textContent'))
         rendered=urlsplit(b.js('document.getElementById("filter-url").textContent'))
-        self.assertEqual(rendered.path,'/bird/v4/AS64496')
+        self.assertEqual(rendered.path,'/bird/v4/AS13335')
         status,body,_=registry.request(rendered.path+'?'+rendered.query)
         self.assertEqual(status,200)
         b.js('document.getElementById("filter-download").click()')
