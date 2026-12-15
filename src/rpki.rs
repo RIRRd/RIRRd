@@ -54,6 +54,8 @@ pub(crate) struct Config {
     #[serde(default = "default_parallel")]
     pub validator_parallel: usize,
     pub max_unsynced_repositories: Option<u64>,
+    #[serde(default)]
+    pub retry_on_sync_regression: bool,
     #[serde(default = "default_timeout")]
     pub validator_timeout_seconds: u32,
 }
@@ -95,8 +97,9 @@ impl Config {
             "choose one RPKI source, tal_dir with cache_dir, or roa_url"
         );
         ensure!(
-            self.max_unsynced_repositories.is_none() || self.tal_dir.is_some(),
-            "max_unsynced_repositories requires native validation"
+            (self.max_unsynced_repositories.is_none() && !self.retry_on_sync_regression)
+                || self.tal_dir.is_some(),
+            "repository thresholds and retry_on_sync_regression require native validation"
         );
         if let Some(url) = &self.roa_url {
             let uri: ureq::http::Uri = url.parse().context("invalid RPKI URL")?;
@@ -551,6 +554,26 @@ fn lock_cache(path: &Path) -> Result<(File, Option<File>)> {
     Ok((directory, legacy))
 }
 
+// A newly worse network outcome can be transient. Avoid another full
+// validation for persistent outages or when the current view is near expiry.
+#[cfg(any(test, target_os = "linux"))]
+fn retry_budget(
+    remaining: Duration,
+    previous: Option<(u64, i64)>,
+    failures: u64,
+) -> Option<Duration> {
+    let (baseline, seconds_until_expiry) = previous?;
+    let available = remaining.as_secs().min(300);
+    (failures > baseline && available >= 90 && seconds_until_expiry > available as i64 + 120)
+        .then_some(Duration::from_secs(available))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn coverage_improved(previous: (u64, u64), retry: (u64, u64)) -> bool {
+    let ((total, failed), (next_total, next_failed)) = (previous, retry);
+    next_total >= total && next_failed < failed
+}
+
 #[cfg(target_os = "linux")]
 fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
     use std::sync::atomic::AtomicBool;
@@ -568,7 +591,8 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
         cfg.validator_timeout_seconds,
     )));
     options.max_parallel = cfg.validator_parallel;
-    let run = irrd_rpki::run(&options, now(), &AtomicBool::new(false))
+    let started = std::time::Instant::now();
+    let mut run = irrd_rpki::run(&options, now(), &AtomicBool::new(false))
         .context("RPKI repository validation")?;
     ensure!(run.fetch.panics == 0, "RPKI repository worker failed");
     let tals = std::fs::read_dir(tal_dir)?
@@ -585,6 +609,42 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
             && run.ta_counts().iter().all(|(_, count, _)| *count > 0),
         "validator did not produce VRPs for every configured trust anchor"
     );
+    let first_failures = run.fetch.unsynced_repositories();
+    let mut retry = "not_requested";
+    if cfg.retry_on_sync_regression && first_failures != 0 {
+        let previous = read_snapshot(cfg)
+            .ok()
+            .and_then(|snapshot| Some((snapshot.unsynced_repositories?, snapshot.expires - now())));
+        let remaining = Duration::from_secs(u64::from(cfg.validator_timeout_seconds))
+            .saturating_sub(started.elapsed());
+        if let Some(budget) = retry_budget(remaining, previous, first_failures) {
+            options.limits = irrd_rpki::fetch::Limits::with_timeout(budget);
+            retry = "no_improvement";
+            // Independent complete publications only. No blending of payloads
+            // across validation passes. The normal thresholds still apply.
+            match irrd_rpki::run(&options, now(), &AtomicBool::new(false)) {
+                Err(_) => retry = "failed",
+                Ok(second)
+                    if second.fetch.panics == 0
+                        && second.ta_counts().len() == tals
+                        && run.ta_counts().iter().zip(second.ta_counts()).all(
+                            |((name, n, _), (other, m, _))| name == other && *m > 0 && *m * 2 >= *n,
+                        )
+                        && coverage_improved(
+                            (run.fetch.repos.len() as u64, first_failures),
+                            (
+                                second.fetch.repos.len() as u64,
+                                second.fetch.unsynced_repositories(),
+                            ),
+                        ) =>
+                {
+                    run = second;
+                    retry = "improved";
+                }
+                Ok(_) => {}
+            }
+        }
+    }
     let repositories = health::Repositories::from_fetch(&run.fetch)?;
     let unsynced = run.fetch.unsynced_repositories();
     if unsynced != 0 {
@@ -600,7 +660,9 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
         },
         "cache_bytes": run.cache_bytes,
         "anchors": run.ta_counts(),
-        "elapsed_seconds": run.elapsed.as_secs()
+        "first_pass_unsynced": first_failures,
+        "retry": retry,
+        "elapsed_seconds": started.elapsed().as_secs()
     });
     let mut data = run.json;
     ensure!(data.first() == Some(&b'{'), "unexpected validator output");
@@ -984,6 +1046,25 @@ mod tests {
         let _next = lock_cache(cache)?;
         assert!(!legacy.exists());
         Ok(())
+    }
+
+    #[test]
+    fn retry_is_bounded_and_never_hides_lost_repositories() {
+        let remaining = Duration::from_secs(800);
+        assert_eq!(
+            retry_budget(remaining, Some((5, 601)), 6),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(retry_budget(remaining, None, 6), None);
+        assert_eq!(retry_budget(remaining, Some((6, 601)), 6), None);
+        assert_eq!(retry_budget(remaining, Some((5, 420)), 6), None);
+        assert_eq!(
+            retry_budget(Duration::from_secs(89), Some((5, 601)), 6),
+            None
+        );
+        assert!(!coverage_improved((127, 6), (126, 5)));
+        assert!(!coverage_improved((127, 6), (128, 6)));
+        assert!(coverage_improved((127, 6), (127, 5)));
     }
 
     #[test]

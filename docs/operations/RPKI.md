@@ -160,3 +160,22 @@ Router keys and BGP session management are outside this interface.
 The validator, export parsing and RTR protocol crates are pinned to
 [paradoxnetworks/rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
 Review versions and license notices when packaging or updating dependencies.
+
+### Optional retry on a regression
+
+For native validation only, set `retry_on_sync_regression = true` to allow
+one extra validation pass when the new unsynced count exceeds the previous
+current publication's count. It defaults to false. A new cache, an expired
+snapshot and a persistent outage at the same count cannot trigger a retry.
+The retry uses the lesser of 300 seconds and the remaining validation time
+budget. It needs at least 90 seconds and a further 120 seconds of validity
+on the prior publication.
+
+This is a full network pass and increases upstream traffic. Use it only on
+a schedule with adequate headroom. The second result must have all configured
+trust anchors, no worker panic, no major per-anchor drop, at least as many
+repositories and fewer unsynced outcomes. The publisher still applies normal
+age, count, rollback, SLURM and strict coverage checks to one complete
+snapshot. The CLI reports `first_pass_unsynced`, `retry`, the selected
+publication and total elapsed time. A better count alone cannot establish
+that a specific publisher recovered. Compare the failed host list as well.
