@@ -1594,7 +1594,13 @@ impl Store {
 
     /// Find up to `limit` objects by their key in the given source priority order.
     pub fn exact(&self, key: &str, sources: &[String], limit: usize) -> Result<Vec<Object>> {
-        self.exact_keys(std::iter::once(key.to_uppercase()), sources, &[], limit)
+        self.exact_keys(
+            std::iter::once(key.to_uppercase()),
+            sources,
+            &[],
+            limit,
+            ExactFields::Complete,
+        )
     }
 
     /// Find objects for all keys in one read snapshot, optionally restricted by class.
@@ -1605,15 +1611,32 @@ impl Store {
         classes: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        self.exact_object_fields(keys, sources, classes, limit, ExactFields::Complete)
+    }
+
+    pub(crate) fn exact_object_fields(
+        &self,
+        keys: &[String],
+        sources: &[String],
+        classes: &[String],
+        limit: usize,
+        fields: ExactFields,
+    ) -> Result<Vec<Object>> {
         if let [key] = keys {
-            return self.exact_keys(std::iter::once(key.to_uppercase()), sources, classes, limit);
+            return self.exact_keys(
+                std::iter::once(key.to_uppercase()),
+                sources,
+                classes,
+                limit,
+                fields,
+            );
         }
         let mut seen = HashSet::new();
         let keys = keys
             .iter()
             .map(|key| key.to_uppercase())
             .filter(|key| seen.insert(key.clone()));
-        self.exact_keys(keys, sources, classes, limit)
+        self.exact_keys(keys, sources, classes, limit, fields)
     }
 
     fn exact_keys(
@@ -1622,6 +1645,7 @@ impl Store {
         sources: &[String],
         classes: &[String],
         limit: usize,
+        fields: ExactFields,
     ) -> Result<Vec<Object>> {
         if limit == 0 || sources.is_empty() {
             return Ok(Vec::new());
@@ -1650,6 +1674,7 @@ impl Store {
                         &key,
                         &mut remaining_bytes,
                         &visibility,
+                        fields,
                     )? {
                         objects.push(object);
                         if objects.len() == limit {
@@ -1669,9 +1694,16 @@ impl Store {
                     if (classes.is_empty() || classes.iter().any(|filter| filter == class))
                         && visibility.object(class, &key)?
                     {
-                        let object =
-                            read_query_object(&records, source, class, &key, &mut remaining_bytes)?
-                                .context("exact lookup index points to a missing object")?;
+                        let object = read_visible_object(
+                            &records,
+                            source,
+                            class,
+                            &key,
+                            &mut remaining_bytes,
+                            &Default::default(),
+                            fields,
+                        )?
+                        .context("exact lookup index points to a missing object")?;
                         objects.push(object);
                         if objects.len() == limit {
                             return Ok(objects);
@@ -1778,6 +1810,7 @@ impl Store {
                 key,
                 &mut remaining_bytes,
                 &visibility,
+                ExactFields::Complete,
             )? {
                 return Ok(Some(object));
             }
@@ -1831,6 +1864,7 @@ impl Store {
                     key,
                     text.value(),
                     &mut remaining_bytes,
+                    ExactFields::Complete,
                 )?);
                 if routes.len() == limit {
                     return Ok(routes);
@@ -3241,6 +3275,14 @@ fn route_index_parts<'a>(class: &str, key: &'a str) -> Result<Option<(&'a str, &
 /// Stored snapshot records can be much larger than the public response budget.
 pub(crate) const MAX_QUERY_OBJECT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Exact metadata queries still pay the full stored-record byte budget.
+/// Identity-only projections never copy potentially sensitive RPSL text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExactFields {
+    Complete,
+    Identity,
+}
+
 /// Bound typed lookup extraction before allocating member vectors. Large
 /// irrelevant remarks are cheap, but millions of repeated members are not.
 fn bound_set_lookup_values(text: &str) -> Result<()> {
@@ -3287,6 +3329,7 @@ fn materialize_query_object(
     key: &str,
     text: &str,
     remaining_bytes: &mut usize,
+    fields: ExactFields,
 ) -> Result<Object> {
     // Do not clone any record content until every owned string fits. A failure
     // aborts the whole lookup rather than returning a truncated object list.
@@ -3303,7 +3346,10 @@ fn materialize_query_object(
         source: source.to_owned(),
         class: class.to_owned(),
         key: key.to_owned(),
-        text: text.to_owned(),
+        text: match fields {
+            ExactFields::Complete => text.to_owned(),
+            ExactFields::Identity => String::new(),
+        },
     })
 }
 
@@ -3314,6 +3360,7 @@ fn read_visible_object(
     key: &str,
     remaining_bytes: &mut usize,
     visibility: &crate::rov_filter::Visibility,
+    fields: ExactFields,
 ) -> Result<Option<Object>> {
     let Some(text) = records.get((source, class, key))? else {
         return Ok(None);
@@ -3321,7 +3368,7 @@ fn read_visible_object(
     if !visibility.object(class, key)? {
         return Ok(None);
     }
-    materialize_query_object(source, class, key, text.value(), remaining_bytes).map(Some)
+    materialize_query_object(source, class, key, text.value(), remaining_bytes, fields).map(Some)
 }
 
 pub(crate) fn read_query_object(
@@ -3338,6 +3385,7 @@ pub(crate) fn read_query_object(
         key,
         remaining_bytes,
         &Default::default(),
+        ExactFields::Complete,
     )
 }
 
@@ -3726,6 +3774,13 @@ mod tests {
                 &sources,
                 &["route".into()],
                 17,
+            ),
+            store.exact_object_fields(
+                &["192.0.2.0/24AS64496".into()],
+                &sources,
+                &["route".into()],
+                17,
+                ExactFields::Identity,
             ),
             store.inverse("mnt-by", "TEST-MNT", &sources, 129),
             store.inverse("origin", "AS64496", &sources, 17),
@@ -4733,6 +4788,22 @@ mod tests {
                     store.exact_objects(inputs, &sources, &classes[..1], limit)?,
                     store.exact_objects(inputs, &sources, &classes, limit)?,
                 );
+                for filters in [&classes[..1], &classes[..], &classes[..0]] {
+                    let mut expected = store.exact_objects(inputs, &sources, filters, limit)?;
+                    for object in &mut expected {
+                        object.text.clear();
+                    }
+                    assert_eq!(
+                        store.exact_object_fields(
+                            inputs,
+                            &sources,
+                            filters,
+                            limit,
+                            ExactFields::Identity,
+                        )?,
+                        expected,
+                    );
+                }
             }
         }
         Ok(())

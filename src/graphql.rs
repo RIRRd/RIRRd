@@ -36,7 +36,7 @@ use crate::{
     query_sources::{self, SourceAliases},
     rpsl::Object,
     sets::{self, recursive_members_at_root, routes_for_as_set_with_budget},
-    storage::{InverseFilter, QueryView, Store},
+    storage::{ExactFields, InverseFilter, QueryView, Store},
 };
 
 // HTTP operations already execute on a blocking worker. Reuse that worker for
@@ -764,6 +764,21 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
 
+    // Derive the projection from validated field names, including fragment
+    // selections. Aliases do not change the underlying name. Every other
+    // field keeps the normal materialization and public text redaction.
+    let fields = if filters.is_empty()
+        && statuses.is_none()
+        && ctx.field().selection_set().all(|field| {
+            matches!(
+                field.name(),
+                "rpslPk" | "objectClass" | "source" | "__typename"
+            )
+        }) {
+        ExactFields::Identity
+    } else {
+        ExactFields::Complete
+    };
     let records = lookup
         .run(
             ctx.data::<QueryView>()?.clone(),
@@ -780,7 +795,13 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                         limit,
                     )?
                 } else if filters.is_empty() {
-                    store.exact_objects(&keys.unwrap_or_default(), &sources, &classes, limit)?
+                    store.exact_object_fields(
+                        &keys.unwrap_or_default(),
+                        &sources,
+                        &classes,
+                        limit,
+                        fields,
+                    )?
                 } else {
                     store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)?
                 };
@@ -789,7 +810,10 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                 Ok(records
                     .into_iter()
                     .map(|record| {
-                        let status = store.rpki_status(&record.class, &record.key);
+                        let status = match fields {
+                            ExactFields::Complete => store.rpki_status(&record.class, &record.key),
+                            ExactFields::Identity => None,
+                        };
                         (record, status)
                     })
                     .collect::<Vec<_>>())
@@ -3056,6 +3080,41 @@ mod tests {
                 "router":[{"inetRtr":"R1.EXAMPLE","localAs":"AS64496","alias":["ALIAS.EXAMPLE"],"memberOf":["AS64496:RTRS-DEMO"]}]
             })
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_projection_uses_field_names_and_keeps_public_text_redacted() -> Result<()> {
+        let (_directory, schema) = test_schema()?;
+        for include in [false, true] {
+            let request: Request = serde_json::from_value(json!({
+                "query": r#"query Project($include: Boolean!) {
+                    m: rpslObjects(rpslPk:["TEST-MNT"]) {
+                        __typename objectText:rpslPk ...PublicDetails
+                    }
+                    a: rpslObjects(rpslPk:["AS64496"], objectClass:["aut-num"]) {
+                        source ... on RPSLAutNum { rpslPk:asName }
+                    }
+                }
+                fragment PublicDetails on RPSLObject {
+                    rpslPk:objectText @include(if:$include)
+                }"#,
+                "variables": {"include":include},
+            }))?;
+            let response = schema.execute(request).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            let mut mntner = json!({"__typename":"RPSLMntner","objectText":"TEST-MNT"});
+            if include {
+                mntner["rpslPk"] = json!("mntner: TEST-MNT\nsource: TEST");
+            }
+            assert_eq!(
+                serde_json::to_value(response.data)?,
+                json!({"m":[mntner],"a":[
+                    {"source":"TEST","rpslPk":"EXAMPLE"},
+                    {"source":"OTHER","rpslPk":"OTHER"}
+                ]})
+            );
+        }
         Ok(())
     }
 
