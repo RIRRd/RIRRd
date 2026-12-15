@@ -22,3 +22,30 @@ class BrowserStartup(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):os.kill(pid,0)
     def test_timeout_cleans_up_browser(self):self.check_failure(False)
     def test_bad_devtools_output_cleans_up_browser(self):self.check_failure(True)
+
+
+class NavigationWait(unittest.TestCase):
+    def test_retries_lost_context_within_one_deadline(self):
+        from unittest.mock import Mock, patch
+        browser = object.__new__(Browser)
+        lost = RuntimeError({'code': -32000, 'message': 'Inspected target navigated or closed'})
+        browser.js = Mock(side_effect=[lost, True])
+        with patch('check_dashboard.time.monotonic', side_effect=[0, 0, 3]):
+            browser.wait('document.readyState==="complete"')
+        self.assertEqual(browser.js.call_count, 2)
+        self.assertIn('Date.now()+7000;', browser.js.call_args.args[0])
+        browser.js = Mock(side_effect=lost)
+        with patch('check_dashboard.time.monotonic', side_effect=[0, 0, 11]):
+            with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                browser.wait('false')
+        self.assertEqual(browser.js.call_count, 1)
+
+    def test_does_not_retry_page_or_protocol_errors(self):
+        from unittest.mock import Mock
+        browser = object.__new__(Browser)
+        for detail in ['script failed', {'code': -32000, 'message': 'unknown'},
+                       {'message': 'Inspected target navigated or closed'}]:
+            browser.js = Mock(side_effect=RuntimeError(detail))
+            with self.assertRaises(RuntimeError):
+                browser.wait('false')
+            self.assertEqual(browser.js.call_count, 1)
