@@ -39,10 +39,10 @@ open until the stated behaviour and safety checks are demonstrated.
 
 Development-only RPKI support validates repositories or ingests trusted JSON,
 publishes fresh origin/ASPA status and optional RTR, and pins one validator view
-per request. [WHOIS/GraphQL status](RPKI_QUERY_STATUS.md) is report-only by default;
-`rpkiRovFilter` remains false. IRRd pseudo-source records, default ROV suppression,
-authoritative ROA admission, notification and journal transitions are not
-implemented by this interface. See [operation and limits](../operations/RPKI.md).
+per request. [WHOIS/GraphQL status](RPKI_QUERY_STATUS.md) is report-only by default.
+Operators may enable invalid-route suppression with session and GraphQL
+diagnostic overrides. IRRd pseudo-source records, notifications and journal
+transitions remain outside this query policy. See [operation and limits](../operations/RPKI.md).
 
 Beta.5 adds a filtered RIPE NRTMv3 regression for `poem`/`poetic-form`: validate
 framing, source and object structure, exclude the records through the configured

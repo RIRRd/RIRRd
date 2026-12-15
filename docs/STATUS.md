@@ -18,12 +18,12 @@ are maintained in a separate private repository.
 ## Optional RPKI on development builds
 
 Development adds repository validation or trusted JSON export ingestion, optional
-SLURM, report-only route status, origin/ASPA lookup APIs and an explicitly bound
+SLURM, route status and optional invalid-route suppression, origin/ASPA lookup APIs and an explicitly bound
 RTR listener. Without configuration these features are disabled. A request pins
-one validator generation with its registry view; invalid routes remain visible
+one validator generation with its registry view. Invalid routes remain visible
 by default. Expired or unavailable validation does not become a `not_found`
 result. This does not restore the retired authoritative ROA-file admission policy
-or implement IRRd pseudo-source, suppression and journal-transition parity.
+or implement IRRd pseudo-source and journal-transition parity.
 See [RPKI operation](operations/RPKI.md) and
 [WHOIS/GraphQL semantics](compatibility/RPKI_QUERY_STATUS.md).
 

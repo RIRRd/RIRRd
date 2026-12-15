@@ -8,8 +8,14 @@ A separate process validates repositories or downloads a trusted JSON export.
 The IRR server reads that local publication. Mirror transactions, persisted
 objects and advertised serials remain independent. Authoritative updates use
 RPKI only on sources explicitly selected for admission checks.
-In particular, an invalid route is still visible unless a client explicitly
-selects other states. See the [WHOIS and GraphQL contract](../compatibility/RPKI_QUERY_STATUS.md).
+Query status is report-only by default. To hide invalid registrations from
+public query results, set `rpki_rov_filter = true` before any TOML section or
+use `server --rpki-rov-filter`. Supply `[rpki]` or `--rpki-config` in either
+case. Ensure a current publication is available first. Filtered route queries
+fail when the validator is unavailable. Review the
+[WHOIS and GraphQL diagnostic overrides](../compatibility/RPKI_QUERY_STATUS.md)
+before enabling this option. Suppression is a result-selection policy, so
+authorised diagnostics can still see invalid records.
 
 ## Choose an input
 
