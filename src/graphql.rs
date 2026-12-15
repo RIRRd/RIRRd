@@ -1880,6 +1880,7 @@ pub struct HttpServiceConfig {
     pub whois_sources: Option<Vec<String>>,
     pub public_queries: bool,
     pub public_policy: crate::config::PublicHttpPolicy,
+    pub prefix_lists: crate::prefix_lists::Config,
 }
 
 pub async fn serve(
@@ -1898,6 +1899,7 @@ pub async fn serve(
         whois_sources,
         public_queries,
         public_policy,
+        prefix_lists,
     } = config;
     let schema = schema_builder(store.clone(), sources.clone(), authoritative_sources)
         .data(query_sources::visible(&sources, &source_aliases))
@@ -1929,7 +1931,17 @@ pub async fn serve(
             timeout,
         ));
     }
-    app = app.merge(crate::dashboard::router(dashboard, store.clone())?);
+    app = app.merge(crate::dashboard::router(
+        dashboard,
+        store.clone(),
+        prefix_lists.enabled,
+    )?);
+    app = app.merge(crate::prefix_lists::router(
+        store.clone(),
+        &sources,
+        prefix_lists,
+        timeout,
+    ));
     app = app.merge(crate::rpki::router(store.clone()));
     let public =
         public_queries.then(|| crate::public_http::PublicHttp::new(timeout, public_policy));
@@ -2033,6 +2045,7 @@ mod tests {
             whois_sources: None,
             public_queries: false,
             public_policy: Default::default(),
+            prefix_lists: crate::prefix_lists::Config::default(),
             dashboard: crate::dashboard::Metadata {
                 mode: "live",
                 version: env!("CARGO_PKG_VERSION"),

@@ -12,8 +12,9 @@ text rather than a reconstructed upstream copyright notice.
 
 RIRRd uses irrd-bgp, irrd-core, irrd-metrics, irrd-rpki (Linux) and irrd-rtr from
 [ParadoxNetworks rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
-The pinned components provide passive BGP collection, RPKI validation, SLURM support, metrics
-and the router protocol. The [BSD licence](licenses/ParadoxNetworks-BSD-2-Clause.txt)
+The pinned components provide passive BGP collection, RPKI parsing and validation, SLURM support, metrics,
+the router protocol and native prefix-list and AS-path rendering through the
+bgpq4 1.12 port in irrd-core. The [BSD licence](licenses/ParadoxNetworks-BSD-2-Clause.txt)
 and [upstream notices](licenses/ParadoxNetworks-third-party-notices.md) accompany
 these dependencies. The upstream notices also describe components outside the
 RIRRd binary.

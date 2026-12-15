@@ -41,10 +41,17 @@ async fn headers(request: Request, next: Next) -> Response {
     response
 }
 
-pub fn router(metadata: Metadata, store: std::sync::Arc<crate::storage::Store>) -> Result<Router> {
+pub fn router(
+    metadata: Metadata,
+    store: std::sync::Arc<crate::storage::Store>,
+    prefix_lists: bool,
+) -> Result<Router> {
     let mut metadata = serde_json::to_value(metadata)?;
     if store.bgp.get().is_some() {
         metadata["bgp"] = true.into();
+    }
+    if prefix_lists {
+        metadata["prefix_lists"] = true.into();
     }
     if store.rpki_configured {
         metadata["rpki"] = true.into();

@@ -502,7 +502,7 @@ impl Store {
             .cloned()
     }
 
-    fn query_rpki(&self) -> Option<Arc<crate::rpki::Snapshot>> {
+    pub(crate) fn query_rpki(&self) -> Option<Arc<crate::rpki::Snapshot>> {
         QUERY_VIEW.with(|active| match active.borrow().as_ref() {
             Some(view) if Arc::ptr_eq(&view.registry, &self.query_gate) => view.rpki.clone(),
             Some(_) => None,
@@ -719,6 +719,10 @@ impl Store {
     pub fn with_legacy_md5_sources(mut self, sources: HashSet<String>) -> Self {
         self.legacy_md5_sources = sources;
         self
+    }
+
+    pub(crate) fn route_in_scope(&self, source: &str, prefix: &str, origin: u32) -> Result<bool> {
+        self.route_policy.in_scope(source, prefix, origin)
     }
 
     pub fn with_route_policy(mut self, policy: RoutePolicy) -> Self {

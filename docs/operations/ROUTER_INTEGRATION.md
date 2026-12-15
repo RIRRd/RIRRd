@@ -5,6 +5,9 @@ produces routing policy that BIRD or FRR can consume. Changing an IRR endpoint i
 normally a change to the generator's `-h` argument and its explicit `-S` source
 selection, followed by validation of the candidate router configuration.
 
+The optional [native HTTP generator](NATIVE_PREFIX_LISTS.md) can also produce
+prefix lists and AS paths directly on an enabled listener.
+
 This is a development integration guide. The experimental public test service uses
 `irrd.tools:43` for read-only TCP WHOIS and bgpq4, and
 https://irrd.tools/dashboard/ for live queries/status. Check the source list and

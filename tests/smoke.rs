@@ -3324,3 +3324,125 @@ fn source_aliases_preserve_priority_and_obey_transport_scope() {
         );
     }
 }
+
+#[test]
+fn native_prefix_lists_are_opt_in_scoped_and_covered_by_forwarded_admission() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    let base = r#"database = "registry.redb"
+sources = ["RIPE", "HIDDEN"]
+http_sources = ["RIPE"]
+listen = "127.0.0.1:0"
+http_listen = "127.0.0.1:0"
+http_public_queries = true
+max_connections = 4
+io_timeout_seconds = 5
+max_snapshot_bytes = 65536
+[http_public_policy]
+rate_per_second = 1000
+burst = 100
+"#;
+    fs::write(&config, base).unwrap();
+    for (source, prefix) in [("RIPE", "192.0.2.0/24"), ("HIDDEN", "198.51.100.0/24")] {
+        let fixture = workspace.path().join("routes.rpsl");
+        fs::write(&fixture,format!(
+            "as-set: AS13335:AS-CUST\nmembers: AS13335\nsource: {source}\n\nroute: {prefix}\norigin: AS13335\nsource: {source}\n\nroute6: 2001:db8::/32\norigin: AS13335\nsource: {source}\n\n"
+        )).unwrap();
+        successful(
+            cli(&config)
+                .args(["import", "snapshot", "--source", source, "--file"])
+                .arg(&fixture)
+                .output()
+                .unwrap(),
+        );
+    }
+    let get = |address, path: &str, forwarded: bool| {
+        let client = if forwarded {
+            "X-RIRRd-Client: 192.0.2.1\r\n"
+        } else {
+            ""
+        };
+        whois(
+            address,
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{client}Connection: close\r\n\r\n")
+                .as_bytes(),
+        )
+    };
+    let json = |raw: String| {
+        assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+        serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    {
+        let (_server, address) = Server::start_listener(&config, "GraphQL listening");
+        assert_eq!(
+            json(get(address, "/api/prefix-lists", true)),
+            serde_json::json!({"enabled":false})
+        );
+        assert!(get(address, "/cisco/v4/AS13335", true).starts_with("HTTP/1.1 404"));
+    }
+    fs::write(&config, format!("{base}\n[prefix_lists]\nenabled = true\n")).unwrap();
+    {
+        let (_server, address) = Server::start_listener(&config, "GraphQL listening");
+        let metadata = json(get(address, "/api/prefix-lists", true));
+        assert_eq!(metadata["enabled"], true);
+        assert_eq!(metadata["available_sources"], serde_json::json!(["RIPE"]));
+        assert_eq!(metadata["sources"], serde_json::json!(["RIPE"]));
+        assert_eq!(metadata["vendors"].as_array().unwrap().len(), 19);
+        assert_eq!(
+            json(get(address, "/ui/meta.json", false))["prefix_lists"],
+            true
+        );
+        let hit = get(
+            address,
+            "/json/v4/AS13335_AS-CUST?name=example&sources=ripe",
+            true,
+        );
+        assert!(hit.to_ascii_lowercase().contains("x-rirrd-rpki: disabled"));
+        let hit = json(hit);
+        assert_eq!(hit["example"].as_array().unwrap().len(), 1);
+        assert_eq!(hit["example"][0]["prefix"], "192.0.2.0/24");
+        let six = json(get(address, "/json/v6/AS13335", true));
+        assert_eq!(six["NN"][0]["prefix"], "2001:db8::/32");
+        let cisco = get(address, "/cisco/v4/AS13335", true);
+        assert!(
+            cisco.contains("ip prefix-list NN permit 192.0.2.0/24"),
+            "{cisco}"
+        );
+        assert!(
+            get(address, "/cisco/as-path-in/AS13335:AS-CUST?asn=15169", true).contains("13335")
+        );
+        for path in [
+            "/json/v4/AS13335?sources=HIDDEN",
+            "/cisco/v4/AS13335?name=hello%0D%0Afoo",
+            "/cisco/v4/AS13335?name=a&name=b",
+            "/cisco/v4/AS13335?aggregate=maybe",
+            "/json/v4/AS13335?unknown=option",
+            "/json/as-path-out/AS13335",
+            "/json/as-path-in/AS13335_AS-CUST",
+            "/ext-acl/v6/AS13335",
+        ] {
+            let reply = get(address, path, true);
+            assert!(reply.starts_with("HTTP/1.1 400"), "{path} {reply}");
+            assert!(!reply.contains("198.51.100.0"));
+        }
+        for path in [
+            "/ui/meta.json",
+            "/bad/v4/AS13335",
+            "/json/v4/AS13335/suffix",
+            "/json/v4/AS%2F",
+        ] {
+            assert!(
+                get(address, path, true).starts_with("HTTP/1.1 404"),
+                "{path}"
+            );
+        }
+    }
+    fs::write(
+        &config,
+        format!("{base}\n[prefix_lists]\nenabled=true\nsources=[\"HIDDEN\"]\n"),
+    )
+    .unwrap();
+    let denied = cli(&config).args(["config", "check"]).output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP-visible"));
+}

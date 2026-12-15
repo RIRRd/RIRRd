@@ -24,6 +24,8 @@ pub struct Config {
     pub bgp: Option<crate::bgp::Config>,
     pub rpki: Option<crate::rpki::Config>,
     #[serde(default)]
+    pub prefix_lists: crate::prefix_lists::Config,
+    #[serde(default)]
     pub node: NodeConfig,
     pub database: PathBuf,
     /// Private Unix control socket for trusted online snapshot reconciliation.
@@ -170,6 +172,15 @@ impl Config {
         self.database_cache_mib * 1024 * 1024
     }
 
+    pub fn check_prefix_lists(&self) -> Result<()> {
+        ensure!(
+            !self.prefix_lists.enabled || self.http_listen.is_some(),
+            "prefix lists require an HTTP listener"
+        );
+        self.prefix_lists
+            .validate(self.http_sources.as_deref().unwrap_or(&self.sources))
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
@@ -182,6 +193,7 @@ impl Config {
                 "BGP observations require the local HTTP listener"
             );
         }
+        config.check_prefix_lists()?;
         if let Some(rpki) = &config.rpki {
             rpki.check(&config.database)?;
         }

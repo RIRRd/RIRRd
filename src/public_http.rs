@@ -350,15 +350,16 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
     };
     let path = request.uri().path();
     let permitted = (request.method() == Method::GET
-        && [
-            "/v1/whois/",
-            "/v1/irr/objects",
-            crate::rpki::STATUS_PATH,
-            crate::rpki::VALIDATE_PATH,
-            crate::rpki::ASPA_PATH,
-            crate::rpki::ORIGIN_PATH,
-        ]
-        .contains(&path))
+        && (crate::prefix_lists::public_path(path)
+            || [
+                "/v1/whois/",
+                "/v1/irr/objects",
+                crate::rpki::STATUS_PATH,
+                crate::rpki::VALIDATE_PATH,
+                crate::rpki::ASPA_PATH,
+                crate::rpki::ORIGIN_PATH,
+            ]
+            .contains(&path)))
         || (request.method() == Method::POST
             && path == "/graphql/"
             && request.uri().query().is_none());

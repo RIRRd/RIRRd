@@ -27,15 +27,20 @@ impl RoutePolicy {
         })
     }
 
-    pub fn validate(&self, source: &str, prefix: &str, origin: u32) -> Result<()> {
+    pub(crate) fn in_scope(&self, source: &str, prefix: &str, origin: u32) -> Result<bool> {
         if let Some(scope) = &self.scope
             && !self.scope_exempt.contains(source)
         {
-            ensure!(
-                !scope.rejects_route(prefix, origin)?,
-                "route is outside the authoritative scope policy"
-            );
+            return Ok(!scope.rejects_route(prefix, origin)?);
         }
+        Ok(true)
+    }
+
+    pub fn validate(&self, source: &str, prefix: &str, origin: u32) -> Result<()> {
+        ensure!(
+            self.in_scope(source, prefix, origin)?,
+            "route is outside the authoritative scope policy"
+        );
         Ok(())
     }
 }

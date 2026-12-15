@@ -21,6 +21,7 @@ mod nrtm4_remote;
 mod nrtm4_state;
 mod nrtm_client;
 mod operations;
+mod prefix_lists;
 mod public_http;
 mod query_sources;
 mod route_policy;
@@ -92,6 +93,9 @@ enum Command {
         command: rpki::Command,
     },
     Server {
+        /// Enable native read-only HTTP prefix-list and AS-path generation.
+        #[arg(long)]
+        prefix_lists: bool,
         /// Build a separate verified candidate from a stable read snapshot while serving.
         #[arg(long)]
         repack_to: Option<PathBuf>,
@@ -672,9 +676,14 @@ fn main() -> Result<()> {
         }
 
         Command::Server {
+            prefix_lists,
             repack_to,
             repack_cache_mib,
         } => {
+            if prefix_lists {
+                config.prefix_lists.enabled = true;
+                config.check_prefix_lists()?;
+            }
             let maintenance = repack_to
                 .map(|path| -> Result<_> {
                     backup::require_absent(&path)?;
@@ -1079,6 +1088,7 @@ async fn serve(
                 whois_sources: config.http_whois_sources.clone(),
                 public_queries: config.http_public_queries,
                 public_policy: config.http_public_policy,
+                prefix_lists: config.prefix_lists.clone(),
                 dashboard: dashboard::Metadata {
                     mode: "live",
                     version: env!("CARGO_PKG_VERSION"),
