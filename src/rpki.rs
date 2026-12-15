@@ -612,3 +612,101 @@ pub(crate) fn router(store: Arc<Store>) -> Router {
         .route(ASPA_PATH, get(aspa))
         .with_state(store)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpsl::parse_snapshot;
+
+    fn config(dir: &Path) -> Config {
+        let mut cfg: Config = toml::from_str("export = 'validated.json'").unwrap();
+        cfg.export = dir.join("validated.json");
+        cfg
+    }
+    fn publication(asn: u32, built: i64) -> Value {
+        json!({"metadata":{"generated":built},
+            "roas":[
+                {"prefix":"192.0.2.0/24","asn":asn,"maxLength":25,"ta":"test"},
+                {"prefix":"2001:db8::/32","asn":"AS64498","maxLength":48,"ta":"test"},
+                {"prefix":"198.51.100.0/24","asn":0,"maxLength":24,"ta":"test"}
+            ],
+            "aspas":[{"customer_asid":64496,"providers":[64497,64498]}]})
+    }
+    fn install(cfg: &Config, data: Value) -> Result<Snapshot> {
+        std::fs::write(&cfg.export, data.to_string())?;
+        read_snapshot(cfg)
+    }
+
+    #[test]
+    fn validation_reasons_expiry_and_source_guards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let t = now();
+        let s = install(&cfg, publication(64496, t))?;
+        for (prefix, origin, status, reason) in [
+            ("192.0.2.0/25", 64496, "valid", "authorized"),
+            ("192.0.2.0/26", 64496, "invalid", "invalid_length"),
+            ("192.0.2.0/24", 64497, "invalid", "invalid_asn"),
+            ("2001:db8:1::/48", 64498, "valid", "authorized"),
+            ("2001:db8:1::/49", 64498, "invalid", "invalid_length"),
+            ("198.51.100.0/24", 0, "invalid", "invalid_asn"),
+            ("203.0.113.0/24", 64496, "not_found", "no_covering_roa"),
+        ] {
+            let detail = s.explain(Prefix::parse(prefix).unwrap(), origin);
+            assert_eq!(detail["status"], status);
+            assert_eq!(detail["reason"], reason);
+            assert_eq!(s.status(prefix, origin), Some(status));
+        }
+        assert_eq!(s.aspas[&64496], [64497, 64498]);
+        assert_eq!(s.rtr_values().len(), 3);
+        assert!(install(&cfg, publication(64496, t - 86401)).is_err());
+        assert!(install(&cfg, publication(64496, t + 600)).is_err());
+        let mut expired = publication(64496, t);
+        expired["roas"][0]["expires"] = (t - 1).into();
+        let reduced = install(&cfg, expired)?;
+        assert_eq!(reduced.vrps, 2);
+        assert!(check_replacement(&s, &reduced).is_err());
+        assert!(install(&cfg, json!({"roas":[],"metadata":{"generated":t}})).is_err());
+        cfg.roa_url = Some("http://invalid.example/vrps.json".into());
+        assert!(cfg.check(Path::new("registry.redb")).is_err());
+        cfg.roa_url = None;
+        cfg.tal_dir = Some(dir.path().into());
+        assert!(cfg.check(Path::new("registry.redb")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn queries_pin_validation_and_filter_before_record_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let store = Store::open(&dir.path().join("test.redb"))?.with_rpki(true);
+        let sources = ["TEST".to_owned()];
+        let keys = [
+            "192.0.2.0/24AS64496".to_owned(),
+            "192.0.2.0/24AS64497".to_owned(),
+        ];
+        store.replace_source(
+            "TEST",
+            [64496, 64497].map(|asn| {
+                parse_snapshot(&format!(
+                    "route: 192.0.2.0/24\norigin: AS{asn}\nsource: TEST\n"
+                ))
+                .map_err(anyhow::Error::msg)
+            }),
+        )?;
+        let empty = store.query_view()?;
+        store.publish_rpki(Some(Arc::new(install(&cfg, publication(64497, now()))?)));
+        let first = store.query_view()?;
+        store.publish_rpki(Some(Arc::new(install(&cfg, publication(64496, now()))?)));
+        let second = store.query_view()?;
+        let valid =
+            || store.filtered_objects_rpki(Some(&keys), &sources, &[], &[], &["valid".into()], 1);
+        assert!(empty.run(valid)?.is_empty());
+        assert_eq!(first.run(valid)?[0].key, keys[1]);
+        assert_eq!(second.run(valid)?[0].key, keys[0]);
+        store.publish_rpki(None);
+        assert_eq!(second.run(valid)?[0].key, keys[0]);
+        assert!(store.query_view()?.run(valid)?.is_empty());
+        Ok(())
+    }
+}
