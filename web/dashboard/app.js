@@ -120,6 +120,9 @@
   function badge(label, warning = false) {
     const item = document.createElement('span'); item.className = 'badge' + (warning ? ' warning' : ''); item.textContent = label; return item;
   }
+  function archived(row) {
+    return !row.mirror && row.downloads?.some(file => Number.isSafeInteger(file.archived_at_serial) && file.archived_at_serial > 0);
+  }
   function health(row) {
     if (row.state !== 'loaded') return ['Unavailable', true];
     const mirror = row.mirror;
@@ -137,7 +140,9 @@
     const checked = Date.parse(row.snapshot_reconciled_at || row.imported_at);
     if (!Number.isFinite(checked) || checked > Date.now() + 60000) return ['Snapshot age unknown', true];
     const stale = Date.now() - checked > 48 * 3600000;
-    return stale ? ['Snapshot check overdue', true] : row.snapshot_reconciled_at ? ['Snapshot checked', false] : ['Scheduled snapshot', false];
+    if (stale) return ['Snapshot check overdue', true];
+    if (archived(row)) return ['Pinned archive', false];
+    return row.snapshot_reconciled_at ? ['Snapshot checked', false] : ['Scheduled snapshot', false];
   }
   function refreshSummary(state) {
     if (!state || typeof state !== 'object') return null;
@@ -175,12 +180,13 @@
   function renderSources() {
     const rows = sourceRows(), filter = el('source-search').value.toUpperCase();
     el('source-rows').replaceChildren(); el('overview-sources').replaceChildren();
-    let incremental = 0, warnings = 0;
+    let incremental = 0, warnings = 0, archives = 0;
     const strip = el('health-strip');
     strip.replaceChildren();
     for (const row of rows) {
       const [mode, warning] = health(row); if (mode === 'Live updates') incremental++;
       if (warning) warnings++;
+      if (mode === 'Pinned archive') archives++;
       const kind = warning ? 'warning' : row.mirror ? 'mirror' : 'snapshot';
       const segment = document.createElement('span');
       segment.className = kind;
@@ -202,8 +208,9 @@
     text('source-count', rows.length);
     text('source-summary', warnings ? warnings + (warnings === 1 ? ' needs attention' : ' need attention') : 'No alerts reported');
     el('source-summary').classList.toggle('attention', warnings > 0);
-    const other = rows.length - incremental - warnings;
+    const other = rows.length - incremental - warnings - archives;
     const summary = [incremental + ' following', other + (publicMode() ? ' snapshot' : ' local') + (other === 1 || !publicMode() ? '' : 's')];
+    if (archives) summary.push(archives + (archives === 1 ? ' archive' : ' archives'));
     if (warnings) summary.push(warnings + ' to check');
     text('freshness-summary', summary.join('  \u00b7  '));
     const retained = latest?.classes || metadata.retained_classes;
@@ -256,6 +263,17 @@
     }
     for (const file of row.downloads || []) {
       const details = document.createElement('details'), title = document.createElement('summary'), info = document.createElement('p'), hash = document.createElement('pre');
+      if (Number.isSafeInteger(file.archived_at_serial) && file.archived_at_serial > 0) {
+        const provenance = document.createElement('p');
+        provenance.textContent = 'Pinned archive at serial ' + file.archived_at_serial + '. Snapshot checks confirm the archived data. They do not indicate new registrations.';
+        out.append(provenance);
+      }
+      if (file.recovery_sha256 && file.empty_response_sha256) {
+        const provenance = document.createElement('p');
+        provenance.textContent = 'The upstream returned an empty snapshot. This source resumed from a verified baseline of ' +
+          count(file.records_received) + ' records at serial ' + file.mirror_serial + '. Check mirror status for subsequent updates.';
+        out.append(provenance);
+      }
       details.dataset.receipt = file.url;
       title.textContent = 'Publication receipt · ' + (file.url.split('/').pop() || row.source);
       const publication = file.last_modified ? ' · publisher snapshot modified ' + file.last_modified : '';
@@ -265,7 +283,11 @@
       info.textContent = file.url + ' · fetched ' + file.fetched_at + ' · ' + (file.transport_authenticated ? 'HTTPS' : 'Unauthenticated FTP') + publication + peerSerial + peerUpdate + (!publication && !peerUpdate ? ' · publisher timestamp unreported' : '');
       if (Number.isFinite(file.bytes)) info.textContent += ' / ' + count(file.bytes) + ' bytes';
       if (Number.isFinite(file.attempts)) info.textContent += ' / ' + count(file.attempts) + (file.attempts === 1 ? ' attempt' : ' attempts');
-      hash.textContent = 'SHA-256: ' + file.sha256; details.append(title, info, hash); restore(details, 'receipt:' + file.url);
+      hash.textContent = 'SHA-256: ' + file.sha256;
+      if (file.decoded_sha256) hash.textContent += '\nDecoded snapshot: ' + file.decoded_sha256;
+      if (file.recovery_sha256) hash.textContent += '\nRecovered baseline: ' + file.recovery_sha256;
+      if (file.empty_response_sha256) hash.textContent += '\nEmpty response: ' + file.empty_response_sha256;
+      details.append(title, info, hash); restore(details, 'receipt:' + file.url);
     }
   }
   function renderHistory() {
