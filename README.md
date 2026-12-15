@@ -65,6 +65,10 @@ and RTR. These features require explicit configuration and are not in beta.5
 packages. See [RPKI operation](docs/operations/RPKI.md) and
 [query status semantics](docs/compatibility/RPKI_QUERY_STATUS.md).
 
+See [source acquisition and mirror retries](docs/operations/SOURCE_ACQUISITION.md)
+for the development download workflow and [21-source measurements](docs/benchmarks/SET_PATHS_2026_12_15.md)
+for the performance results, comparison fixtures and limits.
+
 ## Contributions and AI disclosure
 
 RIRRd is built with AI assistance. Human and AI-assisted contributions are welcome,
