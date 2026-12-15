@@ -54,3 +54,5 @@ jobs:
           python3 tools/router-integration/check.py --candidate 127.0.0.1:9143
           browser=$(command -v google-chrome || command -v chromium)
           python3 tools/check_dashboard.py --url http://127.0.0.1:9180/ui/ --mode live --browser "$browser"
+      - name: Receive an isolated BIRD session and validate both address families
+        run: sh tools/router-integration/collector.sh
