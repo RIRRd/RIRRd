@@ -1,6 +1,6 @@
 # Third-party notices
 
-RIRRd project code is MIT licensed. Dependency licenses remain their own. The exact graph and checksums are pinned in Cargo.lock. RIRRd does not bundle an RPKI validator or RTR server.
+RIRRd project code is MIT licensed. Dependency licenses remain their own. The exact graph and checksums are pinned in Cargo.lock. Development builds include optional RTR support and a native RPKI validator on Linux. The published beta.5 release predates those components.
 
 Native beta archives also include a generated `THIRD_PARTY_LICENSES.txt` inventory
 and deduplicated texts for the selected Linux dependency graph. These are collected

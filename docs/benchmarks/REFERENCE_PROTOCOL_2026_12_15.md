@@ -132,3 +132,5 @@ The harness creates unique data subdirectories and stops every child it starts.
 Retain the report and logs until reviewed. A changed binary, fixture, cache,
 query shape or concurrency is a new experiment, not a continuation of these
 numbers.
+
+[Follow-up measurements for development build 73f87c2](DEV_RESULTS_2026_12_15.md)
