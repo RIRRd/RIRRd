@@ -211,8 +211,10 @@
     } catch { text('history-note', 'History is temporarily unavailable. No values have been generated to fill the gap.'); }
   }
   async function refresh(force = false) {
-    if (!metadata || loading || document.hidden) return;
+    if (!metadata || document.hidden) return;
     const selected = selectedPage();
+    if (selected === 'query' && metadata.rpki) refreshValidation();
+    if (loading) return;
     if (!force && !['overview', 'sources', 'system'].includes(selected)) return;
     loading = true; el('refresh').disabled = true; text('refresh', 'Refreshing…');
     try {
@@ -464,10 +466,7 @@
   async function initialize() {
     try {
       metadata = await json('meta.json');
-      if (metadata.rpki) {
-        el('rpki-panel').hidden = false;
-        refreshValidation();
-      }
+      if (metadata.rpki) el('rpki-panel').hidden = false;
       if (publicMode() && location.hash === '#network') { location.replace('/#nodes'); return; }
       text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Beta' : 'Private instance'); text('brand-caption', publicMode() ? 'Public node' : 'Your instance');
       if (publicMode()) { const brand=metadata.node?.environment==='development'?'RIRRd dev':'irrd.tools';document.querySelector('.brand>span:last-child').firstChild.nodeValue = brand; document.querySelector('.mobile-brand').textContent = brand; }
@@ -502,14 +501,43 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   document.querySelectorAll('[data-task]').forEach(button => button.addEventListener('click', () => task(button.dataset.task)));
   ['query-value', 'query-kind', 'query-source', 'query-family'].forEach(id => el(id).addEventListener(id === 'query-value' ? 'input' : 'change', updateCommand));
+  function renderRepositoryHealth(health) {
+    const details = el('rpki-sync'), rows = el('rpki-sync-rows');
+    rows.replaceChildren();
+    details.hidden = !health?.failures?.length;
+    if (details.hidden) {
+      details.open = false;
+      return;
+    }
+    text('rpki-sync-label', count(health.synced) + ' of ' + count(health.total) + ' repositories synced');
+    text('rpki-sync-description', 'These repositories did not sync. The validator checks cached data before reuse.'
+      + (health.omitted ? ' Showing ' + count(health.failures.length) + ' of ' + count(health.total - health.synced) + ' failures.' : ''));
+    const methods = {rrdp: 'RRDP', rsync: 'rsync', https: 'HTTPS', none: 'None'};
+    const reasons = {
+      dns: 'DNS lookup failed', network_unreachable: 'Network unreachable', connection_refused: 'Connection refused',
+      timeout: 'Timed out', tls: 'TLS error', not_fetched: 'Fetch skipped', other: 'Transfer failed'
+    };
+    for (const item of health.failures) {
+      const row = rows.insertRow();
+      row.insertCell().textContent = item.host || 'Unavailable';
+      row.insertCell().textContent = methods[item.method] || 'Unknown';
+      row.insertCell().textContent = reasons[item.category] || 'Unknown';
+    }
+  }
+  let repositoryRequest = 0;
   async function refreshValidation() {
+    const request = ++repositoryRequest;
     try {
       const state = await json('/v1/rpki/status');
+      if (request !== repositoryRequest) return;
       text('rpki-summary', state.available
         ? count(state.vrps) + ' validated route authorizations and ' + count(state.aspas) + ' ASPAs. Published ' + new Date(state.generated * 1000).toLocaleString() + '.'
-          + (state.degraded ? ' Partial coverage. ' + count(state.unsynced_repositories) + ' repositories did not sync.' : '')
+          + (state.degraded ? ' Partial coverage. ' + count(state.unsynced_repositories) + (state.unsynced_repositories === 1 ? ' repository' : ' repositories') + ' did not sync.' : '')
         : 'Awaiting a current validation feed.');
+      renderRepositoryHealth(state.available && state.degraded ? state.repository_health : null);
     } catch (error) {
+      if (request !== repositoryRequest) return;
+      renderRepositoryHealth(null);
       text('rpki-summary', error.message);
     }
   }

@@ -199,15 +199,24 @@ class Console(unittest.TestCase):
             feed = registry.root/'roas.json'
             feed.write_text(json.dumps({
                 'metadata':{'generated':int(time.time())}, 'rirrd_unsynced_repositories':2,
+                'rirrd_repository_health':{'total':20,'synced':18,'omitted':0,'failures':[
+                    {'host':'rpki.example.org','method':'rsync','category':'dns'},
+                    {'host':None,'method':'rrdp','category':'timeout'}]},
                 'roas':[{'prefix':'192.0.2.0/24','maxLength':25,'asn':64496,'ta':'<test>'}]+[
                     {'prefix':f'10.0.{n}.0/24','maxLength':24,'asn':64496,'ta':'test'} for n in range(101)],
                 'aspas':[{'customer_asid':64496,'providers':[0]},
                          {'customer_asid':64497,'providers':[64500,64501]}]}))
-            registry.config.write_text(registry.config.read_text()+'\n[rpki]\nexport='+json.dumps(str(feed))+'\n')
+            registry.config.write_text(registry.config.read_text()+'\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed))+'\n')
             registry.start()
             url='http://'+registry.http[0]+':'+str(registry.http[1])+'/ui/#query'
             self.browser.call('Page.navigate',{'url':url},True)
             self.browser.wait('document.getElementById("rpki-summary")?.textContent.includes("2 repositories")')
+            self.assertFalse(self.browser.js('document.getElementById("rpki-sync").hidden'))
+            self.assertIn('18 of 20',self.browser.js('document.getElementById("rpki-sync-label").textContent'))
+            self.browser.js('document.getElementById("rpki-sync-label").click()')
+            self.assertEqual(self.browser.js('Array.from(document.querySelectorAll("#rpki-sync-rows td"),cell=>cell.innerText)'),
+                             ['rpki.example.org','rsync','DNS lookup failed','Unavailable','RRDP','Timed out'])
+            self.assertEqual(self.browser.js('document.querySelectorAll("#rpki-sync-rows a").length'),0)
             self.assertTrue(self.browser.js('document.getElementById("rpki-panel").getBoundingClientRect().height>0'))
             for prefix, asn, message in [('192.0.2.0/25','AS64496','Valid.'),
                                          ('192.0.2.0/26','64496','Invalid length.'),
@@ -231,6 +240,22 @@ class Console(unittest.TestCase):
                     self.browser.wait('document.querySelectorAll("#rpki-rows tr").length === 100')
                 elif not prefix:
                     self.assertTrue(self.browser.js('document.getElementById("rpki-cover").hidden'))
+            recovered = json.loads(feed.read_text())
+            recovered['rirrd_unsynced_repositories'] = 0
+            recovered['rirrd_repository_health'] = {'total':20,'synced':20,'omitted':0,'failures':[]}
+            replacement = feed.with_suffix('.tmp')
+            replacement.write_text(json.dumps(recovered))
+            replacement.replace(feed)
+            end = time.monotonic() + 8
+            while json.loads(registry.request('/v1/rpki/status')[1]).get('degraded') is not False:
+                if time.monotonic() >= end:
+                    self.fail('Recovered publication failed to load')
+                time.sleep(0.1)
+            self.browser.js('document.getElementById("refresh").click()')
+            self.browser.wait('document.getElementById("rpki-sync").hidden')
+            self.assertFalse(self.browser.js('document.getElementById("rpki-sync").open'))
+            self.assertFalse(self.browser.js('document.getElementById("rpki-sync-rows").children.length'))
+            self.assertNotIn('Partial coverage',self.browser.js('document.getElementById("rpki-summary").textContent'))
         finally:
             registry.close()
     def test_retired_and_unknown_sections_show_registry(self):

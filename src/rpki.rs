@@ -29,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::storage::Store;
 
+mod health;
+
 const MAX_EXPORT: u64 = 384 * 1024 * 1024;
 const MAX_SLURM: u64 = 1024 * 1024;
 pub(crate) const STATUS_PATH: &str = "/v1/rpki/status";
@@ -173,6 +175,7 @@ pub(crate) struct Snapshot {
     revision: String,
     vrps: usize,
     unsynced_repositories: Option<u64>,
+    repositories: Option<health::Repositories>,
 }
 impl Snapshot {
     fn build(export: RoaExport, age: u32) -> Result<Self> {
@@ -231,6 +234,7 @@ impl Snapshot {
             revision: String::new(),
             vrps,
             unsynced_repositories: None,
+            repositories: None,
         }
         .index_origins())
     }
@@ -314,6 +318,7 @@ impl Snapshot {
                 revision: String::new(),
                 vrps,
                 unsynced_repositories: self.unsynced_repositories,
+                repositories: self.repositories.clone(),
             }
             .index_origins(),
         )
@@ -406,6 +411,7 @@ impl Snapshot {
             "generated": self.built, "valid_until":self.expires,
             "vrps":self.vrps,"aspas":self.aspas.len(),"trust_anchors":self.counts,
             "unsynced_repositories":self.unsynced_repositories,
+            "repository_health": self.repositories,
             "degraded":self.unsynced_repositories.map(|n|n!=0)
         })
     }
@@ -434,31 +440,14 @@ impl Snapshot {
     }
 }
 
-// Carry the native fetch outcome in the same atomic rename as the payloads.
-// Unknown fields are ignored by standard JSON export consumers.
-fn fetch_health(bytes: &[u8], limit: Option<u64>) -> Result<Option<u64>> {
-    #[derive(Deserialize)]
-    struct Health {
-        rirrd_unsynced_repositories: Option<u64>,
-    }
-    let count = serde_json::from_slice::<Health>(bytes)?.rirrd_unsynced_repositories;
-    if let Some(limit) = limit {
-        let actual = count.context("missing native repository health")?;
-        ensure!(
-            actual <= limit,
-            "{actual} unsynced repositories exceed limit {limit}"
-        );
-    }
-    Ok(count)
-}
-
 pub(crate) fn read_snapshot(cfg: &Config) -> Result<Snapshot> {
     let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
     let export = parse(cfg, &bytes, now())?;
-    let health = fetch_health(&bytes, cfg.max_unsynced_repositories)?;
+    let health = health::read(&bytes, cfg.max_unsynced_repositories)?;
     drop(bytes);
     let mut snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
-    snapshot.unsynced_repositories = health;
+    snapshot.unsynced_repositories = health.unsynced;
+    snapshot.repositories = health.repositories;
     ensure!(snapshot.current(), "RPKI payload expired during loading");
     Ok(snapshot)
 }
@@ -559,13 +548,29 @@ fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
             && run.ta_counts().iter().all(|(_, count, _)| *count > 0),
         "validator did not produce VRPs for every configured trust anchor"
     );
-    let summary = json!({"mode":"validator","unsynced_repositories":run.fetch.unsynced_repositories(),
-        "cache_bytes":run.cache_bytes,"anchors":run.ta_counts(),"elapsed_seconds":run.elapsed.as_secs()});
+    let repositories = health::Repositories::from_fetch(&run.fetch)?;
+    let unsynced = run.fetch.unsynced_repositories();
+    if unsynced != 0 {
+        tracing::warn!(health = %serde_json::to_string(&repositories)?, "RPKI repository synchronization incomplete");
+    }
+    let summary = json!({
+        "mode": "validator",
+        "unsynced_repositories": unsynced,
+        "transport_failures": {
+            "rrdp": run.fetch.rrdp_fails,
+            "rsync": run.fetch.rsync_fails,
+            "https": run.fetch.http_fails
+        },
+        "cache_bytes": run.cache_bytes,
+        "anchors": run.ta_counts(),
+        "elapsed_seconds": run.elapsed.as_secs()
+    });
     let mut data = run.json;
     ensure!(data.first() == Some(&b'{'), "unexpected validator output");
+    // Publish health with the validated payloads in one atomic replacement.
     let header = format!(
-        r#""rirrd_unsynced_repositories":{},"#,
-        run.fetch.unsynced_repositories()
+        r#""rirrd_unsynced_repositories":{unsynced},"rirrd_repository_health":{},"#,
+        serde_json::to_string(&repositories)?
     );
     data.splice(1..1, header.bytes());
     Ok((data, summary))
@@ -621,7 +626,9 @@ fn refresh(cfg: &Config) -> Result<Value> {
         "validator result too large"
     );
     let mut new = Snapshot::build(parse(cfg, &data, now())?, cfg.max_age_seconds)?;
-    new.unsynced_repositories = fetch_health(&data, cfg.max_unsynced_repositories)?;
+    let health = health::read(&data, cfg.max_unsynced_repositories)?;
+    new.unsynced_repositories = health.unsynced;
+    new.repositories = health.repositories;
     if cfg.export.try_exists()? {
         let previous = read_bounded(&cfg.export, MAX_EXPORT)?;
         // Check the destination is an actual validator export, even after expiry.
@@ -914,6 +921,32 @@ mod tests {
         assert_eq!(report["unsynced_repositories"], 2);
         data["rirrd_unsynced_repositories"] = 0.into();
         assert_eq!(install(&cfg, data)?.report()["degraded"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn repository_health_survives_expiry_without_changing_coverage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let t = now();
+        let mut data = publication(64496, t);
+        data["roas"][0]["expires"] = (t + 65).into();
+        data["rirrd_unsynced_repositories"] = 1.into();
+        data["rirrd_repository_health"] = json!({"total":4,"synced":3,"omitted":0,
+            "failures":[{"host":"unavailable.example","method":"rsync","category":"dns"}]});
+        let original = install(&cfg, data.clone())?;
+        assert_eq!(
+            original.report()["repository_health"],
+            data["rirrd_repository_health"]
+        );
+        let next = original.surviving(t + 66, cfg.max_age_seconds).unwrap();
+        assert_eq!(
+            next.report()["repository_health"],
+            original.report()["repository_health"]
+        );
+        assert_eq!(next.report()["unsynced_repositories"], 1);
+        assert_eq!(next.report()["degraded"], true);
+        assert_eq!(next.report()["vrps"], 2);
         Ok(())
     }
 

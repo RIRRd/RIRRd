@@ -85,6 +85,42 @@ their own publisher instead of the refresh command. Reload intervals are 1 to
   states and returns unavailable validation. IRR queries continue. Avoid
   interpreting stale, unavailable or partial coverage as a routing decision.
 
+## Diagnose repository failures
+
+Native refreshes record the final outcome for each repository, including trust
+anchors. A failed RRDP transfer followed by successful rsync counts as synced.
+The refresh command also reports failed transport attempts in
+`transport_failures`. Those counters include recovered transfers and can
+differ from the final unsynced count.
+
+Check `rpki status`, `/v1/rpki/status` or the expandable list in **Registry
+explorer**. For a current native snapshot, `repository_health` contains
+`total`, `synced`, up to 32 `failures` and the number `omitted`. Each failure
+includes the repository hostname when available, the final method and a
+best-effort category. The repository name can differ from the RRDP server.
+The list omits full URLs, IP addresses and raw transport errors. The dashboard
+shows the list only for incomplete runs. Older exports can lack these details.
+
+Refresh publishes `rirrd_repository_health` and
+`rirrd_unsynced_repositories` atomically with the payloads. A rejected refresh
+leaves the published status unchanged. Inspect the validator journal for the
+latest attempted synchronization and its warning summary.
+
+- For `dns`, check the validator's resolver and the publisher's DNS records.
+- For `network_unreachable`, `connection_refused` or `timeout`, check IPv4 and
+  IPv6 routes, egress restrictions and publisher availability from the
+  validator account. Publication points can resolve to private addresses.
+  Restrict the validator's network access to public destinations and explicitly
+  allow any required local resolver. Test DNS after applying these restrictions.
+- For `tls`, check the publisher certificate, hostname and local clock.
+  Keep TLS verification enabled.
+- For `not_fetched`, check the run deadline and per-anchor repository limit.
+  For `other`, inspect the validator journal for the specific transfer error.
+
+A failed sync can leave only previously cached material for validation. A cold
+cache may have none. Keep expiry and validation checks enabled and investigate
+recurring failures before relying on coverage.
+
 ## Query
 
 Use **Registry explorer** on the dashboard. Enter a prefix and origin for
