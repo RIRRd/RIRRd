@@ -55,7 +55,8 @@ pub(super) struct Key {
 struct Value {
     revision: Revision,
     depends_on_routes: bool,
-    values: Arc<[String]>,
+    values: Arc<str>,
+    count: usize,
     weight: usize,
 }
 
@@ -153,7 +154,7 @@ impl<'a> Request<'a> {
 
     pub(super) fn lookup(&self, budget: Option<&ResultBudget>) -> Result<Option<Vec<String>>> {
         check_query_deadline()?;
-        let result = {
+        let (result, count) = {
             let entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
             let Some(item) = entries.values.get(&self.key) else {
                 return Ok(None);
@@ -163,10 +164,10 @@ impl<'a> Request<'a> {
             {
                 return Ok(None);
             }
-            item.values.clone()
+            (item.values.clone(), item.count)
         };
-        let mut output = Vec::with_capacity(result.len());
-        for value in result.iter() {
+        let mut output = Vec::with_capacity(count);
+        for value in result.split('\0') {
             check_query_deadline()?;
             if let Some(budget) = budget {
                 if matches!(self.key.mode, Mode::Routes(_)) {
@@ -175,24 +176,30 @@ impl<'a> Request<'a> {
                     budget.charge(value.len() + 1)?;
                 }
             }
-            output.push(value.clone());
+            output.push(value.to_owned());
         }
         Ok(Some(output))
     }
 
     pub(super) fn publish(self, values: &[String], depends_on_routes: bool) {
         // Reject oversized results before walking a multi-million-prefix list.
-        if values.is_empty() || size_of_val(values) > MAX_ENTRY {
+        if values.is_empty() || values.len() > MAX_ENTRY {
             return;
         }
-        let weight = self.key_bytes + string_bytes(values) + size_of::<Value>() + 128;
-        if weight > MAX_ENTRY {
-            return;
+        // A single packed allocation avoids retaining one heap object per
+        // prefix. Keep the byte cap independent of the member count.
+        let mut weight = self.key_bytes + size_of::<Value>() + 128;
+        for value in values {
+            weight += value.len() + 1;
+            if weight > MAX_ENTRY || value.contains('\0') {
+                return;
+            }
         }
         let value = Value {
             revision: self.revision,
             depends_on_routes,
-            values: values.into(),
+            values: values.join("\0").into(),
+            count: values.len(),
             weight,
         };
         let key = Arc::new(self.key);
