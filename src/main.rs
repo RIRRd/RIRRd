@@ -27,6 +27,7 @@ mod rpsl;
 mod scope;
 mod sets;
 mod snapshot_control;
+mod source_fetch;
 mod storage;
 mod submission_http;
 mod whois;
@@ -130,6 +131,22 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SourceCommand {
+    /// Fetch ordered public HTTPS snapshot pieces without opening a registry.
+    FetchSnapshots {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long = "url", required = true)]
+        urls: Vec<String>,
+        #[arg(long, default_value_t = 268_435_456, value_parser = clap::value_parser!(u64).range(1..=1_073_741_824))]
+        max_file_bytes: u64,
+        #[arg(long, default_value_t = 1_073_741_824, value_parser = clap::value_parser!(u64).range(1..=17_179_869_184))]
+        max_total_bytes: u64,
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
+        parallel: u8,
+    },
+
     /// Reconcile a trusted snapshot through the running daemon's private Unix socket.
     ReconcileSnapshot {
         #[arg(long)]
@@ -318,6 +335,39 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    if let Command::Source {
+        command:
+            SourceCommand::FetchSnapshots {
+                output,
+                urls,
+                max_file_bytes,
+                max_total_bytes,
+                timeout_seconds,
+                parallel,
+            },
+    } = &cli.command
+    {
+        let report = source_fetch::fetch(
+            urls,
+            output,
+            source_fetch::Limits {
+                max_file_bytes: *max_file_bytes,
+                max_total_bytes: *max_total_bytes,
+                timeout: Duration::from_secs(*timeout_seconds),
+                parallel: usize::from(*parallel),
+            },
+        );
+        return match report {
+            Ok(report) => {
+                println!("{}", serde_json::to_string(&report)?);
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("{}", serde_json::to_string(&error)?);
+                Err(error.into())
+            }
+        };
+    }
     let mut config = Config::load(&cli.config)?;
     if let Some(path) = cli.rpki_config {
         ensure!(
@@ -330,6 +380,12 @@ fn main() -> Result<()> {
         config.rpki = Some(settings);
     }
     match cli.command {
+        Command::Source {
+            command: SourceCommand::FetchSnapshots { .. },
+        } => {
+            anyhow::bail!("snapshot fetch dispatch was not completed")
+        }
+
         Command::Rpki { command } => rpki::execute(
             config.rpki.as_ref().context("configure [rpki] first")?,
             command,
