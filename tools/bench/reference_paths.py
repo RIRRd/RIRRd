@@ -78,6 +78,33 @@ def wait_ready(child, port):
     raise RuntimeError('bounded readiness deadline')
 
 
+EXACT_CASES = ('graphql_exact', 'graphql_multi', 'graphql_large',
+               'graphql_large_multi', 'graphql_variable', 'graphql_fragment')
+
+
+def exact_query(kind):
+    keys = ['AS64496']
+    if kind == 'graphql_large':
+        keys = ['AS64504']
+    elif kind == 'graphql_multi':
+        keys = [f'AS{idx}' for idx in range(64496, 64504)]
+    elif kind == 'graphql_large_multi':
+        keys = [f'AS{idx}' for idx in range(64504, 64512)]
+    rows = [{'rpslPk': key, 'source': 'TEST', 'objectClass': 'aut-num'} for key in keys]
+    fields = 'rpslPk source objectClass'
+    if kind == 'graphql_fragment':
+        fields += ' ... on RPSLAutNum { asName }'
+        rows[0]['asName'] = 'SYNTHETIC-0'
+    variables = kind == 'graphql_variable'
+    query = 'query Q($keys:[String!])' if variables else ''
+    query += '{rpslObjects(rpslPk:' + ('$keys' if variables else json.dumps(keys))
+    query += ',sources:["TEST"],objectClass:["aut-num"]){' + fields + '}}'
+    body = {'query': query}
+    if variables:
+        body['variables'] = {'keys': keys}
+    return body, {'rpslObjects': rows}
+
+
 def canonical(kind, raw):
     if raw is None:
         raise AssertionError('empty response')
@@ -94,7 +121,11 @@ def canonical(kind, raw):
     if body.get('errors') or set(body) != {'data'}:
         raise AssertionError(('GraphQL response', body))
     data = body['data']
-    if kind == 'graphql_exact':
+    if kind in EXACT_CASES:
+        if kind in ('graphql_multi', 'graphql_large_multi'):
+            # Servers can return the same rows in different order. Native
+            # comparisons separately require identical wire digests.
+            data['rpslObjects'].sort(key=lambda row: row['rpslPk'])
         return data
     if len(data.get('asnPrefixes', [])) != 1:
         raise AssertionError(data)
@@ -111,8 +142,11 @@ def main():
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--native-reference', action='store_true',
                         help='compare a second RIRRd build using its own fresh redb store')
-    parser.add_argument('--graphql-only', action='store_true',
-                        help='measure just the GraphQL exact and origin workloads')
+    workloads = parser.add_mutually_exclusive_group()
+    workloads.add_argument('--graphql-only', action='store_true',
+                           help='measure just the GraphQL exact and origin workloads')
+    workloads.add_argument('--graphql-exact', action='store_true',
+                           help='compare single, multi-key, large record, variable and fragment lookups')
     parser.add_argument('--candidate', type=Path, required=True)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--report', type=Path, required=True)
@@ -131,6 +165,11 @@ def main():
     fixture = ''.join(f'aut-num: AS{64496+i}\nas-name: SYNTHETIC-{i}\nsource: TEST\n\n' for i in range(8))
     fixture += 'as-set: AS-SYNTHETIC\nmembers: '+', '.join(f'AS{64496+i}' for i in range(8))+'\nsource: TEST\n\n'
     fixture += ''.join(f'route: {prefix}\norigin: AS{64496+i%8}\nsource: TEST\n\n' for i, prefix in enumerate(prefixes))
+    if args.graphql_exact:
+        for idx in range(64504, 64512):
+            fixture += (f'aut-num: AS{idx}\nas-name: LARGE-{idx}\n' +
+                        ('remarks: ' + ('representative data ' * 5) + '\n') * 512 +
+                        'source: TEST\n\n')
     fixture = fixture.encode()
     (data/'fixture.rpsl').write_bytes(fixture)
     class Fixture(http.server.BaseHTTPRequestHandler):
@@ -217,6 +256,8 @@ io_timeout_seconds = 30
     cases = ('tcp_exact', 'tcp_origin', 'tcp_set', 'graphql_exact', 'graphql_origin')
     if args.graphql_only:
         cases = ('graphql_exact', 'graphql_origin')
+    elif args.graphql_exact:
+        cases = EXACT_CASES
     binaries = {'reference': args.reference, 'candidate': args.candidate}
     for round_index in range(args.rounds):
         order = ['reference', 'candidate'] if round_index % 2 == 0 else ['candidate', 'reference']
@@ -234,13 +275,17 @@ io_timeout_seconds = 30
                     wire.sendall(b'!!\n')
                     stream = wire.makefile('rb')
                     conn = http.client.HTTPConnection('127.0.0.1', ports[name][1], timeout=15)
+                    if kind in EXACT_CASES:
+                        body, exact_result = exact_query(kind)
+                    elif kind == 'graphql_origin':
+                        body = {'query': '{asnPrefixes(asns:[64496],ipVersion:4,sources:["TEST"]){asn prefixes}}'}
                     def request():
                         if kind.startswith('tcp_'):
                             query = {'tcp_exact':'!maut-num,AS64496', 'tcp_origin':'!gAS64496', 'tcp_set':'!a4AS-SYNTHETIC'}[kind]
                             wire.sendall((query+'\n').encode())
                             return frame(stream)
-                        query = '{rpslObjects(rpslPk:["AS64496"],sources:["TEST"],objectClass:["aut-num"]){rpslPk source objectClass}}' if kind == 'graphql_exact' else '{asnPrefixes(asns:[64496],ipVersion:4,sources:["TEST"]){asn prefixes}}'
-                        conn.request('POST', '/graphql/' if name in native else '/graphql', json.dumps({'query':query}), {'Content-Type':'application/json'})
+                        conn.request('POST', '/graphql/' if name in native else '/graphql',
+                                     json.dumps(body), {'Content-Type': 'application/json'})
                         response = conn.getresponse()
                         raw = response.read()
                         if response.status != 200:
@@ -254,8 +299,8 @@ io_timeout_seconds = 30
                         assert result == sorted(prefixes)
                     elif kind == 'graphql_origin':
                         assert result == {'asnPrefixes':[{'asn':64496,'prefixes':sorted(prefixes[::8])}]}
-                    elif kind == 'graphql_exact':
-                        assert result == {'rpslObjects':[{'rpslPk':'AS64496','source':'TEST','objectClass':'aut-num'}]}
+                    elif kind in EXACT_CASES:
+                        assert result == exact_result, (kind, name, result)
                     else:
                         assert result == [['aut-num','AS64496'],['as-name','SYNTHETIC-0'],['source','TEST']]
                     assert expected.setdefault(kind,result) == result, ('semantic mismatch', name, kind)
@@ -292,7 +337,7 @@ io_timeout_seconds = 30
             if len(digests) != 1:
                 raise AssertionError(('native response bytes differ', kind))
     summary = {kind:{name:{metric:statistics.median(row[metric] for row in records if row['workload']==kind and row['implementation']==name) for metric in ('qps','p50_ms','p95_ms','server_cpu_ms_per_query')} for name in binaries} for kind in cases}
-    report = {'scope':'single-client warmed synthetic loopback microbenchmark; no external networking or serving data','objects':4105,'routes':4096,'fixture_sha256':hashlib.sha256(fixture).hexdigest(),'reference_sha256':sha(args.reference),'candidate_sha256':sha(args.candidate),'uid':os.geteuid(),'network_interfaces':[name for _,name in socket.if_nameindex()],'queries':args.queries,'rounds':args.rounds,'records':records,'summary':summary}
+    report = {'scope':'single-client warmed synthetic loopback microbenchmark; no external networking or serving data','objects':4105 + 8 * int(args.graphql_exact),'routes':4096,'fixture_sha256':hashlib.sha256(fixture).hexdigest(),'reference_sha256':sha(args.reference),'candidate_sha256':sha(args.candidate),'uid':os.geteuid(),'network_interfaces':[name for _,name in socket.if_nameindex()],'queries':args.queries,'rounds':args.rounds,'records':records,'summary':summary}
     report['native_reference'] = args.native_reference
     stores = {name: [path] for name, path in native.items()}
     if not args.native_reference:
