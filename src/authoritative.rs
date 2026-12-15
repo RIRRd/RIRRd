@@ -28,14 +28,31 @@ impl Change {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Credentials<'a> {
+    Passwords {
+        passwords: &'a [String],
+        legacy_md5: bool,
+    },
+    Signature(crate::signed_update::Verified<'a>),
+}
+
+impl<'a> Credentials<'a> {
+    pub(crate) fn passwords(self) -> Result<&'a [String]> {
+        match self {
+            Self::Passwords { passwords, .. } => Ok(passwords),
+            Self::Signature(_) => anyhow::bail!("signed requests cannot manage credentials"),
+        }
+    }
+}
+
 pub fn authorize(
     source: &str,
     changes: &[Change],
-    passwords: &[String],
+    credentials: Credentials<'_>,
     existing: impl Fn(&str, &str) -> Result<Option<Object>>,
     referenced: impl Fn(&str, &str) -> Result<bool>,
     allocation_parent: impl Fn(&Object) -> Result<Option<Object>>,
-    legacy_md5: bool,
 ) -> Result<()> {
     ensure!(
         (1..=MAX_CHANGES).contains(&changes.len()),
@@ -103,10 +120,9 @@ pub fn authorize(
                 any_maintainer(
                     previous,
                     &existing,
-                    passwords,
+                    credentials,
                     &mut budget,
                     &mut authenticated,
-                    legacy_md5,
                 )?,
                 "maintainer authentication failed"
             );
@@ -126,10 +142,10 @@ pub fn authorize(
                 "new maintainers require operator provisioning"
             );
             if dummy_update(object)? {
-                authorize_dummy_update(passwords, &mut budget)?;
+                authorize_dummy_update(credentials.passwords()?, &mut budget)?;
             } else {
                 ensure!(
-                    authenticates(object, passwords, &mut budget)?,
+                    authenticates(object, credentials.passwords()?, &mut budget)?,
                     "proposed maintainer authentication failed"
                 );
             }
@@ -138,10 +154,9 @@ pub fn authorize(
             any_maintainer(
                 object,
                 &existing,
-                passwords,
+                credentials,
                 &mut budget,
                 &mut authenticated,
-                legacy_md5,
             )?,
             "maintainer authentication failed"
         );
@@ -179,10 +194,9 @@ pub fn authorize(
                 any_maintainer(
                     &parent,
                     &existing,
-                    passwords,
+                    credentials,
                     &mut budget,
                     &mut authenticated,
-                    legacy_md5,
                 )?,
                 "parent maintainer authentication failed"
             );
@@ -206,10 +220,9 @@ pub fn authorize(
 fn any_maintainer(
     object: &Object,
     lookup: impl Fn(&str, &str) -> Result<Option<Object>>,
-    passwords: &[String],
+    credentials: Credentials<'_>,
     budget: &mut AuthBudget,
     authenticated: &mut HashMap<String, bool>,
-    legacy_md5: bool,
 ) -> Result<bool> {
     for key in maintainers(object).context("invalid maintainer references")? {
         let Some(maintainer) = lookup("mntner", &key)? else {
@@ -218,7 +231,13 @@ fn any_maintainer(
         let passed = match authenticated.get(&key) {
             Some(passed) => *passed,
             None => {
-                let passed = authenticates_existing(&maintainer, passwords, budget, legacy_md5)?;
+                let passed = match credentials {
+                    Credentials::Passwords {
+                        passwords,
+                        legacy_md5,
+                    } => authenticates_existing(&maintainer, passwords, budget, legacy_md5)?,
+                    Credentials::Signature(verified) => verified.authorizes(&key),
+                };
                 authenticated.insert(key, passed);
                 passed
             }

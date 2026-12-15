@@ -48,6 +48,9 @@ pub struct Config {
     pub http_whois_sources: Option<Vec<String>>,
     #[serde(default)]
     pub authoritative_sources: HashSet<String>,
+    /// Opt-in offline detached signatures, independent of all HTTP interfaces.
+    #[serde(default)]
+    pub signed_cli_delegations: Vec<crate::signed_update::Delegation>,
     /// Require a current RPKI view and reject invalid route upserts for these writers.
     #[serde(default)]
     pub authoritative_rpki_sources: HashSet<String>,
@@ -342,6 +345,10 @@ impl Config {
                 .is_subset(&config.authoritative_sources),
             "legacy_md5_sources must be authoritative"
         );
+        crate::signed_update::validate_delegations(
+            &config.signed_cli_delegations,
+            &config.authoritative_sources,
+        )?;
         if let Some(scope) = &config.authoritative_scope {
             ensure!(
                 scope

@@ -383,3 +383,6 @@ fn authenticated_key_cert_lifecycle_preserves_authorization_and_atomicity() {
         assert_eq!(entry["key"], "PGPKEY-0783A18D");
     }
 }
+
+#[path = "authoritative/signed_cli.rs"]
+mod signed_cli;

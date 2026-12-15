@@ -56,8 +56,9 @@ short ID. Use the full verified fingerprint for comparisons outside the registry
 
 A valid self-signature binds a user ID to the submitted key. It does not
 establish the human owner's identity or prove the submitter holds the private
-key. RIRRd does not authenticate unsigned requests by ID, process signed
-updates, fetch revocations, maintain a keyring or accept private keys. The
+key. [Detached CLI signatures](SIGNED_CLI_UPDATES.md) require a separate operator
+delegation. RIRRd does not authenticate unsigned requests by ID, fetch
+revocations, maintain a keyring or accept private keys. The
 service never invokes GnuPG. Do not submit private material or private contact
 details. Registered fields can be publicly visible.
 

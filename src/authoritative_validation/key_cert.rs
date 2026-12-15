@@ -81,6 +81,33 @@ pub(crate) fn prepare(
     Ok(())
 }
 
+/// Resolve a delegated primary key from a previously authenticated record.
+/// Recheck every binding and expiry at use time, ignoring displayed metadata.
+pub(crate) fn signing_key(
+    object: &Object,
+    fingerprint: &str,
+    maintainer: &str,
+    now: u64,
+) -> Result<SignedPublicKey> {
+    super::validate(object)?;
+    ensure!(
+        object.class == "key-cert" && super::maintainers(object)? == [maintainer],
+        "key-cert requires the delegated maintainer as sole owner"
+    );
+    let cert = certificate(&attributes(object)?)?;
+    verify(&cert, now)?;
+    ensure!(
+        format!("{:X}", cert.fingerprint()) == fingerprint
+            && cert
+                .details
+                .users
+                .iter()
+                .all(|user| user.signatures[0].key_flags().sign()),
+        "key-cert is not the authorized signing key"
+    );
+    Ok(cert)
+}
+
 // Decode exactly one armored public block. Reject secret packets, compressed
 // input and oversized or partial lengths before invoking the key parser.
 fn certificate(fields: &[Attribute<'_>]) -> Result<SignedPublicKey> {

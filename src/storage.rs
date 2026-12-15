@@ -25,7 +25,7 @@ use redb::{
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::{
-    authoritative::{Change, authorize},
+    authoritative::{Change, Credentials, authorize},
     nrtm3::{Kind, Operation},
     nrtm4_records::Record as Nrtm4Record,
     nrtm4_state::CommittedState,
@@ -41,6 +41,17 @@ pub(crate) mod graphql_journal;
 
 #[path = "storage_reconcile.rs"]
 mod reconcile;
+
+#[path = "storage_signed_update.rs"]
+mod signed_update;
+
+enum Submission<'a> {
+    Passwords {
+        changes: Vec<Change>,
+        passwords: &'a [String],
+    },
+    Signed(Box<crate::signed_update::Request<'a>>),
+}
 
 #[path = "storage_queries.rs"]
 mod queries;
@@ -1285,7 +1296,7 @@ impl Store {
         passwords: &[String],
     ) -> Result<Vec<&'static str>> {
         let _gate = self.query_gate.blocking_write();
-        self.apply_authoritative_report_inner(source, changes, passwords)
+        self.apply_authoritative_report_inner(source, Submission::Passwords { changes, passwords })
     }
 
     pub(crate) fn apply_authoritative_report_with_guard(
@@ -1296,14 +1307,23 @@ impl Store {
         guard: &OwnedRwLockWriteGuard<()>,
     ) -> Result<Vec<&'static str>> {
         self.require_write_guard(guard)?;
-        self.apply_authoritative_report_inner(source, changes, passwords)
+        self.apply_authoritative_report_inner(source, Submission::Passwords { changes, passwords })
+    }
+
+    pub(crate) fn apply_signed_update(
+        &self,
+        request: crate::signed_update::Request<'_>,
+    ) -> Result<()> {
+        let _gate = self.query_gate.blocking_write();
+        let source = request.grant().source.clone();
+        self.apply_authoritative_report_inner(&source, Submission::Signed(Box::new(request)))?;
+        Ok(())
     }
 
     fn apply_authoritative_report_inner(
         &self,
         source: &str,
-        mut changes: Vec<Change>,
-        passwords: &[String],
+        submission: Submission<'_>,
     ) -> Result<Vec<&'static str>> {
         let source = canonical_source(source)?;
         let set_changes;
@@ -1320,6 +1340,19 @@ impl Store {
             );
             let mut records = write.open_table(OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
+            let (mut changes, credentials) = match submission {
+                Submission::Passwords { changes, passwords } => (
+                    changes,
+                    Credentials::Passwords {
+                        passwords,
+                        legacy_md5: self.legacy_md5_sources.contains(&source),
+                    },
+                ),
+                Submission::Signed(request) => {
+                    let (change, verified) = signed_update::verify(&write, &records, *request)?;
+                    (vec![change], Credentials::Signature(verified))
+                }
+            };
             let deleted_identities: HashSet<_> = changes
                 .iter()
                 .filter_map(|change| match change {
@@ -1330,13 +1363,12 @@ impl Store {
             authorize(
                 &source,
                 &changes,
-                passwords,
+                credentials,
                 |class, key| read_object(&records, &source, class, key),
                 |class, key| {
                     indexes.has_strong_reference_excluding(&source, class, key, &deleted_identities)
                 },
                 |object| indexes.allocation_parent(&records, object),
-                self.legacy_md5_sources.contains(&source),
             )?;
             for change in &changes {
                 if let Change::Upsert(object) = change
@@ -1366,7 +1398,10 @@ impl Store {
                 if let Change::Upsert(object) = change
                     && crate::maintainer_auth::dummy_update(object)?
                 {
-                    let password = passwords.first().context("missing replacement password")?;
+                    let password = credentials
+                        .passwords()?
+                        .first()
+                        .context("missing replacement password")?;
                     *object = crate::maintainer_auth::materialize_dummy_update(object, password)?;
                 }
             }

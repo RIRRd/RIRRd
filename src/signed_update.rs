@@ -1,0 +1,262 @@
+//! Offline, single-object detached signatures. All signed bytes, including
+//! identity and operation, come from one bounded read of the request file.
+use std::{collections::HashSet, fs::File, io::Read, path::Path};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use pgp::{
+    composed::{Deserializable, DetachedSignature},
+    crypto::hash::HashAlgorithm,
+    packet::{PacketHeader, SignatureType, SignatureVersion, SubpacketData},
+    ser::Serialize,
+    types::{KeyDetails, PacketLength, Tag},
+};
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+use crate::{
+    authoritative::Change,
+    authoritative_validation::{key_cert::signing_key, valid_name},
+    config::Config,
+    rpsl::{self, MAX_OBJECT_BYTES, Object},
+};
+
+const MAX_AGE: u64 = 300;
+const MAX_SIGNATURE_BYTES: usize = 1024;
+const MAX_HEADER_BYTES: usize = 1024;
+const MAGIC: &str = "RIRRd-Signed-Update-v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Delegation {
+    pub(crate) source: String,
+    pub(crate) maintainer: String,
+    fingerprint: String,
+    pub(crate) key_serial: u64,
+    context: String,
+}
+
+pub(crate) fn validate_delegations(
+    grants: &[Delegation],
+    authoritative: &HashSet<String>,
+) -> Result<()> {
+    ensure!(grants.len() <= 32, "too many signed CLI delegations");
+    let mut contexts = HashSet::new();
+    let mut bindings = HashSet::new();
+    let hex = |value: &str, size| {
+        value.len() == size
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+            && value.bytes().any(|b| b != b'0')
+    };
+    for grant in grants {
+        ensure!(
+            authoritative.contains(&grant.source)
+                && grant.maintainer.len() <= 64
+                && valid_name(&grant.maintainer)
+                && grant.maintainer == grant.maintainer.to_ascii_uppercase()
+                && hex(&grant.fingerprint, 40)
+                && hex(&grant.context, 32)
+                && grant.key_serial > 0
+                && contexts.insert(&grant.context)
+                && bindings.insert((&grant.source, &grant.fingerprint)),
+            "invalid or duplicate signed CLI delegation"
+        );
+    }
+    Ok(())
+}
+
+impl Delegation {
+    pub(crate) fn key_id(&self) -> String {
+        format!("PGPKEY-{}", &self.fingerprint[32..])
+    }
+    fn header(&self, delete: bool) -> String {
+        let action = if delete { "delete" } else { "upsert" };
+        format!(
+            "{MAGIC}\ncontext: {}\nsource: {}\nmaintainer: {}\nfingerprint: {}\nkey-serial: {}\naction: {action}\nserial: ",
+            self.context, self.source, self.maintainer, self.fingerprint, self.key_serial,
+        )
+    }
+}
+
+pub(crate) struct Request<'a> {
+    grant: &'a Delegation,
+    serial: u64,
+    document: Zeroizing<Vec<u8>>,
+    signature: Zeroizing<Vec<u8>>,
+    change: Change,
+}
+
+/// Only a successful check of both the request and registered primary key can
+/// construct this proof. Authorization still resolves the live maintainer.
+#[derive(Clone, Copy)]
+pub(crate) struct Verified<'a>(&'a str);
+
+impl Verified<'_> {
+    pub(crate) fn authorizes(self, maintainer: &str) -> bool {
+        self.0 == maintainer
+    }
+}
+
+fn read_bounded(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let metadata = path.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= max as u64,
+        "invalid signed update file type or length"
+    );
+    let file = File::open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "expected regular signed update file"
+    );
+    let mut data = Zeroizing::new(Vec::new());
+    file.take(max as u64 + 1).read_to_end(&mut data)?;
+    ensure!(
+        !data.is_empty() && data.len() <= max,
+        "invalid signed update file length"
+    );
+    Ok(data)
+}
+
+impl<'a> Request<'a> {
+    pub(crate) fn read(
+        config: &'a Config,
+        source: &str,
+        file: &Path,
+        signature: &Path,
+        delete: bool,
+    ) -> Result<Self> {
+        ensure!(
+            config.authoritative_sources.contains(source)
+                && config
+                    .signed_cli_delegations
+                    .iter()
+                    .any(|g| g.source == source),
+            "signed CLI updates disabled for this source"
+        );
+        let limit = config.max_snapshot_bytes.min(MAX_OBJECT_BYTES as u64) as usize;
+        let document = read_bounded(file, MAX_HEADER_BYTES + limit)?;
+        let signature = read_bounded(signature, MAX_SIGNATURE_BYTES)?;
+        let text = std::str::from_utf8(&document).context("expected UTF-8 signed update")?;
+        ensure!(
+            text.ends_with('\n') && !text.contains('\r'),
+            "signed updates require LF line endings"
+        );
+        let (grant, rest) = config
+            .signed_cli_delegations
+            .iter()
+            .filter(|g| g.source == source)
+            .find_map(|g| {
+                text.strip_prefix(&g.header(delete))
+                    .map(|remaining| (g, remaining))
+            })
+            .context("signed update does not match an active delegation or action")?;
+        let (serial_text, payload) = rest.split_once("\n\n").context("missing signed object")?;
+        let serial = serial_text
+            .parse::<u64>()
+            .context("invalid signed serial")?;
+        ensure!(
+            serial.to_string() == serial_text && serial >= grant.key_serial,
+            "invalid signed serial"
+        );
+        ensure!(
+            payload.len() <= limit && !payload.contains("\n\n"),
+            "expected one bounded signed object"
+        );
+        let object = rpsl::parse(payload).map_err(|_| anyhow!("invalid signed object"))?;
+        ensure!(
+            object.source == source && !matches!(object.class.as_str(), "mntner" | "key-cert"),
+            "signed object source or class is outside this profile"
+        );
+        let change = if delete {
+            Change::Delete(object)
+        } else {
+            Change::Upsert(object)
+        };
+        Ok(Self {
+            grant,
+            serial,
+            document,
+            signature,
+            change,
+        })
+    }
+    pub(crate) fn grant(&self) -> &Delegation {
+        self.grant
+    }
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+    pub(crate) fn change(&self) -> &Change {
+        &self.change
+    }
+
+    pub(crate) fn verify(
+        self,
+        key: &Object,
+        last_change: u64,
+        now: u64,
+    ) -> Result<(Change, Verified<'a>)> {
+        self.verify_signature(key, last_change, now)
+            .map_err(|_| anyhow!("invalid or stale signed CLI update"))?;
+        Ok((self.change, Verified(&self.grant.maintainer)))
+    }
+
+    fn verify_signature(&self, key: &Object, last_change: u64, now: u64) -> Result<()> {
+        ensure!(
+            key.source == self.grant.source && key.key == self.grant.key_id(),
+            "key identity mismatch"
+        );
+        let cert = signing_key(key, &self.grant.fingerprint, &self.grant.maintainer, now)?;
+        // No message, embedded certificate, compressed data, second packet,
+        // partial lengths or implicit line-ending normalization.
+        let mut body = self.signature.as_slice();
+        let header = PacketHeader::try_from_reader(&mut body)?;
+        ensure!(
+            header.tag() == Tag::Signature
+                && matches!(header.packet_length(),PacketLength::Fixed(size) if size as usize==body.len())
+                && body.first() == Some(&4),
+            "expected one v4 signature packet"
+        );
+        let detached = DetachedSignature::from_bytes(self.signature.as_slice())?;
+        ensure!(
+            detached.to_bytes()? == *self.signature,
+            "invalid signature framing"
+        );
+        let signature = &detached.signature;
+        let cfg = signature.config().context("missing signature metadata")?;
+        ensure!(
+            signature.version() == SignatureVersion::V4
+                && cfg.typ == SignatureType::Binary
+                && cfg.pub_alg == cert.algorithm()
+                && matches!(
+                    cfg.hash_alg,
+                    HashAlgorithm::Sha256 | HashAlgorithm::Sha384 | HashAlgorithm::Sha512
+                ),
+            "unsupported signature algorithm"
+        );
+        // Exactly two *hashed* subpackets, with no duplicates or additions.
+        // The optional issuer ID is only a consistency check.
+        ensure!(cfg.hashed_subpackets.len()==2
+            && cfg.hashed_subpackets.iter().any(|s|matches!(&s.data,SubpacketData::IssuerFingerprint(fp) if fp==&cert.fingerprint()))
+            && cfg.hashed_subpackets.iter().any(|s|matches!(s.data,SubpacketData::SignatureCreationTime(_)))
+            && cfg.unhashed_subpackets.len()<=1
+            && cfg.unhashed_subpackets.iter().all(|s|matches!(&s.data,SubpacketData::IssuerKeyId(id) if id==&cert.legacy_key_id())),
+            "unsupported signature metadata");
+        let created = u64::from(
+            signature
+                .created()
+                .context("missing signature creation time")?
+                .as_secs(),
+        );
+        ensure!(
+            created >= last_change
+                && created >= u64::from(cert.created_at().as_secs())
+                && created <= now
+                && now - created <= MAX_AGE,
+            "signature creation time outside accepted interval"
+        );
+        detached.verify(&cert, self.document.as_slice())?;
+        Ok(())
+    }
+}

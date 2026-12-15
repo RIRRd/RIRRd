@@ -14,7 +14,8 @@ of full IRRd parity, security qualification or production readiness.
 - Snapshot import/export, verified backup/restore and bounded authoritative updates.
 - Beta.5 has authenticated updates for 18 standard classes, including IPv4/IPv6
   allocations and IRT contacts. Development builds also support a bounded
-  [public key-cert profile](compatibility/AUTHORITATIVE_KEY_CERT.md).
+  [public key-cert profile](compatibility/AUTHORITATIVE_KEY_CERT.md) and opt-in
+  [detached CLI signatures](compatibility/SIGNED_CLI_UPDATES.md).
 - Coherent query snapshots during mirror commits, finite large-result budgets and
   explicit failures instead of successful partial routing lists.
 - Independent self-hosted console and separate community website at irrd.tools.
@@ -39,7 +40,7 @@ operator safeguards and the distinction between a successful poll and fresh data
 ## Known gaps
 
 Accounts, scoped API tokens, override/suspension controls, maintainer provisioning,
-OpenPGP-signed updates, remaining attribute/reference behavior, mail submission and
+PGP/MIME and inline signatures, remaining attribute/reference behavior, mail submission and
 notification workflows need further parity work. Support for a class does not
 mean every upstream attribute or lifecycle is implemented. NRTMv4
 publication, scheduling, rollover, retention, recovery and bidirectional upstream

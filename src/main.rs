@@ -30,6 +30,7 @@ mod rpki;
 mod rpsl;
 mod scope;
 mod sets;
+mod signed_update;
 mod snapshot_control;
 mod source_fetch;
 mod storage;
@@ -126,6 +127,20 @@ enum Command {
     Source {
         #[command(subcommand)]
         command: SourceCommand,
+    },
+    /// Apply one offline update using an explicitly delegated OpenPGP signing key.
+    SignedUpdate {
+        #[arg(long)]
+        source: String,
+        /// Exact signed request including headers and one RPSL record.
+        #[arg(long)]
+        file: PathBuf,
+        /// One binary detached v4 signature.
+        #[arg(long)]
+        signature: PathBuf,
+        /// Require the signed action to be deletion.
+        #[arg(long)]
+        delete: bool,
     },
     /// Apply an offline, maintainer-authenticated RPSL submission.
     Update {
@@ -922,6 +937,19 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::SignedUpdate {
+            source,
+            file,
+            signature,
+            delete,
+        } => {
+            let request =
+                signed_update::Request::read(&config, &source, &file, &signature, delete)?;
+            let store =
+                open_update_store(&config, &source, std::slice::from_ref(request.change()))?;
+            store.apply_signed_update(request)?;
+            println!("{}", serde_json::json!({ "source": source, "changed": 1 }));
+        }
         Command::Update {
             source,
             file,
@@ -945,15 +973,7 @@ fn main() -> Result<()> {
                 });
             }
             let passwords = read_update_passwords()?;
-            let route_policy = RoutePolicy::load(&config)?;
-            let store = open_source(&config, &source)?.with_route_policy(route_policy);
-            if config.authoritative_rpki_sources.contains(&source)
-                && changes.iter().any(|change| matches!(change,
-                    authoritative::Change::Upsert(object) if matches!(object.class.as_str(),"route"|"route6")))
-            {
-                let cfg = config.rpki.as_ref().context("missing authoritative RPKI configuration")?;
-                store.publish_rpki(Some(Arc::new(rpki::read_snapshot(cfg)?)));
-            }
+            let store = open_update_store(&config, &source, &changes)?;
             let changed = store.apply_authoritative(&source, changes, &passwords)?;
             println!(
                 "{}",
@@ -962,6 +982,28 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn open_update_store(
+    config: &Config,
+    source: &str,
+    changes: &[authoritative::Change],
+) -> Result<Store> {
+    let route_policy = RoutePolicy::load(config)?;
+    let store = open_source(config, source)?.with_route_policy(route_policy);
+    if config.authoritative_rpki_sources.contains(source)
+        && changes.iter().any(|change| {
+            matches!(change, authoritative::Change::Upsert(object)
+            if matches!(object.class.as_str(),"route"|"route6"))
+        })
+    {
+        let cfg = config
+            .rpki
+            .as_ref()
+            .context("missing authoritative RPKI configuration")?;
+        store.publish_rpki(Some(Arc::new(rpki::read_snapshot(cfg)?)));
+    }
+    Ok(store)
 }
 
 fn read_update_passwords() -> Result<Zeroizing<Vec<String>>> {
