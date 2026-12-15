@@ -73,18 +73,63 @@ submissions use a disposable review queue. The hosted registry is read-only.
   5,110 versus 5,317 queries/s. These are single-client samples on a shared
   VM. See the [benchmark procedure](../tools/bench/README.md).
 
+### Hosted decision and measurements
+
+**Read-only development beta approved for testing. Production engine
+promotion remains on hold.** The clean store passed two full native
+verification runs. The deployed development runtime matches the locked
+binary above. The new public sites were
+tested against the unchanged production registry. The hosted dev daemon
+reloaded an updated publication in place. Full RTR streams matched
+806,935 IPv4 and 241,313 IPv6 VRPs in versions 0, 1 and 2, with 4,663
+ASPAs in version 2. Each same-serial query returned no changes.
+
+**Full authoritative replacement remains unqualified.** Do not advertise
+complete IRRd parity, general signed mail support or signed downstream
+publication. Retain the prior generation. Confirm the retired source policy
+before promoting to production. The older production configuration still
+attempts an incremental NESTEGG feed. The archive check applies on dev.
+Ten source acquisition receipts include unauthenticated transport. A digest
+checks byte identity and cannot establish publisher identity on its own.
+
+- The closed store used 28.00 GiB of logical space. The VM had a minimum
+  26.24 GiB free on the root filesystem and 5.17 GiB free on the registry
+  volume during the build. The 36 GiB volume had 22.4 GiB free after the
+  switch, including the retained rollback generation. Storage optimization
+  preserved the full file digest. No temporary 64 GiB staging area was used.
+- All 21 receipt and object probes and all 14 journal cursors passed.
+  Boundary checks covered ARIN, LACNIC, RIPE and RIPE-NONAUTH. Separate
+  fresh snapshot comparisons covered ARIN and LACNIC. Each source answered
+  via TCP WHOIS, HTTP WHOIS, indexed browsing and GraphQL on both tiers.
+  An additional NESTEGG download matched the pinned decoded SHA-256.
+- On the frozen store, three runs per binary gave median warmed GraphQL
+  times of 236 to 197 microseconds for one identity, 373 to 240 for eight,
+  233 to 205 with variables and 3,369 to 3,250 for AS13335 prefixes.
+  All eleven HTTP and TCP result digests matched in each of six rounds.
+  TCP `!gAS13335` regressed from 2.31 to 2.41 ms. Investigate before
+  claiming an improvement across all queries.
+- From 19:39:26 to 22:37:56 UTC on 15 December, all 715 paired production
+  samples succeeded with the original process ID and unchanged executable.
+  The local HTTP p95 was 1.59 ms with a 2.17 s maximum. Six responses took
+  over 100 ms. TCP p95 was 6.19 ms to the initial data frame. These samples
+  measure local service during the exercise, not continuous external uptime.
+- A public asset rollout restored the previous sites when Chromium lost
+  its page context. A bounded navigation fix passed regression tests, then
+  the new rollout passed desktop and phone checks. The daemon rollback
+  has separate tests and still needs a complete production rehearsal.
+
 ## Registry data and resilience
 
 - [x] Rebuild all 21 datasets from an empty dev store. Validate all 19 classes,
   journal bootstrap, observation timestamps, provenance and quarantine counts.
 - [x] Exercise bounded acquisition, retries, resume and reserve enforcement.
   Record measured scratch high water, database size and minimum free space.
-- [ ] Verify all native indexes and source counts on a closed build, compare
+- [x] Verify all native indexes and source counts on a closed build, compare
   journal boundaries and independent snapshots, then probe every source
   over TCP, HTTP, indexed browsing and GraphQL.
-- [ ] Switch dev under rollback protection. Check all live mirror cursors,
+- [x] Switch dev under rollback protection. Check all live mirror cursors,
   scheduled snapshots and the integrity of any pinned archives independently.
-- [ ] Prove production availability with continuous sampled reads and compare
+- [x] Prove production availability with continuous sampled reads and compare
   service identities and binaries across the exercise.
 - [x] Exercise export, restore, repack and interrupted update recovery.
 - [x] Check NRTMv3 client and downstream journal serving, access controls,
@@ -109,7 +154,7 @@ submissions use a disposable review queue. The hosted registry is read-only.
   denial, redaction, record limits, retained history and rebase handling.
 - [ ] Complete GraphQL schema comparison, pagination and unresolved
   reference tests for every class and argument.
-- [ ] Compare release latency and throughput with the previous build and
+- [x] Compare release latency and throughput with the previous build and
   the pinned Rust peer. Validate response equivalence before timing.
 - [x] Exercise real routing clients and test generated IPv4, IPv6, AS-set,
   prefix-list and AS-path output against independent parsers or tools.
@@ -128,7 +173,7 @@ submissions use a disposable review queue. The hosted registry is read-only.
   publication expiry, strict thresholds and recovery with no silent omissions.
 - [x] Exercise ROA and ASPA queries, max-length decisions, multi-origin
   results, invalid origins, no coverage, pagination and stale revisions.
-- [ ] Decode the full RTR stream for versions 0, 1 and 2. Compare payload
+- [x] Decode the full RTR stream for versions 0, 1 and 2. Compare payload
   counts to the publication, check serial replies, updates and expiry.
 - [x] Qualify RTR interoperability with an independent client and review
   session reset, cache serials and router policies.
@@ -177,9 +222,12 @@ submissions use a disposable review queue. The hosted registry is read-only.
   smoke tests for the reviewed branch.
 - [ ] Verify signed package installation and upgrades from the previous
   public release on clean hosts.
-- [ ] Rehearse a rollback, retain the previous generation and record
-  monitoring thresholds and a recovery procedure for operators.
-- [ ] Review outstanding differences and incident evidence. Make an explicit
+- [x] Rehearse static asset restoration, retain the prior development
+  generation and document [alert thresholds](operations/MONITORING.md)
+  and [source recovery](operations/SOURCE_RECOVERY.md).
+- [ ] Rehearse a complete daemon and database rollback on a production
+  equivalent host before switching public traffic.
+- [x] Review outstanding differences and incident evidence. Make an explicit
   go/no-go decision for read-only hosting and a separate decision for
   full authoritative replacement.
 - [ ] Promote the reviewed revision, sign and publish release artifacts,
