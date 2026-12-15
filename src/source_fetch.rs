@@ -705,11 +705,13 @@ mod tests {
         builder.tempdir().unwrap()
     }
 
+    // The fixture exercises byte limits and retry policy, not filesystem
+    // speed. Leave room for cold Windows temp-directory and TLS initialization.
     fn limits() -> Limits {
         Limits {
             max_file_bytes: 1024,
             max_total_bytes: 4096,
-            timeout: Duration::from_secs(3),
+            timeout: Duration::from_secs(20),
             parallel: 2,
         }
     }
@@ -720,7 +722,7 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let handle = std::thread::spawn(move || {
-            let end = Instant::now() + Duration::from_secs(4);
+            let end = Instant::now() + Duration::from_secs(22);
             for response in responses {
                 let mut stream = loop {
                     match listener.accept() {
@@ -735,7 +737,7 @@ mod tests {
                     }
                 };
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
                 let mut reader = BufReader::new(&stream);
                 loop {
@@ -876,13 +878,13 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let task = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(20);
             let mut streams = Vec::new();
             while streams.len() < 2 && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         stream
-                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .set_read_timeout(Some(Duration::from_secs(10)))
                             .unwrap();
                         let body = {
                             let mut reader = BufReader::new(&stream);
