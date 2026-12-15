@@ -1509,6 +1509,9 @@ impl Store {
         classes: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        if let [key] = keys {
+            return self.exact_keys(std::iter::once(key.to_uppercase()), sources, classes, limit);
+        }
         let mut seen = HashSet::new();
         let keys = keys
             .iter()
@@ -1528,10 +1531,28 @@ impl Store {
             return Ok(Vec::new());
         }
         let read = self.read_transaction()?;
-        let exact = read.open_multimap_table(EXACT)?;
         let records = read.open_table(OBJECTS)?;
         let mut objects = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        // A single requested class supplies the entire primary key. Preserve
+        // key/source order, duplicate handling and the aggregate byte limit.
+        if let [class] = classes {
+            for key in keys {
+                for source in sources {
+                    check_query_deadline()?;
+                    if let Some(object) =
+                        read_query_object(&records, source, class, &key, &mut remaining_bytes)?
+                    {
+                        objects.push(object);
+                        if objects.len() == limit {
+                            return Ok(objects);
+                        }
+                    }
+                }
+            }
+            return Ok(objects);
+        }
+        let exact = read.open_multimap_table(EXACT)?;
         for key in keys {
             for source in sources {
                 for entry in exact.get((source.as_str(), key.as_str()))? {
@@ -3517,6 +3538,12 @@ mod tests {
         );
         for result in [
             store.exact("192.0.2.0/24AS64496", &sources, 17),
+            store.exact_objects(
+                &["192.0.2.0/24AS64496".into()],
+                &sources,
+                &["route".into()],
+                17,
+            ),
             store.inverse("mnt-by", "TEST-MNT", &sources, 129),
             store.inverse("origin", "AS64496", &sources, 17),
             store.routes_at_prefix("route", "192.0.2.0/24", &sources, 17),
@@ -4422,6 +4449,15 @@ mod tests {
         let record = object("TEST", "domain", "CAFÉ.EXAMPLE");
         store.replace_source("TEST", [Ok(record.clone())])?;
         assert_eq!(
+            store.exact_objects(
+                &["café.example".into()],
+                &["TEST".into()],
+                &["domain".into()],
+                1
+            )?,
+            std::slice::from_ref(&record)
+        );
+        assert_eq!(
             store.exact("café.example", &[String::from("TEST")], 1)?,
             [record]
         );
@@ -4447,6 +4483,75 @@ mod tests {
             store.exact_objects(&keys, &sources, &classes, 2)?,
             [low, later]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn single_class_lookup_uses_canonical_contact_and_composite_keys() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("keys.redb"))?;
+        let sources = ["TEST".to_owned()];
+        for (body, found, missing) in [
+            (
+                "person: Operator\nnic-hdl: eo1-test",
+                "eo1-test",
+                "Operator",
+            ),
+            ("role: Contact\nnic-hdl: noc-test", "noc-test", "Contact"),
+            (
+                "route: 192.0.2.0/24\norigin: AS64496",
+                "192.0.2.0/24as64496",
+                "192.0.2.0/24",
+            ),
+            (
+                "route6: 2001:db8::/32\norigin: AS64496",
+                "2001:db8::/32as64496",
+                "2001:db8::/32",
+            ),
+            ("as-block: as064496-as64511", "AS64496 - AS64511", "AS64496"),
+        ] {
+            let object = crate::rpsl::parse(&format!("{body}\nsource: TEST\n"))
+                .map_err(anyhow::Error::msg)?;
+            let classes = [object.class.clone()];
+            store.replace_source("TEST", [Ok(object.clone())])?;
+            let fetch = |key: &str| store.exact_objects(&[key.to_owned()], &sources, &classes, 1);
+            assert!(fetch(missing)?.is_empty());
+            assert_eq!(fetch(found)?, store.exact(found, &sources, 1)?);
+            assert_eq!(fetch(found)?, [object]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_class_primary_lookup_matches_filtered_index_priority_and_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let sources = ["FIRST".to_owned(), "SECOND".to_owned()];
+        for source in &sources {
+            store.replace_source(
+                source,
+                [
+                    Ok(object(source, "role", "AA1-TEST")),
+                    Ok(object(source, "role", "AA2-TEST")),
+                    Ok(object(source, "person", "AA1-TEST")),
+                ],
+            )?;
+        }
+        let keys = [
+            "aa2-test".into(),
+            "AA2-TEST".into(),
+            "AA1-test".into(),
+            "miss".into(),
+        ];
+        let classes = ["role".into(), "role".into()];
+        for inputs in [&keys[..1], &keys[..], &keys[3..]] {
+            for limit in 0..=5 {
+                assert_eq!(
+                    store.exact_objects(inputs, &sources, &classes[..1], limit)?,
+                    store.exact_objects(inputs, &sources, &classes, limit)?,
+                );
+            }
+        }
         Ok(())
     }
 

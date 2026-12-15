@@ -128,21 +128,130 @@ const MAX_PARSED_CACHE_BYTES: usize = 128 * 1024;
 
 type QueryDocument = async_graphql::parser::types::ExecutableDocument;
 
+// Reuse syntax for common argument lists without keeping their literal values.
+// This deliberately handles only ordinary, non-empty printable ASCII strings.
+// Each quoted value keeps its width in the key, so all parser line and column
+// numbers stay exact. Comments, escapes, block strings and Unicode go through
+// the ordinary parser. A miss always parses the unmodified source text first.
+struct QueryShape<'a> {
+    key: Cow<'a, str>,
+    literals: Vec<&'a str>,
+}
+
+impl<'a> QueryShape<'a> {
+    fn new(query: &'a str) -> Option<Self> {
+        if query.len() > MAX_PARSED_QUERY_BYTES || query.contains('#') {
+            return None;
+        }
+        if !query.contains('"') {
+            return Some(Self {
+                key: Cow::Borrowed(query),
+                literals: Vec::new(),
+            });
+        }
+        if !query.is_ascii() || query.contains('\\') {
+            return None;
+        }
+        let mut key = String::with_capacity(query.len());
+        let mut literals = Vec::new();
+        let mut pieces = query.split('"');
+        key.push_str(pieces.next()?);
+        while let Some(literal) = pieces.next() {
+            if literal.is_empty() || literal.bytes().any(|b| b.is_ascii_control()) {
+                return None;
+            }
+            key.push('"');
+            key.extend(std::iter::repeat_n('*', literal.len()));
+            key.push('"');
+            key.push_str(pieces.next()?);
+            literals.push(literal);
+        }
+        Some(Self {
+            key: Cow::Owned(key),
+            literals,
+        })
+    }
+}
+
+struct ParsedTemplate {
+    document: QueryDocument,
+}
+
+impl ParsedTemplate {
+    fn new(document: &QueryDocument, literals: &[&str]) -> Option<Self> {
+        let document = Self::map_strings(document, literals, |value, literal| {
+            if value != literal {
+                return None;
+            }
+            // Drop the allocation containing the original text.
+            *value = String::new();
+            Some(())
+        })?;
+        Some(Self { document })
+    }
+
+    fn bind(&self, literals: &[&str]) -> Option<QueryDocument> {
+        Self::map_strings(&self.document, literals, |value, literal| {
+            *value = literal.to_owned();
+            Some(())
+        })
+    }
+
+    // Only cache a template if every quoted value pairs with a whole
+    // root argument or list of strings, in source order. Any other string
+    // (default, directive, nested input or fragment) prevents a match.
+    fn map_strings(
+        document: &QueryDocument,
+        literals: &[&str],
+        mut map: impl FnMut(&mut String, &str) -> Option<()>,
+    ) -> Option<QueryDocument> {
+        use async_graphql::parser::types::{DocumentOperations, Selection};
+        use async_graphql_value::Value as Input;
+        let mut document = document.clone();
+        if literals.is_empty() {
+            return Some(document);
+        }
+        let operation = match &mut document.operations {
+            DocumentOperations::Single(operation) => operation,
+            DocumentOperations::Multiple(operations) if operations.len() == 1 => {
+                operations.values_mut().next()?
+            }
+            _ => return None,
+        };
+        let mut pending = literals.iter().copied();
+        for selection in &mut operation.node.selection_set.node.items {
+            let Selection::Field(root) = &mut selection.node else {
+                continue;
+            };
+            for (_, argument) in &mut root.node.arguments {
+                match &mut argument.node {
+                    Input::String(value) => map(value, pending.next()?)?,
+                    Input::List(values) if matches!(values.first(), Some(Input::String(_))) => {
+                        for item in values {
+                            let Input::String(value) = item else {
+                                return None;
+                            };
+                            map(value, pending.next()?)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        pending.next().is_none().then_some(document)
+    }
+}
+
 #[derive(Default)]
 struct ParsedDocuments {
-    documents: HashMap<Arc<str>, Arc<QueryDocument>>,
+    documents: HashMap<Arc<str>, Arc<ParsedTemplate>>,
     order: VecDeque<Arc<str>>,
     bytes: usize,
 }
 
 impl ParsedDocuments {
-    fn insert(&mut self, query: &str, document: &QueryDocument) {
-        // Templates with string literals or comments may contain visitor data.
-        // Leave those on the ordinary parser path instead of retaining them.
-        if query.len() > MAX_PARSED_QUERY_BYTES
-            || query.contains(['"', '#'])
-            || self.documents.contains_key(query)
-        {
+    fn insert(&mut self, query: &str, template: ParsedTemplate) {
+        if query.len() > MAX_PARSED_QUERY_BYTES || self.documents.contains_key(query) {
             return;
         }
         while self.documents.len() >= MAX_PARSED_QUERIES
@@ -157,45 +266,12 @@ impl ParsedDocuments {
         let query: Arc<str> = Arc::from(query);
         self.bytes += query.len();
         self.order.push_back(query.clone());
-        self.documents.insert(query, Arc::new(document.clone()));
+        self.documents.insert(query, Arc::new(template));
     }
 }
 
 #[derive(Default, Clone)]
 struct ParsedQueries(Arc<Mutex<ParsedDocuments>>);
-
-impl async_graphql::extensions::ExtensionFactory for ParsedQueries {
-    fn create(&self) -> Arc<dyn async_graphql::extensions::Extension> {
-        Arc::new(self.clone())
-    }
-}
-
-#[async_graphql::async_trait::async_trait]
-impl async_graphql::extensions::Extension for ParsedQueries {
-    async fn parse_query(
-        &self,
-        ctx: &async_graphql::extensions::ExtensionContext<'_>,
-        query: &str,
-        variables: &async_graphql::Variables,
-        next: async_graphql::extensions::NextParseQuery<'_>,
-    ) -> async_graphql::ServerResult<QueryDocument> {
-        // Clone the Arc under the lock, the document outside it. Contention
-        // falls back to parsing; a cache must never queue admitted requests.
-        let cached = self
-            .0
-            .try_lock()
-            .ok()
-            .and_then(|cache| cache.documents.get(query).cloned());
-        if let Some(document) = cached {
-            return Ok((*document).clone());
-        }
-        let document = next.run(ctx, query, variables).await?;
-        if let Ok(mut cache) = self.0.try_lock() {
-            cache.insert(query, &document);
-        }
-        Ok(document)
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Output {
@@ -525,10 +601,12 @@ impl Output {
 
     fn field(self, name: impl Into<String>) -> Field {
         Field::new(name, self.graphql_type(), move |ctx| {
-            FieldFuture::new(async move {
-                let parent = ctx.parent_value.try_downcast_ref::<VisibleObject>()?;
-                Ok(self.value(parent))
-            })
+            match ctx.parent_value.try_downcast_ref::<VisibleObject>() {
+                Ok(parent) => FieldFuture::Value(self.value(parent)),
+                Err(error) => {
+                    FieldFuture::new(async move { Err::<Option<FieldValue<'_>>, _>(error) })
+                }
+            }
         })
     }
 }
@@ -573,6 +651,11 @@ fn source_filter(
         return Ok(configured.to_vec());
     }
     let names = source_names(ctx, configured)?;
+    if let [source] = names.as_slice()
+        && configured.contains(source)
+    {
+        return Ok(names);
+    }
     query_sources::expand(&names, configured, ctx.data_unchecked::<SourceAliases>())
         .ok_or_else(|| Error::new("Unknown source."))
 }
@@ -749,6 +832,35 @@ impl async_graphql::extensions::ExtensionFactory for PrefixLists {
 }
 #[async_graphql::async_trait::async_trait]
 impl async_graphql::extensions::Extension for PrefixListExtension {
+    async fn parse_query(
+        &self,
+        ctx: &async_graphql::extensions::ExtensionContext<'_>,
+        query: &str,
+        variables: &async_graphql::Variables,
+        next: async_graphql::extensions::NextParseQuery<'_>,
+    ) -> async_graphql::ServerResult<QueryDocument> {
+        let Some(shape) = QueryShape::new(query) else {
+            return next.run(ctx, query, variables).await;
+        };
+        // Clone only the Arc under the lock. Parsing and binding never
+        // serialize clients, and contention just skips this optimization.
+        let cache = &ctx.data_unchecked::<ParsedQueries>().0;
+        let cached = cache
+            .try_lock()
+            .ok()
+            .and_then(|cache| cache.documents.get(shape.key.as_ref()).cloned());
+        if let Some(document) = cached.and_then(|template| template.bind(&shape.literals)) {
+            return Ok(document);
+        }
+        let document = next.run(ctx, query, variables).await?;
+        if let Some(template) = ParsedTemplate::new(&document, &shape.literals)
+            && let Ok(mut cache) = cache.try_lock()
+        {
+            cache.insert(&shape.key, template);
+        }
+        Ok(document)
+    }
+
     async fn execute(
         &self,
         ctx: &async_graphql::extensions::ExtensionContext<'_>,
@@ -991,12 +1103,17 @@ async fn asn_prefixes(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<
                                     .checked_sub(1)
                                     .ok_or(crate::storage::QueryScanLimit)?;
                                 let prefix = prefix.to_ascii_lowercase();
-                                if !seen.contains(&prefix) {
+                                // The origin index has unique prefixes per source
+                                // and route/route6 have disjoint address families.
+                                // Charge every scanned row above, even duplicates.
+                                if sources.len() == 1 || !seen.contains(&prefix) {
                                     budget.charge(prefix.len() + 1)?;
                                     remaining = remaining
                                         .checked_sub(1)
                                         .ok_or(crate::storage::QueryMaterializationLimit)?;
-                                    seen.insert(prefix.clone());
+                                    if sources.len() != 1 {
+                                        seen.insert(prefix.clone());
+                                    }
                                     prefixes.push(prefix);
                                 }
                                 Ok(())
@@ -1588,7 +1705,7 @@ fn schema_builder(
 
     let mut builder = Schema::build("Query", None, None)
         .extension(PrefixLists)
-        .extension(ParsedQueries::default())
+        .data(ParsedQueries::default())
         .data(SourceAliases::new())
         .data(Lookup {
             store,
@@ -1710,24 +1827,24 @@ async fn execute(
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
     let runtime = tokio::runtime::Handle::current();
-    let response = match spawn_blocking(move || {
+    match spawn_blocking(move || {
         let _worker = GraphqlWorker::enter();
-        runtime.block_on(
-            schema.execute(
-                request
-                    .data(Arc::new(sets::ResultBudget::default()))
-                    .data(control),
-            ),
-        )
+        // The request extension already owns a fresh result budget. Encode on
+        // this same worker so a large JSON response never stalls an I/O task.
+        let response = runtime.block_on(schema.execute(request.data(control)));
+        graphql_response(response)
     })
     .await
     {
         Ok(response) => response,
         Err(error) => {
             tracing::error!(%error, "GraphQL operation worker failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-    };
+    }
+}
+
+fn graphql_response(response: async_graphql::Response) -> Response {
     let status = if response
         .errors
         .iter()
@@ -2036,6 +2153,7 @@ mod tests {
             json!({"validateOrigin":{"prefix":"192.0.2.0/24","asn":64496,"enabled":true,"status":"valid"}})
         );
         for bad in [
+            check.replace("192.0.2.0", "999.0.2.0").as_str(),
             r#"{validateOrigin(prefix:"nonsense",asn:64496){status}}"#,
             r#"{validateOrigin(prefix:"192.0.2.0/24",asn:4294967296){status}}"#,
         ] {
@@ -2147,30 +2265,92 @@ mod tests {
         let mut cache = ParsedDocuments::default();
         for index in 0..100 {
             let query = format!("query Q{index} {{ __typename }}");
-            cache.insert(&query, &document);
+            cache.insert(&query, ParsedTemplate::new(&document, &[]).unwrap());
         }
         assert_eq!(cache.documents.len(), MAX_PARSED_QUERIES);
         assert!(!cache.documents.contains_key("query Q0 { __typename }"));
         assert_eq!(cache.order.len(), cache.documents.len());
         for index in 0..100 {
             let query = format!("query Long{index} {{ __typename }}{}", " ".repeat(3900));
-            cache.insert(&query, &document);
+            cache.insert(&query, ParsedTemplate::new(&document, &[]).unwrap());
         }
         assert!(cache.bytes <= MAX_PARSED_CACHE_BYTES);
         assert_eq!(
             cache.bytes,
             cache.documents.keys().map(|key| key.len()).sum::<usize>()
         );
-        let count = cache.documents.len();
-        for query in [
-            "{ field(value: \"visitor input\") }".to_owned(),
-            "{ __typename } # visitor input".to_owned(),
-            " ".repeat(MAX_PARSED_QUERY_BYTES + 1),
-        ] {
-            cache.insert(&query, &document);
-            assert_eq!(cache.documents.len(), count);
-            assert!(!cache.documents.contains_key(query.as_str()));
+        assert!(QueryShape::new(&" ".repeat(MAX_PARSED_QUERY_BYTES + 1)).is_none());
+    }
+
+    #[test]
+    fn templates_erase_all_strings_and_reproduce_original_ast_positions() -> Result<()> {
+        let original = r#"query Records {
+            first: rpslObjects(rpslPk:["AS64496", "AS64497"], sources:["TEST"], recordLimit:2) { source }
+            second: validateOrigin(asn:64496, prefix:"192.0.2.0/24") { status }
+        }"#;
+        let shape = QueryShape::new(original).unwrap();
+        let parsed = async_graphql::parser::parse_query(original)?;
+        let template = ParsedTemplate::new(&parsed, &shape.literals).unwrap();
+        let retained = serde_json::to_string(&template.document)?;
+        for literal in &shape.literals {
+            assert!(!shape.key.contains(literal));
+            assert!(!retained.contains(literal));
         }
+        let changed = original
+            .replace("AS64496", "AS64498")
+            .replace("AS64497", "AS64499")
+            .replace("TEST", "ELSE")
+            .replace("192.0.2.0", "192.0.3.0");
+        let other = QueryShape::new(&changed).unwrap();
+        assert_eq!(shape.key, other.key);
+        for (text, input) in [(changed.as_str(), &other), (original, &shape)] {
+            let rebound = template.bind(&input.literals).unwrap();
+            assert_eq!(
+                serde_json::to_value(&rebound)?,
+                serde_json::to_value(async_graphql::parser::parse_query(text)?)?
+            );
+        }
+        assert!(template.bind(&shape.literals[1..]).is_none());
+        assert_ne!(
+            shape.key,
+            QueryShape::new(&original.replace("TEST", "LONGER"))
+                .unwrap()
+                .key
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn complex_or_invalid_literals_use_the_normal_parser() -> Result<()> {
+        for query in [
+            r#"{ field(value:"") }"#,
+            r#"{ field(value:"""example""") }"#,
+            r#"{ field(value:"unclosed) }"#,
+            r#"{ field(value:"\u0041") }"#,
+            r#"{ field(value:"a\"b") }"#,
+            r#"{ field(value:"München") }"#,
+            "{ field(value:\"one\ntwo\") }",
+            "{ __typename } # private comment",
+        ] {
+            assert!(QueryShape::new(query).is_none(), "{query}");
+        }
+        for query in [
+            r#"query Q($x:String="example") { field(value:$x) }"#,
+            r#"{ field(value:"same") @custom(input:"same") }"#,
+            r#"{ field(values:["example", 1]) }"#,
+            r#"{ field(value:{nested:"example"}) }"#,
+            r#"{ field { inner(value:"example") } }"#,
+            r#"{ ...F } fragment F on Query { field(value:"example") }"#,
+            r#"query A { field(value:"a") } query B { field(value:"b") }"#,
+        ] {
+            let shape = QueryShape::new(query).unwrap();
+            let document = async_graphql::parser::parse_query(query)?;
+            assert!(
+                ParsedTemplate::new(&document, &shape.literals).is_none(),
+                "{query}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2187,14 +2367,12 @@ mod tests {
             ],
         )?;
         store.replace_source(
-            "HIDDEN",
-            [record(
-                "aut-num: AS64496\nremarks: hidden\nsource: HIDDEN\n",
-            )],
+            "HIDE",
+            [record("aut-num: AS64496\nremarks: hidden\nsource: HIDE\n")],
         )?;
         let cache = ParsedQueries::default();
         let schema = schema_builder(store.clone(), vec!["TEST".into()], HashSet::new())
-            .extension(cache.clone())
+            .data(cache.clone())
             .finish()?;
         let query = "query Lookup($keys:[String!],$sources:[String!]) { rpslObjects(rpslPk:$keys,sources:$sources) { rpslPk source objectText } }";
         let request = |keys: JsonValue, sources: JsonValue| {
@@ -2214,7 +2392,7 @@ mod tests {
         assert!(second.errors.is_empty(), "{:?}", second.errors);
         assert!(second.data.to_string().contains("AS64497"));
         for invalid in [
-            request(json!(["AS64496"]), json!(["HIDDEN"])),
+            request(json!(["AS64496"]), json!(["HIDE"])),
             request(
                 json!(["AS64496"]),
                 json!(vec!["TEST"; MAX_FILTER_VALUES + 1]),
@@ -2229,6 +2407,21 @@ mod tests {
             .await;
         assert!(public.errors.is_empty());
         assert!(!public.data.to_string().contains("never-expose"));
+        // Rebind different values of the same width in a shared syntax entry.
+        // Changing a source or key must not reuse permissions or results.
+        let lookup = r#"{rpslObjects(rpslPk:["AS64496"],sources:["TEST"],objectClass:["aut-num"]){rpslPk objectText}}"#;
+        let result = schema.execute(lookup).await;
+        assert!(result.errors.is_empty());
+        assert!(result.data.to_string().contains("before"));
+        let changed = schema.execute(lookup.replace("AS64496", "AS64497")).await;
+        assert!(changed.errors.is_empty());
+        assert!(changed.data.to_string().contains("AS64497"));
+        assert!(!changed.data.to_string().contains("AS64496"));
+        let denied = schema.execute(lookup.replace("TEST", "HIDE")).await;
+        assert!(!denied.errors.is_empty());
+        assert!(!denied.data.to_string().contains("before"));
+        assert!(!denied.data.to_string().contains("hidden"));
+        assert_eq!(cache.0.lock().unwrap().documents.len(), 2);
         let writer = store.clone();
         spawn_blocking(move || {
             writer.replace_source(
@@ -2246,6 +2439,10 @@ mod tests {
         assert!(after.errors.is_empty(), "{:?}", after.errors);
         assert!(after.data.to_string().contains("after"));
         assert!(!after.data.to_string().contains("before"));
+        let refreshed = schema.execute(lookup).await;
+        assert!(refreshed.errors.is_empty());
+        assert!(refreshed.data.to_string().contains("after"));
+        assert!(!refreshed.data.to_string().contains("before"));
         for _ in 0..2 {
             assert!(
                 !schema
