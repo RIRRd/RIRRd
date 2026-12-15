@@ -160,6 +160,42 @@ impl PublicHttp {
             policy,
         })
     }
+    pub(crate) fn write_metrics(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        macro_rules! sample {
+            ($field:ident,$type:literal,$suffix:literal) => {
+                writeln!(
+                    out,
+                    concat!(
+                        "# TYPE rirrd_http_",
+                        stringify!($field),
+                        $suffix,
+                        " ",
+                        $type,
+                        "\nrirrd_http_",
+                        stringify!($field),
+                        $suffix,
+                        " {}"
+                    ),
+                    m.$field
+                )
+                .unwrap()
+            };
+        }
+        sample!(requests, "counter", "_total");
+        sample!(successful, "counter", "_total");
+        sample!(rate_limited, "counter", "_total");
+        sample!(admission_busy, "counter", "_total");
+        sample!(client_errors, "counter", "_total");
+        sample!(server_errors, "counter", "_total");
+        sample!(deadline_exceeded, "counter", "_total");
+        sample!(response_limited, "counter", "_total");
+        sample!(response_buffer_busy, "counter", "_total");
+        sample!(active, "gauge", "");
+        sample!(response_buffer_bytes, "gauge", "");
+    }
+
     pub fn wrap(self: Arc<Self>, app: Router) -> Router {
         let monitor = Router::new()
             .route(

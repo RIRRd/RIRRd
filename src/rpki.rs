@@ -401,7 +401,7 @@ impl Snapshot {
     pub(crate) fn status(&self, prefix: &str, asn: u32) -> Option<&'static str> {
         Some(self.evaluate(Prefix::parse(prefix)?, asn, None).0)
     }
-    fn report(&self) -> Value {
+    pub(crate) fn report(&self) -> Value {
         json!({
             "generated": self.built, "valid_until":self.expires,
             "vrps":self.vrps,"aspas":self.aspas.len(),"trust_anchors":self.counts,

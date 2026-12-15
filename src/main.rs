@@ -19,6 +19,7 @@ mod nrtm4_records;
 mod nrtm4_remote;
 mod nrtm4_state;
 mod nrtm_client;
+mod operations;
 mod public_http;
 mod query_sources;
 mod route_policy;

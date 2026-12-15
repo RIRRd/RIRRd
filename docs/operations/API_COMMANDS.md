@@ -6,6 +6,9 @@ refreshed snapshot or a continuously followed mirror: check the
 [live source status](https://irrd.tools/dashboard/#sources) before using results.
 IRR routing policy and cryptographic RPKI origin validation are complementary.
 
+Operators can probe [local health, readiness and Prometheus metrics](MONITORING.md)
+on the native HTTP listener.
+
 ## IPv4 and IPv6 prefixes originated by an ASN
 
 ```sh

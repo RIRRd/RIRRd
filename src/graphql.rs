@@ -1814,9 +1814,16 @@ pub async fn serve(
     }
     app = app.merge(crate::dashboard::router(dashboard, store.clone())?);
     app = app.merge(crate::rpki::router(store.clone()));
+    let public =
+        public_queries.then(|| crate::public_http::PublicHttp::new(timeout, public_policy));
+    app = app.merge(crate::operations::router(
+        store.clone(),
+        sources.clone(),
+        public.clone(),
+    ));
     app = app.merge(crate::irr_api::router(store.clone(), sources, timeout));
-    if public_queries {
-        app = crate::public_http::PublicHttp::new(timeout, public_policy).wrap(app);
+    if let Some(public) = public {
+        app = public.wrap(app);
     }
     app = app.layer(middleware::from_fn_with_state(
         listener.local_addr()?.ip(),

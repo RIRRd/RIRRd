@@ -138,6 +138,11 @@ class Protocols(unittest.TestCase):
             self.assertEqual(json.loads(outcome.stdout)['status'],'valid')
             registry.start(*args)
             wait_for('valid')
+            metrics = registry.request('/metrics')[1]
+            self.assertIn(b'rirrd_rpki_available 1\n', metrics)
+            self.assertIn(b'rirrd_rpki_vrps 1\n', metrics)
+            self.assertIn(b'rirrd_rpki_aspas 1\n', metrics)
+            self.assertNotIn(b'rirrd_rpki_unsynced_repositories', metrics)
             self.assertEqual(json.loads(registry.request('/v1/rpki/aspa?asn=64496')[1])['providers'],[64497])
             self.assertEqual(registry.request('/v1/rpki/validate?prefix=bad&asn=64496')[0],400)
             publish(64497,initial-1)
@@ -387,6 +392,50 @@ class Protocols(unittest.TestCase):
         self.assertEqual(len(second['keys']), 1)
         self.assertIsNone(second['next_cursor'])
         self.assertEqual(set(first['keys']+second['keys']), {'AS64496:AS-DOCS','AS64496:AS-CHILD'})
+
+    def test_local_probes_and_prometheus(self):
+        status, raw, headers = self.registry.request('/healthz')
+        self.assertEqual((status, raw), (200, b'ok\n'))
+        self.assertEqual(headers.get('cache-control'), 'no-store')
+        status, raw, _ = self.registry.request('/readyz')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {'ready': True, 'waiting_for': []})
+        status, raw, headers = self.registry.request('/metrics')
+        self.assertEqual(status, 200)
+        self.assertIn('version=0.0.4', headers['content-type'])
+        self.assertIn(b'rirrd_source_objects{source="SECOND"} 2\n', raw)
+        self.assertIn(b'rirrd_rpki_configured 0\n', raw)
+        self.assertIn(b'rirrd_ready 1\n', raw)
+        self.assertNotIn(b'rirrd_http_requests_total', raw)
+        samples = [line for line in raw.splitlines() if not line.startswith(b'#')]
+        self.assertEqual(len({line.split()[0] for line in samples}), len(samples))
+        for sample in samples:
+            self.assertGreaterEqual(float(sample.split()[1]), 0)
+        for path in ('/healthz', '/metrics', '/readyz'):
+            self.assertEqual(self.registry.request(path, headers={'X-RIRRd-Client': '192.0.2.1'})[0], 404)
+            self.assertEqual(self.registry.request(path, headers={'Host': 'example.invalid'})[0], 400)
+
+    def test_readiness_tracks_committed_visible_sources(self):
+        registry = Registry()
+        self.addCleanup(registry.close)
+        cfg = registry.config.read_text().replace('["EXAMPLE", "SECOND"]', '["EXAMPLE", "SECOND", "EMPTY"]')
+        registry.config.write_text(cfg)
+        registry.start()
+        self.assertEqual(registry.request('/healthz')[0], 200)
+        status, raw, _ = registry.request('/readyz')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(raw), {'ready': False, 'waiting_for': ['EMPTY']})
+        metrics = registry.request('/metrics')[1]
+        self.assertIn(b'rirrd_ready 0\n', metrics)
+        self.assertIn(b'rirrd_source_objects{source="EMPTY"} 0\n', metrics)
+        registry.stop()
+        registry.config.write_text(cfg + 'http_sources = ["SECOND"]\n')
+        registry.start()
+        self.assertEqual(registry.request('/readyz')[0], 200)
+        metrics = registry.request('/metrics')[1]
+        self.assertIn(b'rirrd_objects 2\n', metrics)
+        self.assertNotIn(b'EXAMPLE', metrics)
+        self.assertNotIn(b'EMPTY', metrics)
 
     def test_retired_validator_endpoints_are_absent(self):
         for path in ['/v1/rpki/status', '/v1/rpki/validate?prefix=192.0.2.0/24&origin=AS64496']:

@@ -62,6 +62,8 @@ struct Value {
 
 #[derive(Default)]
 struct Entries {
+    lookups: u64,
+    hits: u64,
     values: HashMap<Arc<Key>, Value>,
     order: VecDeque<Arc<Key>>,
     bytes: usize,
@@ -73,7 +75,24 @@ pub(crate) struct Cache {
     entries: Mutex<Entries>,
 }
 
+pub(crate) struct Statistics {
+    pub entries: usize,
+    pub bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+}
+
 impl Cache {
+    pub(crate) fn statistics(&self) -> Statistics {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Statistics {
+            entries: entries.values.len(),
+            bytes: entries.bytes,
+            hits: entries.hits,
+            misses: entries.lookups.saturating_sub(entries.hits),
+        }
+    }
+
     /// Opening a redb snapshot and observing its revisions must be indivisible
     /// with respect to publication. A concurrent commit skips caching instead
     /// of delaying a reader for the writer's fsync.
@@ -155,7 +174,8 @@ impl<'a> Request<'a> {
     pub(super) fn lookup(&self, budget: Option<&ResultBudget>) -> Result<Option<Vec<String>>> {
         check_query_deadline()?;
         let (result, count) = {
-            let entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.lookups = entries.lookups.saturating_add(1);
             let Some(item) = entries.values.get(&self.key) else {
                 return Ok(None);
             };
@@ -164,7 +184,9 @@ impl<'a> Request<'a> {
             {
                 return Ok(None);
             }
-            (item.values.clone(), item.count)
+            let hit = (item.values.clone(), item.count);
+            entries.hits = entries.hits.saturating_add(1);
+            hit
         };
         let mut output = Vec::with_capacity(count);
         for value in result.split('\0') {

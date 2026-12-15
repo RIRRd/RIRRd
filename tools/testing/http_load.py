@@ -88,6 +88,10 @@ class PublicAdmission(unittest.TestCase):
         self.assertGreater(outcomes[429], 0)
         before = self.metrics()
         self.assertEqual(before['requests'], 40)
+        status, metrics, _, _ = request(self.registry, '/metrics', client=None)
+        self.assertEqual(status, 200)
+        self.assertIn(b'rirrd_http_requests_total 40\n', metrics)
+        self.assertIn(f'rirrd_http_rate_limited_total {outcomes[429]}\n'.encode(), metrics)
         self.assertEqual(before['rate_per_second'], 2)
         self.assertEqual(before['burst'], 20)
         self.assertEqual(before['max_active'], 16)
@@ -102,7 +106,7 @@ class PublicAdmission(unittest.TestCase):
         self.registry.start()
         for header in ['malformed', '192.0.2.1, 198.51.100.1', '']:
             self.assertEqual(request(self.registry, client=header)[0], 400)
-        for path in ['/ui/', '/ui/http-stats.json', '/v1/submit/', '/graphql']:
+        for path in ['/healthz', '/metrics', '/readyz', '/ui/', '/ui/http-stats.json', '/v1/submit/', '/graphql']:
             self.assertEqual(request(self.registry, path)[0], 404)
         wire = self.registry.wire(b'GET /v1/whois/?q=%216AS64496 HTTP/1.1\r\nHost: localhost\r\nX-RIRRd-Client: 192.0.2.1\r\nX-RIRRd-Client: 198.51.100.1\r\nConnection: close\r\n\r\n', http=True)
         self.assertTrue(wire.startswith(b'HTTP/1.1 400'))
