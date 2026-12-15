@@ -125,12 +125,17 @@ impl Store {
     // Registration captures its read snapshot under this same small mutex.
     // Keeping it through commit/invalidation closes the gap even for legacy
     // synchronous source replacements that do not acquire the Tokio gate.
-    pub(super) fn commit_source_write(&self, source: &str, write: WriteTransaction) -> Result<()> {
+    pub(super) fn commit_source_write(
+        &self,
+        source: &str,
+        write: WriteTransaction,
+        changes: crate::sets::cache::Changes,
+    ) -> Result<()> {
         let comparisons = self
             .snapshot_comparisons
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        write.commit()?;
+        self.set_cache.commit(changes, || Ok(write.commit()?))?;
         if let Some(changed) = comparisons.get(source).and_then(std::sync::Weak::upgrade) {
             changed.store(true, AtomicOrdering::Release);
         }
@@ -370,6 +375,7 @@ impl Store {
         let diff = spool.begin_read()?;
         write.set_durability(Durability::Immediate);
         let mut skipped_lookup_values = 0;
+        let set_changes;
         {
             reject_nrtm4_source(&write, source)?;
             reject_authoritative_source(&write, source)?;
@@ -417,9 +423,10 @@ impl Store {
                     "source changed during snapshot comparison"
                 );
             }
+            set_changes = indexes.changes;
         }
         ensure!(should_continue(), "snapshot reconciliation cancelled");
-        self.commit_source_write(source, write)?;
+        self.commit_source_write(source, write, set_changes)?;
         warn_skipped_lookup_values(source, skipped_lookup_values);
         Ok(report)
     }

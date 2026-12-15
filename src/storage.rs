@@ -105,6 +105,7 @@ pub struct ReconcileReport {
 /// not hold ordinary queries behind their mutation gate.
 #[derive(Clone)]
 pub(crate) struct QueryView {
+    set_revision: Option<crate::sets::cache::Revision>,
     registry: Arc<RwLock<()>>,
     transaction: Arc<ReadTransaction>,
     #[cfg(test)]
@@ -269,6 +270,7 @@ pub struct AuditEntry {
 }
 
 pub struct Store {
+    pub(crate) set_cache: crate::sets::cache::Cache,
     db: Database,
     query_gate: Arc<RwLock<()>>,
     legacy_md5_sources: HashSet<String>,
@@ -448,6 +450,7 @@ impl Store {
         Self {
             db,
             query_gate: Arc::new(RwLock::new(())),
+            set_cache: Default::default(),
             legacy_md5_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -458,11 +461,24 @@ impl Store {
     /// Pin a committed view without taking the writer-ordering gate. Capture
     /// this once per logical TCP/HTTP/GraphQL request and clone it into workers.
     pub(crate) fn query_view(&self) -> Result<QueryView> {
+        let (transaction, set_revision) =
+            self.set_cache.snapshot(|| Ok(self.db.begin_read()?))?;
         Ok(QueryView {
             registry: self.query_gate.clone(),
-            transaction: Arc::new(self.db.begin_read()?),
+            transaction: Arc::new(transaction),
+            set_revision,
             #[cfg(test)]
             lifetime: Arc::new(()),
+        })
+    }
+
+    pub(crate) fn set_revision(&self) -> Option<crate::sets::cache::Revision> {
+        QUERY_VIEW.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .filter(|view| Arc::ptr_eq(&view.registry, &self.query_gate))
+                .and_then(|view| view.set_revision)
         })
     }
 
@@ -641,7 +657,7 @@ impl Store {
             serials.insert(source.as_str(), base)?;
             filters.insert(source.as_str(), policy.as_str())?;
         }
-        self.commit_source_write(&source, write)?;
+        self.commit_source_write(&source, write, Default::default())?;
         Ok(())
     }
 
@@ -705,6 +721,7 @@ impl Store {
         mode: SourceReplacement,
     ) -> Result<u64> {
         let source = canonical_source(source)?;
+        let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut count = 0;
@@ -749,8 +766,9 @@ impl Store {
                     insert_snapshot_object(&mut records, &mut indexes, &source, &object?)?;
                 count += 1;
             }
+            set_changes = indexes.changes;
         }
-        self.commit_source_write(&source, write)?;
+        self.commit_source_write(&source, write, set_changes)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(count)
     }
@@ -834,6 +852,7 @@ impl Store {
         let (start, end) = declared;
         ensure!(start > 0 && end >= start, "invalid NRTMv3 serial range");
         ensure!(should_start(), "NRTMv3 apply cancelled before write");
+        let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let expire_through = end.saturating_sub(NRTM3_RETAINED_OPERATIONS);
@@ -957,8 +976,9 @@ impl Store {
                 |_, _| false,
             )?;
             serials.insert(source.as_str(), end)?;
+            set_changes = indexes.changes;
         }
-        self.commit_source_write(&source, write)?;
+        self.commit_source_write(&source, write, set_changes)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(end)
     }
@@ -1018,6 +1038,7 @@ impl Store {
         );
 
         let _gate = self.query_gate.blocking_write();
+        let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut count = 0;
@@ -1099,8 +1120,9 @@ impl Store {
                 "NRTMv4 version advance has no delta records"
             );
             state.insert(source.as_str(), encoded.as_str())?;
+            set_changes = indexes.changes;
         }
-        self.commit_source_write(&source, write)?;
+        self.commit_source_write(&source, write, set_changes)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(count)
     }
@@ -1147,6 +1169,7 @@ impl Store {
         passwords: &[String],
     ) -> Result<Vec<&'static str>> {
         let source = canonical_source(source)?;
+        let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut actions = Vec::new();
@@ -1293,8 +1316,9 @@ impl Store {
                 |_, _| false,
             )?;
             local_serials.insert(source.as_str(), local_serial)?;
+            set_changes = indexes.changes;
         }
-        self.commit_source_write(&source, write)?;
+        self.commit_source_write(&source, write, set_changes)?;
         Ok(actions)
     }
 
@@ -1562,101 +1586,14 @@ impl Store {
         Ok(None)
     }
 
-    /// Extract a set's lookup fields directly from borrowed storage text. Large
-    /// remarks and other RPSL fields never become owned query result strings.
-    pub(crate) fn first_set_attributes(
-        &self,
-        class: &str,
-        key: &str,
-        sources: &[String],
-        remaining_bytes: &mut usize,
-    ) -> Result<Option<(String, crate::rpsl::lookup::LookupAttributes)>> {
-        ensure!(matches!(class, "as-set" | "route-set"), "invalid set class");
+    pub(crate) fn set_reader(&self) -> Result<SetReader> {
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
-        for source in sources {
-            check_query_deadline()?;
-            if let Some(text) = records.get((source.as_str(), class, key))? {
-                *remaining_bytes = remaining_bytes
-                    .checked_sub(text.value().len())
-                    .ok_or(QueryMaterializationLimit)?;
-                bound_set_lookup_values(text.value())?;
-                let attributes =
-                    lookup_attributes(class, text.value()).map_err(anyhow::Error::msg)?;
-                return Ok(Some((source.clone(), attributes)));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Resolve member-of and mnt-by from indexes. Descriptions, credentials and
-    /// unrelated attributes of member objects are neither read nor cloned.
-    pub(crate) fn visit_indirect_set_members(
-        &self,
-        source: &str,
-        key: &str,
-        as_set: bool,
-        maintainers: &[String],
-        remaining_lookups: &mut usize,
-        mut visit: impl FnMut(crate::rpsl::lookup::SetMember) -> Result<()>,
-    ) -> Result<()> {
-        use crate::rpsl::lookup::SetMember;
-        if maintainers.is_empty() {
-            return Ok(());
-        }
-        let any_maintainer = maintainers.iter().any(|mnt| mnt == "ANY");
-        let read = self.read_transaction()?;
-        let inverse = read.open_table(INVERSE)?;
-        let classes: &[&str] = if as_set {
-            &["aut-num"]
-        } else {
-            &["route", "route6"]
-        };
-        for &class in classes {
-            let next_class = format!("{class}\0");
-            let lower = (source, "member-of", key, class, "");
-            let upper = (source, "member-of", key, next_class.as_str(), "");
-            for entry in inverse.range(lower..upper)? {
-                check_query_deadline()?;
-                *remaining_lookups = remaining_lookups.checked_sub(1).ok_or(QueryScanLimit)?;
-                let (identity, _) = entry?;
-                let (_, _, _, _, member_key) = identity.value();
-                let mut allowed = any_maintainer;
-                if !allowed {
-                    for maintainer in maintainers {
-                        check_query_deadline()?;
-                        *remaining_lookups =
-                            remaining_lookups.checked_sub(1).ok_or(QueryScanLimit)?;
-                        if inverse
-                            .get((source, "mnt-by", maintainer.as_str(), class, member_key))?
-                            .is_some()
-                        {
-                            allowed = true;
-                            break;
-                        }
-                    }
-                }
-                if !allowed {
-                    continue;
-                }
-                let member = if as_set {
-                    SetMember::Asn(
-                        member_key
-                            .strip_prefix("AS")
-                            .context("invalid indexed ASN")?
-                            .parse()?,
-                        None,
-                    )
-                } else {
-                    let (prefix, _) = member_key
-                        .rsplit_once("AS")
-                        .context("invalid indexed route")?;
-                    SetMember::Prefix(prefix.to_ascii_lowercase(), None)
-                };
-                visit(member)?;
-            }
-        }
-        Ok(())
+        Ok(SetReader {
+            records: read.open_table(OBJECTS)?,
+            read,
+            inverse: Default::default(),
+            origins: Default::default(),
+        })
     }
 
     /// Find routes at one canonical prefix in source priority order.
@@ -1834,17 +1771,11 @@ impl Store {
         class: &str,
         origin: &str,
         sources: &[String],
-        mut visit: impl FnMut(&str) -> Result<()>,
+        visit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let read = self.read_transaction()?;
         let origins = read.open_multimap_table(ORIGINS)?;
-        for source in sources {
-            for prefix in origins.get((source.as_str(), class, origin))? {
-                check_query_deadline()?;
-                visit(prefix?.value())?;
-            }
-        }
-        Ok(())
+        visit_prefixes(&origins, class, origin, sources, visit)
     }
 
     /// Write raw RPSL from one committed source snapshot, including any sensitive attributes.
@@ -2044,6 +1975,155 @@ impl Store {
         verify_nrtm4_state(&read)?;
         Ok(indexed)
     }
+}
+
+/// A recursive traversal opens each index at most once, on one snapshot.
+/// Lazy handles avoid opening route or inverse indexes for simple AS sets.
+pub(crate) struct SetReader {
+    read: Arc<ReadTransaction>,
+    records: redb::ReadOnlyTable<Identity<'static>, &'static str>,
+    inverse: std::cell::OnceCell<redb::ReadOnlyTable<InverseKey, ()>>,
+    origins: std::cell::OnceCell<OriginIndex>,
+}
+
+type OriginIndex = redb::ReadOnlyMultimapTable<Identity<'static>, &'static str>;
+
+impl SetReader {
+    /// Extract a set's lookup fields directly from borrowed storage text. Large
+    /// remarks and other RPSL fields never become owned query result strings.
+    pub(crate) fn first_set_attributes(
+        &self,
+        class: &str,
+        key: &str,
+        sources: &[String],
+        remaining_bytes: &mut usize,
+    ) -> Result<Option<(String, crate::rpsl::lookup::LookupAttributes)>> {
+        ensure!(matches!(class, "as-set" | "route-set"), "invalid set class");
+        let records = &self.records;
+        for source in sources {
+            check_query_deadline()?;
+            if let Some(text) = records.get((source.as_str(), class, key))? {
+                *remaining_bytes = remaining_bytes
+                    .checked_sub(text.value().len())
+                    .ok_or(QueryMaterializationLimit)?;
+                bound_set_lookup_values(text.value())?;
+                let attributes =
+                    lookup_attributes(class, text.value()).map_err(anyhow::Error::msg)?;
+                return Ok(Some((source.clone(), attributes)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve member-of and mnt-by from indexes. Descriptions, credentials and
+    /// unrelated attributes of member objects are neither read nor cloned.
+    pub(crate) fn visit_indirect_set_members(
+        &self,
+        source: &str,
+        key: &str,
+        as_set: bool,
+        maintainers: &[String],
+        remaining_lookups: &mut usize,
+        mut visit: impl FnMut(crate::rpsl::lookup::SetMember) -> Result<()>,
+    ) -> Result<()> {
+        use crate::rpsl::lookup::SetMember;
+        if maintainers.is_empty() {
+            return Ok(());
+        }
+        let any_maintainer = maintainers.iter().any(|mnt| mnt == "ANY");
+        let inverse = if let Some(table) = self.inverse.get() {
+            table
+        } else {
+            let table = self.read.open_table(INVERSE)?;
+            self.inverse.get_or_init(|| table)
+        };
+        let classes: &[&str] = if as_set {
+            &["aut-num"]
+        } else {
+            &["route", "route6"]
+        };
+        for &class in classes {
+            let next_class = format!("{class}\0");
+            let lower = (source, "member-of", key, class, "");
+            let upper = (source, "member-of", key, next_class.as_str(), "");
+            for entry in inverse.range(lower..upper)? {
+                check_query_deadline()?;
+                *remaining_lookups = remaining_lookups.checked_sub(1).ok_or(QueryScanLimit)?;
+                let (identity, _) = entry?;
+                let (_, _, _, _, member_key) = identity.value();
+                let mut allowed = any_maintainer;
+                if !allowed {
+                    for maintainer in maintainers {
+                        check_query_deadline()?;
+                        *remaining_lookups =
+                            remaining_lookups.checked_sub(1).ok_or(QueryScanLimit)?;
+                        if inverse
+                            .get((source, "mnt-by", maintainer.as_str(), class, member_key))?
+                            .is_some()
+                        {
+                            allowed = true;
+                            break;
+                        }
+                    }
+                }
+                if !allowed {
+                    continue;
+                }
+                let member = if as_set {
+                    SetMember::Asn(
+                        member_key
+                            .strip_prefix("AS")
+                            .context("invalid indexed ASN")?
+                            .parse()?,
+                        None,
+                    )
+                } else {
+                    let (prefix, _) = member_key
+                        .rsplit_once("AS")
+                        .context("invalid indexed route")?;
+                    SetMember::Prefix(prefix.to_ascii_lowercase(), None)
+                };
+                visit(member)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit indexed prefixes without materializing route objects or a second
+    /// per-origin result collection. The caller charges every visited row and
+    /// can stop the complete expansion by returning its budget error.
+    pub(crate) fn visit_origin_prefixes(
+        &self,
+        class: &str,
+        origin: &str,
+        sources: &[String],
+        visit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let origins = if let Some(table) = self.origins.get() {
+            table
+        } else {
+            let table = self.read.open_multimap_table(ORIGINS)?;
+            self.origins.get_or_init(|| table)
+        };
+        visit_prefixes(origins, class, origin, sources, visit)
+    }
+}
+
+fn visit_prefixes(
+    origins: &OriginIndex,
+    class: &str,
+    origin: &str,
+    sources: &[String],
+    mut visit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    check_query_deadline()?;
+    for source in sources {
+        for prefix in origins.get((source.as_str(), class, origin))? {
+            check_query_deadline()?;
+            visit(prefix?.value())?;
+        }
+    }
+    Ok(())
 }
 
 fn verify_mirror_filters(read: &ReadTransaction) -> Result<()> {
@@ -2306,6 +2386,7 @@ fn verify_journal(read: &ReadTransaction) -> Result<()> {
 }
 
 struct WriteIndexes<'txn> {
+    changes: crate::sets::cache::Changes,
     exact: MultimapTable<'txn, ExactKey, &'static str>,
     origins: MultimapTable<'txn, Identity<'static>, &'static str>,
     prefixes: Table<'txn, PrefixKey<'static>, ()>,
@@ -2318,6 +2399,7 @@ struct WriteIndexes<'txn> {
 impl<'txn> WriteIndexes<'txn> {
     fn open(write: &'txn WriteTransaction) -> Result<Self> {
         Ok(Self {
+            changes: Default::default(),
             exact: write.open_multimap_table(EXACT)?,
             origins: write.open_multimap_table(ORIGINS)?,
             prefixes: write.open_table(PREFIXES)?,
@@ -2441,6 +2523,7 @@ impl<'txn> WriteIndexes<'txn> {
         let source = object.source.as_str();
         let class = object.class.as_str();
         let key = object.key.as_str();
+        self.changes.touch(class);
         ensure!(
             !self.exact.insert((source, key), class)?,
             "unexpected duplicate entry in the exact lookup index"
@@ -2490,6 +2573,7 @@ impl<'txn> WriteIndexes<'txn> {
     }
 
     fn remove(&mut self, (source, class, key): Identity<'_>, text: &str) -> Result<()> {
+        self.changes.touch(class);
         ensure!(
             self.exact.remove((source, key), class)?,
             "object is missing from the exact lookup index"

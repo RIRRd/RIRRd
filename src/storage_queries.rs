@@ -109,6 +109,31 @@ impl Store {
             }
             Ok(())
         };
+        // The driving index already proves its own predicate. In particular,
+        // a single-field inverse lookup needs no per-result B-tree probes.
+        let driver = if keys.is_none() {
+            let mut driver = &filters[0];
+            let mut best = MAX_FILTER_CANDIDATES + 1;
+            if filters.len() > 1 {
+                for filter in filters {
+                    let mut count = 0;
+                    visit(filter, &mut |_, _, _| {
+                        count += 1;
+                        Ok(count >= best)
+                    })?;
+                    if count < best {
+                        best = count;
+                        driver = filter;
+                    }
+                    if count == 0 {
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+            Some(driver)
+        } else {
+            None
+        };
         let mut output = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         let mut seen = HashSet::new();
@@ -123,6 +148,9 @@ impl Store {
                 return Ok(false);
             }
             for filter in filters {
+                if driver.is_some_and(|active| std::ptr::eq(active, filter)) {
+                    continue;
+                }
                 let mut matched = false;
                 for value in &filter.values {
                     charge_work(&work)?;
@@ -173,25 +201,7 @@ impl Store {
                     }
                 }
             }
-        } else {
-            let mut driver = &filters[0];
-            let mut best = MAX_FILTER_CANDIDATES + 1;
-            if filters.len() > 1 {
-                for filter in filters {
-                    let mut count = 0;
-                    visit(filter, &mut |_, _, _| {
-                        count += 1;
-                        Ok(count >= best)
-                    })?;
-                    if count < best {
-                        best = count;
-                        driver = filter;
-                    }
-                    if count == 0 {
-                        return Ok(output);
-                    }
-                }
-            }
+        } else if let Some(driver) = driver {
             visit(driver, &mut consider)?;
         }
         Ok(output)
