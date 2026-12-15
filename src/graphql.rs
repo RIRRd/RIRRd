@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     net::IpAddr,
@@ -37,6 +38,36 @@ use crate::{
     sets::{self, recursive_members_at_root, routes_for_as_set_with_budget},
     storage::{InverseFilter, QueryView, Store},
 };
+
+// HTTP operations already execute on a blocking worker. Reuse that worker for
+// their snapshot, indexed reads and scalar materialization instead of making a
+// round trip through the pool for each stage. Direct Schema users retain the
+// ordinary async-to-blocking handoff, so cold reads never block Tokio workers.
+thread_local! {
+    static GRAPHQL_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct GraphqlWorker(bool);
+impl GraphqlWorker {
+    fn enter() -> Self {
+        Self(GRAPHQL_WORKER.replace(true))
+    }
+}
+impl Drop for GraphqlWorker {
+    fn drop(&mut self) {
+        GRAPHQL_WORKER.set(self.0);
+    }
+}
+
+async fn query_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    if GRAPHQL_WORKER.get() {
+        Ok(work())
+    } else {
+        spawn_blocking(work).await
+    }
+}
 
 const MAX_HTTP_BYTES: usize = 16 * 1024;
 const MAX_HTTP_REQUESTS: usize = 8;
@@ -333,7 +364,7 @@ impl Lookup {
         let store = Arc::clone(&self.store);
         let control =
             control.unwrap_or_else(|| crate::storage::QueryControl::new(Duration::from_secs(30)));
-        spawn_blocking(move || {
+        query_work(move || {
             let _permit = permit;
             // Keep the same MVCC snapshot through nested store reads, including
             // when an HTTP deadline drops the future before its worker exits.
@@ -753,7 +784,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .and_then(|value| value.downcast_ref::<Lookup>())
             .unwrap_or_else(|| ctx.data_unchecked::<Lookup>());
         let store = lookup.store.clone();
-        let view = spawn_blocking(move || store.query_view())
+        let view = query_work(move || store.query_view())
             .await
             .context("GraphQL snapshot worker failed")
             .and_then(|result| result)
@@ -788,7 +819,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
                     .data_opt::<crate::storage::QueryControl>()
                     .cloned()
                     .unwrap_or_else(|| crate::storage::QueryControl::new(Duration::from_secs(30)));
-                let result = spawn_blocking(move || {
+                let result = query_work(move || {
                     control.run(|| {
                         entry
                             .values
@@ -1678,13 +1709,25 @@ async fn execute(
     Extension(control): Extension<crate::storage::QueryControl>,
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
-    let response = schema
-        .execute(
-            request
-                .data(Arc::new(sets::ResultBudget::default()))
-                .data(control),
+    let runtime = tokio::runtime::Handle::current();
+    let response = match spawn_blocking(move || {
+        let _worker = GraphqlWorker::enter();
+        runtime.block_on(
+            schema.execute(
+                request
+                    .data(Arc::new(sets::ResultBudget::default()))
+                    .data(control),
+            ),
         )
-        .await;
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, "GraphQL operation worker failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let status = if response
         .errors
         .iter()
@@ -1796,6 +1839,62 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn graphql_worker_scope_restores_nested_and_unwound_state() {
+        assert!(!GRAPHQL_WORKER.get());
+        {
+            let _outer = GraphqlWorker::enter();
+            assert!(GRAPHQL_WORKER.get());
+            {
+                let _inner = GraphqlWorker::enter();
+                assert!(GRAPHQL_WORKER.get());
+            }
+            assert!(GRAPHQL_WORKER.get());
+        }
+        assert!(!GRAPHQL_WORKER.get());
+        let _ = std::panic::catch_unwind(|| {
+            let _worker = GraphqlWorker::enter();
+            panic!("synthetic worker panic");
+        });
+        assert!(!GRAPHQL_WORKER.get());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_worker_preserves_cold_validation_directives_and_introspection() -> Result<()> {
+        let (_directory, schema) = test_schema()?;
+        for query in [
+            "{ __schema { queryType { name } } }",
+            "query Cold($show:Boolean!){rpslObjects(rpslPk:[\"AS64496\"],sources:[\"TEST\"]){rpslPk source @include(if:$show)}}",
+            "{ asnPrefixes(asns:[64496],sources:[\"TEST\"]){asn prefixes} }",
+            "{ unknownField }",
+            "{ malformed",
+        ] {
+            let request = Request::new(query)
+                .variables(async_graphql::Variables::from_json(json!({"show":true})));
+            let ordinary = schema
+                .execute(
+                    Request::new(query)
+                        .variables(async_graphql::Variables::from_json(json!({"show":true}))),
+                )
+                .await;
+            let response = execute(
+                State(schema.clone()),
+                Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
+                Json(request),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
+            assert_eq!(
+                serde_json::from_slice::<JsonValue>(&body)?,
+                serde_json::to_value(ordinary)?
+            );
+        }
+        assert!(!GRAPHQL_WORKER.get());
+        Ok(())
+    }
 
     fn test_http_config(
         address: std::net::SocketAddr,
