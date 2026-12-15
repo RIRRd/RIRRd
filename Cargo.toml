@@ -44,6 +44,10 @@ zeroize = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 irrd-rpki = { git = "https://github.com/paradoxnetworks/rust-irrd.git", rev = "4a473e98d2eb18e6b7591c396af3873e48b5296c" }
 
+[dev-dependencies]
+# Loopback-only HTTPS fixtures use the same rustls already linked by ureq.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
 [profile.release]
 # Keep the portable target CPU and unwind semantics; optimize the linked program
 # and omit debug sections from the executable shipped to small hosts.

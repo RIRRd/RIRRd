@@ -58,6 +58,12 @@ pub(crate) async fn run(
                     Duration::from_secs(worker.config.timeout_seconds),
                 )?
                 .with_shutdown(shutdown.clone());
+                #[cfg(test)]
+                let fetcher = {
+                    let mut fetcher = fetcher;
+                    fetcher.loopback_tls_fixture = worker.config.loopback_tls_fixture;
+                    fetcher
+                };
                 let compact = fetcher
                     .notification()
                     .context("fetching signed notification")?;
@@ -256,6 +262,8 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::{
         fs,
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
         sync::atomic::{AtomicUsize, Ordering},
     };
     use tokio::time::{sleep, timeout};
@@ -282,6 +290,7 @@ mod tests {
             config: Mirror4Config {
                 notification_url: "https://peer.example.invalid/notification.jose".to_owned(),
                 public_key: None,
+                loopback_tls_fixture: false,
                 bootstrap: bootstrap.map(|seed| public(seed).into_bytes()),
                 interval_seconds: 1,
                 timeout_seconds: 60,
@@ -298,6 +307,10 @@ mod tests {
 
     impl Fixture {
         fn signed(version: u64, signer: u8) -> Self {
+            Self::signed_with_encoding(version, signer, false)
+        }
+
+        fn signed_with_encoding(version: u64, signer: u8, gzip: bool) -> Self {
             let mut files = Vec::new();
             let mut refs = Vec::new();
             for serial in 1..=version {
@@ -310,13 +323,21 @@ mod tests {
                     record["action"] = json!("add_modify");
                 }
                 let bytes = format!("\x1e{header}\n\x1e{record}\n").into_bytes();
+                let mut url = format!("{kind}-{serial}.json");
+                let bytes = if gzip {
+                    use flate2::{Compression, write::GzEncoder};
+                    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                    encoder.write_all(&bytes).unwrap();
+                    url.push_str(".gz");
+                    encoder.finish().unwrap()
+                } else {
+                    bytes
+                };
                 let digest = Sha256::digest(&bytes)
                     .iter()
                     .map(|n| format!("{n:02x}"))
                     .collect::<String>();
-                refs.push(
-                    json!({"version":serial, "url":format!("{kind}-{serial}.json"), "hash":digest}),
-                );
+                refs.push(json!({"version":serial, "url":url, "hash":digest}));
                 files.push(bytes);
             }
             let now = time::OffsetDateTime::now_utc() - time::Duration::seconds(60);
@@ -425,6 +446,7 @@ mod tests {
             format!("{valid}timeout_seconds=0"),
             format!("{valid}timeout_seconds=3601"),
             format!("{valid}ignore_signature=true"),
+            format!("{valid}loopback_tls_fixture=true"),
         ] {
             assert!(load("", &invalid).is_err(), "{invalid}");
         }
@@ -618,6 +640,211 @@ mod tests {
         timeout(Duration::from_secs(2), task).await???;
         assert_eq!(store.verify()?, 1);
         drop(guard);
+        Ok(())
+    }
+
+    // The test root's private key was discarded. The test leaf has only
+    // IP:127.0.0.1 in its SAN and uses this public, synthetic P-256 seed.
+    // TLS authentication is separate from both notification signing keys.
+    fn serve_signed_peer(listener: TcpListener) -> Result<()> {
+        use p256::pkcs8::EncodePrivateKey;
+        use rustls::{
+            ServerConfig, ServerConnection, StreamOwned,
+            pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+        };
+        let certificate = ureq::tls::Certificate::from_pem(include_bytes!(
+            "../tests/fixtures/nrtm4-loopback-leaf.pem"
+        ))?;
+        let key = key(11).to_pkcs8_der()?;
+        let tls = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(certificate.der().to_vec())],
+                    PrivatePkcs8KeyDer::from(key.as_bytes().to_vec()).into(),
+                )?,
+        );
+        let host = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let accept = || -> Result<TcpStream> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                match listener.accept() {
+                    Ok((socket, peer)) => {
+                        ensure!(peer.ip().is_loopback(), "expected loopback client");
+                        socket.set_nonblocking(false)?;
+                        socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+                        socket.set_write_timeout(Some(Duration::from_secs(4)))?;
+                        return Ok(socket);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        ensure!(
+                            std::time::Instant::now() < deadline,
+                            "missing scheduled request"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
+
+        // First attempt has normal WebPKI roots. The test CA must be
+        // rejected before any authenticated HTTP download is possible.
+        let mut socket = accept()?;
+        let mut untrusted = ServerConnection::new(tls.clone())?;
+        ensure!(
+            untrusted.complete_io(&mut socket).is_err(),
+            "unexpectedly trusted fixture"
+        );
+        drop(socket);
+
+        let first = Fixture::signed_with_encoding(1, 1, true);
+        let catch_up = Fixture::signed_with_encoding(3, 2, true);
+        let resumed = Fixture::signed_with_encoding(4, 2, true);
+        let mut damaged = catch_up.files[2].clone();
+        damaged[0] ^= 1;
+
+        // Every GET is checked in order. Retrying a rejected multi-delta
+        // poll must start at delta 2. Restart must fetch only delta 4.
+        for (path, bytes) in [
+            ("update.jose", &first.compact),
+            ("snapshot-1.json.gz", &first.files[0]),
+            ("update.jose", &catch_up.compact),
+            ("delta-2.json.gz", &catch_up.files[1]),
+            ("delta-3.json.gz", &damaged),
+            ("update.jose", &catch_up.compact),
+            ("delta-2.json.gz", &catch_up.files[1]),
+            ("delta-3.json.gz", &catch_up.files[2]),
+            ("update.jose", &resumed.compact),
+            ("delta-4.json.gz", &resumed.files[3]),
+        ] {
+            let mut stream = StreamOwned::new(ServerConnection::new(tls.clone())?, accept()?);
+            let mut input = BufReader::new(std::io::Read::take(&mut stream, 16 * 1024));
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            assert_eq!(line, format!("GET /mirror/test/{path} HTTP/1.1\r\n"));
+            let mut headers = Vec::new();
+            loop {
+                line.clear();
+                ensure!(
+                    input.read_line(&mut line)? > 0,
+                    "incomplete request headers"
+                );
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push(line.trim().to_ascii_lowercase());
+            }
+            assert!(headers.contains(&format!("host: {host}")));
+            assert!(headers.contains(&"accept-encoding: identity".to_owned()));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            )?;
+            stream.write_all(bytes)?;
+            stream.flush()?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduled_https_bootstraps_retries_rotates_and_resumes() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = listener.local_addr()?;
+        let url = format!("https://{endpoint}/mirror/test/update.jose");
+        let peer = tokio::task::spawn_blocking(move || serve_signed_peer(listener));
+        let request_timeout = Duration::from_secs(4);
+        let ordinary = Fetcher::new(&url, request_timeout, Duration::from_secs(10))?;
+        let rejected = tokio::task::spawn_blocking(move || ordinary.notification()).await?;
+        ensure!(rejected.is_err(), "WebPKI accepted test CA");
+
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("registry.toml");
+        fs::write(dir.path().join("peer.pem"), public(1))?;
+        let configure = |key_setting: &str| -> Result<Mirror4Config> {
+            fs::write(
+                &config_path,
+                format!(
+                    r#"database = "registry.redb"
+sources = ["TEST"]
+listen = "127.0.0.1:0"
+max_connections = 4
+io_timeout_seconds = 4
+max_snapshot_bytes = 4096
+[nrtm4_sync.TEST]
+notification_url = "{url}"
+interval_seconds = 1
+timeout_seconds = 10
+{key_setting}
+"#
+                ),
+            )?;
+            let mut config = crate::config::Config::load(&config_path)?;
+            let mut mirror = config.nrtm4_sync.remove(SOURCE).unwrap();
+            assert!(!mirror.loopback_tls_fixture);
+            mirror.loopback_tls_fixture = true;
+            Ok(mirror)
+        };
+        let path = dir.path().join("registry.redb");
+        let store = Arc::new(Store::open(&path)?);
+        let mirror = configure(r#"public_key = "peer.pem""#)?;
+        validate_start(&store, SOURCE, &mirror)?;
+        let (stop, shutdown) = watch::channel(false);
+        let slots = Arc::new(Semaphore::new(1));
+        let task = tokio::spawn(run(
+            store.clone(),
+            SOURCE.to_owned(),
+            mirror,
+            BUDGET,
+            request_timeout,
+            slots.clone(),
+            shutdown,
+        ));
+        let accepted = wait_status(&store, "following", Some(1)).await?;
+        assert_eq!(accepted.nrtm4_session_id.as_deref(), Some(SESSION));
+        let original = store.nrtm4_state(SOURCE)?.unwrap();
+        let rejected = wait_status(&store, "error", Some(1)).await?;
+        assert_eq!(rejected.consecutive_failures, 1);
+        assert_eq!(store.nrtm4_state(SOURCE)?.unwrap(), original);
+        assert_eq!(store.verify()?, 1);
+        let sources = [SOURCE.to_owned()];
+        assert!(store.exact("AS64497", &sources, 1)?.is_empty());
+        let recovered = wait_status(&store, "following", Some(3)).await?;
+        assert_eq!(recovered.consecutive_failures, 0);
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), task).await???;
+        assert_eq!(store.verify()?, 3);
+        let rotated = store.nrtm4_state(SOURCE)?.unwrap();
+        assert_eq!(rotated.version, 3);
+        drop(store);
+
+        // Restart with no bootstrap file or setting. A new update signed by
+        // the authenticated successor must continue from committed state.
+        fs::remove_file(dir.path().join("peer.pem"))?;
+        let store = Arc::new(Store::open(&path)?);
+        let mirror = configure("")?;
+        validate_start(&store, SOURCE, &mirror)?;
+        assert_eq!(store.nrtm4_state(SOURCE)?.unwrap(), rotated);
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(run(
+            store.clone(),
+            SOURCE.to_owned(),
+            mirror,
+            BUDGET,
+            request_timeout,
+            slots,
+            shutdown,
+        ));
+        wait_status(&store, "following", Some(4)).await?;
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), task).await???;
+        timeout(Duration::from_secs(3), peer).await???;
+        assert_eq!(store.verify()?, 4);
+        assert_eq!(store.exact("AS64499", &sources, 1)?.len(), 1);
+        assert_eq!(store.nrtm4_state(SOURCE)?.unwrap().version, 4);
         Ok(())
     }
 }

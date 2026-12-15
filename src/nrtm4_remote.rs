@@ -22,6 +22,8 @@ pub struct Fetcher {
     agent: Agent,
     notification_uri: Uri,
     shutdown: Option<watch::Receiver<bool>>,
+    #[cfg(test)]
+    pub(crate) loopback_tls_fixture: bool,
     per_request_timeout: Duration,
     deadline: Instant,
 }
@@ -57,6 +59,8 @@ impl Fetcher {
             agent,
             notification_uri,
             shutdown: None,
+            #[cfg(test)]
+            loopback_tls_fixture: false,
             per_request_timeout,
             deadline,
         })
@@ -99,13 +103,34 @@ impl Fetcher {
     fn get(&self, uri: &Uri, limit: u64) -> Result<Response<Body>> {
         check_active(self.shutdown.as_ref())?;
         let timeout = require_time(self.deadline)?.min(self.per_request_timeout);
-        let response = self
+        let request = self
             .agent
             .get(uri.clone())
             .header(header::ACCEPT_ENCODING, "identity")
             .config()
             .timeout_global(Some(timeout))
-            .timeout_resolve(Some(timeout))
+            .timeout_resolve(Some(timeout));
+        // Never change the process or machine trust store. Even in tests this
+        // CA is scoped to an explicit request to an IPv4 loopback listener.
+        #[cfg(test)]
+        let request = if self.loopback_tls_fixture {
+            ensure!(
+                uri.host() == Some("127.0.0.1"),
+                "fixture CA requires the 127.0.0.1 test listener"
+            );
+            let ca = ureq::tls::Certificate::from_pem(include_bytes!(
+                "../tests/fixtures/nrtm4-loopback-ca.pem"
+            ))?;
+            request.tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::Rustls)
+                    .root_certs(RootCerts::new_with_certs(&[ca]))
+                    .build(),
+            )
+        } else {
+            request
+        };
+        let response = request
             .build()
             .call()
             .context("NRTMv4 HTTPS request failed")?;
@@ -377,6 +402,19 @@ mod tests {
                 .to_string()
                 .contains("cancelled")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_ca_cannot_be_used_for_another_address() -> Result<()> {
+        let mut fetcher = Fetcher::new(
+            "https://[::1]/update.jose",
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )?;
+        fetcher.loopback_tls_fixture = true;
+        let error = fetcher.notification().unwrap_err();
+        assert!(error.to_string().contains("fixture CA requires"));
         Ok(())
     }
 

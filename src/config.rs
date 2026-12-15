@@ -174,6 +174,10 @@ pub struct Mirror4Config {
     pub public_key: Option<PathBuf>,
     #[serde(skip)]
     pub(crate) bootstrap: Option<Vec<u8>>,
+    /// Only the loopback interoperability test can select its isolated CA.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) loopback_tls_fixture: bool,
 }
 
 fn default_v4_timeout_seconds() -> u64 {

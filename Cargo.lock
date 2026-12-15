@@ -1816,6 +1816,7 @@ dependencies = [
  "md-5",
  "p256",
  "redb",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
