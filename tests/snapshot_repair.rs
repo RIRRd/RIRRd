@@ -58,6 +58,7 @@ fn same_serial_repair_requires_policy_cursor_acknowledgement_and_small_change_bu
                 Err(error) => panic!("{error}"),
             }
         };
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

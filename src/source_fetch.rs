@@ -736,17 +736,19 @@ mod tests {
                         Err(_) => return,
                     }
                 };
+                // Accepted sockets can inherit the nonblocking listener on Windows.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
                 let mut reader = BufReader::new(&stream);
                 loop {
                     let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                         break;
                     }
                 }
-                let _ = stream.write_all(response.as_bytes());
+                stream.write_all(response.as_bytes()).unwrap();
             }
         });
         (endpoint, handle)
@@ -883,6 +885,8 @@ mod tests {
             while streams.len() < 2 && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // Accepted sockets can inherit the nonblocking listener on Windows.
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(10)))
                             .unwrap();
@@ -892,7 +896,7 @@ mod tests {
                             reader.read_line(&mut first).unwrap();
                             loop {
                                 let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                                     break;
                                 }
                             }
@@ -1026,6 +1030,29 @@ mod tests {
         fs::write(output.join("keep"), b"untouched").unwrap();
         assert!(fetch(&["https://example.invalid/file".into()], &output, limits()).is_err());
         assert_eq!(fs::read(output.join("keep")).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn chunked_response_must_obey_the_same_file_limit_without_a_length_header() {
+        let (endpoint, task) = server(vec![
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\none\r\n1\r\nx\r\n0\r\n\r\n",
+        ]);
+        let root = private_root();
+        let output = root.path().join("batch");
+        let error = fetch_inner(
+            &[endpoint],
+            &output,
+            Limits {
+                max_file_bytes: 3,
+                ..limits()
+            },
+            Policy::LoopbackHttp,
+        )
+        .unwrap_err();
+        task.join().unwrap();
+        assert_eq!(error.code, "file_byte_limit");
+        assert!(!error.retryable);
+        assert!(!output.exists());
     }
 
     #[test]
