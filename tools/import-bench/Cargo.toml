@@ -1,0 +1,21 @@
+[package]
+name = "rirrd-import-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+allocations = []
+
+[dependencies]
+anyhow = "=1.0.104"
+flate2 = "=1.1.10"
+
+[profile.release]
+codegen-units = 1
+
+
+[dev-dependencies]
+tempfile = "3"

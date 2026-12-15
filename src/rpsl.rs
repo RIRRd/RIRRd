@@ -117,12 +117,14 @@ fn private_key_start(line: &str, private_end: bool) -> bool {
         })
 }
 
+// Scalar attributes borrow the already-owned record; only continuations need
+// an intermediate string. Nothing borrowed is retained in the returned Object.
 #[derive(Default)]
-struct Identity {
+struct Identity<'text> {
     class: String,
-    first: Option<String>,
-    source: Option<String>,
-    second: Option<String>,
+    first: Option<Cow<'text, str>>,
+    source: Option<Cow<'text, str>>,
+    second: Option<Cow<'text, str>>,
 }
 
 /// Parse one UTF-8 object, keeping the input text and canonicalising its key.
@@ -155,7 +157,7 @@ fn parse_with_limit(
     }
 
     let mut identity = Identity::default();
-    let mut current: Option<&mut Option<String>> = None;
+    let mut current: Option<&mut Option<Cow<'_, str>>> = None;
     let mut separator = false;
     let mut has_attribute = false;
     for (index, line) in text.lines().enumerate() {
@@ -181,6 +183,7 @@ fn parse_with_limit(
                 return Err(format!("line {line_no}: continuation without an attribute"));
             }
             if let Some(value) = current.as_deref_mut().and_then(Option::as_mut) {
+                let value = value.to_mut();
                 value.push('\n');
                 value.push_str(&line[1..]);
             }
@@ -233,14 +236,16 @@ fn parse_with_limit(
             if slot.is_some() {
                 return Err(format!("line {line_no}: duplicate {name} attribute"));
             }
-            *slot = Some(value.to_owned());
+            *slot = Some(Cow::Borrowed(value));
         }
     }
 
     // Contact names are display/lookup text; nic-hdl is their primary key.
     // IRRd 4.5.4 accepts an empty person/role value, including in strict mode.
+    // Display text is checked structurally above; lookup extraction handles its
+    // normalisation independently, so it need not be materialised for the key.
     let first = if matches!(identity.class.as_str(), "person" | "role") {
-        normalise_attribute(identity.first.as_deref().unwrap_or_default())
+        Cow::Borrowed("")
     } else {
         required(identity.first.as_deref(), "class identity")?
     };
@@ -255,12 +260,18 @@ fn parse_with_limit(
         "route" | "route6" => {
             let prefix = canonical_prefix(&first, identity.class == "route6")?;
             let origin = asn(&required(identity.second.as_deref(), "origin")?)?;
-            format!("{prefix}AS{origin}").to_ascii_uppercase()
+            let mut key = format!("{prefix}AS{origin}");
+            key.make_ascii_uppercase();
+            key
         }
         "aut-num" => format!("AS{}", asn(&first)?),
         "as-block" => as_block(&first)?,
         "inetnum" => ipv4_range(&first)?,
-        "inet6num" => canonical_prefix(&first, true)?.to_ascii_uppercase(),
+        "inet6num" => {
+            let mut key = canonical_prefix(&first, true)?;
+            key.make_ascii_uppercase();
+            key
+        }
         "person" | "role" => required(identity.second.as_deref(), "nic-hdl")?.to_uppercase(),
         "domain" => first.to_uppercase(),
         "inet-rtr" if dns_name(&first) => first.to_ascii_uppercase(),
@@ -273,8 +284,10 @@ fn parse_with_limit(
         _ => return Err("invalid object key".into()),
     };
 
+    let mut source = source.into_owned();
+    source.make_ascii_uppercase();
     Ok(Object {
-        source: source.to_ascii_uppercase(),
+        source,
         class: identity.class,
         key,
         text: text.into_owned(),
@@ -324,14 +337,18 @@ fn required<'a>(value: Option<&'a str>, attribute: &str) -> Result<Cow<'a, str>,
 
 fn normalise_attribute(value: &str) -> Cow<'_, str> {
     if value.contains('\n') {
-        Cow::Owned(
-            value
-                .split('\n')
-                .map(|line| without_comment(line).trim_matches([',', ' ', '\t']))
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(","),
-        )
+        let mut result = String::new();
+        for part in value
+            .split('\n')
+            .map(|line| without_comment(line).trim_matches([',', ' ', '\t']))
+            .filter(|part| !part.is_empty())
+        {
+            if !result.is_empty() {
+                result.push(',');
+            }
+            result.push_str(part);
+        }
+        Cow::Owned(result)
     } else {
         Cow::Borrowed(without_comment(value).trim())
     }
@@ -368,7 +385,9 @@ fn set_name(value: &str) -> Result<String, String> {
             use std::fmt::Write as _;
             write!(key, "AS{number}").expect("writing to a String cannot fail");
         } else if generic_name(component) {
-            key.push_str(&component.to_ascii_uppercase());
+            let start = key.len();
+            key.push_str(component);
+            key[start..].make_ascii_uppercase();
         } else {
             return Err("invalid set name component".into());
         }
@@ -483,6 +502,36 @@ pub fn canonical_prefix(value: &str, ipv6: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_identity_and_lookup_normalisation_preserves_comment_boundaries() {
+        let text = "as-set: AS064496:AS-EXAMPLE # comment\n+ # empty\nsource: TEST\n+ # empty\nmembers: AS064496, # first\n+ ,AS64497, # second\n+ , # empty\n";
+        let object = parse_snapshot_owned(text.into()).unwrap();
+        assert_eq!(object.key, "AS64496:AS-EXAMPLE");
+        assert_eq!(object.source, "TEST");
+        assert_eq!(object.text, text);
+        assert_eq!(object.lookup_attributes().unwrap().members.len(), 2);
+        assert_eq!(normalise_attribute(" , # empty\n , # empty"), "");
+        assert_eq!(
+            normalise_attribute(" café # inline\n , opérateur, "),
+            "café,opérateur"
+        );
+    }
+
+    #[test]
+    fn owned_policy_text_keeps_its_buffer_while_identity_fields_are_folded() {
+        let text = format!(
+            "route6: 2001:0DB8::/32\norigin: as064496\nsource: test\nremarks: {}\n",
+            "unchanged policy ".repeat(10_000)
+        );
+        let pointer = text.as_ptr();
+        let size = text.len();
+        let object = parse_snapshot_owned(text).unwrap();
+        assert_eq!(object.text.as_ptr(), pointer);
+        assert_eq!(object.text.len(), size);
+        assert_eq!(object.key, "2001:DB8::/32AS64496");
+        assert_eq!(object.source, "TEST");
+    }
 
     #[test]
     fn preserves_original_text_and_canonicalises_identity() {
