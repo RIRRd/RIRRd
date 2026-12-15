@@ -10,7 +10,10 @@
   const PREVIEW_BYTES = 64 * 1024, PREVIEW_ITEMS = 1000, RESPONSE_BYTES = 96 * 1024 * 1024;
   let historyData, historyFetched = 0, historyScope = 'run', historyWindow = 3600;
   const publicMode = () => metadata?.public_service === true;
-  const selectedPage = () => pages.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
+  const selectedPage = () => {
+    const name = location.hash.slice(1);
+    return pages.includes(name) ? name : 'overview';
+  };
   const sampleASN = () => metadata?.sources?.includes('EXAMPLE') ? 'AS64496' : 'AS3333';
   const sampleSet = () => metadata?.sources?.includes('EXAMPLE') ? 'AS64496:AS-DOCS' : 'AS-RIPENCC';
   const sourceDefault = () => metadata?.sources?.includes('RIPE') ? 'RIPE' : metadata?.sources?.[0] || '';
@@ -100,6 +103,10 @@
     let key = location.hash.slice(1) || 'overview';
     if (key === 'network' && publicMode()) { location.href = '/#nodes'; return; }
     key = selectedPage();
+    if (metadata?.rpki) {
+      const parent = el(key === 'validation' ? 'validation-workspace' : 'page-query');
+      if (el('rpki-panel').parentNode !== parent) parent.append(el('rpki-panel'));
+    }
     pages.forEach(name => { el('page-' + name).hidden = key !== name; });
     document.querySelectorAll('[data-page]').forEach(link => {
       if (link.dataset.page === key) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
@@ -287,7 +294,8 @@
   async function refresh(force = false) {
     if (!metadata || document.hidden) return;
     const selected = selectedPage();
-    if (selected === 'query' && metadata.rpki) refreshValidation();
+    if (['query','validation','overview'].includes(selected) && metadata.rpki) refreshValidation();
+    if (selected === 'validation' && metadata.bgp) refreshCollector();
     if (loading) return;
     if (!force && !['overview', 'sources', 'system'].includes(selected)) return;
     loading = true; el('refresh').disabled = true; text('refresh', 'Refreshing…');
@@ -540,7 +548,14 @@
   async function initialize() {
     try {
       metadata = await json('meta.json');
-      if (metadata.rpki) el('rpki-panel').hidden = false;
+      if (metadata.rpki || metadata.bgp) {
+        pages.push('validation');
+        el('validation-link').hidden = false;
+        el('overview-validation').hidden = el('rpki-panel').hidden = !metadata.rpki;
+        el('bgp-observations').hidden = !metadata.bgp;
+        if (!metadata.rpki) text('validation-intro', 'Review routes from connected collectors. This node has no validation feed.');
+        if (location.hash === '#validation') page();
+      }
       if (publicMode() && location.hash === '#network') { location.replace('/#nodes'); return; }
       text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Beta' : 'Private instance'); text('brand-caption', publicMode() ? 'Public node' : 'Your instance');
       if (publicMode()) { const brand=metadata.node?.environment==='development'?'RIRRd dev':'irrd.tools';document.querySelector('.brand>span:last-child').firstChild.nodeValue = brand; document.querySelector('.mobile-brand').textContent = brand; }
@@ -599,12 +614,82 @@
       row.insertCell().textContent = reasons[item.category] || 'Unknown';
     }
   }
+  function renderValidation(state) {
+    const valid = state?.available === true;
+    el('overview-validation').classList.toggle('degraded', !valid || state.degraded === true);
+    const coverage = state?.repository_health;
+    const summary = coverage ? count(coverage.synced) + ' of ' + count(coverage.total) + ' repositories synced'
+      : state?.degraded ? count(state.unsynced_repositories) + ' repositories unavailable' : 'Origin validation';
+    text('validation-brief', valid ? count(state.vrps) + ' VRPs \u00b7 ' + count(state.aspas) + ' ASPAs \u00b7 ' + summary
+      : 'No current validation data');
+    const anchors = valid ? Object.entries(state.trust_anchors || {}).sort(([a],[b]) => a.localeCompare(b)) : [];
+    el('anchor-panel').hidden = !anchors.length;
+    const target = el('anchor-counts');
+    const largest = Math.max(1, ...anchors.map(([,n]) => n));
+    target.replaceChildren();
+    for (const [name,total] of anchors) {
+      const block = document.createElement('div'), label = document.createElement('span');
+      const number = document.createElement('strong'), bar = document.createElement('progress');
+      label.textContent = name.toUpperCase(); number.textContent = count(total);
+      bar.max = largest; bar.value = total;
+      bar.setAttribute('aria-label', label.textContent + ' relative to the largest trust anchor');
+      block.append(label, number, bar);
+      target.append(block);
+    }
+    text('validation-expiry', valid ? 'Next expiry or age limit ' + new Date(state.valid_until * 1000).toLocaleString() : '');
+  }
+  let collectorRequest = 0, observationRequest = 0;
+  async function refreshCollector() {
+    const generation = ++collectorRequest;
+    try {
+      const status = await json('/v1/bgp/status');
+      if (collectorRequest !== generation) return;
+      text('bgp-sessions', status.sessions.map(peer => peer.session + ' \u00b7 ' + peer.state + ' \u00b7 ' + count(peer.prefixes) + ' prefixes').join(' / '));
+    } catch (error) {
+      if (collectorRequest === generation) text('bgp-sessions', error.message);
+    }
+  }
+  function clearObservations() {
+    observationRequest++;
+    el('bgp-results').hidden = true;
+    el('bgp-rows').replaceChildren();
+    text('bgp-note', '');
+  }
+  el('bgp-key').addEventListener('input', clearObservations);
+  el('bgp-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!metadata?.bgp) return;
+    clearObservations();
+    const request = observationRequest;
+    const key = el('bgp-key').value.trim();
+    const params = /^(AS)?[0-9]+$/i.test(key) ? {asn:key.replace(/^AS/i, '')} : {prefix:key};
+    text('bgp-note', 'Looking up observations...');
+    try {
+      const result = await json('/v1/bgp/routes?' + new URLSearchParams(params));
+      if (request !== observationRequest) return;
+      for (const route of result.routes) {
+        const row = el('bgp-rows').insertRow();
+        const path = route.path.map(segment => segment.sequence ? segment.sequence.join(' ') : '{' + segment.set.join(', ') + '}').join(' ');
+        const provider = route.listed_provider === null ? 'Unknown'
+          : 'AS' + route.adjacent_as + (route.listed_provider ? ' listed' : ' unlisted');
+        for (const field of [route.session,route.prefix,path,route.origin === null ? 'Unknown' : 'AS' + route.origin, route.rpki_status || 'Unavailable',provider]) {
+          row.insertCell().textContent = field;
+        }
+      }
+      el('bgp-results').hidden = !result.routes.length;
+      text('bgp-note', 'Observed at ' + new Date().toLocaleTimeString() + '. Showing ' + count(result.routes.length) +
+        ' of ' + count(result.total) + ' paths from connected collectors.' + (result.truncated ? ' Narrow the search to an exact prefix.' : ''));
+    } catch (error) {
+      if (request === observationRequest) text('bgp-note', error.message);
+    }
+  });
   let repositoryRequest = 0;
   async function refreshValidation() {
     const request = ++repositoryRequest;
     try {
       const state = await json('/v1/rpki/status');
       if (request !== repositoryRequest) return;
+      renderValidation(state);
       text('rpki-summary', state.available
         ? count(state.vrps) + ' validated route authorizations and ' + count(state.aspas) + ' ASPAs. Published ' + new Date(state.generated * 1000).toLocaleString() + '.'
           + (state.degraded ? ' Partial coverage. ' + count(state.unsynced_repositories) + (state.unsynced_repositories === 1 ? ' repository' : ' repositories') + ' did not sync.' : '')
@@ -612,6 +697,7 @@
       renderRepositoryHealth(state.available && state.degraded ? state.repository_health : null);
     } catch (error) {
       if (request !== repositoryRequest) return;
+      renderValidation(null);
       renderRepositoryHealth(null);
       text('rpki-summary', error.message);
     }

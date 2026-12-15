@@ -242,6 +242,11 @@ class Console(unittest.TestCase):
                              ['rpki.example.org','rsync','DNS lookup failed','Unavailable','RRDP','Timed out'])
             self.assertEqual(self.browser.js('document.querySelectorAll("#rpki-sync-rows a").length'),0)
             self.assertTrue(self.browser.js('document.getElementById("rpki-panel").getBoundingClientRect().height>0'))
+            self.browser.js('location.hash="validation"')
+            self.browser.wait('document.querySelector("#page-validation #rpki-panel") && document.querySelector("#anchor-counts strong")')
+            self.assertTrue(self.browser.js('document.querySelector("#page-validation #rpki-panel").offsetHeight>0'))
+            self.browser.js('location.hash="query"')
+            self.browser.wait('document.querySelector("#page-query #rpki-panel")!==null')
             for prefix, asn, message in [('192.0.2.0/25','AS64496','Valid.'),
                                          ('192.0.2.0/26','64496','Invalid length.'),
                                          ('192.0.2.0/24','64497','Invalid origin.'),
