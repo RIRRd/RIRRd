@@ -183,10 +183,12 @@ TCP, HTTP and GraphQL. The workflow loads these into a separate candidate databa
 after the original corpus so its unscoped default-source tests remain unchanged.
 
 The [source comparison contract](../../docs/compatibility/QUERY_SOURCE_PARITY.md)
-records the 325 assertions, fixture hashes, formatting allowances and known
-differences. Two assertions deliberately check stricter RIRRd input bounds rather
-than matching upstream acceptance. The JSON report is uploaded by CI; this corpus
-does not establish complete IRRd parity or large-query capacity.
+records the original 325 assertions, fixture hashes, formatting allowances and
+known differences. The current corpus adds 40 HTTP checks for bare IPv4 and
+IPv6 addresses, CIDRs and `-T` filters across the four source selections. Two
+of the 365 assertions check RIRRd's stricter input bounds. CI uploads the JSON
+report. This corpus covers source selection and query results. Large queries
+have separate tests.
 
 `large_query_fixture.py` adds a separate 27,562-object `LARGE` source with 1,300
 child sets, 5,200 origins, 15,600 root prefixes and authorized/unauthorized indirect

@@ -1688,6 +1688,111 @@ impl Store {
         Ok(routes)
     }
 
+    /// Bare RIPE address searches include both route and allocation objects.
+    /// Probe only covering blocks in source order, sharing one read snapshot
+    /// and one materialization budget across both indexes.
+    pub(crate) fn covering_resources(
+        &self,
+        class: &str,
+        prefix: &str,
+        sources: &[String],
+        classes: &[String],
+        limit: usize,
+    ) -> Result<Vec<Object>> {
+        let prefix = RoutePrefix::parse(class, prefix)?;
+        let allocation = if class == "route" {
+            "inetnum"
+        } else {
+            "inet6num"
+        };
+        let selected = |name: &str| classes.is_empty() || classes.iter().any(|c| c == name);
+        let routes = selected(class);
+        let allocations = selected(allocation);
+        if limit == 0 || sources.is_empty() || !(routes || allocations) {
+            return Ok(Vec::new());
+        }
+
+        let read = self.read_transaction()?;
+        let records = read.open_table(OBJECTS)?;
+        let prefixes = routes.then(|| read.open_table(PREFIXES)).transpose()?;
+        let ranges = (allocations && allocation == "inetnum")
+            .then(|| read.open_table(INETNUM_COVER))
+            .transpose()?;
+        // IPv6 allocations are canonical CIDRs and need no separate range
+        // index. Format each possible primary key once across all sources.
+        let v6_keys = (allocations && allocation == "inet6num").then(|| {
+            (0..=prefix.length)
+                .map(|length| {
+                    let network = Ipv6Addr::from(prefix.network_at(length));
+                    format!("{network}/{length}").to_ascii_uppercase()
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut objects = Vec::new();
+        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        for source in sources {
+            let source = source.as_str();
+            for length in (0..=prefix.length).rev() {
+                check_query_deadline()?;
+                let network = prefix.network_at(length);
+                if let Some(prefixes) = &prefixes {
+                    let first = (source, class, network, length, 0);
+                    let last = (source, class, network, length, u32::MAX);
+                    for entry in prefixes.range(first..=last)? {
+                        let (identity, _) = entry?;
+                        let origin = identity.value().4;
+                        let key = route_key(class, network, length, origin)?;
+                        objects.push(
+                            read_query_object(&records, source, class, &key, &mut remaining_bytes)?
+                                .context("route prefix index points to a missing route")?,
+                        );
+                        if objects.len() == limit {
+                            return Ok(objects);
+                        }
+                    }
+                }
+                if let Some(ranges) = &ranges {
+                    // Each matching IPv4 range has exactly one maximal
+                    // aligned block containing the entire requested CIDR.
+                    let network = u32::try_from(network)?;
+                    let first = (source, network, length, 0, "");
+                    let last = (source, network, length + 1, 0, "");
+                    for entry in ranges.range(first..last)? {
+                        let (identity, _) = entry?;
+                        let key = identity.value().4;
+                        objects.push(
+                            read_query_object(
+                                &records,
+                                source,
+                                allocation,
+                                key,
+                                &mut remaining_bytes,
+                            )?
+                            .context("inetnum cover index points to a missing allocation")?,
+                        );
+                        if objects.len() == limit {
+                            return Ok(objects);
+                        }
+                    }
+                } else if let Some(keys) = &v6_keys
+                    && let Some(object) = read_query_object(
+                        &records,
+                        source,
+                        allocation,
+                        &keys[usize::from(length)],
+                        &mut remaining_bytes,
+                    )?
+                {
+                    objects.push(object);
+                    if objects.len() == limit {
+                        return Ok(objects);
+                    }
+                }
+            }
+        }
+        Ok(objects)
+    }
+
     /// Find routes with the requested prefix relationship in a single read snapshot.
     pub fn routes_matching_prefix(
         &self,
@@ -1702,6 +1807,9 @@ impl Store {
         }
         if mode == PrefixMatch::Exact {
             return self.routes_at_prefix(class, prefix, sources, limit);
+        }
+        if mode == PrefixMatch::AllCovering {
+            return self.covering_resources(class, prefix, sources, &[class.to_owned()], limit);
         }
         let prefix = RoutePrefix::parse(class, prefix)?;
         let read = self.read_transaction()?;
@@ -1726,7 +1834,7 @@ impl Store {
             (source, class, network, length, 0)..=(source, class, network, length, u32::MAX)
         };
         match mode {
-            PrefixMatch::Exact => unreachable!(),
+            PrefixMatch::Exact | PrefixMatch::AllCovering => unreachable!(),
             PrefixMatch::ClosestCovering => {
                 for length in (0..prefix.length).rev() {
                     let mut count = 0;
@@ -1738,15 +1846,6 @@ impl Store {
                     }
                     if count > 0 {
                         break;
-                    }
-                }
-            }
-            PrefixMatch::AllCovering => {
-                'sources: for source in sources {
-                    for length in (0..=prefix.length).rev() {
-                        if collect(covering(source.as_str(), length))? == limit {
-                            break 'sources;
-                        }
                     }
                 }
             }
@@ -2972,7 +3071,7 @@ fn bound_set_lookup_values(text: &str) -> Result<()> {
         let value = if line.starts_with([' ', '\t', '+']) {
             &line[1..]
         } else if let Some((name, value)) = line.split_once(':') {
-            lookup_field = crate::rpsl::lookup::is_inverse_field(name);
+            lookup_field = crate::rpsl::inverse_field_name(name).is_some();
             value
         } else {
             lookup_field = false;

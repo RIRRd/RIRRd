@@ -145,7 +145,9 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 
 | WHOIS request | Behaviour |
 |---|---|
-| Bare primary key, `!m<class>,<key>` | Case-insensitive exact keys. `!m` returns the first result in source priority order and accepts legacy space or hyphen separators in route keys. |
+| IPv4 or IPv6 address or CIDR | Exact and covering routes and address allocations, including IPv4 ranges that contain the whole query. |
+| `-T <class-list>` | Restrict the next RIPE object search to comma-separated classes before applying the result limit. |
+| Other bare primary keys, `!m<class>,<key>` | Case-insensitive exact keys. `!m` returns the first result in source priority order and accepts legacy space or hyphen separators in route keys. |
 | `!r<prefix>[,o|l|L|M]`, `-x`, `-l`, `-L`, `-M` | Exact routes, exact origins, nearest strict cover, all covers including exact, and strict descendants. |
 | `!g<asn>`, `!6<asn>` | Distinct IPv4 and IPv6 prefixes for an origin. |
 | `!o<maintainer>`, `-i <field> <value>` | Maintainer or supported inverse-attribute lookup. |

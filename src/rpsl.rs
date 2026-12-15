@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[path = "rpsl/lookup.rs"]
 pub mod lookup;
-pub(crate) use lookup::{is_inverse_field, lookup_attributes};
+pub(crate) use lookup::{inverse_field_name, lookup_attributes};
 
 pub const MAX_OBJECT_BYTES: usize = 64 * 1024;
 /// Large published routing policies are valid snapshot inputs. Submission and

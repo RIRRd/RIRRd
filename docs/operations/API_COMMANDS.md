@@ -65,6 +65,25 @@ All loaded sources, including ARIN, use the public WHOIS, GraphQL and bounded
 browsing interfaces. Queries are for Internet routing operations; results come
 from this local RIRRd database.
 
+## Find routes and address allocations
+
+A bare IPv4 or IPv6 address or network returns exact and covering routes
+and allocations. An IPv4 range must contain the entire requested network.
+Use `-T` before a RIPE query to select one or more comma-separated classes.
+The filter applies to the next search only, including on a persistent TCP
+connection. Explicit `-x`, `-l`, `-L` and `-M` searches return routes only.
+
+```sh
+whois -h irrd.tools 193.0.0.1
+whois -h irrd.tools -- '-s RIPE -T route,route6 2001:67c:2e8::/48'
+whois -h irrd.tools -- '-T inetnum 193.0.0.0/21'
+curl --fail --get --data-urlencode 'q=-s RIPE -T route6 -i origin AS3333' https://irrd.tools/v1/whois/
+```
+
+Source and class filters apply before the 16-object and 2 MiB limits.
+If a query exceeds either limit, narrow it by source or class. For lists
+of prefixes by origin, use `!g` or `!6`.
+
 ## Structured GraphQL
 
 ```sh

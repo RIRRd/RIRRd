@@ -94,7 +94,10 @@ fn admit(
 
 #[derive(Debug, PartialEq, Eq)]
 enum Query {
-    Exact(String),
+    Text {
+        value: String,
+        classes: Vec<String>,
+    },
     Object {
         class: String,
         key: String,
@@ -108,11 +111,13 @@ enum Query {
         prefix: String,
         origins_only: bool,
         mode: PrefixMatch,
+        classes: Vec<String>,
         irrd: bool,
     },
     Inverse {
-        field: String,
+        field: &'static str,
         value: String,
+        classes: Vec<String>,
         irrd: bool,
     },
     Set {
@@ -136,7 +141,7 @@ enum Query {
 impl Query {
     fn uses_irrd_framing(&self) -> bool {
         match self {
-            Self::Exact(_) | Self::Nrtm3 { .. } | Self::Nrtm3Sources => false,
+            Self::Text { .. } | Self::Nrtm3 { .. } | Self::Nrtm3Sources => false,
             Self::Route { irrd, .. } | Self::Inverse { irrd, .. } => *irrd,
             _ => true,
         }
@@ -289,6 +294,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     let configured = &client.access.sources;
     let mut sources = client.access.defaults.clone();
     let mut persistent = false;
+    let mut classes = Vec::new();
     let invalid = || {
         (
             StatusCode::BAD_REQUEST,
@@ -302,6 +308,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
         &client.access.aliases,
         &mut sources,
         &mut persistent,
+        &mut classes,
     ) else {
         return Ok(invalid());
     };
@@ -325,7 +332,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     if prepared.is_empty() && query.starts_with('-') {
         return Ok(no_content());
     }
-    let Some(query) = parse_query_text(prepared) else {
+    let Some(query) = parse_query_text(prepared, classes) else {
         return Ok(invalid());
     };
     if matches!(&query, Query::Nrtm3 { .. }) {
@@ -478,6 +485,7 @@ async fn handle(
     let mut physical_sources = access.sources.clone();
     let mut excluded: Arc<[String]> = Arc::new([]);
     let mut persistent = false;
+    let mut classes = Vec::new();
     let mut idle = deadline;
     let mut line = Vec::new();
     for _ in 0..MAX_SESSION_QUERIES {
@@ -499,6 +507,7 @@ async fn handle(
                 &access.aliases,
                 &mut selected,
                 &mut persistent,
+                &mut classes,
             )
         });
         let mut response_control = None;
@@ -538,7 +547,9 @@ async fn handle(
             None => {
                 if prepared == Some("") && text.is_some_and(|query| query.starts_with('-')) {
                     "%  No entries found for the selected source(s).\n\n\n".to_owned()
-                } else if let Some(query) = prepared.and_then(parse_query_text) {
+                } else if let Some(query) =
+                    prepared.and_then(|line| parse_query_text(line, std::mem::take(&mut classes)))
+                {
                     if matches!(&query, Query::Nrtm3 { source, .. }
                         if !client.permits_nrtm3(source))
                     {
@@ -634,11 +645,13 @@ fn ripe_modifiers<'a>(
     aliases: &SourceAliases,
     selected: &mut Arc<[String]>,
     persistent: &mut bool,
+    classes: &mut Vec<String>,
 ) -> Option<&'a str> {
     if !query.starts_with('-') {
         return Some(query);
     }
     let mut next_sources = None;
+    let mut next_classes = None;
     let mut keep_alive = false;
     let mut ripe_only = false;
     loop {
@@ -647,6 +660,23 @@ fn ripe_modifiers<'a>(
             "-s" => {
                 let (names, rest) = word(argument);
                 next_sources = Some(select_sources(names, allowed, aliases)?.into());
+                query = rest;
+            }
+            "-T" => {
+                let (names, rest) = word(argument);
+                let mut filter = Vec::new();
+                for name in names.split(',') {
+                    if !name.as_bytes().first()?.is_ascii_alphabetic()
+                        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        return None;
+                    }
+                    let name = name.to_ascii_lowercase();
+                    if !filter.contains(&name) {
+                        filter.push(name);
+                    }
+                }
+                next_classes = Some(filter);
                 query = rest;
             }
             "-a" => {
@@ -675,6 +705,9 @@ fn ripe_modifiers<'a>(
     }
     if let Some(next_sources) = next_sources {
         *selected = next_sources;
+    }
+    if let Some(next_classes) = next_classes {
+        *classes = next_classes;
     }
     *persistent |= keep_alive;
     Some(query)
@@ -864,8 +897,12 @@ fn execute_inner(
             prefix,
             origins_only,
             mode,
+            classes,
             irrd,
         } => {
+            if !classes.is_empty() && !classes.iter().any(|c| c == class) {
+                return Ok(frame_objects(&[], irrd, Some(store)));
+            }
             let routes =
                 store.routes_matching_prefix(class, &prefix, mode, sources, MAX_RESULTS + 1)?;
             if !origins_only || routes.is_empty() || routes.len() > MAX_RESULTS {
@@ -884,8 +921,21 @@ fn execute_inner(
                 origins.into_iter().map(str::to_owned).collect(),
             ))
         }
-        Query::Inverse { field, value, irrd } => {
-            let matches = store.inverse(&field, &value, sources, MAX_RESULTS + 1)?;
+        Query::Inverse {
+            field,
+            value,
+            classes,
+            irrd,
+        } => {
+            let matches = if classes.is_empty() {
+                store.inverse(field, &value, sources, MAX_RESULTS + 1)?
+            } else {
+                let filter = crate::storage::InverseFilter {
+                    field,
+                    values: vec![value],
+                };
+                store.filtered_objects(None, sources, &classes, &[filter], MAX_RESULTS + 1)?
+            };
             Ok(frame_objects(&matches, irrd, Some(store)))
         }
         Query::Set { name, recursive } => Ok(frame_values(crate::sets::members(
@@ -922,8 +972,19 @@ fn execute_inner(
             writeln!(reply, "%END {source}\n\n")?;
             Ok(reply)
         }
-        Query::Exact(key) => {
-            let objects = store.exact(&key, sources, MAX_RESULTS + 1)?;
+        Query::Text { value, classes } => {
+            if value.contains(['.', ':'])
+                && let Some((class, prefix)) = address_prefix(&value)
+            {
+                let objects =
+                    store.covering_resources(class, &prefix, sources, &classes, MAX_RESULTS + 1)?;
+                return Ok(frame_objects(&objects, false, Some(store)));
+            }
+            if !classes.is_empty() {
+                let objects = store.exact_objects(&[value], sources, &classes, MAX_RESULTS + 1)?;
+                return Ok(frame_objects(&objects, false, Some(store)));
+            }
+            let objects = store.exact(&value, sources, MAX_RESULTS + 1)?;
             if objects.len() > MAX_RESULTS {
                 return Ok("% Too many results\r\n".to_owned());
             }
@@ -1116,10 +1177,10 @@ fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool, store: Option<&Sto
 
 #[cfg(test)]
 fn parse_query(line: &[u8]) -> Option<Query> {
-    parse_query_text(query_line(line)?)
+    parse_query_text(query_line(line)?, Vec::new())
 }
 
-fn parse_query_text(line: &str) -> Option<Query> {
+fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
     if line == "!v" {
         return Some(Query::Version);
     }
@@ -1160,10 +1221,10 @@ fn parse_query_text(line: &str) -> Option<Query> {
             "M" => (PrefixMatch::MoreSpecific, false),
             _ => return None,
         };
-        return route_query(prefix, mode, origins_only, true);
+        return route_query(prefix, mode, origins_only, true, Vec::new());
     }
     if let Some(value) = line.strip_prefix("!o") {
-        return inverse_query("mnt-by", value, true);
+        return inverse_query("mnt-by", value, true, Vec::new());
     }
     if let Some(argument) = line.strip_prefix("!i") {
         let (name, recursive) = argument
@@ -1196,7 +1257,7 @@ fn parse_query_text(line: &str) -> Option<Query> {
         }
         if flag == "i" {
             let (field, value) = argument.split_once(' ')?;
-            return inverse_query(field, value, false);
+            return inverse_query(field, value, false, classes);
         }
         let mode = match flag {
             "x" => PrefixMatch::Exact,
@@ -1205,7 +1266,7 @@ fn parse_query_text(line: &str) -> Option<Query> {
             "M" => PrefixMatch::MoreSpecific,
             _ => return None,
         };
-        return route_query(argument, mode, false, false);
+        return route_query(argument, mode, false, false, classes);
     }
     if let Some(argument) = line.strip_prefix("!m") {
         let (class, key) = argument.split_once(',')?;
@@ -1228,7 +1289,10 @@ fn parse_query_text(line: &str) -> Option<Query> {
             key,
         });
     }
-    (!line.is_empty() && !line.starts_with(['!', '-'])).then(|| Query::Exact(line.to_uppercase()))
+    (!line.is_empty() && !line.starts_with(['!', '-'])).then(|| Query::Text {
+        value: line.to_uppercase(),
+        classes,
+    })
 }
 
 fn parse_journal_query(argument: &str) -> Option<Query> {
@@ -1261,7 +1325,7 @@ fn parse_journal_query(argument: &str) -> Option<Query> {
     })
 }
 
-fn route_query(prefix: &str, mode: PrefixMatch, origins_only: bool, irrd: bool) -> Option<Query> {
+fn address_prefix(prefix: &str) -> Option<(&'static str, String)> {
     let ipv6 = prefix.contains(':');
     let prefix = if prefix.contains('/') {
         prefix.to_owned()
@@ -1270,29 +1334,47 @@ fn route_query(prefix: &str, mode: PrefixMatch, origins_only: bool, irrd: bool) 
     } else {
         format!("{prefix}/32")
     };
+    let class = if ipv6 { "route6" } else { "route" };
+    let prefix = crate::rpsl::canonical_prefix(&prefix, ipv6)
+        .ok()?
+        .to_ascii_uppercase();
+    Some((class, prefix))
+}
+
+fn route_query(
+    prefix: &str,
+    mode: PrefixMatch,
+    origins_only: bool,
+    irrd: bool,
+    classes: Vec<String>,
+) -> Option<Query> {
+    let (class, prefix) = address_prefix(prefix)?;
     Some(Query::Route {
-        class: if ipv6 { "route6" } else { "route" },
-        prefix: crate::rpsl::canonical_prefix(&prefix, ipv6)
-            .ok()?
-            .to_ascii_uppercase(),
+        class,
+        prefix,
+        classes,
         origins_only,
         mode,
         irrd,
     })
 }
 
-fn inverse_query(field: &str, value: &str, irrd: bool) -> Option<Query> {
+fn inverse_query(field: &str, value: &str, irrd: bool, classes: Vec<String>) -> Option<Query> {
     let value = value.trim();
-    if value.is_empty() || !(field == "origin" || crate::rpsl::is_inverse_field(field)) {
+    if value.is_empty() {
         return None;
     }
-    let value = if field == "origin" {
-        parse_origin(value)?
+    let (field, value) = if field == "origin" {
+        ("origin", parse_origin(value)?)
     } else {
-        value.to_uppercase()
+        (
+            crate::rpsl::inverse_field_name(field)?,
+            value.to_uppercase(),
+        )
     };
     Some(Query::Inverse {
-        field: field.to_owned(),
+        field,
+        classes,
         value,
         irrd,
     })
@@ -1693,6 +1775,200 @@ mod tests {
     }
 
     #[test]
+    fn ripe_ip_lookups_require_full_containment_and_apply_class_filters_before_limits() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("addresses.redb"))?;
+        let record = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        let mut records = vec![
+            record("inetnum: 192.0.1.254 - 192.0.3.1\nsource: TEST")?,
+            record("inetnum: 192.0.2.0 - 192.0.2.254\nsource: TEST")?,
+            record("inetnum: 192.0.2.0/24\nsource: TEST")?,
+            record("route: 192.0.2.0/24\norigin: AS64496\nsource: TEST")?,
+            record("route: 192.0.2.0/25\norigin: AS64496\nsource: TEST")?,
+            record("route: 0.0.0.0/0\norigin: AS64496\nsource: TEST")?,
+            record("inet6num: 2001:db8::/32\nsource: TEST")?,
+            record("inet6num: 2001:db8:1::/48\nsource: TEST")?,
+            record("route6: ::/0\norigin: AS64496\nsource: TEST")?,
+            record("route6: 2001:db8::1/128\norigin: AS64496\nsource: TEST")?,
+            record("route6: 2001:db8::/32\norigin: AS64497\nmnt-by: TEST-MNT\nsource: TEST")?,
+            record("inetnum: 198.51.100.0/24\nsource: TEST")?,
+        ];
+        for offset in 0..=MAX_RESULTS {
+            records.push(record(&format!(
+                "route: 198.51.100.0/24\norigin: AS{}\nmnt-by: TEST-MNT\nsource: TEST",
+                64500 + offset
+            ))?);
+            records.push(record(&format!(
+                "route: 203.0.113.{offset}/32\norigin: AS64497\nsource: TEST"
+            ))?);
+        }
+        store.replace_source("TEST", records.into_iter().map(Ok))?;
+        store.replace_source(
+            "OTHER",
+            [record(
+                "route: 192.0.2.0/24\norigin: AS64498\nsource: OTHER",
+            )],
+        )?;
+        let client = Client {
+            access: Arc::new(Access {
+                sources: vec!["TEST".into(), "OTHER".into()].into(),
+                aliases: SourceAliases::from([(
+                    "GROUP".into(),
+                    vec!["OTHER".into(), "TEST".into()],
+                )]),
+                defaults: vec!["TEST".into()].into(),
+                nrtm3: HashMap::new(),
+            }),
+            peer: "127.0.0.1".parse()?,
+        };
+        let query = |q| execute_http(q, &store, &client);
+        let (status, covering) = query("192.0.2.0/24")?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(covering.matches("inetnum:").count(), 2);
+        assert!(covering.contains("192.0.1.254 - 192.0.3.1"));
+        assert!(!covering.contains("192.0.2.254"));
+        assert_eq!(covering.matches("route:").count(), 2);
+        assert!(covering.contains("0.0.0.0/0"));
+        assert!(!covering.contains("/25"));
+        assert!(!covering.contains("OTHER"));
+        let (_, host) = query("192.0.2.1")?;
+        assert_eq!(host.matches("inetnum:").count(), 3);
+        assert_eq!(host.matches("route:").count(), 3);
+        let (_, group) = query("-s GROUP,TEST -T ROUTE,route6,route 192.0.2.0/24")?;
+        assert_eq!(group.matches("route:").count(), 3);
+        assert!(group.find("OTHER").unwrap() < group.find("TEST").unwrap());
+        assert!(!group.contains("inetnum:"));
+
+        let (_, v6) = query("2001:0DB8:0::1")?;
+        assert_eq!(v6.matches("route6:").count(), 3);
+        assert!(v6.contains("2001:db8::1/128"));
+        assert!(v6.contains("::/0"));
+        assert_eq!(v6.matches("inet6num:").count(), 1);
+        assert_eq!(
+            query("-T inet6num 2001:db8:1::/48")?
+                .1
+                .matches("inet6num:")
+                .count(),
+            2
+        );
+        assert_eq!(query("-T route6 ::/0")?.1.matches("route6:").count(), 1);
+        assert_eq!(
+            query("-T route -L 192.0.2.1")?.1.matches("route:").count(),
+            3
+        );
+        for miss in [
+            "-T inetnum -L 192.0.2.1",
+            "-T route6 -x 192.0.2.0/24",
+            "-T inetnum 2001:db8::1",
+            "-T unknown 192.0.2.1",
+            "-T role TEST-MNT",
+        ] {
+            assert_eq!(query(miss)?.0, StatusCode::NO_CONTENT, "{miss}");
+        }
+        for invalid in [
+            "-T",
+            "-T ,route 192.0.2.1",
+            "-T route, 192.0.2.1",
+            "-T route !v",
+        ] {
+            assert_eq!(query(invalid)?.0, StatusCode::BAD_REQUEST, "{invalid}");
+        }
+        for broad in ["198.51.100.1", "-i origin AS64497", "-i mnt-by TEST-MNT"] {
+            assert_eq!(
+                query(broad)?,
+                (StatusCode::BAD_REQUEST, "Too many results".into())
+            );
+        }
+        assert_eq!(
+            query("-T inetnum 198.51.100.1")?.1,
+            "inetnum: 198.51.100.0/24\nsource: TEST"
+        );
+        for narrow in [
+            "-T route6 -i origin AS64497",
+            "-T route6 -i MNT-BY test-mnt",
+        ] {
+            assert_eq!(
+                query(narrow)?.1,
+                "route6: 2001:db8::/32\norigin: AS64497\nmnt-by: TEST-MNT\nsource: TEST"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ripe_allocations_and_routes_share_a_materialization_budget() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("bounds.redb"))?;
+        let notes = "x".repeat(crate::storage::MAX_QUERY_OBJECT_BYTES / 2);
+        let records = [
+            "route: 192.0.2.0/24\norigin: AS64496",
+            "inetnum: 192.0.2.0/24",
+        ]
+        .map(|prefix| {
+            let text = format!("{prefix}\nremarks: {notes}\nsource: TEST\n");
+            crate::rpsl::parse_snapshot(&text).map_err(anyhow::Error::msg)
+        });
+        store.replace_source("TEST", records)?;
+        let search = |classes: &[String]| {
+            store.covering_resources(
+                "route",
+                "192.0.2.1/32",
+                &["TEST".into()],
+                classes,
+                MAX_RESULTS + 1,
+            )
+        };
+        assert!(
+            search(&[])
+                .unwrap_err()
+                .is::<crate::storage::QueryMaterializationLimit>()
+        );
+        assert_eq!(search(&["route".into()])?.len(), 1);
+        assert_eq!(search(&["inetnum".into()])?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ripe_class_selection_applies_once_on_persistent_tcp_and_preserves_acl() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("session.toml");
+        std::fs::write(
+            &file,
+            "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=8\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n",
+        )?;
+        let config = Config::load(&file)?;
+        let store = Arc::new(Store::open(&config.database)?);
+        let route = "route: 192.0.2.0/24\norigin: AS64496\nsource: TEST";
+        let allocation = "inetnum: 192.0.2.0/24\nsource: TEST";
+        let maintainer = "mntner: TEST-MNT\nauth: BCRYPT-PW private\n+ secret\nsource: TEST";
+        store.replace_source(
+            "TEST",
+            [route, allocation, maintainer]
+                .map(|text| crate::rpsl::parse(text).map_err(anyhow::Error::msg)),
+        )?;
+        let listener = TcpListener::bind(config.listen).await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let server = tokio::spawn(async move { serve(listener, &config, store, stopped).await });
+        let mut socket = TcpStream::connect(address).await?;
+        socket.write_all(
+            b"-k -T route 192.0.2.1\n192.0.2.1\n-T inetnum\n192.0.2.0/24\n-T mntner TEST-MNT\n-T route -g TEST:3:1-LAST\n!q\n"
+        ).await?;
+        let mut body = String::new();
+        timeout(Duration::from_secs(3), socket.read_to_string(&mut body)).await??;
+        assert_eq!(
+            body,
+            format!(
+                "{route}\n\n\n{route}\n\n{allocation}\n\n\n%  No entries found for the selected source(s).\n\n\n{allocation}\n\n\nmntner: TEST-MNT\nsource: TEST\n\n\n%% ERROR: Access denied\n\n\n"
+            )
+        );
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), server).await???;
+        Ok(())
+    }
+
+    #[test]
     fn whois_rpki_annotations_are_fresh_report_only_and_never_replicated() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::open(&directory.path().join("rpki.redb"))?.with_rpki(true);
@@ -1735,6 +2011,9 @@ mod tests {
             "!mroute,192.0.2.0/25AS64497",
             "!r192.0.2.0/25",
             "-x 192.0.2.0/25",
+            "192.0.2.1",
+            "-T route 192.0.2.0/25",
+            "-T route -i origin AS64497",
             "192.0.2.0/25AS64497",
         ] {
             let (_, body) = execute_http(query, &store, &client)?;
@@ -1876,7 +2155,10 @@ mod tests {
     fn parses_one_bounded_line_and_normalises_legacy_route_keys() {
         assert_eq!(
             parse_query(b"as64496\r\n"),
-            Some(Query::Exact("AS64496".into()))
+            Some(Query::Text {
+                value: "AS64496".into(),
+                classes: Vec::new()
+            })
         );
         assert_eq!(
             parse_query(b"!mroute6,::/0-as64496\n"),
@@ -2215,6 +2497,18 @@ TEST = ["127.0.0.1"]
                 200,
                 "route: 192.0.2.0/24\norigin: AS64496\nsource: OTHER",
             ),
+            (
+                "?q=-T+mntner+TEST-MNT",
+                200,
+                "mntner: TEST-MNT\nsource: TEST",
+            ),
+            (
+                "?q=-T+route%2Croute6+192.0.2.1&sources=OTHER",
+                200,
+                "route: 192.0.2.0/24\norigin: AS64496\nsource: OTHER",
+            ),
+            ("?q=-T+route+192.0.2.1&sources=TEST", 204, ""),
+            ("?q=-T+route+-g+TEST%3A3%3A11-LAST", 400, "Access denied"),
             ("?q=%21maut-num%2CAS64500", 204, ""),
             ("?q=AS64500", 204, ""),
             ("?q=%21t10", 204, ""),
