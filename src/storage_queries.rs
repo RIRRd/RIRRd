@@ -39,6 +39,18 @@ impl Store {
         filters: &[InverseFilter],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        self.filtered_objects_rpki(keys, sources, classes, filters, &[], limit)
+    }
+
+    pub(crate) fn filtered_objects_rpki(
+        &self,
+        keys: Option<&[String]>,
+        sources: &[String],
+        classes: &[String],
+        filters: &[InverseFilter],
+        statuses: &[String],
+        limit: usize,
+    ) -> Result<Vec<Object>> {
         if limit == 0
             || sources.is_empty()
             || keys.is_some_and(|k| k.is_empty())
@@ -46,7 +58,10 @@ impl Store {
         {
             return Ok(Vec::new());
         }
-        ensure!(!filters.is_empty(), "missing indexed query filter");
+        ensure!(
+            !filters.is_empty() || (keys.is_some() && !statuses.is_empty()),
+            "missing indexed query filter"
+        );
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let inverse = read.open_table(INVERSE)?;
@@ -174,6 +189,13 @@ impl Store {
                 if !matched {
                     return Ok(false);
                 }
+            }
+            if !statuses.is_empty()
+                && !self
+                    .rpki_status(class, key)
+                    .is_some_and(|status| statuses.iter().any(|s| s == status))
+            {
+                return Ok(false);
             }
             if seen.insert((source.to_owned(), class.to_owned(), key.to_owned())) {
                 output.push(

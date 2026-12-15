@@ -9,3 +9,11 @@ from the locked source packages, not fetched at application runtime. See the
 The BSD-2-Clause reference text in `licenses/SPDX-BSD-2-Clause.txt` comes from
 SPDX license-list-data v3.27.0, `text/BSD-2-Clause.txt`; it is labeled as reference
 text rather than a reconstructed upstream copyright notice.
+
+RIRRd uses irrd-core, irrd-metrics, irrd-rpki (Linux) and irrd-rtr from
+[ParadoxNetworks rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
+The pinned components provide RPKI parsing and validation, SLURM support, metrics
+and the router protocol. The [BSD licence](licenses/ParadoxNetworks-BSD-2-Clause.txt)
+and [upstream notices](licenses/ParadoxNetworks-third-party-notices.md) accompany
+these dependencies. The upstream notices also describe components outside the
+RIRRd binary.

@@ -1548,6 +1548,7 @@ pub async fn serve(
         ));
     }
     app = app.merge(crate::dashboard::router(dashboard, store.clone())?);
+    app = app.merge(crate::rpki::router(store.clone()));
     app = app.merge(crate::irr_api::router(store.clone(), sources, timeout));
     if public_queries {
         app = crate::public_http::PublicHttp::new(timeout, public_policy).wrap(app);

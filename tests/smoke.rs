@@ -1563,7 +1563,7 @@ base_serial = 41
 }
 
 #[test]
-fn removed_validator_cli_and_configuration_fail_without_creating_a_database() {
+fn unconfigured_validator_and_legacy_settings_fail_without_creating_a_database() {
     let workspace = tempfile::tempdir().unwrap();
     let config = workspace.path().join("irrd.toml");
     let base = r#"database = "test.redb"
@@ -1574,13 +1574,13 @@ io_timeout_seconds = 2
 max_snapshot_bytes = 4096
 "#;
     fs::write(&config, base).unwrap();
-    let output = cli(&config).args(["rpki", "validate"]).output().unwrap();
+    let output = cli(&config).args(["rpki", "status"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("configure [rpki] first"));
     for removed in [
         r#"authoritative_roa_file = "roas.json""#,
         r#"authoritative_roa_exempt_sources = ["TEST"]"#,
-        "[rpki]\ncache_dir = \"/tmp/unused\"\n",
+        "[rpki]\nlegacy_cache = \"/tmp/unused\"\n",
     ] {
         fs::write(&config, format!("{base}{removed}")).unwrap();
         let output = cli(&config).args(["config", "check"]).output().unwrap();

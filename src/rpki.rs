@@ -1,0 +1,614 @@
+//! Optional origin validation. One immutable payload set per logical request.
+//! The validator and file reader never acquire the registry writer gate.
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::StatusCode,
+    routing::get,
+};
+use irrd_core::{
+    Prefix,
+    rpki::{RoaExport, load_export},
+};
+use irrd_rtr::{Aspas, Cache, Intervals, Vrp};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::storage::Store;
+
+const MAX_EXPORT: u64 = 384 * 1024 * 1024;
+const MAX_SLURM: u64 = 1024 * 1024;
+pub(crate) const STATUS_PATH: &str = "/v1/rpki/status";
+pub(crate) const VALIDATE_PATH: &str = "/v1/rpki/validate";
+pub(crate) const ASPA_PATH: &str = "/v1/rpki/aspa";
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Config {
+    pub export: PathBuf,
+    pub slurm: Option<PathBuf>,
+    pub roa_url: Option<String>,
+    pub tal_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub rtr_listen: Option<SocketAddr>,
+    #[serde(default = "default_age")]
+    pub max_age_seconds: u32,
+    #[serde(default = "default_reload")]
+    pub reload_seconds: u32,
+    #[serde(default = "default_parallel")]
+    pub validator_parallel: usize,
+    #[serde(default = "default_timeout")]
+    pub validator_timeout_seconds: u32,
+}
+fn default_age() -> u32 {
+    86400
+}
+fn default_reload() -> u32 {
+    60
+}
+fn default_parallel() -> usize {
+    4
+}
+fn default_timeout() -> u32 {
+    1800
+}
+
+impl Config {
+    pub(crate) fn check(&self, database: &Path) -> Result<()> {
+        ensure!(
+            self.export.extension().is_some_and(|v| v == "json")
+                && self.export != database
+                && self.slurm.as_ref() != Some(&self.export),
+            "rpki.export must be a separate JSON file"
+        );
+        ensure!(
+            (1..=3600).contains(&self.reload_seconds)
+                && (60..=86400).contains(&self.max_age_seconds)
+                && self.reload_seconds <= self.max_age_seconds,
+            "invalid RPKI reload or validity interval"
+        );
+        ensure!(
+            (1..=32).contains(&self.validator_parallel)
+                && (60..=7200).contains(&self.validator_timeout_seconds),
+            "invalid validator resource limits"
+        );
+        ensure!(
+            self.tal_dir.is_some() == self.cache_dir.is_some()
+                && !(self.tal_dir.is_some() && self.roa_url.is_some()),
+            "choose one RPKI source, tal_dir with cache_dir, or roa_url"
+        );
+        if let Some(url) = &self.roa_url {
+            let uri: ureq::http::Uri = url.parse().context("invalid RPKI URL")?;
+            ensure!(
+                uri.scheme_str() == Some("https")
+                    && uri.host().is_some()
+                    && !uri.authority().is_some_and(|a| a.as_str().contains('@')),
+                "RPKI URL requires HTTPS without user information"
+            );
+        }
+        if let Some(addr) = self.rtr_listen {
+            ensure!(
+                addr.port() != 0 && !addr.ip().is_unspecified(),
+                "RTR requires an explicit local interface and port"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= max,
+        "RPKI input is not a bounded regular file"
+    );
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() as u64 <= max, "RPKI file exceeded byte budget");
+    Ok(buf)
+}
+
+fn parse(config: &Config, bytes: &[u8], instant: i64) -> Result<RoaExport> {
+    let slurm = config
+        .slurm
+        .as_deref()
+        .map(|path| read_bounded(path, MAX_SLURM))
+        .transpose()?;
+    let data = load_export(bytes, slurm.as_deref(), instant + 1).map_err(anyhow::Error::msg)?;
+    let built = data
+        .built_unix
+        .context("RPKI metadata.generated or metadata.buildtime required")?;
+    ensure!(
+        built > instant - i64::from(config.max_age_seconds) && built <= instant + 300,
+        "expired or future-dated RPKI publication"
+    );
+    ensure!(!data.roas.is_empty(), "refusing empty RPKI publication");
+    Ok(data)
+}
+
+// Each prefix length has a sorted dense array. A covering lookup probes only
+// occupied lengths and never builds a list of all covering entries.
+struct Bucket {
+    len: u8,
+    rows: Vec<(u128, u32, u8, u16)>,
+}
+pub(crate) struct Snapshot {
+    built: i64,
+    expires: i64,
+    by_family: [Vec<Bucket>; 2],
+    anchors: Vec<String>,
+    counts: BTreeMap<String, usize>,
+    aspas: Aspas,
+    vrps: usize,
+}
+impl Snapshot {
+    fn build(export: RoaExport, age: u32) -> Result<Self> {
+        let built = export.built_unix.context("missing RPKI generation time")?;
+        let mut expires = built + i64::from(age);
+        let mut anchors = BTreeMap::new();
+        let mut counts = BTreeMap::new();
+        let mut names = Vec::new();
+        let mut buckets = BTreeMap::new();
+        let vrps = export.roas.len();
+        for row in export.roas {
+            if let Some(end) = row.expires {
+                expires = expires.min(end);
+            }
+            ensure!(
+                row.trust_anchor.len() <= 255 && !row.trust_anchor.chars().any(char::is_control),
+                "invalid RPKI trust anchor"
+            );
+            let id = if let Some(id) = anchors.get(&row.trust_anchor) {
+                *id
+            } else {
+                let id = u16::try_from(names.len()).context("too many trust anchors")?;
+                names.push(row.trust_anchor.clone());
+                anchors.insert(row.trust_anchor.clone(), id);
+                id
+            };
+            *counts.entry(row.trust_anchor).or_default() += 1;
+            buckets
+                .entry((row.prefix.v6, row.prefix.len))
+                .or_insert_with(Vec::new)
+                .push((row.prefix.net, row.asn, row.max_length, id));
+        }
+        if let Some(end) = export.aspa_expires.values().min() {
+            expires = expires.min(*end);
+        }
+        let mut by_family = [Vec::new(), Vec::new()];
+        for ((v6, len), mut rows) in buckets {
+            rows.sort_unstable();
+            by_family[v6 as usize].push(Bucket { len, rows });
+        }
+        Ok(Self {
+            built,
+            expires,
+            by_family,
+            anchors: names,
+            counts,
+            aspas: export.aspas,
+            vrps,
+        })
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        now() < self.expires
+    }
+
+    fn evaluate(
+        &self,
+        prefix: Prefix,
+        origin: u32,
+        mut evidence: Option<&mut Vec<Value>>,
+    ) -> (&'static str, &'static str, usize) {
+        let mut matches = 0;
+        let mut authorized = false;
+        let mut origin_seen = false;
+        for bucket in &self.by_family[prefix.v6 as usize] {
+            if bucket.len > prefix.len {
+                break;
+            }
+            let cover = prefix.truncate(bucket.len);
+            let start = bucket.rows.partition_point(|row| row.0 < cover.net);
+            for &(_, asn, max_len, anchor) in bucket.rows[start..]
+                .iter()
+                .take_while(|row| row.0 == cover.net)
+            {
+                matches += 1;
+                if asn != 0 && asn == origin {
+                    origin_seen = true;
+                    authorized |= prefix.len <= max_len;
+                    if authorized && evidence.is_none() {
+                        return ("valid", "authorized", matches);
+                    }
+                }
+                if let Some(rows) = evidence.as_deref_mut()
+                    && rows.len() < 100
+                {
+                    rows.push(json!({"prefix":cover.to_string(),"asn":asn,"maxLength":max_len,"ta":self.anchors[anchor as usize]}));
+                }
+            }
+        }
+        if authorized {
+            ("valid", "authorized", matches)
+        } else if matches == 0 {
+            ("not_found", "no_covering_roa", 0)
+        } else if origin_seen {
+            ("invalid", "invalid_length", matches)
+        } else {
+            ("invalid", "invalid_asn", matches)
+        }
+    }
+    pub(crate) fn status(&self, prefix: &str, asn: u32) -> Option<&'static str> {
+        Some(self.evaluate(Prefix::parse(prefix)?, asn, None).0)
+    }
+    fn report(&self) -> Value {
+        json!({"generated": self.built, "valid_until":self.expires,"vrps":self.vrps,"aspas":self.aspas.len(),"trust_anchors":self.counts})
+    }
+    fn explain(&self, prefix: Prefix, origin: u32) -> Value {
+        let mut evidence = Vec::new();
+        let (state, reason, total) = self.evaluate(prefix, origin, Some(&mut evidence));
+        json!({"prefix":prefix.to_string(),"asn":origin,"status":state,"reason":reason,
+            "covering_count":total,"truncated":total>evidence.len(),"covering":evidence,"generated":self.built})
+    }
+    fn rtr_values(&self) -> Vec<Vrp> {
+        let mut values = Vec::with_capacity(self.vrps);
+        for (index, buckets) in self.by_family.iter().enumerate() {
+            for bucket in buckets {
+                values.extend(bucket.rows.iter().map(|&(net, asn, max_len, _)| Vrp {
+                    prefix: Prefix {
+                        net,
+                        len: bucket.len,
+                        v6: index == 1,
+                    },
+                    asn,
+                    max_len,
+                }));
+            }
+        }
+        values
+    }
+}
+
+pub(crate) fn read_snapshot(cfg: &Config) -> Result<Snapshot> {
+    let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
+    let export = parse(cfg, &bytes, now())?;
+    drop(bytes);
+    let snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
+    ensure!(snapshot.current(), "RPKI payload expired during loading");
+    Ok(snapshot)
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Command {
+    /// Validate repositories or fetch the configured HTTPS feed, then atomically publish.
+    Refresh,
+    /// Inspect a locally validated publication without opening the IRR database.
+    Status,
+    /// Explain route origin validity against the configured publication.
+    Validate { prefix: String, asn: u32 },
+}
+pub(crate) fn execute(cfg: &Config, command: Command) -> Result<()> {
+    let result = match command {
+        Command::Refresh => refresh(cfg)?,
+        Command::Status => read_snapshot(cfg)?.report(),
+        Command::Validate { prefix, asn } => read_snapshot(cfg)?.explain(
+            Prefix::parse(&prefix).context("invalid canonical prefix")?,
+            asn,
+        ),
+    };
+    println!("{result}");
+    Ok(())
+}
+
+fn download(url: &str) -> Result<Vec<u8>> {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .https_only(true)
+        .max_redirects(0)
+        .max_response_header_size(16 * 1024)
+        .timeout_global(Some(Duration::from_secs(180)))
+        .timeout_resolve(Some(Duration::from_secs(15)))
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .root_certs(RootCerts::WebPki)
+                .build(),
+        )
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .call()?;
+    ensure!(
+        response.status() == 200,
+        "RPKI feed did not return HTTP 200"
+    );
+    ensure!(
+        response
+            .body()
+            .content_length()
+            .is_none_or(|len| len <= MAX_EXPORT),
+        "RPKI feed too large"
+    );
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(MAX_EXPORT)
+        .read_to_vec()?)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_repositories(cfg: &Config) -> Result<(Vec<u8>, Value)> {
+    use std::sync::atomic::AtomicBool;
+    let tal_dir = cfg
+        .tal_dir
+        .as_ref()
+        .context("set rpki.tal_dir and cache_dir or roa_url to refresh")?;
+    let cache_dir = cfg
+        .cache_dir
+        .as_ref()
+        .context("missing RPKI cache directory")?;
+    std::fs::create_dir_all(cache_dir)?;
+    let _cache_lock = lock(&cache_dir.join(".rirrd-validation.lock"))?;
+    let mut options = irrd_rpki::Config::new(tal_dir, cache_dir);
+    options.limits = irrd_rpki::fetch::Limits::with_timeout(Duration::from_secs(u64::from(
+        cfg.validator_timeout_seconds,
+    )));
+    options.max_parallel = cfg.validator_parallel;
+    let run = irrd_rpki::run(&options, now(), &AtomicBool::new(false))
+        .context("RPKI repository validation")?;
+    ensure!(run.fetch.panics == 0, "RPKI repository worker failed");
+    let tals = std::fs::read_dir(tal_dir)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|f| {
+            f.path().extension().is_some_and(|s| s == "tal")
+                && !f.file_name().to_string_lossy().starts_with('.')
+        })
+        .count();
+    ensure!(
+        tals > 0
+            && run.ta_counts().len() == tals
+            && run.ta_counts().iter().all(|(_, count, _)| *count > 0),
+        "validator did not produce VRPs for every configured trust anchor"
+    );
+    let summary = json!({"mode":"validator","unsynced_repositories":run.fetch.unsynced_repositories(),
+        "cache_bytes":run.cache_bytes,"anchors":run.ta_counts(),"elapsed_seconds":run.elapsed.as_secs()});
+    Ok((run.json, summary))
+}
+#[cfg(not(target_os = "linux"))]
+fn validate_repositories(_: &Config) -> Result<(Vec<u8>, Value)> {
+    anyhow::bail!(
+        "native repository validation requires Linux; configure a validated JSON file or HTTPS feed"
+    )
+}
+
+fn lock(path: &Path) -> Result<File> {
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    fs2::FileExt::try_lock_exclusive(&file).context("another RPKI refresh is running")?;
+    Ok(file)
+}
+
+fn check_replacement(old: &Snapshot, new: &Snapshot) -> Result<()> {
+    ensure!(new.built >= old.built, "refusing older RPKI publication");
+    ensure!(
+        new.vrps * 100 >= old.vrps * 80,
+        "RPKI publication lost more than 20% of VRPs"
+    );
+    for (name, count) in &old.counts {
+        if !name.is_empty() && name != irrd_core::rpki::SLURM_TRUST_ANCHOR {
+            ensure!(
+                new.counts.get(name).copied().unwrap_or_default() * 2 >= *count,
+                "RPKI trust anchor lost more than half of its VRPs"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn refresh(cfg: &Config) -> Result<Value> {
+    let parent = cfg
+        .export
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let _lock = lock(&cfg.export.with_extension("json.lock"))?;
+    let (data, mut result) = if let Some(url) = &cfg.roa_url {
+        (download(url)?, json!({"mode":"https"}))
+    } else {
+        validate_repositories(cfg)?
+    };
+    ensure!(
+        data.len() as u64 <= MAX_EXPORT,
+        "validator result too large"
+    );
+    let new = Snapshot::build(parse(cfg, &data, now())?, cfg.max_age_seconds)?;
+    if cfg.export.try_exists()? {
+        let previous = read_bounded(&cfg.export, MAX_EXPORT)?;
+        // Check the destination is an actual validator export, even after expiry.
+        let prior = load_export(&previous, None, now() + 1).map_err(anyhow::Error::msg)?;
+        let prior_time = prior
+            .built_unix
+            .context("existing file is not a timestamped RPKI publication")?;
+        ensure!(new.built >= prior_time, "refusing older RPKI publication");
+        if prior_time > now() - i64::from(cfg.max_age_seconds) {
+            drop(prior);
+            let old = Snapshot::build(parse(cfg, &previous, now())?, cfg.max_age_seconds)?;
+            check_replacement(&old, &new)?;
+        }
+    }
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(&data)?;
+    file.as_file().sync_all()?;
+    ensure!(new.current(), "RPKI publication expired before replacement");
+    file.persist(&cfg.export)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    result["publication"] = new.report();
+    Ok(result)
+}
+
+#[derive(PartialEq, Eq)]
+struct Version(Vec<(SystemTime, u64)>);
+fn version(cfg: &Config) -> Result<Version> {
+    let mut files = Vec::new();
+    for path in std::iter::once(&cfg.export).chain(cfg.slurm.iter()) {
+        let meta = path.metadata()?;
+        files.push((meta.modified()?, meta.len()));
+    }
+    Ok(Version(files))
+}
+
+pub(crate) async fn serve(
+    cfg: Config,
+    store: Arc<Store>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let _shutdown = cancel.clone().drop_guard();
+    let rtr = if let Some(addr) = cfg.rtr_listen {
+        let cache = Cache::new(Intervals::default());
+        irrd_rtr::serve(cache.clone(), &[addr.to_string()], 64, 4, cancel)
+            .await
+            .context("bind RPKI router feed")?;
+        Some(cache)
+    } else {
+        None
+    };
+    let mut loaded = None;
+    let mut until = None;
+    loop {
+        let reload_seconds = cfg.reload_seconds;
+        let cfg = cfg.clone();
+        let previous = loaded.take();
+        let reload = tokio::task::spawn_blocking(move || -> Result<_> {
+            let current = version(&cfg)?;
+            if previous.as_ref() == Some(&current) {
+                return Ok((current, None));
+            }
+            let next = read_snapshot(&cfg)?;
+            ensure!(
+                version(&cfg)? == current,
+                "RPKI input changed while loading"
+            );
+            Ok((current, Some(next)))
+        });
+        let updated = reload
+            .await
+            .context("RPKI snapshot loader stopped")?
+            .and_then(|(identity, next)| {
+                if let Some(snapshot) = next {
+                    if let Some(old) = store.current_rpki() {
+                        check_replacement(&old, &snapshot)?;
+                    }
+                    until = Some(snapshot.expires);
+                    if let Some(cache) = &rtr {
+                        cache.update(snapshot.rtr_values(), snapshot.aspas.clone());
+                    }
+                    store.publish_rpki(Some(Arc::new(snapshot)));
+                }
+                loaded = Some(identity);
+                Ok(())
+            });
+        if let Err(error) = updated {
+            tracing::warn!(%error,"RPKI reload deferred");
+        }
+        if until.is_some_and(|end| end <= now()) {
+            if let Some(cache) = &rtr {
+                cache.update(Vec::new(), Aspas::new());
+            }
+            store.publish_rpki(None);
+            until = None;
+            loaded = None;
+            continue;
+        }
+        let remaining = until.map_or(i64::MAX, |end| end - now());
+        let wait = Duration::from_secs(remaining.clamp(1, i64::from(reload_seconds)) as u64);
+        tokio::select! {
+            _=stop.changed()=>return Ok(()),
+            _=tokio::time::sleep(wait)=>{}
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteInput {
+    prefix: String,
+    asn: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Customer {
+    asn: u32,
+}
+async fn status(State(store): State<Arc<Store>>) -> Json<Value> {
+    Json(store.current_rpki().map_or_else(
+        || json!({"available":false}),
+        |s| {
+            let mut v = s.report();
+            v["available"] = true.into();
+            v
+        },
+    ))
+}
+async fn validate(
+    State(store): State<Arc<Store>>,
+    Query(q): Query<RouteInput>,
+) -> Result<Json<Value>, StatusCode> {
+    let prefix = Prefix::parse(&q.prefix).ok_or(StatusCode::BAD_REQUEST)?;
+    let snapshot = store
+        .current_rpki()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(snapshot.explain(prefix, q.asn)))
+}
+async fn aspa(
+    State(store): State<Arc<Store>>,
+    Query(q): Query<Customer>,
+) -> Result<Json<Value>, StatusCode> {
+    let snapshot = store
+        .current_rpki()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let providers = snapshot.aspas.get(&q.asn);
+    Ok(Json(
+        json!({"customer":q.asn,"providers":providers,"generated":snapshot.built}),
+    ))
+}
+pub(crate) fn router(store: Arc<Store>) -> Router {
+    if !store.rpki_configured {
+        return Router::new();
+    }
+    Router::new()
+        .route(STATUS_PATH, get(status))
+        .route(VALIDATE_PATH, get(validate))
+        .route(ASPA_PATH, get(aspa))
+        .with_state(store)
+}

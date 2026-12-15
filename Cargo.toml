@@ -18,6 +18,9 @@ clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 futures = "0.3"
 fs2 = "=0.4.3"
+irrd-core = { git = "https://github.com/paradoxnetworks/rust-irrd.git", rev = "4a473e98d2eb18e6b7591c396af3873e48b5296c" }
+irrd-rtr = { git = "https://github.com/paradoxnetworks/rust-irrd.git", rev = "4a473e98d2eb18e6b7591c396af3873e48b5296c" }
+tokio-util = { version = "0.7", features = ["rt"] }
 http-body = "1"
 http-body-util = "0.1"
 md-5 = "0.11"
@@ -35,6 +38,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
 zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+irrd-rpki = { git = "https://github.com/paradoxnetworks/rust-irrd.git", rev = "4a473e98d2eb18e6b7591c396af3873e48b5296c" }
 
 [profile.release]
 # Keep the portable target CPU and unwind semantics; optimize the linked program

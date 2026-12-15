@@ -22,6 +22,7 @@ mod nrtm_client;
 mod public_http;
 mod query_sources;
 mod route_policy;
+mod rpki;
 mod rpsl;
 mod scope;
 mod sets;
@@ -79,6 +80,11 @@ fn database_file_usage(path: &Path) -> Result<serde_json::Value> {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Maintain and query validated route origin data independently of IRR writes.
+    Rpki {
+        #[command(subcommand)]
+        command: rpki::Command,
+    },
     Server {
         /// Build a separate verified candidate from a stable read snapshot while serving.
         #[arg(long)]
@@ -311,6 +317,11 @@ fn main() -> Result<()> {
         .init();
     let config = Config::load(&cli.config)?;
     match cli.command {
+        Command::Rpki { command } => rpki::execute(
+            config.rpki.as_ref().context("configure [rpki] first")?,
+            command,
+        )?,
+
         Command::Source {
             command:
                 SourceCommand::ReconcileSnapshot {
@@ -611,7 +622,8 @@ fn main() -> Result<()> {
                     config.database_cache_bytes(),
                 )?
                 .with_legacy_md5_sources(config.legacy_md5_sources.clone())
-                .with_route_policy(route_policy),
+                .with_route_policy(route_policy)
+                .with_rpki(config.rpki.is_some()),
             );
             let mut runtime = tokio::runtime::Builder::new_multi_thread();
             if let Some(threads) = config.worker_threads {
@@ -928,6 +940,9 @@ async fn serve(
         .transpose()?;
     let (stop, stopped) = watch::channel(false);
     let mut services = JoinSet::new();
+    if let Some(rpki) = config.rpki.clone() {
+        services.spawn(crate::rpki::serve(rpki, store.clone(), stopped.clone()));
+    }
     #[cfg(unix)]
     if let Some(listener) = snapshot_listener {
         let sources = config

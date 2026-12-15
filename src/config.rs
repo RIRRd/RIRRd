@@ -21,6 +21,7 @@ fn default_database_cache_mib() -> usize {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub rpki: Option<crate::rpki::Config>,
     #[serde(default)]
     pub node: NodeConfig,
     pub database: PathBuf,
@@ -173,6 +174,9 @@ impl Config {
             .with_context(|| format!("reading config {}", path.display()))?;
         let mut config: Self = toml::from_str(&contents).context("invalid configuration")?;
         config.http_public_policy.validate()?;
+        if let Some(rpki) = &config.rpki {
+            rpki.check(&config.database)?;
+        }
         if let Some(sources) = &config.http_whois_sources {
             ensure!(
                 !sources.is_empty() && sources.iter().all(|s| config.sources.contains(s)),

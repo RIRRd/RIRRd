@@ -105,6 +105,7 @@ pub struct ReconcileReport {
 /// not hold ordinary queries behind their mutation gate.
 #[derive(Clone)]
 pub(crate) struct QueryView {
+    rpki: Option<Arc<crate::rpki::Snapshot>>,
     set_revision: Option<crate::sets::cache::Revision>,
     registry: Arc<RwLock<()>>,
     transaction: Arc<ReadTransaction>,
@@ -270,6 +271,8 @@ pub struct AuditEntry {
 }
 
 pub struct Store {
+    pub(crate) rpki_configured: bool,
+    rpki: std::sync::RwLock<Option<Arc<crate::rpki::Snapshot>>>,
     pub(crate) set_cache: crate::sets::cache::Cache,
     db: Database,
     query_gate: Arc<RwLock<()>>,
@@ -451,6 +454,8 @@ impl Store {
             db,
             query_gate: Arc::new(RwLock::new(())),
             set_cache: Default::default(),
+            rpki: Default::default(),
+            rpki_configured: false,
             legacy_md5_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -464,12 +469,60 @@ impl Store {
         let (transaction, set_revision) =
             self.set_cache.snapshot(|| Ok(self.db.begin_read()?))?;
         Ok(QueryView {
+            rpki: self.current_rpki(),
             registry: self.query_gate.clone(),
             transaction: Arc::new(transaction),
             set_revision,
             #[cfg(test)]
             lifetime: Arc::new(()),
         })
+    }
+
+    pub(crate) fn with_rpki(mut self, configured: bool) -> Self {
+        self.rpki_configured = configured;
+        self
+    }
+
+    pub(crate) fn publish_rpki(&self, snapshot: Option<Arc<crate::rpki::Snapshot>>) {
+        let old = std::mem::replace(
+            &mut *self.rpki.write().unwrap_or_else(|e| e.into_inner()),
+            snapshot,
+        );
+        drop(old);
+    }
+
+    pub(crate) fn current_rpki(&self) -> Option<Arc<crate::rpki::Snapshot>> {
+        self.rpki
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|v| v.current())
+            .cloned()
+    }
+
+    fn query_rpki(&self) -> Option<Arc<crate::rpki::Snapshot>> {
+        QUERY_VIEW.with(|active| match active.borrow().as_ref() {
+            Some(view) if Arc::ptr_eq(&view.registry, &self.query_gate) => view.rpki.clone(),
+            Some(_) => None,
+            None => self.current_rpki(),
+        })
+    }
+
+    pub(crate) fn rpki_enabled(&self) -> bool {
+        self.query_rpki().is_some()
+    }
+
+    pub(crate) fn validate_origin(&self, prefix: &str, asn: u32) -> Option<&'static str> {
+        self.query_rpki()?.status(prefix, asn)
+    }
+
+    pub(crate) fn rpki_status(&self, class: &str, key: &str) -> Option<&'static str> {
+        if !matches!(class, "route" | "route6") {
+            return None;
+        }
+        let snapshot = self.query_rpki()?;
+        let (prefix, asn) = key.rsplit_once("AS")?;
+        snapshot.status(prefix, asn.parse().ok()?)
     }
 
     pub(crate) fn set_revision(&self) -> Option<crate::sets::cache::Revision> {
