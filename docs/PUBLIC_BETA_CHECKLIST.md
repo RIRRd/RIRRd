@@ -57,7 +57,7 @@ submissions use a disposable review queue. The hosted registry is read-only.
 - [x] Exercise export, restore, repack and interrupted update recovery.
 - [x] Check NRTMv3 client and downstream journal serving, access controls,
   serial gaps, source filters, backoff and source-specific errors.
-- [ ] Test scheduled NRTMv4 signed bootstrap, deltas, key rotation and
+- [x] Test scheduled NRTMv4 signed bootstrap, deltas, key rotation and
   recovery against a local HTTPS peer with independent trust material.
 - [ ] Validate public upstream interoperability and separately qualify
   downstream NRTMv4 publication, file retention and crash recovery.
@@ -101,10 +101,12 @@ submissions use a disposable review queue. The hosted registry is read-only.
 
 ## Authoritative service
 
-- [ ] Check maintainer authentication, object and parent authorization,
+- [x] Check maintainer authentication, object and parent authorization,
   protected names, transactional multi-object writes, redaction and audit.
-- [ ] Check key-cert creation, modification, removal and rejection of
-  secret keys, short-ID collisions and malformed public keys.
+- [x] Check key-cert creation, modification, removal and rejection of
+  secret keys, fingerprint changes on replacement and malformed public keys
+  within the [supported v4 profile](compatibility/AUTHORITATIVE_KEY_CERT.md).
+- [ ] Qualify persistent key identity after deletion and revocation handling.
 - [ ] Qualify OpenPGP-signed submissions, mail processing and notifications
   with isolated fixtures and no external mail.
 - [ ] Qualify account lifecycle, MFA, scoped API credentials, delegation,

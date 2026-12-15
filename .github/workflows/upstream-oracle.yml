@@ -136,6 +136,8 @@ jobs:
           python3 tools/oracle/compare_source_aliases.py --report "$RUNNER_TEMP/source-aliases.json"
           python3 tools/oracle/compare_query_scope.py --report "$RUNNER_TEMP/query-scope.json"
           python3 tools/oracle/compare_large_queries.py --report "$RUNNER_TEMP/large-queries.json"
+      - name: Compare public key metadata in an isolated keyring
+        run: python3 tools/oracle/check_key_cert.py
       - name: Upload source comparison report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
