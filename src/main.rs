@@ -420,9 +420,7 @@ fn main() -> Result<()> {
                 },
         } => {
             ensure!(
-                config.sources.contains(&source)
-                    && !config.authoritative_sources.contains(&source)
-                    && !config.nrtm3_sync.contains_key(&source),
+                config.snapshot_only(&source),
                 "online snapshots require a configured snapshot-only mirror source"
             );
             let socket = config
@@ -612,6 +610,10 @@ fn main() -> Result<()> {
                 },
         } => {
             ensure!(config.sources.contains(&source), "source is not configured");
+            ensure!(
+                !config.nrtm4_sync.contains_key(&source),
+                "scheduled NRTMv4 sources cannot import generic snapshots"
+            );
             ensure!(
                 config.authoritative_sources.contains(&source) == authoritative_restore,
                 "authoritative sources require --authoritative-restore for snapshot replacement"
@@ -810,6 +812,10 @@ fn main() -> Result<()> {
                 !config.authoritative_sources.contains(&source),
                 "source is authoritative"
             );
+            ensure!(
+                !config.nrtm4_sync.contains_key(&source),
+                "scheduled NRTMv4 sources cannot receive NRTMv3 updates"
+            );
             let store = open_source(&config, &source)?;
             let input = BufReader::new(File::open(file).context("opening NRTMv3 transcript")?);
             let serial = apply_nrtm3(
@@ -834,6 +840,10 @@ fn main() -> Result<()> {
             ensure!(
                 !config.authoritative_sources.contains(&source),
                 "source is authoritative"
+            );
+            ensure!(
+                !config.nrtm4_sync.contains_key(&source),
+                "scheduled NRTMv4 sources cannot receive NRTMv3 updates"
             );
             let store = open_source(&config, &source)?;
             let committed = store.source_serial(&source)?;
@@ -1029,6 +1039,9 @@ async fn serve(
     store: Arc<Store>,
     maintenance: Option<(PathBuf, usize)>,
 ) -> Result<()> {
+    for (source, mirror) in &config.nrtm4_sync {
+        mirror_worker::v4::validate_start(&store, source, mirror)?;
+    }
     let whois = TcpListener::bind(config.listen)
         .await
         .context("binding WHOIS")?;
@@ -1061,10 +1074,7 @@ async fn serve(
         let sources = config
             .sources
             .iter()
-            .filter(|source| {
-                !config.authoritative_sources.contains(*source)
-                    && !config.nrtm3_sync.contains_key(*source)
-            })
+            .filter(|source| config.snapshot_only(source))
             .cloned()
             .collect();
         services.spawn(snapshot_control::serve(
@@ -1092,6 +1102,22 @@ async fn serve(
             slots,
             stopped.clone(),
         ));
+    }
+    if !config.nrtm4_sync.is_empty() {
+        // A snapshot may be large. Admit one v4 download/verification/apply
+        // sequence globally, separately from the lighter v3 peer limits.
+        let admission = Arc::new(Semaphore::new(1));
+        for (source, mirror) in &config.nrtm4_sync {
+            services.spawn(mirror_worker::v4::run(
+                store.clone(),
+                source.clone(),
+                mirror.clone(),
+                config.max_snapshot_bytes,
+                Duration::from_secs(config.io_timeout_seconds.min(30)),
+                admission.clone(),
+                stopped.clone(),
+            ));
+        }
     }
     if let Some(http) = http {
         let store = store.clone();

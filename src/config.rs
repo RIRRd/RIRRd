@@ -72,6 +72,8 @@ pub struct Config {
     pub nrtm3_serve: HashMap<String, HashSet<IpAddr>>,
     #[serde(default)]
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
+    #[serde(default)]
+    pub nrtm4_sync: HashMap<String, Mirror4Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
 }
@@ -161,6 +163,23 @@ pub struct MirrorConfig {
     pub object_class_filter: HashSet<String>,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror4Config {
+    pub notification_url: String,
+    pub interval_seconds: u64,
+    #[serde(default = "default_v4_timeout_seconds")]
+    pub timeout_seconds: u64,
+    /// Path relative to the configuration file. Only used on first trust.
+    pub public_key: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) bootstrap: Option<Vec<u8>>,
+}
+
+fn default_v4_timeout_seconds() -> u64 {
+    600
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeConfig {
@@ -184,6 +203,13 @@ impl Config {
         );
         self.prefix_lists
             .validate(self.http_sources.as_deref().unwrap_or(&self.sources))
+    }
+
+    pub fn snapshot_only(&self, source: &str) -> bool {
+        self.sources.iter().any(|name| name == source)
+            && !self.authoritative_sources.contains(source)
+            && !self.nrtm3_sync.contains_key(source)
+            && !self.nrtm4_sync.contains_key(source)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -325,7 +351,7 @@ impl Config {
                 .collect();
         }
         ensure!(
-            config.nrtm3_sync.len() <= 16,
+            config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
             "at most 16 scheduled mirrors are supported"
         );
         for (source, mirror) in &config.nrtm3_sync {
@@ -394,6 +420,36 @@ impl Config {
             "snapshot control reserve must be between 1 MiB and 16 GiB"
         );
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        for (source, mirror) in &mut config.nrtm4_sync {
+            ensure!(
+                seen.contains(source) && !config.authoritative_sources.contains(source),
+                "scheduled NRTMv4 source must be configured and non-authoritative"
+            );
+            ensure!(
+                !config.nrtm3_sync.contains_key(source) && !config.nrtm3_serve.contains_key(source),
+                "scheduled NRTMv4 source cannot sync or serve NRTMv3"
+            );
+            ensure!(
+                (1..=86_400).contains(&mirror.interval_seconds),
+                "NRTMv4 mirror interval must be between 1 and 86400 seconds"
+            );
+            ensure!(
+                (1..=3600).contains(&mirror.timeout_seconds),
+                "NRTMv4 download timeout must be between 1 and 3600 seconds"
+            );
+            crate::nrtm4_remote::parse_notification_uri(&mirror.notification_url)?;
+            if let Some(path) = &mirror.public_key {
+                let path = directory.join(path);
+                ensure!(
+                    path.is_file(),
+                    "NRTMv4 bootstrap key must be a regular file"
+                );
+                let key =
+                    crate::nrtm4_local::read_small(&path, crate::nrtm4::MAX_PUBLIC_KEY_BYTES)?;
+                crate::nrtm4::parse_public_key(std::str::from_utf8(&key)?)?;
+                mirror.bootstrap = Some(key);
+            }
+        }
         if config.database.is_relative() {
             config.database = directory.join(&config.database);
         }

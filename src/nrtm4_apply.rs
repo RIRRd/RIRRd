@@ -1,20 +1,21 @@
 //! Apply a signed notification using locally supplied or fetched reference files.
 
 use std::{
-    cell::Cell,
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
-    rc::Rc,
     time::SystemTime,
 };
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::{
     nrtm4::{FileReference, MAX_NOTIFICATION_BYTES, MAX_PUBLIC_KEY_BYTES},
-    nrtm4_local::{open_verified_file, read_small},
+    nrtm4_local::{FileBudget, VerifiedRecords, open_verified_file, read_small},
     nrtm4_records::FileKind,
-    nrtm4_state::{Apply, Trust, plan},
+    nrtm4_state::{Apply, CommittedState, Trust, plan},
     storage::Store,
 };
 
@@ -38,39 +39,84 @@ pub fn apply(
         .transpose()?;
     let compact = read_small(notification_path, MAX_NOTIFICATION_BYTES)?;
     let mut local_paths = paths.iter();
-    apply_with_files(
+    prepare_with_files(
         store,
         source,
         &compact,
         key.as_deref(),
         max_bytes,
-        Some(paths.len()),
-        |_, _| local_paths.next().context("missing local NRTMv4 file"),
-    )
+        Mode::Local(paths.len()),
+        |_, _| {
+            let path = local_paths.next().context("missing local NRTMv4 file")?;
+            File::open(path).context("opening referenced NRTMv4 file")
+        },
+    )?
+    .apply(store, source)
 }
 
 /// Fetches authenticated references in snapshot-then-delta order, passing the
-/// remaining wire budget. The temporary file must contain the raw response body.
+/// remaining wire budget. The reader must provide the raw response body.
 pub fn apply_remote(
     store: &Store,
     source: &str,
     compact: &[u8],
     public_key: Option<&[u8]>,
     max_bytes: u64,
-    fetch: impl FnMut(&FileReference, u64) -> Result<tempfile::TempPath>,
+    fetch: impl FnMut(&FileReference, u64) -> Result<Box<dyn Read>>,
 ) -> Result<Value> {
-    apply_with_files(store, source, compact, public_key, max_bytes, None, fetch)
+    prepare_with_files(
+        store,
+        source,
+        compact,
+        public_key,
+        max_bytes,
+        Mode::Remote,
+        fetch,
+    )?
+    .apply(store, source)
 }
 
-fn apply_with_files<P: AsRef<Path>>(
+pub(crate) enum Mode {
+    Local(usize),
+    Remote,
+    Scheduled(watch::Receiver<bool>),
+}
+
+/// Verified files remain private to the staging thread. No database writer
+/// is held while downloading, hashing or validating their headers.
+pub(crate) struct Prepared {
+    pub expected: Option<CommittedState>,
+    pub next: CommittedState,
+    pub replace: bool,
+    pub staged: Vec<VerifiedRecords>,
+}
+
+impl Prepared {
+    fn apply(self, store: &Store, source: &str) -> Result<Value> {
+        let records = store.apply_nrtm4(
+            source,
+            self.expected.as_ref(),
+            &self.next,
+            self.replace,
+            self.staged.into_iter().flatten(),
+        )?;
+        Ok(json!({
+            "source": source, "session_id": self.next.session_id,
+            "version": self.next.version, "records": records,
+            "replaced_snapshot": self.replace,
+        }))
+    }
+}
+
+pub(crate) fn prepare_with_files<R: Read>(
     store: &Store,
     source: &str,
     compact: &[u8],
     key: Option<&[u8]>,
     max_bytes: u64,
-    local_count: Option<usize>,
-    mut open: impl FnMut(&FileReference, u64) -> Result<P>,
-) -> Result<Value> {
+    mode: Mode,
+    mut open: impl FnMut(&FileReference, u64) -> Result<R>,
+) -> Result<Prepared> {
     ensure!(
         compact.len() <= MAX_NOTIFICATION_BYTES,
         "NRTMv4 notification exceeds the byte limit"
@@ -81,7 +127,12 @@ fn apply_with_files<P: AsRef<Path>>(
     );
     let committed = store.nrtm4_state(source)?;
     let trust = if let Some(committed) = &committed {
-        ensure!(key.is_none(), "NRTMv4 source already has a trusted key");
+        // Scheduled configuration may retain a bootstrap key across
+        // rotations. It must never override or supplement committed trust.
+        ensure!(
+            key.is_none() || matches!(mode, Mode::Scheduled(_)),
+            "NRTMv4 source already has a trusted key"
+        );
         Trust::Established(committed)
     } else {
         let key = key.context("first NRTMv4 apply requires --public-key")?;
@@ -110,7 +161,7 @@ fn apply_with_files<P: AsRef<Path>>(
                 .map(|file| (FileKind::Delta, file)),
         );
     }
-    let file_limit = if local_count.is_some() {
+    let file_limit = if matches!(mode, Mode::Local(_)) {
         MAX_LOCAL_FILES
     } else {
         MAX_REMOTE_FILES
@@ -119,7 +170,7 @@ fn apply_with_files<P: AsRef<Path>>(
         selected.len() <= file_limit,
         "too many NRTMv4 files for one application"
     );
-    if let Some(count) = local_count {
+    if let Mode::Local(count) = mode {
         ensure!(
             selected.len() == count,
             "signed plan needs {} local files in snapshot-then-delta order, received {count}",
@@ -128,11 +179,19 @@ fn apply_with_files<P: AsRef<Path>>(
     }
     let mut staged = Vec::new();
     let mut remaining = max_bytes;
-    let decoded = Rc::new(Cell::new(max_bytes));
+    let shutdown = match mode {
+        Mode::Scheduled(shutdown) => Some(shutdown),
+        Mode::Local(_) | Mode::Remote => None,
+    };
+    let decoded = FileBudget::new(max_bytes, shutdown.clone());
     for (kind, reference) in selected {
-        let path = open(reference, remaining)?;
+        ensure!(
+            !shutdown.as_ref().is_some_and(crate::mirror_worker::stopped),
+            "NRTMv4 staging cancelled"
+        );
+        let input = open(reference, remaining)?;
         let (reader, bytes) = open_verified_file(
-            path.as_ref(),
+            input,
             reference,
             kind,
             source,
@@ -143,24 +202,16 @@ fn apply_with_files<P: AsRef<Path>>(
         remaining -= bytes;
         staged.push(reader);
     }
-    let records = store.apply_nrtm4(
-        source,
-        committed.as_ref(),
-        &transition.next_state,
+    Ok(Prepared {
+        expected: committed,
+        next: transition.next_state,
         replace,
-        staged.into_iter().flatten(),
-    )?;
-    Ok(json!({
-        "source": source, "session_id": transition.next_state.session_id,
-        "version": transition.next_state.version, "records": records,
-        "replaced_snapshot": replace,
-    }))
+        staged,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use p256::{
         ecdsa::{Signature, SigningKey, signature::Signer},
@@ -268,10 +319,7 @@ mod tests {
                     let (url, budget, raw) = expected.next().expect("unexpected reference");
                     assert_eq!(reference.url, url);
                     assert_eq!(remaining, budget);
-                    let mut file = tempfile::NamedTempFile::new_in(directory.path())?;
-                    file.write_all(raw)?;
-                    file.flush()?;
-                    Ok(file.into_temp_path())
+                    Ok(Box::new(std::io::Cursor::new(raw.to_vec())))
                 },
             );
             assert!(expected.next().is_none());
@@ -279,6 +327,9 @@ mod tests {
         };
 
         let sources = [SOURCE.to_owned()];
+        let limit = run(&[0; BUDGET as usize]).unwrap_err();
+        assert!(limit.to_string().contains("exceeds the byte limit"));
+        assert!(store.nrtm4_state(SOURCE)?.is_none());
         let error = run(b"corrupted delta").unwrap_err();
         assert!(error.to_string().contains("hash does not match"));
         assert!(store.nrtm4_state(SOURCE)?.is_none());

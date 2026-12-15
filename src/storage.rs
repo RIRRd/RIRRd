@@ -862,7 +862,7 @@ impl Store {
                 |_, _| false,
             )?;
 
-            clear_source_objects(&mut records, &mut indexes, &source)?;
+            clear_source_objects(&mut records, &mut indexes, &source, || true)?;
             for object in objects {
                 skipped_lookup_values +=
                     insert_snapshot_object(&mut records, &mut indexes, &source, &object?)?;
@@ -1132,6 +1132,36 @@ impl Store {
     ) -> Result<u64> {
         let source = canonical_source(source)?;
         ensure!(next.source == source, "NRTMv4 next state source mismatch");
+        let _guard = self.query_gate.blocking_write();
+        self.apply_nrtm4_inner(expected, next, replace, records, || true)
+    }
+
+    /// Publish all records and trust metadata together. Scheduled updates
+    /// acquire the registry gate after verification and can roll back until
+    /// commit starts. Once started, a durable commit must finish.
+    pub(crate) fn apply_nrtm4_with_guard(
+        &self,
+        expected: Option<&CommittedState>,
+        next: &CommittedState,
+        replace: bool,
+        records: impl IntoIterator<Item = Result<Nrtm4Record>>,
+        guard: &OwnedRwLockWriteGuard<()>,
+        active: impl Fn() -> bool,
+    ) -> Result<u64> {
+        self.require_write_guard(guard)?;
+        self.apply_nrtm4_inner(expected, next, replace, records, active)
+    }
+
+    fn apply_nrtm4_inner(
+        &self,
+        expected: Option<&CommittedState>,
+        next: &CommittedState,
+        replace: bool,
+        records: impl IntoIterator<Item = Result<Nrtm4Record>>,
+        active: impl Fn() -> bool,
+    ) -> Result<u64> {
+        let source = canonical_source(&next.source)?;
+        ensure!(next.source == source, "NRTMv4 next state source mismatch");
         next.validate().context("validating NRTMv4 next state")?;
         let encoded = serde_json::to_string(next).context("encoding NRTMv4 next state")?;
         ensure!(
@@ -1139,7 +1169,7 @@ impl Store {
             "NRTMv4 state exceeds byte limit"
         );
 
-        let _gate = self.query_gate.blocking_write();
+        ensure!(active(), "NRTMv4 apply cancelled before write");
         let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
@@ -1181,10 +1211,11 @@ impl Store {
             let mut objects = write.open_table(OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             if replace {
-                clear_source_objects(&mut objects, &mut indexes, &source)?;
+                clear_source_objects(&mut objects, &mut indexes, &source, &active)?;
             }
             let mut snapshot_phase = replace;
             for record in records {
+                ensure!(active(), "NRTMv4 apply cancelled");
                 let record = record?;
                 ensure!(
                     !metadata_only,
@@ -1224,6 +1255,7 @@ impl Store {
             state.insert(source.as_str(), encoded.as_str())?;
             set_changes = indexes.changes;
         }
+        ensure!(active(), "NRTMv4 apply cancelled before commit");
         self.commit_source_write(&source, write, set_changes)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(count)
@@ -3049,6 +3081,7 @@ fn clear_source_objects(
     records: &mut ObjectWriteTable<'_>,
     indexes: &mut WriteIndexes<'_>,
     source: &str,
+    active: impl Fn() -> bool,
 ) -> Result<()> {
     // Appending the smallest character gives the exclusive end of this source's range.
     let next_source = format!("{source}\0");
@@ -3057,6 +3090,7 @@ fn clear_source_objects(
             true
         })?;
     for entry in old_records {
+        ensure!(active(), "source replacement cancelled");
         let (identity, text) = entry?;
         indexes.remove(identity.value(), text.value())?;
     }

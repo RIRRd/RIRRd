@@ -7,7 +7,8 @@ support described below is currently available only on `dev`.
 
 The implemented profile includes transactional embedded storage, bounded WHOIS,
 HTTP and GraphQL, AS-set traversal, authoritative maintainer checks, NRTMv3
-journaling/mirroring, signed one-shot NRTMv4 sync and verified backup/restore.
+journaling and mirroring, signed one-shot and scheduled NRTMv4 sync, and
+verified backup and restore.
 See the feature matrix for class, authentication, query and mirroring gaps.
 
 Active changes go to `dev`. Main and release tags are kept stable. No packages
@@ -116,5 +117,5 @@ CLI/HTTP query checks. Read actual per-commit CI results rather than treating a
 green subset as full parity.
 
 Remaining work includes account/OpenPGP/token/mail flows, broader class/reference
-and query behavior, NRTMv4 scheduling/publication/recovery, live scope and route
-preference semantics, and sustained release qualification.
+and query behavior, NRTMv4 publication and live recovery qualification, live
+scope and route preference semantics, and sustained release qualification.

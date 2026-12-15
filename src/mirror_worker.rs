@@ -1,4 +1,7 @@
-//! Bounded scheduled pulls for configured NRTMv3 peers.
+//! Bounded scheduled pulls for configured NRTMv3 and NRTMv4 peers.
+
+#[path = "mirror_v4.rs"]
+pub(crate) mod v4;
 
 use std::{
     io::{BufReader, Read, Seek, SeekFrom, Write},
@@ -25,6 +28,8 @@ pub struct Status {
     pub interval_seconds: u64,
     pub object_class_filter: Vec<String>,
     pub transport_authenticated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nrtm4_session_id: Option<String>,
     pub consecutive_failures: u32,
     pub next_retry_unix_seconds: Option<u64>,
 }
@@ -36,6 +41,19 @@ struct RetryBackoff {
 }
 
 impl RetryBackoff {
+    fn for_peer(source: &str, endpoint: impl std::hash::Hash) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut seed = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut seed);
+        endpoint.hash(&mut seed);
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .hash(&mut seed);
+        Self::new(seed.finish())
+    }
+
     fn new(entropy: u64) -> Self {
         Self {
             failures: 0,
@@ -90,16 +108,7 @@ pub async fn run(
         "invalid NRTMv3 mirror limits"
     );
 
-    use std::hash::{Hash, Hasher};
-    let mut seed = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut seed);
-    config.endpoint.hash(&mut seed);
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .hash(&mut seed);
-    let mut backoff = RetryBackoff::new(seed.finish());
+    let mut backoff = RetryBackoff::for_peer(&source, config.endpoint);
     let mut status = Status {
         state: "starting",
         checked_at_unix_seconds: timestamp(),
@@ -108,6 +117,7 @@ pub async fn run(
         interval_seconds: config.interval_seconds,
         object_class_filter: config.object_class_filter.iter().cloned().collect(),
         transport_authenticated: false,
+        nrtm4_session_id: None,
         consecutive_failures: 0,
         next_retry_unix_seconds: None,
     };
@@ -392,7 +402,7 @@ fn sync_once(
     }
 }
 
-fn stopped(shutdown: &watch::Receiver<bool>) -> bool {
+pub(crate) fn stopped(shutdown: &watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
 }
 

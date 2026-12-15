@@ -1832,9 +1832,92 @@ max_snapshot_bytes = 4096
         serde_json::from_slice::<Value>(&restored_status).unwrap()["nrtm4"]["version"],
         8
     );
-    let (_server, address) = Server::start(&restore_config);
+    let (server, address) = Server::start(&restore_config);
     assert_eq!(whois(address, b"!maut-num,AS64496\n"), "D\n");
     assert!(whois(address, b"!maut-num,AS64497\n").contains("aut-num: AS64497"));
+    drop(server);
+
+    // Reuse the restored trust without providing a bootstrap key. Bind only
+    // a loopback test peer, then fail TLS after seeing the ClientHello.
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let endpoint = peer.local_addr().unwrap();
+    let restored = fs::read_to_string(&restore_config).unwrap();
+    fs::write(
+        &restore_config,
+        format!(
+            r#"{restored}
+http_listen = "127.0.0.1:0"
+[nrtm4_sync.TEST]
+notification_url = "https://{endpoint}/private-path/update.jose"
+interval_seconds = 60
+timeout_seconds = 2
+"#
+        ),
+    )
+    .unwrap();
+    successful(
+        cli(&restore_config)
+            .args(["config", "check"])
+            .output()
+            .unwrap(),
+    );
+    for (command, action, message) in [
+        ("import", "snapshot", "scheduled NRTMv4"),
+        ("source", "apply-nrtm3", "scheduled NRTMv4"),
+        ("source", "reconcile-snapshot", "snapshot-only"),
+    ] {
+        let refused = cli(&restore_config)
+            .args([command, action, "--source", "TEST", "--file"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        let err = String::from_utf8_lossy(&refused.stderr);
+        assert!(err.contains(message), "{err}");
+    }
+    let (_server, http) = Server::start_listener(&restore_config, "GraphQL listening");
+    let deadline = Instant::now() + IO_DEADLINE;
+    let mut tls = loop {
+        match peer.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "v4 poll never connected");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accepting v4 poll: {error}"),
+        }
+    };
+    tls.set_nonblocking(false).unwrap();
+    tls.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+    let mut hello = [0; 2];
+    tls.read_exact(&mut hello).unwrap();
+    assert_eq!(hello, [22, 3]);
+    drop(tls);
+    loop {
+        let reply = whois(
+            http,
+            b"GET /ui/mirrors.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let value: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let status = &value["sources"]["TEST"];
+        if status["state"] == "error" {
+            assert_eq!(status["serial"], 8);
+            assert_eq!(status["nrtm4_session_id"], session);
+            assert_eq!(status["transport_authenticated"], true);
+            assert_eq!(status["consecutive_failures"], 1);
+            assert!(status["next_retry_unix_seconds"].is_u64());
+            assert!(!reply.contains("private-path"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "v4 poll status: {value}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let reply = whois(
+        http,
+        b"GET /v1/whois/?q=AS64497 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(reply.contains("aut-num: AS64497"), "{reply}");
 }
 
 #[test]
