@@ -264,6 +264,10 @@ Set `http_listen = "127.0.0.1:8080"` in TOML. Send JSON by POST to `/graphql/` w
 }
 ```
 
+The optional [GraphQL journal](docs/operations/GRAPHQL_JOURNAL.md) exposes
+redacted history for selected authoritative sources on a direct, private
+loopback listener. It is disabled by default.
+
 ## Index upgrades and source purge
 
 On opening an existing registry database, the server adds missing lookup indexes in one transaction. Back up the database before upgrading. To roll back the binary, restore a pre-upgrade copy before importing or purging sources.
