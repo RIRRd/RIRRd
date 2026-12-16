@@ -111,7 +111,7 @@ fn armor_value(line: &str) -> &str {
 
 fn private_key_start(line: &str, private_end: bool) -> bool {
     let begin = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
-    (private_end && armor_value(line) == begin)
+    ((private_end || is_continuation(line)) && armor_value(line) == begin)
         || line.split_once(':').is_some_and(|(name, value)| {
             name.eq_ignore_ascii_case("certif") && value.contains(begin)
         })
@@ -148,6 +148,35 @@ pub(crate) fn parse_filtered_mirror(text: &str) -> Result<Object, String> {
 }
 
 fn parse_with_limit(
+    text: Cow<'_, str>,
+    max_bytes: usize,
+    filtered_mirror: bool,
+) -> Result<Object, String> {
+    let object = parse_structural(text, max_bytes, filtered_mirror)?;
+    // A malformed armor block can consume an identity field during
+    // redaction. Never commit a record whose public form changes identity.
+    // Only exceptional inputs pay for a second structural parse.
+    if object
+        .text
+        .contains("-----BEGIN PGP PRIVATE KEY BLOCK-----")
+    {
+        let public = object.public_text();
+        if public != object.text {
+            let redacted = parse_structural(public, max_bytes, filtered_mirror)
+                .map_err(|_| "private armor obscures the public object identity")?;
+            if redacted.source != object.source
+                || redacted.class != object.class
+                || redacted.key != object.key
+                || redacted.public_text() != redacted.text
+            {
+                return Err("unstable public identity after private armor removal".into());
+            }
+        }
+    }
+    Ok(object)
+}
+
+fn parse_structural(
     text: Cow<'_, str>,
     max_bytes: usize,
     filtered_mirror: bool,
@@ -742,13 +771,40 @@ mod tests {
             header_mention
         );
         let partial = "key-cert: PGPKEY-01234567\ncertif: -----BEGIN PGP PRIVATE KEY BLOCK-----\n+ synthetic-private-payload\n";
-        assert!(
-            !parse_snapshot(&(partial.to_owned() + "source: TEST\n"))
-                .unwrap()
-                .public_text()
-                .contains("synthetic-private-payload")
-        );
+        let text = partial.to_owned() + "source: TEST\n";
+        // Existing stores must still suppress incomplete private material.
+        assert!(!public_text(&text).contains("synthetic-private-payload"));
+        assert!(parse_snapshot(&text).is_err());
     }
+
+    #[test]
+    fn private_armor_cannot_swallow_public_identity() {
+        let begin = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
+        let end = "-----END PGP PRIVATE KEY BLOCK-----";
+        for text in [
+            format!("mntner: TEST-MNT\nremarks: test\n\t{end}\n\t{begin}\nsource: TEST\n"),
+            format!("mntner: TEST-MNT\nremarks: test\n+ {begin}\n+ secret\nsource: TEST\n"),
+            format!(
+                "person: Example\ncertif: {begin}\nnic-hdl: P1-TEST\ncertif: {end}\nsource: TEST\n"
+            ),
+            format!(
+                "route: 192.0.2.0/24\ncertif: {begin}\norigin: AS64496\ncertif: {end}\nsource: TEST\n"
+            ),
+        ] {
+            assert!(parse(&text).is_err());
+            assert!(parse_snapshot(&text).is_err());
+            assert!(parse_filtered_mirror(&text).is_err());
+            assert!(parse_snapshot_owned(text).is_err());
+        }
+        let text = format!(
+            "mntner: TEST-MNT\nremarks: test\n+ {begin}\n+ secret\n+ {end}\nsource: TEST\n"
+        );
+        let object = parse_snapshot(&text).unwrap();
+        let public = object.public_text();
+        assert!(!public.contains("secret"));
+        assert_eq!(parse_snapshot(&public).unwrap().key, object.key);
+    }
+
     #[test]
     fn converted_owner_identifiers_and_folds_are_not_public_routing_data() {
         let text = "route: 192.0.2.0/24\norigin: AS64496\nremarks: Registro.BR ownerid: 000.000.000-00\n+ private continuation\nremarks: Public conversion provenance\nsource: REGISTROBR\n";
