@@ -328,7 +328,7 @@ pub struct Store {
     pub(crate) rpki_configured: bool,
     pub(crate) rpki_rov_filter: bool,
     pub(crate) query_policy: Option<Arc<policy::Policy>>,
-    rpki: std::sync::RwLock<Option<Arc<crate::rpki::Snapshot>>>,
+    rpki: std::sync::RwLock<crate::rpki::LiveViews>,
     pub(crate) set_cache: crate::sets::cache::Cache,
     db: Database,
     query_gate: Arc<RwLock<()>>,
@@ -604,18 +604,34 @@ impl Store {
     pub(crate) fn publish_rpki(&self, snapshot: Option<Arc<crate::rpki::Snapshot>>) {
         let old = std::mem::replace(
             &mut *self.rpki.write().unwrap_or_else(|e| e.into_inner()),
-            snapshot,
+            crate::rpki::LiveViews {
+                active: snapshot,
+                successor: None,
+            },
         );
         drop(old);
+    }
+
+    pub(crate) fn prepare_expiry(
+        &self,
+        parent: &Arc<crate::rpki::Snapshot>,
+        next: Arc<crate::rpki::Snapshot>,
+    ) {
+        let mut views = self.rpki.write().unwrap_or_else(|e| e.into_inner());
+        if views
+            .active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, parent))
+        {
+            views.successor = Some(next);
+        }
     }
 
     pub(crate) fn current_rpki(&self) -> Option<Arc<crate::rpki::Snapshot>> {
         self.rpki
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|v| v.current())
-            .cloned()
+            .current()
     }
 
     pub(crate) fn query_rpki(&self) -> Option<Arc<crate::rpki::Snapshot>> {

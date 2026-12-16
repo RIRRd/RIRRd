@@ -167,16 +167,69 @@ remote_as=64497
                 self.assertEqual(transfer(version,sessions[version]),(sessions[version],[]))
             feed.write_text('{bad')
             deadline = time.monotonic()+12
-            while status().get('vrps') != 1 and time.monotonic()<deadline:
-                time.sleep(.05)
-            self.assertEqual(status()['vrps'],1)
+            observed = status()
+            while observed.get('vrps') != 1 and time.monotonic()<deadline:
+                self.assertTrue(observed['available'],observed)
+                time.sleep(.03)
+                observed = status()
+            self.assertTrue(observed['available'],observed)
+            self.assertEqual(observed['vrps'],1)
+            # Readers can select the prepared view just before the RTR task wakes.
+            deadline = time.monotonic()+3
             for version, previous in sessions.items():
                 serial, changes = transfer(version,previous)
+                while (serial,changes) == (previous,[]) and time.monotonic()<deadline:
+                    time.sleep(.03)
+                    serial, changes = transfer(version,previous)
                 self.assertEqual(serial,(previous[0],previous[1]+1))
                 self.assertEqual(changes,[(4,0)])
             self.assertEqual(registry.request('/v1/rpki/roas?asn=64496&offset=1&revision='+pages['revision'])[0],409)
             self.assertEqual(json.loads(registry.request('/v1/rpki/roas?asn=64496')[1])['roas'][0]['prefix'],'2001:db8::/32')
         finally:
+            registry.close()
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Needs a POSIX FIFO to stall the disk reload')
+    def test_consecutive_expiries_during_stalled_rpki_reload(self):
+        registry = Registry()
+        feed = registry.root/'slow.json'
+        stalled = False
+        try:
+            registry.config.write_text(registry.config.read_text() +
+                '\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed))+'\n')
+            start = int(time.time())
+            rows = [dict(asn=64496, prefix=f'192.0.{n}.0/24', ta='test', maxLength=24,
+                         expires=start+t) for n,t in enumerate((6,7,120))]
+            feed.write_text(json.dumps({'metadata':{'generated':start},'roas':rows}))
+            registry.start()
+            def status():
+                code, raw, _ = registry.request('/v1/rpki/status')
+                self.assertEqual(code,200)
+                return json.loads(raw)
+            deadline = time.monotonic()+4
+            while not status()['available'] and time.monotonic()<deadline:
+                time.sleep(.03)
+            self.assertEqual(status()['vrps'],3)
+            # File::open waits for a writer. The loader will reject the FIFO
+            # as soon as it opens, but rotation must progress while it waits.
+            blocked = registry.root/'blocked'
+            os.mkfifo(blocked)
+            blocked.replace(feed)
+            stalled = True
+            seen = set()
+            deadline = time.monotonic()+10
+            while time.monotonic()<deadline:
+                state = status()
+                self.assertTrue(state['available'],state)
+                seen.add(state['vrps'])
+                if state['vrps']==1:
+                    break
+                time.sleep(.04)
+            self.assertEqual(seen,{1,2,3})
+        finally:
+            if stalled:
+                with_writer = os.open(feed, os.O_RDWR | os.O_NONBLOCK)
+                feed.unlink()
+                os.close(with_writer)
             registry.close()
 
     def test_rpki_offline_and_atomic_reload(self):

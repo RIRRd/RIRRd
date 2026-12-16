@@ -94,7 +94,13 @@ empty directory. Never add a marker to bypass the validator's safety check.
   replacing a trust set. Check error logs and the export timestamp after a
   failed refresh. An unchanged successful timestamp can conceal repeated failures.
 - The server retains the last usable snapshot on reload failure. `valid_until`
-  is the next expiry boundary. At expiry it re-evaluates individual payloads.
+  is the next expiry boundary. Shortly before an individual record expires
+  the daemon prepares a second view containing the surviving records. Allow
+  memory for both indexes. Readers switch at the deadline, even if the export
+  on disk is damaged. A replacement publication cancels the old prepared view.
+  Preparation never extends the export age limit. If preparation cannot finish
+  in time (for example after a clock jump), validation can be unavailable
+  during recomputation. Expired records are never used as a fallback.
   Without a fresh snapshot it withdraws RTR payloads, omits generated WHOIS
   states and returns unavailable validation. IRR queries continue. Avoid
   interpreting stale, unavailable or partial coverage as a routing decision.

@@ -165,6 +165,38 @@ struct Bucket {
     len: u8,
     rows: Vec<(u128, u32, u8, u16, i64)>,
 }
+/// Only the active publication and one survivor view are retained. Readers
+/// pin individual snapshots and never retain a linked history of old views.
+#[derive(Default)]
+pub(crate) struct LiveViews {
+    pub(crate) active: Option<Arc<Snapshot>>,
+    pub(crate) successor: Option<Arc<Snapshot>>,
+}
+
+impl LiveViews {
+    fn at(&self, instant: i64) -> Option<Arc<Snapshot>> {
+        let active = self.active.as_ref()?;
+        if instant < active.expires {
+            return Some(active.clone());
+        }
+        self.successor
+            .as_ref()
+            .filter(|s| instant < s.expires)
+            .cloned()
+    }
+
+    pub(crate) fn current(&self) -> Option<Arc<Snapshot>> {
+        self.at(now())
+    }
+}
+
+fn expiry_delay(end: i64) -> Duration {
+    let instant = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Duration::from_secs(end.max(0) as u64).saturating_sub(instant)
+}
+
 pub(crate) struct Snapshot {
     built: i64,
     expires: i64,
@@ -889,31 +921,78 @@ fn version(cfg: &Config) -> Result<Version> {
     Ok(Version(files))
 }
 
-async fn expire(
-    active: &mut Option<Arc<Snapshot>>,
-    store: &Arc<Store>,
-    rtr: &Option<Arc<Cache>>,
-    age: u32,
-) -> Result<()> {
-    let Some(old) = active.take() else {
-        return Ok(());
-    };
-    let cache = rtr.clone();
-    let registry = store.clone();
-    *active = tokio::task::spawn_blocking(move || {
-        let next = old.surviving(now(), age).map(Arc::new);
-        if let Some(cache) = cache {
-            if let Some(snapshot) = &next {
-                cache.update(snapshot.rtr_values(), snapshot.aspas.clone());
-            } else {
-                cache.update(Vec::new(), Aspas::new());
+/// Only the reload task writes to the store. Run expiry maintenance even
+/// while waiting for a slow or broken file, without spawning duplicate reads.
+#[derive(Default)]
+struct Rotation {
+    active: Option<Arc<Snapshot>>,
+    prepared: bool,
+}
+
+impl Rotation {
+    fn wake_in(&self, age: u32, lead: i64) -> Option<Duration> {
+        let view = self.active.as_ref()?;
+        let prepare = !self.prepared && view.expires < view.built + i64::from(age);
+        let wake = if prepare {
+            view.expires - lead
+        } else {
+            view.expires
+        };
+        Some(expiry_delay(wake))
+    }
+
+    async fn rotate(
+        &mut self,
+        store: &Arc<Store>,
+        rtr: &Option<Arc<Cache>>,
+        age: u32,
+    ) -> Result<()> {
+        let Some(old) = self.active.clone() else {
+            return Ok(());
+        };
+        if old.current() {
+            if self.prepared || old.expires >= old.built + i64::from(age) {
+                return Ok(());
             }
+            let parent = old.clone();
+            let next = tokio::task::spawn_blocking(move || {
+                parent.surviving(parent.expires, age).map(Arc::new)
+            })
+            .await?;
+            if let Some(next) = next {
+                store.prepare_expiry(&old, next);
+            }
+            self.prepared = true;
+            return Ok(());
         }
-        registry.publish_rpki(next.clone());
-        next
-    })
-    .await?;
-    Ok(())
+
+        let cache = rtr.clone();
+        let registry = store.clone();
+        self.active = tokio::task::spawn_blocking(move || {
+            // A clock jump may have crossed multiple individual deadlines.
+            let mut next = registry.current_rpki().filter(|s| !Arc::ptr_eq(s, &old));
+            loop {
+                let view = next
+                    .take()
+                    .or_else(|| old.surviving(now(), age).map(Arc::new));
+                let values = cache
+                    .as_ref()
+                    .and_then(|_| view.as_ref().map(|s| (s.rtr_values(), s.aspas.clone())));
+                if view.as_ref().is_some_and(|s| !s.current()) {
+                    continue;
+                }
+                registry.publish_rpki(view.clone());
+                if let Some(cache) = &cache {
+                    let (vrps, aspas) = values.unwrap_or_default();
+                    cache.update(vrps, aspas);
+                }
+                return view;
+            }
+        })
+        .await?;
+        self.prepared = false;
+        Ok(())
+    }
 }
 
 pub(crate) async fn serve(
@@ -933,15 +1012,11 @@ pub(crate) async fn serve(
         None
     };
     let mut loaded = None;
-    let mut active: Option<Arc<Snapshot>> = None;
+    let mut rotation = Rotation::default();
+    let reload_seconds = cfg.reload_seconds;
+    let age = cfg.max_age_seconds;
+    let lead = i64::from(reload_seconds).max(15) + 5;
     loop {
-        if active.as_ref().is_some_and(|s| !s.current()) {
-            expire(&mut active, &store, &rtr, cfg.max_age_seconds).await?;
-            loaded = None;
-        }
-        let until = active.as_ref().map(|s| s.expires);
-        let reload_seconds = cfg.reload_seconds;
-        let age = cfg.max_age_seconds;
         let cfg = cfg.clone();
         let previous = loaded.take();
         let reload = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -957,19 +1032,20 @@ pub(crate) async fn serve(
             Ok((current, Some(next)))
         });
         let mut reload = reload;
-        let delay = until
-            .map(|end| Duration::from_secs((end - now()).max(0) as u64))
-            .unwrap_or_default();
-        let loaded_snapshot = tokio::select! {
-            biased;
-            _=stop.changed()=>return Ok(()),
-            _=tokio::time::sleep(delay), if until.is_some()=> {
-                expire(&mut active,&store,&rtr,age).await?;
-                let result=reload.await?;
-                if let Ok((_,None))=result {continue;}
-                result
+        let loaded_snapshot = loop {
+            let delay = rotation.wake_in(age, lead);
+            if delay.is_some_and(|d| d.is_zero()) {
+                rotation.rotate(&store, &rtr, age).await?;
+                continue;
             }
-            outcome=&mut reload=>outcome.context("RPKI snapshot loader stopped")?,
+            tokio::select! {
+                biased;
+                _=stop.changed()=>return Ok(()),
+                _=tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some()=> {
+                    rotation.rotate(&store,&rtr,age).await?;
+                }
+                outcome=&mut reload=>break outcome.context("RPKI snapshot loader stopped")?,
+            }
         };
         let updated = match loaded_snapshot {
             Ok((identity, Some(snapshot))) => {
@@ -977,23 +1053,33 @@ pub(crate) async fn serve(
                 let registry = store.clone();
                 let snapshot = Arc::new(snapshot);
                 let published = snapshot.clone();
+                let previous = rotation.active.clone();
                 let result = tokio::task::spawn_blocking(move || -> Result<()> {
-                    if let Some(old) = registry.current_rpki() {
+                    let values = cache
+                        .as_ref()
+                        .map(|_| (snapshot.rtr_values(), snapshot.aspas.clone()));
+                    // A row deadline during reload must not bypass regression
+                    // checks while the old publication still has survivors.
+                    if let Some(old) = registry
+                        .current_rpki()
+                        .or_else(|| previous.and_then(|s| s.surviving(now(), age).map(Arc::new)))
+                    {
                         check_replacement(&old, &snapshot)?;
                     }
                     ensure!(
                         snapshot.current(),
                         "RPKI payloads expired before activation"
                     );
-                    if let Some(cache) = cache {
-                        cache.update(snapshot.rtr_values(), snapshot.aspas.clone());
-                    }
                     registry.publish_rpki(Some(snapshot));
+                    if let (Some(cache), Some((vrps, aspas))) = (cache, values) {
+                        cache.update(vrps, aspas);
+                    }
                     Ok(())
                 })
                 .await?;
                 if result.is_ok() {
-                    active = Some(published);
+                    rotation.active = Some(published);
+                    rotation.prepared = false;
                     loaded = Some(identity);
                 }
                 result
@@ -1007,11 +1093,13 @@ pub(crate) async fn serve(
         if let Err(error) = updated {
             tracing::warn!(%error,"RPKI reload deferred");
         }
-        let remaining = active.as_ref().map_or(i64::MAX, |s| s.expires - now());
-        if remaining <= 0 {
+        let mut wait = Duration::from_secs(u64::from(reload_seconds));
+        if let Some(delay) = rotation.wake_in(age, lead) {
+            wait = wait.min(delay);
+        }
+        if wait.is_zero() {
             continue;
         }
-        let wait = Duration::from_secs(remaining.clamp(1, i64::from(reload_seconds)) as u64);
         tokio::select! {
             _=stop.changed()=>return Ok(()),
             _=tokio::time::sleep(wait)=>{}
@@ -1311,6 +1399,41 @@ mod tests {
             next.surviving(t + i64::from(cfg.max_age_seconds), cfg.max_age_seconds)
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_preparation_selects_only_current_payloads_and_drops_obsolete_views() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let t = now();
+        let mut data = publication(64496, t);
+        data["roas"][0]["expires"] = (t + 20).into();
+        data["aspas"][0]["expires"] = (t + 21).into();
+        let parent = Arc::new(install(&cfg, data)?);
+        let next = Arc::new(parent.surviving(t + 20, cfg.max_age_seconds).unwrap());
+        let views = LiveViews {
+            active: Some(parent.clone()),
+            successor: Some(next.clone()),
+        };
+        assert_eq!(views.at(t + 19).unwrap().vrps, 3);
+        let after = views.at(t + 20).unwrap();
+        assert_eq!(after.vrps, 2);
+        assert_eq!(after.aspas.len(), 1);
+        assert!(views.at(t + 21).is_none());
+        assert!(views.at(t + i64::from(cfg.max_age_seconds)).is_none());
+        let newer = Arc::new(install(&cfg, publication(64497, t))?);
+        let store = Store::open(&dir.path().join("db"))?;
+        store.publish_rpki(Some(parent.clone()));
+        store.prepare_expiry(&parent, next.clone());
+        assert!(Arc::ptr_eq(&parent, &store.current_rpki().unwrap()));
+        store.publish_rpki(Some(newer.clone()));
+        let uses = Arc::strong_count(&next);
+        store.prepare_expiry(&parent, next.clone());
+        assert_eq!(Arc::strong_count(&next), uses);
+        assert!(Arc::ptr_eq(&newer, &store.current_rpki().unwrap()));
+        store.publish_rpki(None);
+        assert!(store.current_rpki().is_none());
         Ok(())
     }
 
