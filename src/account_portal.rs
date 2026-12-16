@@ -163,12 +163,20 @@ enum Intent {
         action: String,
         object_text: String,
         #[serde(default)]
-        serial: u64,
+        serial: Option<u64>,
     },
     Login {
         user: String,
     },
     Enroll {
+        user: String,
+        public_key: String,
+    },
+    EnrollKey {
+        user: String,
+        public_key: String,
+    },
+    InviteKey {
         user: String,
         public_key: String,
     },
@@ -308,10 +316,23 @@ impl Portal {
         let actor = match (&session.operator, &mut intent) {
             (
                 None,
-                Intent::Login { user } | Intent::Recover { user } | Intent::Enroll { user, .. },
+                Intent::Login { user }
+                | Intent::Recover { user }
+                | Intent::Enroll { user, .. }
+                | Intent::EnrollKey { user, .. },
             ) => {
                 admin::validate_user(user)?;
                 user.clone()
+            }
+            (Some(op), Intent::InviteKey { user, public_key }) => {
+                ensure!(
+                    op.user == state.admin && !state.users.contains_key(user),
+                    "administrator and new name required"
+                );
+                admin::validate_user(user)?;
+                *public_key = admin::public_key(public_key)?;
+                state.require_new_key(public_key)?;
+                op.user.clone()
             }
             (Some(op), Intent::Invite { user, email }) => {
                 ensure!(
@@ -347,7 +368,12 @@ impl Portal {
                     .store
                     .as_ref()
                     .context("no active registry")?;
-                *serial = store.portal_serial(change.object(), action)?;
+                let current = store.portal_serial(change.object(), action)?;
+                ensure!(
+                    serial.is_none_or(|base| base == current),
+                    "registry changed since loading"
+                );
+                *serial = Some(current);
                 op.user.clone()
             }
             (Some(op), Intent::Manage { .. }) => op.user.clone(),
@@ -361,7 +387,9 @@ impl Portal {
         self.attempts.push((time, actor.clone()));
         let mut code_hash = None;
         match &mut intent {
-            Intent::Enroll { public_key, .. } => *public_key = admin::public_key(public_key)?,
+            Intent::Enroll { public_key, .. } | Intent::EnrollKey { public_key, .. } => {
+                *public_key = admin::public_key(public_key)?
+            }
             Intent::Recover { .. } => {
                 // Issue the same challenge whether the account is missing, disabled,
                 // lacks a verified address, or delivery cannot be staged.
@@ -403,13 +431,18 @@ impl Portal {
             request_digest: digest(&bytes),
         };
         let message = String::from_utf8(challenge.message(&state.instance, &actor, &bytes))?;
+        let mut reply = json!({"message":message,"expires":time+CHALLENGE});
+        if let Intent::InviteKey { public_key, .. } | Intent::EnrollKey { public_key, .. } = &intent
+        {
+            reply["key_digest"] = json!(digest(public_key));
+        }
         session.pending = Some(Pending {
             intent,
             actor,
             challenge,
             code_hash,
         });
-        Ok(json!({"message":message,"expires":time+CHALLENGE}))
+        Ok(reply)
     }
 }
 
@@ -445,6 +478,44 @@ impl Portal {
             state.prune(time);
             let data = match path {
                 "/api/view" => self.view(&state, &session)?,
+                "/api/object" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Lookup {
+                        grant: String,
+                        class: String,
+                        key: String,
+                        action: String,
+                    }
+                    let lookup: Lookup = serde_json::from_slice(body)?;
+                    let op = session.operator.as_ref().context("login required")?;
+                    let grant = self.authority.current_grant(&state, &lookup.grant, time)?;
+                    ensure!(op.user == grant.user, "not your grant");
+                    let access = super::Access {
+                        _lock,
+                        source: grant.source.clone(),
+                        maintainer: grant.maintainer.clone(),
+                        binding: grant.binding.clone(),
+                        scope: grant.scope.clone(),
+                    };
+                    let store = self
+                        .authority
+                        .store
+                        .as_ref()
+                        .context("no active registry")?;
+                    let (serial, text) = store.editor_record(
+                        &grant.source,
+                        &lookup.class,
+                        &lookup.key,
+                        &lookup.action,
+                        &access,
+                    )?;
+                    ensure!(
+                        !text.lines().any(crate::submission_http::inline_metadata),
+                        "unsafe metadata"
+                    );
+                    json!({"serial":serial,"object_text":text})
+                }
                 "/api/start" => {
                     self.start(&state, &mut session, serde_json::from_slice(body)?, time)?
                 }
@@ -460,7 +531,8 @@ impl Portal {
                     let signature = STANDARD.decode(&proof.signature)?;
                     let bytes = serde_json::to_vec(&intent)?;
                     match &intent {
-                        Intent::Enroll { public_key, .. } => {
+                        Intent::Enroll { public_key, .. }
+                        | Intent::EnrollKey { public_key, .. } => {
                             challenge.verify_key(&state, &actor, &bytes, &signature, public_key)?;
                         }
                         Intent::Recover { .. } => {
@@ -489,7 +561,8 @@ impl Portal {
                         return self.open(Some(Operator::new(&state, &actor)?), now()?);
                     }
                     let time = now()?;
-                    let enrolling = matches!(&intent, Intent::Enroll { .. });
+                    let key_enrollment = matches!(&intent, Intent::EnrollKey { .. });
+                    let enrolling = key_enrollment || matches!(&intent, Intent::Enroll { .. });
                     let mut invitation = None;
                     let data = match intent {
                         Intent::Login { .. } => unreachable!(),
@@ -515,17 +588,31 @@ impl Portal {
                                 binding: grant.binding.clone(),
                                 scope: grant.scope.clone(),
                             };
-                            let outcome = store.portal_apply(change, access, &action, serial)?;
+                            let outcome = store.portal_apply(
+                                change,
+                                access,
+                                &action,
+                                serial.context("unsigned source version")?,
+                            )?;
                             return Ok(http::Reply {
                                 data: json!({"published":outcome}),
                                 cookie: None,
                             });
                         }
-                        Intent::Enroll { public_key, .. } => {
+                        Intent::Enroll { public_key, .. }
+                        | Intent::EnrollKey { public_key, .. } => {
                             ensure!(!state.users.contains_key(&actor), "operator exists");
-                            let email =
+                            let email = if key_enrollment {
+                                ensure!(proof.code.is_empty(), "unexpected verification code");
                                 self.mail
-                                    .verified_email(&state, &actor, &proof.code, time)?;
+                                    .verify_key_invite(&state, &actor, &public_key, time)?;
+                                None
+                            } else {
+                                Some(
+                                    self.mail
+                                        .verified_email(&state, &actor, &proof.code, time)?,
+                                )
+                            };
                             state.require_new_key(&public_key)?;
                             password(&proof.secret)?;
                             state.users.insert(
@@ -536,11 +623,32 @@ impl Portal {
                                     enrollment: random::<16>()?,
                                     disabled: false,
                                     pending: None,
-                                    email: Some(email),
+                                    email,
                                     session_epoch: None,
                                 },
                             );
-                            state.record(&actor, "enroll".into(), actor.clone(), time)?;
+                            state.record(
+                                &actor,
+                                if key_enrollment {
+                                    "enroll_key"
+                                } else {
+                                    "enroll"
+                                }
+                                .into(),
+                                actor.clone(),
+                                time,
+                            )?;
+                            json!({"ok":true})
+                        }
+                        Intent::InviteKey { user, public_key } => {
+                            ensure!(
+                                actor == state.admin && !state.users.contains_key(&user),
+                                "invitation denied"
+                            );
+                            state.require_new_key(&public_key)?;
+                            let staged = self.mail.prepare_key(&state, &user, public_key, time)?;
+                            invitation = Some((user.clone(), staged));
+                            state.record(&actor, "invite_key".into(), user, time)?;
                             json!({"ok":true})
                         }
                         Intent::Invite { user, email } => {

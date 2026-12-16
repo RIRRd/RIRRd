@@ -7,7 +7,7 @@ public HTTP writes off during qualification. The public dashboard stays
 read-only.
 
 For a first human operator, follow the [separate private pilot](OPERATOR_PILOT.md)
-with a fresh ACL, encrypted workstation signing key and verified mailbox.
+with a fresh ACL, encrypted workstation signing key and either a key invitation or verified mailbox.
 
 ## Commission the TEST profile
 

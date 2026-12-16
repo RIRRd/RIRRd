@@ -145,7 +145,7 @@ async fn dispatch(
     }
     if !matches!(
         path,
-        "/api/open" | "/api/view" | "/api/start" | "/api/finish" | "/api/logout"
+        "/api/open" | "/api/view" | "/api/object" | "/api/start" | "/api/finish" | "/api/logout"
     ) {
         return Err(StatusCode::NOT_FOUND);
     }

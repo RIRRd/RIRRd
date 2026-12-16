@@ -47,13 +47,14 @@
 <p id="entry-hint"></p>
 <form id="access">
 <label>Operator name<input id="username" required autocomplete="username" pattern="[a-z0-9_\-]{1,48}" maxlength="48" placeholder="Your account name" autocapitalize="none" spellcheck="false"></label>
+<label id="join-method" hidden>Invitation method<select id="invite-type"><option value="key">Approved public key</option><option value="mail">Email code</option></select></label>
 <label id="join-key" hidden>Public key in PEM format<textarea id="public-key" rows="4" spellcheck="false" maxlength="4096" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></label>
 <button type="submit" class="primary wide" id="access-continue">Prepare challenge</button>
 </form>
 <details>
 <summary>How do I sign in?</summary>
 <p>Download a one-time challenge, check its contents and sign it on your separate signing device. Bring back the DER signature and enter your password here.</p>
-<p>New operators need an invitation and their own P-256 public key. For a lost signing key, contact your local administrator.</p>
+<p>For an invitation without email, give your administrator your public key and confirm its fingerprint separately. Choose Join and use the same key. For a lost signing key, contact your local administrator.</p>
 </details>
 </div>
 </section>

@@ -132,46 +132,20 @@ pub(super) fn verify(
     changes: &[Change],
     access: &Access,
 ) -> Result<()> {
-    let (maintainer, binding) = access.binding(source)?;
-    let object =
-        read_object(records, source, "mntner", maintainer)?.context("linked maintainer missing")?;
-    ensure!(
-        digest(&object.text) == binding.digest,
-        "linked maintainer changed"
-    );
     let serial = write
         .open_table(AUTH_NRTM3_SERIALS)?
         .get(source)?
         .context("missing authoritative serial")?
         .value();
-    let distance = serial
-        .checked_sub(binding.serial)
-        .context("account migration is ahead of source")?;
-    ensure!(
-        distance <= NRTM3_RETAINED_OPERATIONS,
-        "account migration has left the journal window"
-    );
-    if distance > 0 {
-        ensure!(
-            write
-                .open_table(JOURNAL)?
-                .get((source, binding.serial + 1))?
-                .is_some(),
-            "source rebased after account migration"
-        );
-        let audit = write.open_table(AUTH_AUDIT)?;
-        let mut history = audit.range((source, 0)..=(source, u64::MAX))?.rev();
-        for _ in 0..distance {
-            let (_, entry) = history
-                .next()
-                .transpose()?
-                .context("incomplete migration audit history")?;
-            let (_, class, key, _) = entry.value();
-            ensure!(
-                class != "mntner" || key != maintainer,
-                "maintainer superseded after account migration"
-            );
-        }
+    if let Some((maintainer, binding)) = check_binding(records, source, serial, access)? {
+        verify_history(
+            source,
+            maintainer,
+            binding,
+            serial,
+            &write.open_table(JOURNAL)?,
+            &write.open_table(AUTH_AUDIT)?,
+        )?;
     }
     for change in changes {
         let object = change.object();
@@ -189,4 +163,109 @@ pub(super) fn verify(
         access.check(&object.class, operation)?;
     }
     Ok(())
+}
+
+/// Use the same maintainer identity and uninterrupted history for the editor
+/// lookup and the eventual transaction. The caller holds the ACL lock.
+fn check_binding<'a>(
+    records: &impl ReadableTable<super::Identity<'static>, &'static str>,
+    source: &str,
+    serial: u64,
+    access: &'a Access,
+) -> Result<Option<(&'a str, &'a Binding)>> {
+    let (maintainer, binding) = access.binding(source)?;
+    let object =
+        read_object(records, source, "mntner", maintainer)?.context("linked maintainer missing")?;
+    ensure!(
+        digest(&object.text) == binding.digest,
+        "linked maintainer changed"
+    );
+    ensure!(
+        serial >= binding.serial,
+        "account migration is ahead of source"
+    );
+    Ok((serial > binding.serial).then_some((maintainer, binding)))
+}
+
+fn verify_history(
+    source: &str,
+    maintainer: &str,
+    binding: &Binding,
+    serial: u64,
+    journal: &impl ReadableTable<super::JournalKey, super::JournalValue>,
+    audit: &impl ReadableTable<super::JournalKey, super::AuditValue>,
+) -> Result<()> {
+    let distance = serial
+        .checked_sub(binding.serial)
+        .context("account migration is ahead of source")?;
+    ensure!(
+        distance <= NRTM3_RETAINED_OPERATIONS,
+        "account migration has left the journal window"
+    );
+    if distance > 0 {
+        ensure!(
+            journal.get((source, binding.serial + 1))?.is_some(),
+            "source rebased after account migration"
+        );
+        let mut history = audit.range((source, 0)..=(source, u64::MAX))?.rev();
+        for _ in 0..distance {
+            let (_, entry) = history
+                .next()
+                .transpose()?
+                .context("incomplete migration audit history")?;
+            let (_, class, key, _) = entry.value();
+            ensure!(
+                class != "mntner" || key != maintainer,
+                "maintainer superseded after account migration"
+            );
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    /// One exact, editable record from a single consistent snapshot.
+    pub(crate) fn editor_record(
+        &self,
+        source: &str,
+        class: &str,
+        key: &str,
+        operation: &str,
+        access: &Access,
+    ) -> Result<(u64, String)> {
+        ensure!(
+            matches!(operation, "modify" | "delete") && !matches!(class, "mntner" | "key-cert"),
+            "not an editable record"
+        );
+        access.check(class, operation)?;
+        ensure!(
+            !key.is_empty() && key.len() <= 512 && !key.chars().any(char::is_control),
+            "invalid lookup key"
+        );
+        let read = self.read_transaction()?;
+        let records = read.open_table(OBJECTS)?;
+        let serial =
+            read_serial(&read, AUTH_NRTM3_SERIALS, source)?.context("missing source serial")?;
+        if let Some((maintainer, binding)) = check_binding(&records, source, serial, access)? {
+            verify_history(
+                source,
+                maintainer,
+                binding,
+                serial,
+                &read.open_table(JOURNAL)?,
+                &read.open_table(AUTH_AUDIT)?,
+            )?;
+        }
+        let object = read_object(&records, source, class, key)?.context("unknown object")?;
+        ensure!(
+            object.text.len() <= 7600
+                && object.public_text() == object.text
+                && crate::authoritative_validation::maintainers(&object)?
+                    .iter()
+                    .any(|m| access.authorizes(m)),
+            "not editable with this grant"
+        );
+        access.require_current()?;
+        Ok((serial, object.text))
+    }
 }

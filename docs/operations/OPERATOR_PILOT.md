@@ -20,6 +20,17 @@ See the [authenticated SMTP rehearsal](PILOT_SMTP.md) for a separate
 submission relay with mandatory TLS, an explicit recipient list and
 private delivery failure reports. Do not route the local fixture externally.
 
+## Use accounts without mail
+
+For a private deployment with mail deferred, keep the verification directory
+private and leave delivery unconfigured. The existing administrator can sign in
+and choose **Operators → Invite by key**. Use the [key invitation and object
+editing guide](../compatibility/ACCOUNT_PORTAL.md#register-and-sign-in).
+The recipient needs a separately trusted path to the private listener.
+Do not share the owner's SSH identity, passwords or private signing key.
+Skip address verification and message delivery in the walkthrough below.
+A key invitation never marks an address as verified.
+
 ## Keep signing on a trusted workstation
 
 Use a reviewed copy of [operator_signer.py](../../tools/operator_signer.py),
@@ -185,7 +196,9 @@ Never resave a challenge in an editor.
 | --- | --- | --- |
 | Security → Verify address | `address` | Use the code from the intended mailbox within five minutes. Sign in again and verify the address. |
 | Operators → Invite operator | `invite` | Review the new operator and exact recipient. Give them the instance ID via a trusted channel. |
-| Join | `enroll` | The invitee supplies their own fresh public key, signs with its matching private key and sets their own password. Use the invite code within 15 minutes. Confirm zero grants and tokens. |
+| Invite by key | `invite_key` | Independently verify the name and fingerprint. Approve only a fresh operator key. |
+| Join with approved key | `enroll_key` | Sign with that key within 15 minutes. Set a password. Check for zero grants and no verified address. |
+| Join with email | `enroll` | The invitee supplies their own fresh public key, signs with its matching private key and sets their own password. Use the invite code within 15 minutes. Confirm zero grants and tokens. |
 | Security → Change key | `change_key` | Generate a separate new pair first. Supply the new public PEM to the portal and add `--replacement-public` with its local path when signing with the **old** key. |
 | Security → Change password | `change_password` | Sign in afresh. Review revoked grants and reauthorize only after independent checks. |
 | Recover password | `recover` | Both the current key and a code sent to the verified address are required. |

@@ -315,6 +315,7 @@ def exercise(ctx, args):
         invite=ui.mail('alex@example.invalid')
         ui.logout()
         ui.click('Join')
+        browser.js('document.getElementById("invite-type").value="mail"')
         ui.field('username','alex')
         ui.field('public-key',(root/'alex.pub').read_text())
         ui.click('Prepare challenge')
@@ -354,24 +355,126 @@ def exercise(ctx, args):
     print('PASS no plaintext credentials or verification secrets in ACL or service logs',flush=True)
 
 
+def exercise_key(ctx, args):
+    """A separate authority with no mail worker or external identity provider."""
+    root, command, http, portal, admin, maintainer, browser = ctx
+    command = command[:command.index('--mail-source')]
+    ui = UI(browser,portal,root,args.screenshots,command[0])
+    password = secrets.token_urlsafe(20)
+    record = ('person: Operator Example\naddress: Initial Street\nphone: +1 202 555 0100\n'
+              'e-mail: test@example.invalid\nnic-hdl: ID77-TEST\nmnt-by: OWNER-MNT\nsource: TEST\n')
+    def scope():
+        browser.wait('Boolean(document.getElementById("days"))')
+        for name, value in [('operations','create'), ('operations','modify'), ('operations','delete'), ('classes','person')]:
+            browser.js('document.querySelector('+json.dumps(f'input[name="{name}"][value="{value}"]')+').click()')
+        ui.click('Review scope')
+    def operation(op):
+        ui.click('Edit object')
+        ui.field('action',op)
+        browser.js('document.getElementById("action").dispatchEvent(new Event("change"))')
+        if op != 'create':
+            ui.field('lookup-key','ID77-TEST')
+            ui.click('Load object')
+            browser.wait('document.getElementById("object_text").value.includes("ID77-TEST")')
+            return browser.js('document.getElementById("object_text").value')
+    def commit():
+        ui.click('Review change')
+        ui.challenge('alex',password)
+        browser.wait('document.getElementById("status").textContent.includes("Registry change committed")')
+    log = root/'no-mail.log'
+    with server(command,log,portal):
+        ui.enter()
+        ui.login('admin',admin)
+        ui.click('Operators')
+        ui.click('Invite by key')
+        ui.field('user','alex')
+        ui.field('recipient-key',(root/'alex.pub').read_text())
+        ui.click('Review invitation')
+        ui.challenge('admin',admin)
+        browser.wait('document.getElementById("content").textContent.includes("Approved key")')
+        ui.logout()
+        ui.click('Join')
+        ui.field('username','alex')
+        ui.field('public-key',(root/'alex.pub').read_text())
+        ui.click('Prepare challenge')
+        ui.challenge('alex',secret=password)
+        browser.wait('document.getElementById("status").textContent.startsWith("Changes saved")')
+        ui.login('alex',password)
+        browser.wait('document.getElementById("content").textContent.includes("No linked maintainers")')
+        ui.logout()
+        ui.login('admin',admin)
+        ui.click('Link maintainer')
+        ui.field('maintainer','OWNER-MNT')
+        scope()
+        ui.challenge('admin',admin,maintainer)
+        ui.click('Delegate')
+        ui.field('user','alex')
+        scope()
+        ui.challenge('admin',admin)
+        browser.wait('document.getElementById("content").textContent.includes("Delegated to alex")')
+        ui.logout()
+        ui.login('alex',password)
+        operation('create')
+        ui.field('object_text',record)
+        commit()
+        print('PASS key invitation, no mailbox, least privilege, delegation and signed create',flush=True)
+    with server(command,log,portal):
+        ui.enter()
+        ui.login('alex',password)
+        token=ui.token('alex',password)
+        text=operation('modify')
+        assert 'Initial Street' in text
+        submit(http,token,78,True)
+        ui.click('Review change')
+        browser.wait('document.getElementById("modal-status").classList.contains("error")')
+        assert not browser.js('Boolean(document.getElementById("challenge"))')
+        ui.click('Close')
+        text=operation('modify')
+        assert 'Initial Street' in text
+        ui.screenshot('editor-modify',390)
+        ui.field('object_text',text.replace('Initial Street','Updated Street'))
+        commit()
+        text=operation('delete')
+        assert 'Updated Street' in text and browser.js('document.getElementById("object_text").readOnly')
+        commit()
+        operation('create')
+        ui.field('object_text',record)
+        ui.click('Review change')
+        ui.challenge('alex',password,failure=True)
+        ui.logout()
+        ui.login('admin',admin)
+        ui.click('Revoke')
+        ui.challenge('admin',admin)
+        ui.logout()
+        ui.login('alex',password)
+        browser.wait('document.getElementById("content").textContent.includes("No linked maintainers")')
+        ui.logout()
+        submit(http,token,79,False)
+    assert not list((root/'mail').iterdir()) and not list((root/'notices').iterdir())
+    assert all(v not in log.read_text() for v in (password,admin,maintainer))
+    print('PASS restart, scoped lookup, stale edit refusal, modify, delete, protected-name denial and revocation without email',flush=True)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,required=True)
     parser.add_argument('--browser',default='chromium')
     parser.add_argument('--screenshots',type=Path,help='New private directory for synthetic layouts')
+    parser.add_argument('--key-only',action='store_true',help='Run the key-only scenario without mail')
     args=parser.parse_args()
     if args.screenshots:
         args.screenshots.mkdir(mode=0o700)
-    with tempfile.TemporaryDirectory(prefix='rirrd-operator-') as tmp:
-        root=Path(tmp)
-        admin,maintainer=secrets.token_urlsafe(18),secrets.token_urlsafe(18)
-        command,http,portal=fixture(root,args.binary.resolve(strict=True),admin,maintainer)
-        browser=Browser(args.browser,str(root/'profile'),['--disable-sync','--disable-extensions',
-            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'])
-        try:
-            exercise((root,command,http,portal,admin,maintainer,browser),args)
-        finally:
-            browser.close()
+    for scenario in ([exercise_key] if args.key_only else [exercise_key,exercise]):
+        with tempfile.TemporaryDirectory(prefix='rirrd-operator-') as tmp:
+            root=Path(tmp)
+            admin,maintainer=secrets.token_urlsafe(18),secrets.token_urlsafe(18)
+            command,http,portal=fixture(root,args.binary.resolve(strict=True),admin,maintainer)
+            browser=Browser(args.browser,str(root/'profile'),['--disable-sync','--disable-extensions',
+                '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'])
+            try:
+                scenario((root,command,http,portal,admin,maintainer,browser),args)
+            finally:
+                browser.close()
 
 
 if __name__=='__main__':
