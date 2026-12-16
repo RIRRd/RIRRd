@@ -25,7 +25,7 @@ const MAX_SIGNATURE_BYTES: usize = 1024;
 const MAX_HEADER_BYTES: usize = 1024;
 const MAGIC: &str = "RIRRd-Signed-Update-v1";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Delegation {
     pub(crate) source: String,
@@ -78,6 +78,9 @@ pub(crate) fn validate_delegations(
 }
 
 impl Delegation {
+    pub(crate) fn permits_mail(&self, source: &str, recipient: &str) -> bool {
+        self.source == source && self.mail_to.as_deref() == Some(recipient)
+    }
     pub(crate) fn key_id(&self) -> String {
         format!("PGPKEY-{}", &self.fingerprint[32..])
     }
@@ -96,6 +99,7 @@ pub(crate) struct Request<'a> {
     document: Zeroizing<Vec<u8>>,
     signature: Zeroizing<Vec<u8>>,
     change: Change,
+    mail: bool,
     notice: Option<crate::offline_mail::Notice>,
 }
 
@@ -150,13 +154,15 @@ impl<'a> Request<'a> {
         let document = read_bounded(file, MAX_HEADER_BYTES + limit)?;
         let signature = read_bounded(signature, MAX_SIGNATURE_BYTES)?;
         let text = std::str::from_utf8(&document).context("expected UTF-8 signed update")?;
-        let (grant, serial, change) = Self::parse(config, source, text, delete, limit)?;
+        let (grant, serial, change) =
+            Self::parse(&config.signed_cli_delegations, source, text, delete, limit)?;
         Ok(Self {
             grant,
             serial,
             document,
             signature,
             change,
+            mail: false,
             notice: None,
         })
     }
@@ -178,31 +184,44 @@ impl<'a> Request<'a> {
         );
         let raw = read_bounded(file, crate::offline_mail::MAX_BYTES)?;
         let message = crate::offline_mail::parse(&raw)?;
-        let (grant, serial, change) = Self::parse(
-            config,
+        Self::from_message(
+            &config.signed_cli_delegations,
             source,
-            &message.request,
+            message,
+            Some(spool),
             delete,
             config.max_snapshot_bytes.min(MAX_OBJECT_BYTES as u64) as usize,
-        )?;
+        )
+    }
+
+    pub(crate) fn from_message(
+        grants: &'a [Delegation],
+        source: &str,
+        message: crate::offline_mail::Message,
+        spool: Option<&Path>,
+        delete: bool,
+        limit: usize,
+    ) -> Result<Self> {
+        let (grant, serial, change) = Self::parse(grants, source, &message.request, delete, limit)?;
         ensure!(
             grant.mail_from.as_deref() == Some(message.from.as_str())
                 && grant.mail_to.as_deref() == Some(message.to.as_str()),
             "mail addresses not delegated"
         );
-        let notice = message.notice(spool, serial)?;
+        let notice = spool.map(|dir| message.notice(dir, serial)).transpose()?;
         Ok(Self {
             grant,
             serial,
             document: Zeroizing::new(message.document),
             signature: Zeroizing::new(message.signature),
             change,
-            notice: Some(notice),
+            mail: true,
+            notice,
         })
     }
 
     fn parse(
-        config: &'a Config,
+        grants: &'a [Delegation],
         source: &str,
         text: &str,
         delete: bool,
@@ -212,8 +231,7 @@ impl<'a> Request<'a> {
             text.ends_with('\n') && !text.contains('\r'),
             "signed updates require LF line endings"
         );
-        let (grant, rest) = config
-            .signed_cli_delegations
+        let (grant, rest) = grants
             .iter()
             .filter(|g| g.source == source)
             .find_map(|g| {
@@ -292,8 +310,8 @@ impl<'a> Request<'a> {
         ensure!(
             signature.version() == SignatureVersion::V4
                 && (cfg.typ == SignatureType::Binary
-                    || self.notice.is_some() && cfg.typ == SignatureType::Text)
-                && (self.notice.is_none() || cfg.hash_alg == HashAlgorithm::Sha256)
+                    || self.mail && cfg.typ == SignatureType::Text)
+                && (!self.mail || cfg.hash_alg == HashAlgorithm::Sha256)
                 && cfg.pub_alg == cert.algorithm()
                 && matches!(
                     cfg.hash_alg,

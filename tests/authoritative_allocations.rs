@@ -77,8 +77,12 @@ struct Server {
 }
 impl Server {
     fn start(config: &Path) -> (Self, SocketAddr) {
+        Self::start_with_args(config, &[])
+    }
+    fn start_with_args(config: &Path, args: &[&str]) -> (Self, SocketAddr) {
         let mut child = cli(config)
             .arg("server")
+            .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()

@@ -434,3 +434,58 @@ fn accounts_rotate_reset_and_remove_users_and_expire_stale_challenges() {
             .any(|a| a["actor"] == "worker")
     );
 }
+
+#[test]
+fn intake_http_token_uses_stored_contact_after_authorized_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = registry(dir.path());
+    let admin = Operator::new(&config, "admin", "mail test operator");
+    admin.init();
+    let scope = json!({"classes":["person"],"operations":["create","modify"],"expires":now()+3600});
+    let grant=admin.ok(&json!({"action":"migrate","user":"admin","source":"TEST","maintainer":"OWNER-MNT","scope":scope}),Some(OWNER))["grant"].clone();
+    let issued = admin.ok(
+        &json!({"action":"issue_token","grant":grant,"scope":scope}),
+        None,
+    );
+    let secret = issued["api_key"].as_str().unwrap();
+    let outbox = dir.path().join("outbox");
+    fs::create_dir(&outbox).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&outbox, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (_server, address) = Server::start_with_args(
+        &config,
+        &[
+            "--mail-source",
+            "TEST",
+            "--mail-outbox",
+            outbox.to_str().unwrap(),
+        ],
+    );
+    let old = CONTACT.replace("source: TEST", "notify: test@example.invalid\nsource: TEST");
+    let proposed = old.replace("notify: test@", "notify: unrelated@");
+    token_submit(address, secret, &[&old], false, "successful_create");
+    token_submit(address, secret, &[&proposed], false, "successful_modify");
+    let start = std::time::Instant::now();
+    let json = loop {
+        if let Some(path) = fs::read_dir(&outbox)
+            .unwrap()
+            .map(|p| p.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "json"))
+        {
+            break fs::read_to_string(path).unwrap();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "token mail missing"
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert!(!json.contains(secret));
+    assert!(!json.contains("unrelated@"));
+    let message: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(message["to"], "test@example.invalid");
+    assert!(message["text"].as_str().unwrap().contains("Modified 1"));
+}

@@ -63,6 +63,9 @@ mod reconcile;
 #[path = "storage_key_lifecycle.rs"]
 mod key_lifecycle;
 
+#[path = "storage_mail.rs"]
+mod mail;
+
 #[path = "storage_signed_update.rs"]
 mod signed_update;
 
@@ -316,6 +319,7 @@ pub struct AuditEntry {
 }
 
 pub struct Store {
+    pub(crate) mail: std::sync::OnceLock<Arc<crate::mail_intake::Settings>>,
     pub(crate) bgp: std::sync::OnceLock<irrd_bgp::BgpView>,
     pub(crate) rpki_configured: bool,
     pub(crate) rpki_rov_filter: bool,
@@ -507,6 +511,7 @@ impl Store {
             set_cache: Default::default(),
             rpki: Default::default(),
             bgp: Default::default(),
+            mail: Default::default(),
             rpki_configured: false,
             rpki_rov_filter: false,
             query_policy: None,
@@ -911,6 +916,7 @@ impl Store {
                     write.open_table(MIRROR_FILTERS)?.remove(source.as_str())?;
                 }
                 SourceReplacement::Authoritative { serial_floor } => {
+                    mail::rebase(&write, &source)?;
                     ensure!(
                         write.open_table(SERIALS)?.get(source.as_str())?.is_none(),
                         "cannot rebase an authoritative source with a committed mirror serial"
@@ -1382,7 +1388,7 @@ impl Store {
         guard: &OwnedRwLockWriteGuard<()>,
     ) -> Result<Vec<&'static str>> {
         self.require_write_guard(guard)?;
-        self.apply_authoritative_report_inner(source, Submission::Passwords { changes, passwords })
+        self.apply_http_submission(source, Submission::Passwords { changes, passwords })
     }
 
     pub(crate) fn apply_signed_update(
@@ -1399,6 +1405,15 @@ impl Store {
         &self,
         source: &str,
         submission: Submission<'_>,
+    ) -> Result<Vec<&'static str>> {
+        self.apply_authoritative_bundle(source, submission, None)
+    }
+
+    fn apply_authoritative_bundle(
+        &self,
+        source: &str,
+        submission: Submission<'_>,
+        intake: Option<&crate::mail_intake::Envelope>,
     ) -> Result<Vec<&'static str>> {
         let source = canonical_source(source)?;
         let set_changes;
@@ -1418,6 +1433,9 @@ impl Store {
             );
             let mut records = write.open_table(OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
+            if let Some(envelope) = intake {
+                mail::reserve(&write, &source, envelope)?;
+            }
             let revocation = match &submission {
                 Submission::Revocation { signature, .. } => Some(*signature),
                 _ => None,
@@ -1462,7 +1480,7 @@ impl Store {
                 },
                 |object| indexes.allocation_parent(&records, object),
             )
-            .and_then(|()| {
+            .and_then(|authenticated| {
                 for change in &changes {
                     if let Change::Upsert(object) = change
                         && let Some((prefix, origin)) =
@@ -1486,7 +1504,7 @@ impl Store {
                     }
                 }
 
-                Ok(())
+                Ok(authenticated)
             });
             if let Some(notice) = notice {
                 // A plan exists only after cryptographic verification. Resolve
@@ -1502,7 +1520,20 @@ impl Store {
                     staged = Some(batch);
                 }
             }
-            admission_result?;
+            if intake.is_some()
+                && let Err(error) = &admission_result
+                && let Some(settings) = self.mail.get()
+                && mail::failed(settings, &records, error).is_err()
+            {
+                tracing::warn!("Could not stage an authorization failure notice");
+            }
+            let authenticated = admission_result?;
+            let recipients = intake
+                .map(|envelope| {
+                    let settings = self.mail.get().context("missing mail settings")?;
+                    mail::recipients(settings, &records, envelope, &authenticated, &changes)
+                })
+                .transpose()?;
             crate::authoritative_validation::key_cert::prepare(&mut changes, |key| {
                 read_object(&records, &source, "key-cert", key)
             })?;
@@ -1622,6 +1653,16 @@ impl Store {
                     ),
                 |_, _| false,
             )?;
+            if let Some(envelope) = intake {
+                mail::record(
+                    &write,
+                    &source,
+                    envelope,
+                    recipients.context("missing notification batch")?,
+                    &actions,
+                    local_serial,
+                )?;
+            }
             local_serials.insert(source.as_str(), local_serial)?;
             set_changes = indexes.changes;
         }
@@ -1640,6 +1681,11 @@ impl Store {
             batch.preserve_for_commit();
         }
         self.commit_source_write(&source, write, set_changes)?;
+        if intake.is_some()
+            && let Some(settings) = self.mail.get()
+        {
+            settings.dirty.store(true, AtomicOrdering::Release);
+        }
         if let Some(batch) = staged {
             batch.publish().context(
                 "registry write committed but spool publication failed; check pending batch",
@@ -2529,6 +2575,7 @@ impl Store {
             Err(error) => return Err(error.into()),
         }
         suspension::verify(&read, cancel)?;
+        mail::verify(&read)?;
         verify_journal(&read)?;
         verify_mirror_filters(&read)?;
         verify_nrtm4_state(&read)?;

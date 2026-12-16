@@ -54,6 +54,7 @@ impl<'a> Credentials<'a> {
 pub(crate) struct Denial {
     pub(crate) maintainers: Vec<String>,
     parent: bool,
+    pub(crate) stored: bool,
 }
 impl std::fmt::Display for Denial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -72,7 +73,7 @@ pub fn authorize(
     existing: impl Fn(&str, &str) -> Result<Option<Object>>,
     referenced: impl Fn(&str, &str) -> Result<bool>,
     allocation_parent: impl Fn(&Object) -> Result<Option<Object>>,
-) -> Result<()> {
+) -> Result<HashMap<String, bool>> {
     ensure!(
         (1..=MAX_CHANGES).contains(&changes.len()),
         "invalid number of authoritative changes"
@@ -145,6 +146,7 @@ pub fn authorize(
                 )?,
                 Denial {
                     maintainers: maintainers(previous)?,
+                    stored: true,
                     parent: false
                 }
             );
@@ -182,6 +184,7 @@ pub fn authorize(
             )?,
             Denial {
                 maintainers: maintainers(previous.as_ref().unwrap_or(object))?,
+                stored: previous.is_some(),
                 parent: false
             }
         );
@@ -225,6 +228,7 @@ pub fn authorize(
                 )?,
                 Denial {
                     maintainers: maintainers(&parent)?,
+                    stored: true,
                     parent: true
                 }
             );
@@ -242,7 +246,8 @@ pub fn authorize(
             );
         }
     }
-    Ok(())
+    // Only genuinely authenticated maintainers can receive unattended mail notices.
+    Ok(authenticated)
 }
 
 fn any_maintainer(

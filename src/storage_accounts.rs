@@ -115,7 +115,7 @@ impl Store {
         self.require_write_guard(guard)?;
         let (config, database) = self.accounts.as_ref().context("account tokens disabled")?;
         let access = Access::open(config, database, token)?;
-        self.apply_authoritative_report_inner(
+        self.apply_http_submission(
             source,
             Submission::Token {
                 changes,

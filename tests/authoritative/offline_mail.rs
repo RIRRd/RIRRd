@@ -291,3 +291,6 @@ fn signed_mail_routes_rejections_to_the_correct_existing_or_parent_maintainers()
     denied(lab.submit(&deletion, true), "strong references");
     lab.check(&deletion, "rejected", "delete", &[]);
 }
+
+#[path = "mail_intake.rs"]
+mod intake;
