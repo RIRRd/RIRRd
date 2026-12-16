@@ -17,6 +17,8 @@ __pycache__/
 *.pfx
 id_ed25519*
 id_rsa*
+accounts-v1.json
+accounts.lock
 *.sqlite
 *.sqlite3
 *.log

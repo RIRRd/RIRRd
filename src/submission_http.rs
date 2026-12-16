@@ -1,4 +1,4 @@
-//! Decode the supported password-authenticated IRRd HTTP submission shape.
+//! Decode password or scoped-token IRRd HTTP submissions.
 
 use std::{collections::HashSet, future::poll_fn, pin::Pin, sync::Arc, time::Duration};
 
@@ -31,6 +31,7 @@ pub struct Submission {
     pub source: String,
     pub changes: Vec<Change>,
     pub passwords: Zeroizing<Vec<String>>,
+    api_key: Option<Zeroizing<String>>,
 }
 
 struct SecretText(Zeroizing<String>);
@@ -80,7 +81,7 @@ enum AttributeValue {
 /// Decode one HTTP request. POST means upsert and DELETE means delete every
 /// supplied object. The caller owns the raw request bytes and must limit and
 /// protect them before calling this function.
-pub fn decode(body: &[u8], delete: bool) -> Result<Submission> {
+fn decode(body: &[u8], delete: bool, accounts: bool) -> Result<Submission> {
     ensure!(
         body.len() <= MAX_BODY_BYTES,
         "HTTP submission exceeds byte limit"
@@ -88,14 +89,25 @@ pub fn decode(body: &[u8], delete: bool) -> Result<Submission> {
     let wire: WireSubmission =
         serde_json::from_slice(body).map_err(|_| anyhow!("invalid HTTP submission JSON"))?;
     ensure!(
-        wire.override_password.is_none() && wire.api_keys.is_empty(),
-        "override and API key authentication are unsupported"
+        wire.override_password.is_none()
+            && wire.api_keys.len() <= usize::from(accounts)
+            && (wire.api_keys.is_empty() || wire.passwords.is_empty()),
+        "invalid or mixed HTTP submission credentials"
     );
     ensure!(
         (1..=MAX_CHANGES).contains(&wire.objects.len()),
         "invalid number of HTTP submission objects"
     );
-    let passwords = collect_passwords(wire.passwords)?;
+    let api_key = wire.api_keys.into_iter().next().map(|secret| secret.0);
+    let passwords = if let Some(token) = &api_key {
+        ensure!(
+            crate::accounts::valid_token(token),
+            "invalid HTTP submission token"
+        );
+        Zeroizing::new(Vec::new())
+    } else {
+        collect_passwords(wire.passwords)?
+    };
     let mut changes = Vec::with_capacity(wire.objects.len());
     let mut source = None;
     for (index, input) in wire.objects.into_iter().enumerate() {
@@ -126,6 +138,7 @@ pub fn decode(body: &[u8], delete: bool) -> Result<Submission> {
         source: source.context("HTTP submission has no source")?,
         changes,
         passwords,
+        api_key,
     })
 }
 
@@ -276,7 +289,7 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
         Ok(Err(status)) => return status.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    let submission = decode(&body, delete);
+    let submission = decode(&body, delete, state.store.accounts_enabled());
     drop(body);
     drop(body_slot);
     let Ok(submission) = submission else {
@@ -302,12 +315,21 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
     let gate = Arc::clone(state.store.query_gate()).write_owned().await;
     let result = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        state.store.apply_authoritative_report_with_guard(
-            &submission.source,
-            submission.changes,
-            &submission.passwords,
-            &gate,
-        )
+        if let Some(token) = submission.api_key {
+            state.store.apply_token_report_with_guard(
+                &submission.source,
+                submission.changes,
+                &token,
+                &gate,
+            )
+        } else {
+            state.store.apply_authoritative_report_with_guard(
+                &submission.source,
+                submission.changes,
+                &submission.passwords,
+                &gate,
+            )
+        }
     })
     .await;
     match result {
@@ -409,7 +431,7 @@ mod tests {
     }
 
     fn run(body: &Value, delete: bool) -> Result<Submission> {
-        decode(&serde_json::to_vec(body)?, delete)
+        decode(&serde_json::to_vec(body)?, delete, false)
     }
 
     fn rejected(body: &Value, delete: bool) -> String {
@@ -551,6 +573,27 @@ mod tests {
     }
 
     #[test]
+    fn scoped_api_token_requires_explicit_enablement_and_no_other_credential() -> Result<()> {
+        let key = format!("{}-0000-4000-8000-{}", "0".repeat(8), "0".repeat(12));
+        let mut input = json!({"objects":[contact("TEST")],"api_keys":[key]});
+        assert!(decode(&serde_json::to_vec(&input)?, false, false).is_err());
+        let parsed = decode(&serde_json::to_vec(&input)?, false, true)?;
+        assert!(parsed.passwords.is_empty());
+        assert!(parsed.api_key.is_some());
+        for (field, value) in [
+            ("passwords", json!(["synthetic"])),
+            ("override", json!("synthetic")),
+            ("api_keys", json!([key, key])),
+            ("api_keys", json!(["invalid"])),
+        ] {
+            input[field] = value;
+            assert!(decode(&serde_json::to_vec(&input)?, false, true).is_err());
+            input.as_object_mut().unwrap().remove(field);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unsupported_credentials_and_size_limits_with_redacted_errors() {
         for (field, value) in [
             ("override", json!("sensitive override")),
@@ -576,12 +619,12 @@ mod tests {
         assert!(rejected(&body(vec![contact("TEST"); MAX_CHANGES + 1]), false).contains("number"));
         let oversized = vec![b' '; MAX_BODY_BYTES + 1];
         assert_eq!(
-            decode(&oversized, false).err().unwrap().to_string(),
+            decode(&oversized, false, false).err().unwrap().to_string(),
             "HTTP submission exceeds byte limit"
         );
         let malformed = b"{\"passwords\":[\"sensitive-token\"],\"objects\":[";
         assert_eq!(
-            decode(malformed, false).err().unwrap().to_string(),
+            decode(malformed, false, false).err().unwrap().to_string(),
             "invalid HTTP submission JSON"
         );
     }

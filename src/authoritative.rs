@@ -34,6 +34,7 @@ pub(crate) enum Credentials<'a> {
         passwords: &'a [String],
         legacy_md5: bool,
     },
+    Token(&'a crate::accounts::Access),
     Signature(crate::signed_update::Verified<'a>),
 }
 
@@ -41,6 +42,7 @@ impl<'a> Credentials<'a> {
     pub(crate) fn passwords(self) -> Result<&'a [String]> {
         match self {
             Self::Passwords { passwords, .. } => Ok(passwords),
+            Self::Token(_) => anyhow::bail!("account tokens cannot manage credentials"),
             Self::Signature(_) => anyhow::bail!("signed requests cannot manage credentials"),
         }
     }
@@ -262,6 +264,7 @@ fn any_maintainer(
                         passwords,
                         legacy_md5,
                     } => authenticates_existing(&maintainer, passwords, budget, legacy_md5)?,
+                    Credentials::Token(access) => access.authorizes(&key),
                     Credentials::Signature(verified) => verified.authorizes(&key),
                 };
                 authenticated.insert(key, passed);

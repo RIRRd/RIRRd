@@ -33,6 +33,9 @@ use crate::{
     rpsl::{Object, lookup_attributes},
 };
 
+#[path = "storage_accounts.rs"]
+mod account_access;
+
 #[path = "storage_maintenance.rs"]
 mod maintenance;
 #[path = "storage_policy.rs"]
@@ -59,6 +62,10 @@ mod key_lifecycle;
 mod signed_update;
 
 enum Submission<'a> {
+    Token {
+        changes: Vec<Change>,
+        access: &'a crate::accounts::Access,
+    },
     Passwords {
         changes: Vec<Change>,
         passwords: &'a [String],
@@ -313,6 +320,7 @@ pub struct Store {
     db: Database,
     query_gate: Arc<RwLock<()>>,
     legacy_md5_sources: HashSet<String>,
+    accounts: Option<(crate::accounts::Config, std::path::PathBuf)>,
     key_lifecycle_sources: HashSet<String>,
     route_policy: RoutePolicy,
     mirror_status:
@@ -497,6 +505,7 @@ impl Store {
             rpki_rov_filter: false,
             query_policy: None,
             legacy_md5_sources: HashSet::new(),
+            accounts: None,
             key_lifecycle_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -1389,6 +1398,7 @@ impl Store {
         write.set_durability(Durability::Immediate);
         let mut actions = Vec::new();
         let mut admission = None;
+        let mut token_access = None;
         let mut notice = None;
         let mut staged = None;
         {
@@ -1405,6 +1415,11 @@ impl Store {
                 _ => None,
             };
             let (mut changes, credentials) = match submission {
+                Submission::Token { changes, access } => {
+                    account_access::verify(&write, &records, &source, &changes, access)?;
+                    token_access = Some(access);
+                    (changes, Credentials::Token(access))
+                }
                 Submission::Passwords { changes, passwords }
                 | Submission::Revocation {
                     changes, passwords, ..
@@ -1608,6 +1623,9 @@ impl Store {
                 self.current_rpki().is_some_and(|v| Arc::ptr_eq(&v, &view)),
                 "authoritative RPKI publication changed during update"
             );
+        }
+        if let Some(access) = token_access {
+            access.require_current()?;
         }
         if let Some(batch) = &mut staged {
             batch.preserve_for_commit();

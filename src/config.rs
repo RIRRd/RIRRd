@@ -21,6 +21,7 @@ fn default_database_cache_mib() -> usize {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub accounts: Option<crate::accounts::Config>,
     pub bgp: Option<crate::bgp::Config>,
     pub rpki: Option<crate::rpki::Config>,
     #[serde(default)]
@@ -482,6 +483,16 @@ impl Config {
                     crate::nrtm4_local::read_small(&path, crate::nrtm4::MAX_PUBLIC_KEY_BYTES)?;
                 crate::nrtm4::parse_public_key(std::str::from_utf8(&key)?)?;
                 mirror.bootstrap = Some(key);
+            }
+        }
+        if let Some(accounts) = &mut config.accounts {
+            ensure!(
+                !config.authoritative_sources.is_empty()
+                    && !accounts.directory.as_os_str().is_empty(),
+                "accounts require authoritative sources and a private directory"
+            );
+            if accounts.directory.is_relative() {
+                accounts.directory = directory.join(&accounts.directory);
             }
         }
         if config.database.is_relative() {

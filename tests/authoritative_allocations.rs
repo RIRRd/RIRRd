@@ -386,3 +386,6 @@ fn authenticated_key_cert_lifecycle_preserves_authorization_and_atomicity() {
 
 #[path = "authoritative/signed_cli.rs"]
 mod signed_cli;
+
+#[path = "authoritative/accounts.rs"]
+mod accounts;

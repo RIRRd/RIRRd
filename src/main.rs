@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod accounts;
 mod authoritative;
 mod authoritative_validation;
 mod backup;
@@ -94,6 +95,11 @@ fn database_file_usage(path: &Path) -> Result<serde_json::Value> {
 enum Command {
     /// Inspect a local, digest-pinned RIPE RIS Live history against raw BGP UPDATEs.
     InspectRis(ris_history::Args),
+    /// Manage optional private operator accounts and scoped HTTP credentials.
+    Account {
+        #[command(subcommand)]
+        command: accounts::Command,
+    },
     /// Maintain and query validated route origin data independently of IRR writes.
     Rpki {
         #[command(subcommand)]
@@ -445,6 +451,7 @@ fn main() -> Result<()> {
         );
     }
     match cli.command {
+        Command::Account { command } => accounts::run(&config, command)?,
         Command::Source {
             command: SourceCommand::FetchSnapshots { .. },
         } => {
@@ -784,6 +791,7 @@ fn main() -> Result<()> {
                     &config.database,
                     config.database_cache_bytes(),
                 )?
+                .with_accounts(config.accounts.clone(), &config.database)
                 .with_key_lifecycle(config.key_lifecycle_sources.clone())
                 .with_legacy_md5_sources(config.legacy_md5_sources.clone())
                 .with_query_policy(crate::storage::policy::Policy::load(&config)?)
