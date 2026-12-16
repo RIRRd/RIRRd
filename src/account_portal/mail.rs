@@ -13,6 +13,7 @@ pub(super) enum Purpose {
 }
 
 pub(super) struct Invite {
+    revision: u64,
     code_hash: String,
     email: String,
     admin: Operator,
@@ -138,6 +139,10 @@ impl Outbox {
         let admin = Operator::new(state, &state.admin)?;
         let code_hash = self.send(email, user, Purpose::Enrollment, time, INVITE_SECONDS)?;
         Ok(Invite {
+            revision: state
+                .revision
+                .checked_add(1)
+                .context("revision exhausted")?,
             admin,
             email: email.to_owned(),
             code_hash,
@@ -180,6 +185,19 @@ impl Outbox {
             "expired invitation"
         );
         invite.admin.check(state)?;
+        // An offline create/remove cycle must retire an outstanding invitation
+        // even if no browser request observed the intermediate account.
+        ensure!(
+            state
+                .audit
+                .iter()
+                .rev()
+                .find(|entry| entry.target == user)
+                .is_some_and(|entry| entry.revision == invite.revision
+                    && entry.action == "invite"
+                    && entry.actor == state.admin),
+            "invitation superseded"
+        );
         check_code(code, Some(&invite.code_hash))?;
         Ok(self
             .invitations

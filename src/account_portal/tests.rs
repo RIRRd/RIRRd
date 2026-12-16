@@ -214,7 +214,7 @@ fn only_verified_mail_and_existing_key_allow_recovery() -> Result<()> {
 fn invitations_require_commit_and_are_single_use_revocable_and_short_lived() -> Result<()> {
     let mut lab = Fixture::new()?;
     let now = now()?;
-    let state = lab.portal.acl.load(&lab.portal.authority.database)?;
+    let mut state = lab.portal.acl.load(&lab.portal.authority.database)?;
     let mail = &mut lab.portal.mail;
     let invite = mail.prepare_invite(&state, "new", "a@example.invalid", now)?;
     let dir = lab.root.path().join("outbox");
@@ -222,7 +222,13 @@ fn invitations_require_commit_and_are_single_use_revocable_and_short_lived() -> 
     let msg: Value = serde_json::from_slice(&fs::read(file)?)?;
     let code = msg["text"].as_str().unwrap().lines().nth(2).unwrap();
     assert!(mail.redeem(&state, "new", code, now).is_err());
+    state.record("admin", "invite".into(), "new".into(), now)?;
     mail.activate("new".into(), invite);
+    let mut recycled = lab.portal.acl.load(&lab.portal.authority.database)?;
+    recycled.record("admin", "invite".into(), "new".into(), now)?;
+    recycled.record("admin", "create_user".into(), "new".into(), now)?;
+    recycled.record("admin", "remove_user".into(), "new".into(), now)?;
+    assert!(mail.redeem(&recycled, "new", code, now).is_err());
     assert!(mail.redeem(&state, "other", code, now).is_err());
     assert!(mail.redeem(&state, "new", code, now + 900).is_err());
     assert!(mail.redeem(&state, "new", "wrong", now).is_err());
@@ -236,5 +242,26 @@ fn invitations_require_commit_and_are_single_use_revocable_and_short_lived() -> 
     mail.activate("user".into(), invite);
     mail.cancel("user")?;
     assert!(mail.invitations().is_empty());
+    Ok(())
+}
+
+#[test]
+fn restoring_a_previous_key_does_not_restore_browser_sessions() -> Result<()> {
+    let lab = Fixture::new()?;
+    let mut state = lab.portal.acl.load(&lab.portal.authority.database)?;
+    let old = Operator::new(&state, "admin")?;
+    let first = state.active("admin")?.public_key.clone();
+    let replacement = SigningKey::from_slice(&rand::random::<[u8; 32]>()).unwrap();
+    let second = PublicKey::from(replacement.verifying_key()).to_public_key_pem(LineEnding::LF)?;
+    for public_key in [second, first] {
+        state.apply(
+            &lab.portal.authority,
+            "admin",
+            Action::ChangeKey { public_key },
+            None,
+            now()?,
+        )?;
+        assert!(old.check(&state).is_err());
+    }
     Ok(())
 }

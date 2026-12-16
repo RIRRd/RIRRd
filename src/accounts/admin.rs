@@ -547,10 +547,10 @@ impl State {
             }
             Action::ChangeKey { public_key } => {
                 self.require_new_key(&public_key)?;
-                self.users
-                    .get_mut(actor)
-                    .context("account missing")?
-                    .public_key = public_key;
+                let account = self.users.get_mut(actor).context("account missing")?;
+                account.public_key = public_key;
+                // Restoring the old key must not revive a pre-rotation session.
+                account.session_epoch = Some(random::<16>()?);
                 self.grants.retain(|_, g| g.user != actor);
                 actor.to_owned()
             }
