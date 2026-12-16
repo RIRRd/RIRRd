@@ -1,0 +1,40 @@
+[Unit]
+Description=RIRRd dev pilot %i queue
+Requires=rirrd-post.service
+After=rirrd-post.service
+PartOf=rirrd-post.service
+JoinsNamespaceOf=rirrd-post.service
+
+[Service]
+Type=simple
+User=rirrd-pilot
+Group=rirrd-pilot
+PrivateNetwork=true
+# Drop only empty polling passes. Preserve all errors and nonzero outcomes.
+LogFilterPatterns=~^."accepted":0,"expired":0,"deferred":0,"held":0,"unreadable":0.$
+WorkingDirectory=/var/lib/rirrd-pilot/%i
+ExecStart=/usr/local/libexec/rirrd-pilot mail-deliver --outbox /var/lib/rirrd-pilot/%i --from returns@pilot.example.invalid --relay 127.0.0.1:19925 --interval 5
+ReadWritePaths=/var/lib/rirrd-pilot/%i
+InaccessiblePaths=/var/lib/rirrd-pilot/acl /var/lib/rirrd-pilot/registry.redb
+UMask=0077
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+Restart=on-failure
+RestartSec=5
+TasksMax=16
+MemoryMax=100M
+CPUQuota=20%
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

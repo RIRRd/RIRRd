@@ -1,0 +1,36 @@
+[Unit]
+Description=RIRRd pilot Exim mailboxes (private)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=rirrd-post
+Group=rirrd-post
+RootDirectory=/opt/rirrd-post
+WorkingDirectory=/mail
+BindPaths=/var/lib/rirrd-post:/mail
+BindReadOnlyPaths=/etc/rirrd-post/mail.conf:/etc/exim4/exim4.conf
+PrivateNetwork=true
+ProtectSystem=strict
+ReadWritePaths=/mail
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+ExecStartPre=/usr/sbin/exim4 -bV
+ExecStart=/usr/sbin/exim4 -bdf -q1m
+Restart=on-failure
+RestartSec=20
+TasksMax=32
+MemoryMax=200M
+CPUQuota=40%
+
+[Install]
+WantedBy=multi-user.target

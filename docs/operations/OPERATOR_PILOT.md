@@ -13,6 +13,10 @@ override, suspension, public HTTP or network mirror configuration.
 | Registry, permissions and queues | `/var/lib/rirrd-pilot/{registry.redb,acl,verification,notices}` |
 | WHOIS, authoritative HTTP, accounts | `127.0.0.1` ports 19943, 19980 and 19981 respectively |
 
+The [loopback unit](../../examples/operator-pilot/rirrd-pilot.service)
+and [isolated Exim service](../../examples/operator-pilot/mail/README.md)
+provide a complete private delivery path with separate queues and Maildirs.
+
 ## Keep signing on a trusted workstation
 
 Use a reviewed copy of [operator_signer.py](../../tools/operator_signer.py),
