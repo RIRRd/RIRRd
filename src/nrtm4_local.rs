@@ -97,9 +97,11 @@ fn verify_file(
     )?;
     let mut objects = 0_u64;
     let mut deletions = 0_u64;
+    let mut excluded = 0_u64;
     let mut identity_bytes = 0_u64;
     for record in records {
         match record? {
+            Record::ExcludedRipeExtension(_) => excluded += 1,
             Record::Snapshot(object) | Record::AddModify(object) => {
                 objects += 1;
                 identity_bytes += (object.class.len() + object.key.len()) as u64;
@@ -111,7 +113,7 @@ fn verify_file(
         }
     }
     Ok(
-        json!({ "version": reference.version, "objects": objects, "deletions": deletions, "identity_bytes": identity_bytes }),
+        json!({ "version": reference.version, "objects": objects, "deletions": deletions, "identity_bytes": identity_bytes, "excluded_ripe_extensions":excluded }),
     )
 }
 

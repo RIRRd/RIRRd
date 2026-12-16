@@ -2508,6 +2508,7 @@ dependencies = [
  "futures",
  "http-body",
  "http-body-util",
+ "httpdate",
  "irrd-bgp",
  "irrd-core",
  "irrd-rpki",

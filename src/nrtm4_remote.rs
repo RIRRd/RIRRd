@@ -2,7 +2,8 @@
 
 use std::{
     io::{self, Read, Write},
-    time::{Duration, Instant},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -20,6 +21,7 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 pub struct Fetcher {
     agent: Agent,
+    throttled: AtomicBool,
     notification_uri: Uri,
     shutdown: Option<watch::Receiver<bool>>,
     #[cfg(test)]
@@ -44,6 +46,7 @@ impl Fetcher {
             .context("NRTMv4 fetch deadline is out of range")?;
         let agent = Agent::config_builder()
             .https_only(true)
+            .http_status_as_error(false)
             .proxy(None)
             .max_redirects(0)
             .max_response_header_size(MAX_HEADER_BYTES)
@@ -57,6 +60,7 @@ impl Fetcher {
             .into();
         Ok(Self {
             agent,
+            throttled: AtomicBool::new(false),
             notification_uri,
             shutdown: None,
             #[cfg(test)]
@@ -101,6 +105,74 @@ impl Fetcher {
     }
 
     fn get(&self, uri: &Uri, limit: u64) -> Result<Response<Body>> {
+        // One chain can contain hundreds of deltas. A burst limit on the
+        // origin must not restart the complete snapshot download.
+        if self.throttled.load(Ordering::Relaxed) {
+            self.pause(Duration::from_secs(1))?;
+        }
+        for attempt in 0..=3 {
+            let response = self.request(uri)?;
+            if matches!(
+                response.status(),
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            ) && attempt < 3
+            {
+                let delay = retry_delay(
+                    response
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .map(|v| v.to_str())
+                        .transpose()?,
+                    attempt,
+                    SystemTime::now(),
+                )?;
+                drop(response);
+                self.throttled.store(true, Ordering::Relaxed);
+                self.pause(delay)?;
+                continue;
+            }
+            ensure!(
+                response.status() == StatusCode::OK,
+                "unexpected NRTMv4 HTTPS status {}",
+                response.status()
+            );
+            ensure!(
+                response
+                    .headers()
+                    .get_all(header::CONTENT_ENCODING)
+                    .iter()
+                    .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity")),
+                "NRTMv4 response must use identity HTTP content encoding"
+            );
+            ensure!(
+                response
+                    .body()
+                    .content_length()
+                    .is_none_or(|length| length <= limit),
+                "NRTMv4 response exceeds byte limit"
+            );
+            return Ok(response);
+        }
+        anyhow::bail!("NRTMv4 retry budget exhausted")
+    }
+
+    fn pause(&self, delay: Duration) -> Result<()> {
+        ensure!(
+            delay < require_time(self.deadline)?,
+            "NRTMv4 retry exceeds remaining fetch deadline"
+        );
+        let start = Instant::now();
+        loop {
+            check_active(self.shutdown.as_ref())?;
+            let remaining = delay.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+
+    fn request(&self, uri: &Uri) -> Result<Response<Body>> {
         check_active(self.shutdown.as_ref())?;
         let timeout = require_time(self.deadline)?.min(self.per_request_timeout);
         let request = self
@@ -134,28 +206,23 @@ impl Fetcher {
             .build()
             .call()
             .context("NRTMv4 HTTPS request failed")?;
-        ensure!(
-            response.status() == StatusCode::OK,
-            "unexpected NRTMv4 HTTPS status {}",
-            response.status()
-        );
-        ensure!(
-            response
-                .headers()
-                .get_all(header::CONTENT_ENCODING)
-                .iter()
-                .all(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity")),
-            "NRTMv4 response must use identity HTTP content encoding"
-        );
-        ensure!(
-            response
-                .body()
-                .content_length()
-                .is_none_or(|length| length <= limit),
-            "NRTMv4 response exceeds byte limit"
-        );
         Ok(response)
     }
+}
+
+fn retry_delay(value: Option<&str>, attempt: u32, now: SystemTime) -> Result<Duration> {
+    let fallback = Duration::from_secs(2 << attempt);
+    let delay = match value {
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+            Duration::from_secs(v.parse().context("invalid NRTMv4 retry delay")?)
+        }
+        Some(v) => httpdate::parse_http_date(v)
+            .context("invalid NRTMv4 Retry-After")?
+            .duration_since(now)
+            .unwrap_or_default(),
+        None => Duration::ZERO,
+    };
+    Ok(delay.max(fallback))
 }
 
 pub(crate) fn parse_notification_uri(url: &str) -> Result<Uri> {
@@ -281,6 +348,28 @@ fn copy_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_respects_publisher_deadlines_and_shutdown() -> Result<()> {
+        let now = SystemTime::UNIX_EPOCH;
+        assert_eq!(retry_delay(None, 1, now)?.as_secs(), 4);
+        assert_eq!(retry_delay(Some("0"), 2, now)?.as_secs(), 8);
+        assert_eq!(retry_delay(Some("36"), 0, now)?.as_secs(), 36);
+        assert_eq!(
+            retry_delay(Some("Thu, 01 Jan 1970 00:01:00 GMT"), 0, now)?.as_secs(),
+            60
+        );
+        assert!(retry_delay(Some("-1"), 0, now).is_err());
+        let f = Fetcher::new(
+            "https://example.net/manifest",
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+        )?;
+        assert!(f.pause(Duration::from_secs(u64::MAX)).is_err());
+        let (_tx, rx) = watch::channel(true);
+        assert!(f.with_shutdown(rx).pause(Duration::from_millis(1)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn references_stay_under_the_configured_https_origin_and_directory() -> Result<()> {

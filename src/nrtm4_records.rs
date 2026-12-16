@@ -12,8 +12,9 @@ use crate::nrtm4::is_uuid_v4;
 use crate::rpsl::{MAX_OBJECT_BYTES, Object, parse};
 
 const RS: u8 = 0x1e;
-// A JSON string can escape a single ASCII byte as six bytes.
-const MAX_RECORD_BYTES: usize = 6 * MAX_OBJECT_BYTES + 4096;
+// Bound encoded and decoded size independently. The RIPE feed includes
+// multi-megabyte AS sets in its signed snapshot and deltas.
+const MAX_RECORD_BYTES: usize = crate::rpsl::MAX_SNAPSHOT_OBJECT_BYTES + 4096;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -24,9 +25,14 @@ pub enum FileKind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Record {
+    /// Structurally checked, out-of-profile records are consumed in serial order.
+    ExcludedRipeExtension(FileKind),
     Snapshot(Object),
     AddModify(Object),
-    Delete { class: String, key: String },
+    Delete {
+        class: String,
+        key: String,
+    },
 }
 
 pub struct Reader<R> {
@@ -121,6 +127,19 @@ impl<R: BufRead> Reader<R> {
                     primary_key,
                 } => delete_identity(&self.source, &object_class, &primary_key)?,
             },
+        };
+        let record = match record {
+            Record::Snapshot(ref obj) | Record::AddModify(ref obj)
+                if matches!(obj.class.as_str(), "poem" | "poetic-form") =>
+            {
+                Record::ExcludedRipeExtension(self.kind)
+            }
+            Record::Delete { ref class, .. }
+                if matches!(class.as_str(), "poem" | "poetic-form") =>
+            {
+                Record::ExcludedRipeExtension(self.kind)
+            }
+            other => other,
         };
         self.records += 1;
         Ok(Some(record))
@@ -252,7 +271,12 @@ fn decode<T: DeserializeOwned>(data: &str) -> Result<T> {
 }
 
 fn parse_object(text: &str, source: &str) -> Result<Object> {
-    let object = parse(text).map_err(anyhow::Error::msg)?;
+    let object = if source == "RIPE" {
+        crate::rpsl::parse_filtered_mirror(text)
+    } else {
+        parse(text)
+    }
+    .map_err(anyhow::Error::msg)?;
     ensure!(object.source == source, "NRTMv4 object source mismatch");
     Ok(object)
 }
@@ -417,6 +441,42 @@ mod tests {
         ] {
             assert!(read(&sequence(&[header("delta"), bad]), FileKind::Delta).is_err());
         }
+    }
+
+    #[test]
+    fn ripe_feed_consumes_extensions_and_large_sets_without_weakening_other_sources() {
+        let data = |class: &str, src: &str| {
+            sequence(&[
+                json!({"nrtm_version":4,"source":"RIPE","session_id":SESSION,"version":5,"type":"snapshot"}),
+                json!({"object":format!("{class}: DEMO\nsource: {src}\n")}),
+            ])
+        };
+        let row = |bytes: Vec<u8>| {
+            Reader::new(
+                BufReader::new(std::io::Cursor::new(bytes)),
+                FileKind::Snapshot,
+                "RIPE",
+                SESSION,
+                5,
+                100000,
+            )
+            .unwrap()
+            .next()
+            .unwrap()
+        };
+        assert!(matches!(
+            row(data("poem", "RIPE")).unwrap(),
+            Record::ExcludedRipeExtension(FileKind::Snapshot)
+        ));
+        assert!(row(data("poem", "TEST")).is_err());
+        assert!(row(data("unsupported", "RIPE")).is_err());
+        assert!(parse_object("poem: Demo\nsource: TEST\n", "TEST").is_err());
+        let object = format!(
+            "as-set: AS-DEMO\nremarks: {}\nsource: RIPE\n",
+            "a".repeat(90000)
+        );
+        assert!(parse_object(&object, "RIPE").is_ok());
+        assert!(parse_object(&object.replace("RIPE", "TEST"), "TEST").is_err());
     }
 
     #[test]

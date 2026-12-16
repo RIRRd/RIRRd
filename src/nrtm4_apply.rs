@@ -19,7 +19,7 @@ use crate::{
     storage::Store,
 };
 
-const MAX_LOCAL_FILES: usize = 64;
+const MAX_LOCAL_FILES: usize = 512;
 const MAX_REMOTE_FILES: usize = 512;
 
 pub fn apply(

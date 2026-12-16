@@ -1236,6 +1236,14 @@ impl Store {
                     "unchanged NRTMv4 version cannot apply records"
                 );
                 match record {
+                    Nrtm4Record::ExcludedRipeExtension(kind) => {
+                        ensure!(source == "RIPE", "invalid source for RIPE extension");
+                        if kind == crate::nrtm4_records::FileKind::Snapshot {
+                            ensure!(snapshot_phase, "NRTMv4 snapshot extension follows a delta");
+                        } else {
+                            snapshot_phase = false;
+                        }
+                    }
                     Nrtm4Record::Snapshot(object) => {
                         ensure!(
                             snapshot_phase,
