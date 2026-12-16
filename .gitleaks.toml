@@ -76,3 +76,11 @@ condition = "AND"
 paths = ['''(^|/)src/storage_suspension\.rs$''', '''(^|/)tools/oracle/suspension_case\.py$''']
 regexTarget = "line"
 regexes = ['''^\s*"mntner: [AB]-MNT\\nmnt-by: [AB]-MNT\\nauth: PGPKEY-12345678(?:\\n)?",\s*$''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Exact rejected key-cert object in operator policy tests"
+condition = "AND"
+paths = ['''(^|/)src/submission_operator_tests\.rs$''']
+regexTarget = "line"
+regexes = ['''^\s*"key-cert: PGPKEY-ABCDEF12\\nmnt-by: EXAMPLE-MNT\\nsource: TEST\\n",\s*$''']

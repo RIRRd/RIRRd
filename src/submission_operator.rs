@@ -20,6 +20,12 @@ pub(crate) struct Operator {
     sources: HashSet<String>,
 }
 
+impl Operator {
+    pub(super) fn matches(&self, password: &str) -> bool {
+        bcrypt::verify(password.as_bytes(), &self.hash).unwrap_or(false)
+    }
+}
+
 pub(crate) fn load_operator(
     config: &Config,
     file: Option<&Path>,

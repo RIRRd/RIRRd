@@ -1444,6 +1444,40 @@ impl Store {
         self.apply_authoritative_bundle(source, submission, None)
     }
 
+    // Both ordinary upserts and restoration from the suspension archive
+    // must satisfy the policy in force at the time of the new publication.
+    fn admit_route(
+        &self,
+        source: &str,
+        object: &Object,
+        admission: &mut Option<Arc<crate::rpki::Snapshot>>,
+    ) -> Result<()> {
+        if let Some((prefix, origin)) = route_index_parts(&object.class, &object.key)? {
+            let origin = origin
+                .strip_prefix("AS")
+                .context("invalid route origin")?
+                .parse()?;
+            if admission.is_none() && self.route_policy.requires_rpki(source) {
+                *admission = self.current_rpki();
+            }
+            self.route_policy
+                .validate(source, prefix, origin, admission.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn check_admission(&self, admission: Option<Arc<crate::rpki::Snapshot>>) -> Result<()> {
+        // A reload or expiry during hashing or staging invalidates admission.
+        // Do not block publication on a filesystem sync.
+        if let Some(view) = admission {
+            ensure!(
+                self.current_rpki().is_some_and(|v| Arc::ptr_eq(&v, &view)),
+                "authoritative RPKI publication changed during update"
+            );
+        }
+        Ok(())
+    }
+
     fn apply_authoritative_bundle(
         &self,
         source: &str,
@@ -1521,25 +1555,8 @@ impl Store {
             )
             .and_then(|authenticated| {
                 for change in &changes {
-                    if let Change::Upsert(object) = change
-                        && let Some((prefix, origin)) =
-                            route_index_parts(&object.class, &object.key)?
-                    {
-                        let origin = origin
-                            .strip_prefix("AS")
-                            .context("invalid route origin")?
-                            .parse()?;
-                        // Only route upserts depend on the validator. Pin the same
-                        // publication for every such object in this transaction.
-                        if admission.is_none() && self.route_policy.requires_rpki(&source) {
-                            admission = self.current_rpki();
-                        }
-                        self.route_policy.validate(
-                            &source,
-                            prefix,
-                            origin,
-                            admission.as_deref(),
-                        )?;
+                    if let Change::Upsert(object) = change {
+                        self.admit_route(&source, object, &mut admission)?;
                     }
                 }
 
@@ -1713,14 +1730,7 @@ impl Store {
             local_serials.insert(source.as_str(), local_serial)?;
             set_changes = indexes.changes;
         }
-        // A reload or expiry during hashing or staging invalidates admission.
-        // Do not block publication on a filesystem sync.
-        if let Some(view) = admission {
-            ensure!(
-                self.current_rpki().is_some_and(|v| Arc::ptr_eq(&v, &view)),
-                "authoritative RPKI publication changed during update"
-            );
-        }
+        self.check_admission(admission)?;
         if let Some(access) = token_access {
             access.require_current()?;
         }

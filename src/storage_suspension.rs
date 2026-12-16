@@ -87,11 +87,16 @@ fn exists(write: &WriteTransaction) -> Result<bool> {
     Ok(false)
 }
 pub(super) fn check_name(write: &WriteTransaction, id: Identity<'_>) -> Result<()> {
-    if id.1 == "mntner" && exists(write)? {
-        ensure!(
-            write.open_table(ARCHIVE)?.get(id)?.is_none(),
-            "maintainer is suspended"
-        );
+    let (source, class, key) = id;
+    if matches!(class, "mntner" | "person" | "role" | "key-cert") && exists(write)? {
+        let archive = write.open_table(ARCHIVE)?;
+        let reserved = if matches!(class, "person" | "role") {
+            archive.get((source, "person", key))?.is_some()
+                || archive.get((source, "role", key))?.is_some()
+        } else {
+            archive.get(id)?.is_some()
+        };
+        ensure!(!reserved, "identity is suspended");
     }
     Ok(())
 }
@@ -143,6 +148,7 @@ impl Store {
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut output = Vec::new();
+        let mut admission = None;
         let mut budget = MAX_BYTES;
         let mut records_left = MAX_RECORDS;
         let changes;
@@ -191,7 +197,7 @@ impl Store {
                             .checked_sub(1)
                             .context("suspension record limit")?;
                         let object = check_identity(id, t.value())?;
-                        if id != target && maintainers(&object)?.contains(&name) {
+                        if id.1 != "mntner" && maintainers(&object)?.contains(&name) {
                             selected.insert((id.1.to_string(), id.2.to_string()));
                         }
                     }
@@ -227,6 +233,10 @@ impl Store {
                             }
                         }
                         if !shared {
+                            ensure!(
+                                class != "mntner",
+                                "suspend dependent maintainer explicitly first"
+                            );
                             selected.insert((class.to_owned(), pk.to_owned()));
                         }
                     }
@@ -243,6 +253,7 @@ impl Store {
                             continue;
                         }
                         let object = check_identity(id, raw.value())?;
+                        self.admit_route(src, &object, &mut admission)?;
                         if class == "key-cert" {
                             key_lifecycle::check_existing(&write, &object)?;
                         }
@@ -308,6 +319,7 @@ impl Store {
             serials.insert(src, serial)?;
             changes = indexes.changes;
         }
+        self.check_admission(admission)?;
         self.commit_source_write(src, write, changes)?;
         Ok(output)
     }
@@ -387,6 +399,97 @@ mod tests {
         assert_eq!(other.source_history("TEST", 50)?.len(), 8);
         Ok(())
     }
+    #[test]
+    fn restoration_checks_current_scope_and_requires_a_live_validator() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = seeded(&tmp.path().join("store"))?;
+        call(&db, &[request(A, Action::Suspend)])?;
+        let mut config: crate::config::Config = toml::from_str(
+            r#"
+            database = "registry.redb"
+            listen = "127.0.0.1:0"
+            sources = ["TEST"]
+            authoritative_sources = ["TEST"]
+            max_connections = 8
+            io_timeout_seconds = 5
+            max_snapshot_bytes = 65536
+        "#,
+        )?;
+        config.authoritative_scope = Some(toml::from_str("prefixes=['192.0.2.0/24']")?);
+        let db = db.with_route_policy(crate::route_policy::RoutePolicy::load(&config)?);
+        let restore = || [request(A, Action::Reactivate)];
+        assert!(
+            call(&db, &restore())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("scope")
+        );
+        config.authoritative_scope = None;
+        config.authoritative_rpki_sources.insert("TEST".into());
+        let db = db.with_route_policy(crate::route_policy::RoutePolicy::load(&config)?);
+        assert!(
+            call(&db, &restore())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("RPKI")
+        );
+        assert_eq!(db.source_local_serial("TEST")?, Some(2));
+        assert_eq!(db.verify()?, 2);
+        let db = db.with_route_policy(crate::route_policy::RoutePolicy::default());
+        assert_eq!(call(&db, &restore())?[0].changed, 2);
+        assert_eq!(db.verify()?, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_identity_reserves_both_contact_classes_and_certificates() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = seeded(&tmp.path().join("store"))?;
+        let tx = db.db.begin_write()?;
+        {
+            let mut archive = tx.open_table(ARCHIVE)?;
+            for class in ["person", "role", "key-cert"] {
+                archive.insert(("TEST", class, class), "reserved")?;
+            }
+        }
+        for target in ["person", "role"] {
+            for key in ["person", "role"] {
+                assert!(check_name(&tx, ("TEST", target, key)).is_err());
+            }
+        }
+        assert!(check_name(&tx, ("TEST", "key-cert", "key-cert")).is_err());
+        check_name(&tx, ("OTHER", "key-cert", "key-cert"))?;
+        check_name(&tx, ("TEST", "mntner", "role"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn cross_owned_maintainers_require_explicit_restoration() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Store::open(&tmp.path().join("store"))?.with_suspension(Some("unused".into()));
+        let rows = [
+            "mntner: A-MNT\nmnt-by: A-MNT\n",
+            "mntner: B-MNT\nmnt-by: A-MNT, B-MNT\n",
+            "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: B-MNT\n",
+        ];
+        db.replace_authoritative_source(
+            "TEST",
+            rows.into_iter().map(|text| {
+                crate::rpsl::parse(&format!("{text}source: TEST\n")).map_err(anyhow::Error::msg)
+            }),
+            None,
+        )?;
+        assert_eq!(call(&db, &[request(A, Action::Suspend)])?[0].changed, 1);
+        assert_eq!(call(&db, &[request(B, Action::Suspend)])?[0].changed, 2);
+        assert_eq!(call(&db, &[request(A, Action::Reactivate)])?[0].changed, 1);
+        assert_eq!(db.verify()?, 1);
+        assert_eq!(call(&db, &[request(B, Action::Reactivate)])?[0].changed, 2);
+        assert_eq!(db.verify()?, 3);
+        Ok(())
+    }
+
     #[test]
     fn late_failure_reverts_record_indexes_archive_and_serial() -> Result<()> {
         let tmp = tempfile::tempdir()?;

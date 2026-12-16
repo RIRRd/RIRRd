@@ -328,11 +328,17 @@ async fn suspension(State(state): State<HttpState>, request: Request) -> Respons
     };
     let store = state.store.clone();
     let password = batch.password;
-    match tokio::task::spawn_blocking(move || store.check_suspension_password(&password.0)).await {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::FORBIDDEN.into_response(),
+    let slot = match tokio::task::spawn_blocking(move || {
+        let approved = store.check_suspension_password(&password.0)
+            && store.operator().is_none_or(|op| !op.matches(&password.0));
+        (slot, approved)
+    })
+    .await
+    {
+        Ok((slot, true)) => slot,
+        Ok((_, false)) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    };
     let count = batch.objects.len();
     let gate = state.store.query_gate().clone().write_owned().await;
     let result = tokio::task::spawn_blocking(move || {
