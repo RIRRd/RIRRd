@@ -129,8 +129,9 @@ python3 tools/testing/run.py --profile web --out /tmp/rirrd-web
 
 [Release packages](https://github.com/RIRRd/RIRRd/releases) support Linux x86-64
 and ARM64. See [installation and configuration](docs/operations/GETTING_STARTED.md).
-The checked-in `tools/install.sh` verifies the release checksum, supports
-`--download-only`, and leaves service startup to the operator.
+For beta.6 and later, [authenticate the installer](docs/releases/v0.1.0-beta.6.md#installing-a-published-tag)
+before running it. It checks provenance and SHA-256 for the selected package.
+Use `--download-only` for inspection. Service startup is always explicit.
 
 ## Local evaluation
 

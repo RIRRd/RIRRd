@@ -78,3 +78,43 @@ if os.environ['PROOF_FAILURE']=='bad-archive-proof' and name!='SHA256SUMS':sys.e
     def test_bad_proof(self):
         for asset in ['bad-archive-proof','bad-manifest-proof']:
             self.run_installer('x86_64','deb',asset)
+
+    def test_release_instructions_stop_before_unverified_code(self):
+        version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
+        notes = (ROOT / 'docs/releases' / f'v{version}.md').read_text()
+        commands = notes.split('~~~sh\n', 1)[1].split('\n~~~', 1)[0]
+        for failure in ('installer', 'bundle', 'proof', 'none'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                # No network or actual installer execution. The bash stub records
+                # whether the documented commands would have run the installer.
+                stubs = {
+                    'curl': '''case "$*" in
+    */install.sh) [ "$FAIL" != installer ] ;;
+    */provenance.sigstore.json) [ "$FAIL" != bundle ] ;;
+    *) exit 1 ;;
+esac''',
+                    'gh': '''[ "$FAIL" != proof ] &&
+[ "$1 $2 $3" = "attestation verify install.sh" ] &&
+printf '%s' "$*" > verified''',
+                    'bash': 'printf "%s" "$*" > invoked',
+                }
+                for name, body in stubs.items():
+                    stub = work / name
+                    stub.write_text('#!/bin/sh\n' + body + '\n')
+                    stub.chmod(0o700)
+                result = subprocess.run(
+                    ['/bin/bash', '-c', commands], cwd=work,
+                    env={'PATH': tmp, 'FAIL': failure}, timeout=5,
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, failure == 'none', result.stderr)
+                self.assertEqual((work / 'invoked').exists(), failure == 'none')
+                if failure == 'none':
+                    proof = (work / 'verified').read_text()
+                    for flag in ('--hostname github.com', '--repo RIRRd/RIRRd',
+                                 '--signer-workflow RIRRd/RIRRd/.github/workflows/beta-release.yml',
+                                 '--deny-self-hosted-runners', f'--source-ref refs/tags/v{version}'):
+                        self.assertIn(flag, proof)
+                    self.assertEqual((work / 'invoked').read_text(),
+                                     f'install.sh --version {version} --download-only packages')

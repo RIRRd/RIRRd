@@ -96,9 +96,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          sed "s|](\\.\\./|](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/|g" \
+            "docs/releases/$TAG.md" > "$RUNNER_TEMP/release-notes.md"
           gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --prerelease --title "RIRRd $TAG — beta" \
-            --notes-file "docs/releases/$TAG.md"
+            --notes-file "$RUNNER_TEMP/release-notes.md"
       - name: Verify published names and server-side SHA-256 digests
         env:
           GH_TOKEN: ${{ github.token }}

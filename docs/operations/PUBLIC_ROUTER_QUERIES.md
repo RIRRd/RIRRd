@@ -1,6 +1,6 @@
 # Use the public node with BIRD or FRR
 
-The UK community node is available at **irrd.tools:43** over IPv4 and IPv6.
+The UK community node is available at **irrd.tools:43** over IPv4. It serves both IPv4 and IPv6 routing data.
 These examples query the public service. You do not need to run a local daemon
 or use a local loopback address to query it.
 

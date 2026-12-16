@@ -1,34 +1,26 @@
 # Self-host RIRRd beta
 
-RIRRd is a Rust Internet Routing Registry daemon with embedded storage, a bundled
-console. It runs independently of the
-community service at [irrd.tools](https://irrd.tools/).
+RIRRd is a Rust Internet Routing Registry daemon with embedded storage and a bundled
+console. It runs independently of the community service at [irrd.tools](https://irrd.tools/).
 
-Version **0.1.0-beta.5** is for evaluation. Full IRRd parity and production
-qualification are incomplete. Read [beta status](/docs/beta/) before deployment.
-The project is MIT licensed. The canonical repository is RIRRd/RIRRd on GitHub.
-Use a tagged beta release for a reproducible evaluation.
+For evaluation, select a tagged beta in
+[GitHub Releases](https://github.com/RIRRd/RIRRd/releases).
+Review the [beta status](../BETA_STATUS.md) for the supported profile and
+remaining gaps. The project is MIT licensed.
 
 ## Linux release packages
 
-Download the matching x86-64 or ARM64 DEB/RPM from
-[GitHub Releases](https://github.com/RIRRd/RIRRd/releases). The beta release
-workflow builds on Debian 12, tests native packages and publishes `SHA256SUMS`.
-Packages preserve the operator configuration and require explicit service startup.
+The project builds x86-64 and ARM64 DEB and RPM packages. For beta.6 and
+later, use the [verified download procedure](../releases/v0.1.0-beta.6.md#installing-a-published-tag)
+in the release notes for your exact tag. Check the installer with GitHub CLI
+before executing it. The installer checks the package and checksum manifest
+against the release workflow and tag. Stop if any check fails. Review the
+download before using your system package manager to install it.
 
-Download **install.sh** and **SHA256SUMS** from the
-[beta.5 release assets](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.5)
-into a new directory. Use the installer attached to the selected release.
-It selects the architecture and checks the package before installation.
-
-```sh
-# Verify the downloaded installer; missing package files are ignored here.
-sha256sum --ignore-missing --check SHA256SUMS
-# Continue after checksum verification succeeds.
-bash install.sh --version 0.1.0-beta.5 --download-only /tmp/rirrd-package
-# Or install with your distribution package manager.
-sudo bash install.sh --version 0.1.0-beta.5
-```
+Older packages through beta.5 have checksums only. A checksum from the same
+download location can detect corruption but cannot authenticate the publisher.
+The older release is IRR-only. Keep a copy of the previous package, settings,
+credentials and a verified backup of the closed database before upgrading.
 
 Configure `/etc/rust-irrd/irrd.toml`, import a source snapshot while the daemon is
 stopped, run `config check` and `database verify`, then start
@@ -81,7 +73,7 @@ refresh automation as described in [source recovery](SOURCE_RECOVERY.md).
 
 ## Connect routing tools
 
-See [BIRD and FRR examples](/docs/routers/) for public bgpq4 queries and safe
+See [BIRD and FRR examples](PUBLIC_ROUTER_QUERIES.md) for public bgpq4 queries and safe
 filter generation. The tagged beta.5 release supplies IRR data and queries.
 Development builds can additionally run optional RPKI validation or ingest a
 trusted export and serve report-only query status and RTR. Follow

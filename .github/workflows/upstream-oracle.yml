@@ -73,7 +73,7 @@ jobs:
           "$bin" --config "$config" server 2>"$RUNNER_TEMP/irrd-candidate.log" &
           candidate_pid=$!
           trap 'kill "$candidate_pid" 2>/dev/null || true; wait "$candidate_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..50}; do
+          for _ in {1..50}; do
             if grep -q 'WHOIS listening' "$RUNNER_TEMP/irrd-candidate.log" && grep -q 'GraphQL listening' "$RUNNER_TEMP/irrd-candidate.log"; then
               break
             fi
@@ -126,7 +126,7 @@ jobs:
           "$bin" --config "$config" server 2>"$RUNNER_TEMP/irrd-query-scope.log" &
           candidate_pid=$!
           trap 'kill "$candidate_pid" 2>/dev/null || true; wait "$candidate_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..50}; do
+          for _ in {1..50}; do
             if grep -q 'WHOIS listening' "$RUNNER_TEMP/irrd-query-scope.log" && grep -q 'GraphQL listening' "$RUNNER_TEMP/irrd-query-scope.log"; then
               break
             fi
