@@ -1,6 +1,10 @@
 # Public beta release checklist
 
-Use this acceptance plan for the development branch. Beta.5 is a separate IRR-only package. A check requires a repeatable
+See [beta status](BETA_STATUS.md) for the published package and the current
+read-only service. The dated results and checkboxes below record the
+candidate assessments before publication. They retain the original totals.
+
+Use this acceptance plan for the development branch. A check requires a repeatable
 test or an inspection of the release binary. An unchecked box can mean
 coverage is incomplete even where the feature is implemented. See the
 [IRRd feature matrix](compatibility/IRRD_FEATURE_MATRIX.md), the
@@ -46,10 +50,11 @@ submissions use a disposable review queue. The hosted registry is read-only.
 **44 of 45 checks passed for the supported beta.6 profiles.** Read the
 [qualification report](compatibility/BETA6_QUALIFICATION.md) and
 [measurements](compatibility/BETA6_QUALIFICATION.json) for versions,
-test scope, deployment and rollback. The remaining step requires a reviewed
-public release. Keep the production engine on its existing version.
+test scope, deployment and rollback. At the time of this assessment, the
+remaining step was a reviewed public release. The production engine stayed
+on its existing version during the exercise.
 
-The read-only candidate `913dd01` is deployed on dev. Tests covered
+The read-only candidate `913dd01` was deployed on dev. Tests covered
 both directions of NRTMv4, the live RIPE publication, all 19 GraphQL
 classes, a separate filtered publication, collector replay and RTR.
 The validator reported incomplete repository coverage. A successful
@@ -61,7 +66,7 @@ The [development qualification](compatibility/AUTHORITY_QUALIFICATION.md)
 covers a separately running TEST authority, the browser editor, independent
 proofs, permission inventory, mail through Exim, suspension and restoration
 against official IRRd. See the [private runbook](operations/AUTHORITY.md).
-Synthetic users and isolated SMTP delivery leave real permission transfer,
+Synthetic users and isolated SMTP delivery left real permission transfer,
 mail routing, degraded validator coverage and the public release decision
 open. The hosted read-only mirror and the private writer are separate.
 
@@ -100,7 +105,7 @@ open. The hosted read-only mirror and the private writer are separate.
 ### December 15 hosted decision and measurements
 
 **Read-only development beta approved for testing. Production engine
-promotion remains on hold.** The clean store passed two full native
+promotion was on hold on 15 December.** The clean store passed two full native
 verification runs. The deployed development runtime matches the locked
 binary above. The public sites were
 tested against the unchanged production registry. The hosted dev daemon
@@ -110,9 +115,9 @@ ASPAs in version 2. Each same-serial query returned no changes.
 
 **Full authoritative replacement remains unqualified.** Do not advertise
 complete IRRd parity, general signed mail support or signed downstream
-publication. Retain the prior generation. Confirm the retired source policy
-before promoting to production. The older production configuration still
-attempts an incremental NESTEGG feed. The archive check applies on dev.
+publication. The plan required retaining the prior generation and confirming
+the retired source policy before promotion. The production configuration
+at the time attempted an incremental NESTEGG feed. Dev checked the archive.
 Ten source acquisition receipts include unauthenticated transport. A digest
 checks byte identity and cannot establish publisher identity on its own.
 

@@ -19,9 +19,30 @@ whois -h irrd.tools '!a4AS-RIPENCC'
 whois -h irrd.tools '!a6AS-RIPENCC'
 ```
 
-Use the [interactive query tool](/dashboard/#query) to choose an example, change
+Use the [interactive query tool](https://irrd.tools/dashboard/#query) to choose an example, change
 its source and copy an equivalent HTTP command. Prefix expansion has service
 limits. A timeout, error or rate limit must not be treated as an empty route list.
+
+## Preview native prefix lists and AS paths
+
+Check the node’s capabilities, then request a filter directly over HTTPS.
+The following examples limit the lookup to RIPE.
+
+```sh
+curl -fsS 'https://irrd.tools/api/prefix-lists'
+curl -fsS 'https://irrd.tools/json/v4/AS3333?sources=RIPE&aggregate=false'
+curl -fsS 'https://irrd.tools/bird/v6/AS-RIPENCC?name=IRR_IN6&sources=RIPE&aggregate=false'
+curl -fsS 'https://irrd.tools/cisco/as-path-in/AS-RIPENCC?asn=3333&sources=RIPE'
+```
+
+The [native generator](NATIVE_PREFIX_LISTS.md) excludes invalid origins
+before deduplication. Unknown origins remain eligible. The
+`X-RIRRd-RPKI` header reports `invalid-excluded` on public prefix lists.
+AS paths describe set membership and report `not-applicable`.
+
+Check `match_parent` in the capabilities response. Parent refinement can
+permit more-specific routes through /24 for IPv4 and /48 for IPv6 even
+with `aggregate=false`. Review those ranges before using the output.
 
 ## Generate candidate BIRD prefix sets
 
@@ -52,13 +73,18 @@ produce text; they do not modify the router.
 
 ## Keep router policy under your control
 
-IRR filters use registered routing policy and do not establish cryptographic
-origin validity. The tagged beta.5 release supplies IRR queries; development
-builds additionally support [optional RPKI validation and RTR](RPKI.md). Check
-the actual node capabilities and freshness before using them. RPKI status does
-not silently filter the IRR prefix lists generated here. No community account
-is needed to run your own IRR instance.
+Local `bgpq4` uses WHOIS. Public WHOIS and GraphQL keep invalid routes
+visible under the node’s report-only RPKI policy. Expect possible differences
+from native HTTP prefix lists. Use independent origin validation on your
+routers. Private deployments can configure [RPKI and RTR](RPKI.md).
 
-Check [source health](/dashboard/#sources) before depending on a public node.
-The service is experimental, with seven incremental feeds and twelve scheduled
-snapshot sources at this checkpoint. Full query/policy parity is incomplete.
+Check [source health](https://irrd.tools/dashboard/#sources) and
+[validator coverage](https://irrd.tools/v1/rpki/status) separately.
+The UK registry follows 14 NRTMv3 journals and checks seven snapshots,
+including the retired NESTEGG archive pinned at serial 49. Degraded RPKI
+coverage can leave gaps in the data even when validation is available.
+Native prefix requests fail with HTTP 503 when the validator view is unavailable.
+Retain the last known good policy on errors or unexpected differences.
+
+The registry is read-only and experimental. Full query and policy parity
+remain incomplete. You can run your own instance without a community account.

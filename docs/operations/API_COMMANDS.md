@@ -1,10 +1,12 @@
 # IRR API and command guide
 
-Queries run against this RIRRd node's own database. The service is experimental,
-read-only, and available over IPv4 and IPv6. A source can be a periodically
-refreshed snapshot or a continuously followed mirror: check the
-[live source status](https://irrd.tools/dashboard/#sources) before using results.
-IRR routing policy and cryptographic RPKI origin validation are complementary.
+The UK community registry at `irrd.tools` is experimental and read-only.
+It serves IPv4 and IPv6 data from 21 sources. The node follows 14 NRTMv3
+journals and checks seven snapshots, including the NESTEGG archive pinned
+at serial 49. Inspect [source freshness](https://irrd.tools/dashboard/#sources)
+and [RPKI coverage](https://irrd.tools/v1/rpki/status) independently.
+Registry writes, administration and inbound mail updates are private
+installation features.
 
 Operators can probe [local health, readiness and Prometheus metrics](MONITORING.md)
 on the native HTTP listener.
@@ -43,15 +45,16 @@ curl --fail --get --data-urlencode 'sources=RIPE' --data-urlencode 'q=!a6AS-RIPE
 
 Results are deduplicated. Source order matters when the same set name occurs in
 multiple sources. Use an explicit source or source list for repeatable results.
-The beta.4 candidate also supports operator-defined [ordered source aliases](SOURCE_ALIASES.md);
-alias names must be configured on the node before use.
-Beta.3 deployments use depth 64, 1,024 set lookups, 4,096 origin lookups and
-4,096 result items / 256 KiB. The beta.4 candidate supports 65,536 set lookups,
-131,072 origin lookups and 2 million scanned rows, with up to 4 million AS-set
-prefixes / 96 MiB; ASN-prefix and member lists retain separate 262,144-item
-limits. Check the node version before relying on these expanded bounds. An
-over-limit query fails; a failure is not a complete empty answer. Full IRRd
-query parity remains incomplete.
+An operator can configure [ordered source aliases](SOURCE_ALIASES.md).
+Check which aliases the node supports before using them.
+
+Beta.6 limits traversal to depth 64, 65,536 set lookups and 131,072 origin
+lookups. Single-origin prefix and member lists allow 262,144 items and
+16 MiB. AS-set prefix lists allow 4 million distinct prefixes and 96 MiB.
+Route expansion scans up to 16 million indexed values and 256 MiB. Member
+expansion scans up to 2 million values and 64 MiB. Check the node version
+before relying on those limits. An over-limit query fails. Keep the last
+known good policy on failure. Full IRRd query parity remains incomplete.
 
 ## Inspect an object or exact route
 
@@ -100,15 +103,15 @@ Check both the HTTP status and GraphQL `errors` field. The
 
 ## Browse object classes
 
-Development also supports indexed GraphQL object filters. Replace the example
-maintainer with the name you want to query:
+Use an indexed GraphQL filter to find objects by maintainer. Replace
+`EXAMPLE-MNT` with the name you want to query.
 
 ```sh
-curl --fail https://dev.rirrd.net/graphql/ -H 'Content-Type: application/json' \
+curl --fail https://irrd.tools/graphql/ -H 'Content-Type: application/json' \
   --data '{"query":"{ rpslObjects(mntBy:[\"EXAMPLE-MNT\"],sources:[\"RIPE\"],objectClass:[\"as-set\"],recordLimit:8) { rpslPk source objectText } }"}'
 ```
 
-Development builds accept `mntBy`, `memberOf`, `mbrsByRef`, `adminC`,
+Beta.6 accepts `mntBy`, `memberOf`, `mbrsByRef`, `adminC`,
 `techC`, `zoneC`, `members`, `mpMembers`, `person`, `role` and `origin`.
 Values within a filter are alternatives. Different filters must all match.
 Combine them with `rpslPk`, source, class, ASN, IP, text and status filters.
@@ -121,7 +124,7 @@ a whole. Narrow the keys, sources or classes on a limit error. Empty filter
 lists select nothing. A null value omits that filter. See the
 [GraphQL query examples and compatibility report](../compatibility/GRAPHQL_456.md).
 
-Development object queries check a 2 MiB raw text/identity budget before copying
+Object queries check a 2 MiB raw text/identity budget before copying
 records. An oversized query returns a limit error, never a partial routing list.
 Larger mirrored objects remain in storage and can be exported by the operator.
 The key browsing endpoint below can list their identities without loading text.
@@ -132,22 +135,21 @@ curl --fail --get --data-urlencode 'source=RIPE' --data-urlencode 'class=as-set'
 ```
 
 The response contains `keys` and `next_cursor`. Send that cursor as the `after`
-parameter for the next page. Limits are 1–100 keys; pages use an index seek,
-not a full database scan. Changes can occur between pages. Current development
-builds accept all 19 [supported object classes](SOURCE_PROFILES.md), including
-contacts, allocation records, maintainers and public key certificates. A node's
-import profile determines which records it actually retains; the older hosted
-production profile contains routing classes only.
+parameter for the next page. Each page contains up to 100 keys and uses an
+index seek. Changes can occur between pages. The public node retains all
+19 [standard object classes](SOURCE_PROFILES.md), including contacts,
+allocations, maintainers and public key certificates. Other nodes may
+restrict which records they import.
 
-On a full-profile development node, browse maintainer keys and inspect a selected
-object using a typed lookup. Authentication fields are redacted:
+Browse maintainer keys and inspect a selected record with a typed lookup.
+Public output omits authentication fields.
 
 ```sh
 curl --fail --get --data-urlencode 'source=RIPE' --data-urlencode 'class=mntner' \
-  --data-urlencode 'limit=30' https://dev.rirrd.net/v1/irr/objects
+  --data-urlencode 'limit=30' https://irrd.tools/v1/irr/objects
 # Replace EXAMPLE-MNT with a returned key.
 curl --fail --get --data-urlencode 'sources=RIPE' \
-  --data-urlencode 'q=!mmntner,EXAMPLE-MNT' https://dev.rirrd.net/v1/whois/
+  --data-urlencode 'q=!mmntner,EXAMPLE-MNT' https://irrd.tools/v1/whois/
 ```
 
 The same `!mCLASS,KEY` lookup selects person/role records by nic-hdl and keeps
@@ -160,15 +162,58 @@ curl --fail https://irrd.tools/dashboard/live.json
 curl --fail https://irrd.tools/dashboard/history.json
 ```
 
-These endpoints expose aggregate source health, object counts and observed node
-resource usage, not query contents or client identities. Historical samples have
-explicit gaps when no measurement is available. The tagged beta.5 release
-provides IRR queries only. Development builds optionally expose GET
-`/v1/rpki/status`, `/v1/rpki/validate`, `/v1/rpki/roas` and `/v1/rpki/aspa`, report-only
-WHOIS/GraphQL status and an explicitly configured RTR listener. These require
-configuration and a usable validator publication; availability must be checked
-separately from IRR source freshness. See [RPKI operation](RPKI.md) and
-[the query contract](../compatibility/RPKI_QUERY_STATUS.md).
+These endpoints expose aggregate source health, object counts and observed
+resource usage. They omit query contents and client identities. Gaps in
+historical samples indicate missing measurements.
+
+## Check RPKI coverage and an origin
+
+```sh
+curl -fsS 'https://irrd.tools/v1/rpki/status'
+curl -fsS 'https://irrd.tools/v1/rpki/validate?prefix=1.0.0.0%2F24&asn=13335'
+curl -fsS 'https://irrd.tools/v1/rpki/roas?asn=13335'
+curl -fsS 'https://irrd.tools/v1/rpki/aspa?asn=13335'
+```
+
+Check `available`, `degraded`, `valid_until` and `unsynced_repositories`
+before interpreting a result. An available but degraded view may lack
+authorizations from unreachable publishers. `not_found` means the current
+view has no covering authorization. The ASPA endpoint looks up a customer’s
+providers. It does not validate an AS path.
+
+The ROA endpoint returns up to 100 records. To continue, send the same
+`asn` and `revision` with `offset` set to the previous `next_offset`.
+Stop on a null next offset. Restart from the first page on HTTP 409.
+
+Public WHOIS and GraphQL report `rpki-ov-state` and `rpkiStatus` respectively
+on routes when a current view is available. Invalid registrations remain
+visible. Compare the same registered route through both interfaces.
+
+```sh
+curl --fail --get --data-urlencode 'sources=RIPE' \
+  --data-urlencode 'q=!mroute,193.0.0.0/21AS3333' https://irrd.tools/v1/whois/
+curl --fail https://irrd.tools/graphql/ -H 'Content-Type: application/json' \
+  --data '{"query":"{ rpslObjects(sources:[\"RIPE\"],objectClass:[\"route\"],rpslPk:[\"193.0.0.0/21AS3333\"]) { rpslPk source ... on RPSLRoute { rpkiStatus } } }"}'
+```
+
+An unavailable validator leaves the WHOIS annotation absent and the
+GraphQL field null under this policy. See [RPKI operation](RPKI.md)
+and the [query contract](../compatibility/RPKI_QUERY_STATUS.md).
+
+## Generate a prefix list
+
+Check available sources and vendor formats first. Send the generation
+request to the path `/{vendor}/{mode}/{target}` at the site root.
+
+```sh
+curl -fsS 'https://irrd.tools/api/prefix-lists'
+curl -fsS 'https://irrd.tools/json/v4/AS3333?sources=RIPE&aggregate=false'
+```
+
+Public native lists exclude invalid origins. Unknown origins remain eligible.
+If the validator view is unavailable or expires during generation, the
+request fails with HTTP 503. Review [router examples](PUBLIC_ROUTER_QUERIES.md)
+and [filtering limits](NATIVE_PREFIX_LISTS.md) before using a result.
 
 Requests and results have bounded sizes, deadlines and shared rate limits.
 Do not treat an HTTP error, timeout or rate limit as an empty routing policy.

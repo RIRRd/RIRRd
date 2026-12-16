@@ -1,6 +1,6 @@
 # Authoritative OpenPGP public keys
 
-Development builds accept `key-cert` objects through the same local CLI and
+Beta.6 accepts `key-cert` objects through the same local CLI and
 opt-in loopback HTTP interfaces as other [authoritative submissions](../../README.md#authoritative-submissions).
 The tagged beta.5 release predates this feature. Public query endpoints and
 mirror imports do not acquire write access.

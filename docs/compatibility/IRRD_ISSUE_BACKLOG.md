@@ -43,8 +43,8 @@ its regression criteria separate from the pinned oracle.
 | [#1147][p1147] login, MFA and TOTP CSRF protection | Merged 4 November; upstream describes this as hardening. | Account/session endpoints are not implemented in RIRRd. Require CSRF protection on authentication and enrollment flows when account workflows are added; the read-only console is not evidence for that gate. |
 
 The issue inventory and upstream observations above remain the dated snapshot.
-Current development builds add [optional RPKI support](../operations/RPKI.md);
-tagged beta.5 remains IRR-only. The dispositions below distinguish that
+Beta.6 adds [optional RPKI support](../operations/RPKI.md).
+Beta.5 was IRR-only. The dispositions below distinguish that
 query interface and its optional suppression policy from unimplemented
 delta ingestion and journal transitions. See [development status](../STATUS.md) for current evidence.
 

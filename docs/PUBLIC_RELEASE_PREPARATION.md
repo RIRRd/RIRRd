@@ -29,8 +29,8 @@ force-push main, rewrite historical tags or bypass required checks. Source revie
 public visibility and full production qualification are separate matters.
 
 See [release procedure](../tools/release/README.md), [beta status](BETA_STATUS.md)
-and [testing](TESTING.md). The tagged beta.5 release is IRR-only; optional
-[RPKI validation and RTR](operations/RPKI.md) are development features. Before
+and [testing](TESTING.md). Beta.6 includes optional
+[RPKI validation and RTR](operations/RPKI.md). Before
 packaging them, review pinned third-party licenses/notices, native validator
 prerequisites, freshness/outage behavior and the configured query/HTTP/RTR
 surfaces. Earlier IRR-only resource measurements do not include validator work.

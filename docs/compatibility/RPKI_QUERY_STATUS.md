@@ -1,6 +1,6 @@
 # RPKI query status and optional route suppression
 
-This interface is available in development builds. Tagged beta.5 packages
+This interface is optional in beta.6. Tagged beta.5 packages
 predate it. See [RPKI configuration and operation](../operations/RPKI.md).
 
 ## Default reporting

@@ -1,9 +1,10 @@
 # Beta.6 candidate qualification on 16 December 2026
 
 **Suitable for a read-only beta after release review. Keep authoritative
-deployments in private staging.** The public distribution, production
-switch and credential migration require separate decisions. This run changed
-only the development daemon. Beta.5 remains the last published package.
+deployments in private staging.** This run changed only the development
+daemon. Public distribution, the production switch and credential migration
+required separate decisions. Beta.5 was the latest package at the time of
+the test. See [beta status](../BETA_STATUS.md) for the current release.
 
 The Linux x86-64 executable installed on [dev](https://dev.rirrd.net/dashboard/)
 was reproduced from [6614bd8](https://github.com/RIRRd/RIRRd/commit/6614bd82225bed526d80672488f9a0e3a9e35280).
@@ -39,9 +40,9 @@ for storage limits, quarantine, IDNIC recovery and the retired NESTEGG archive.
   listener for uninterrupted reads.
 - One current key from **each source on both tiers** passed TCP WHOIS,
   HTTP WHOIS, GraphQL and indexed browsing. All 14 incremental dev sources
-  were following. Six sources are refreshed by snapshot. NESTEGG is archived
-  at serial 49 on dev. The old production profile still has an obsolete
-  incremental entry. Preserve the archive policy on promotion.
+  were following. Six sources used refreshable snapshots. Dev checked the
+  NESTEGG archive at serial 49. The production profile still had an obsolete
+  incremental entry at the time. Promotion required keeping the archive policy.
 - The production daemon kept its PID and executable hash. 554
   paired HTTP and TCP probes succeeded between 09:05:13 and 11:23:28 UTC.
   This is sampled availability. No production upgrade was attempted.

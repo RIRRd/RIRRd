@@ -1,9 +1,11 @@
 # Development status
 
-RIRRd is beta software. The compatibility baseline is official IRRd 4.5.4 at
-8e8080dab744a348b7d0e6efcb53f403301dd075. Full parity and release qualification
-remain incomplete. The tagged beta.5 release remains IRR-only; optional RPKI
-support described below is currently available only on `dev`.
+[Beta.6](releases/v0.1.0-beta.6.md) is available for read-only public
+evaluation and private authority staging. The compatibility suite checks
+official IRRd 4.5.4 (baseline `8e8080dab744a348b7d0e6efcb53f403301dd075`)
+and [4.5.6](compatibility/GRAPHQL_456.md). Full parity and production
+qualification remain incomplete. See the [current public node profile](BETA_STATUS.md)
+for the 14 NRTMv3 journals, seven snapshots and reporting policy.
 
 The implemented profile includes transactional embedded storage, bounded WHOIS,
 HTTP and GraphQL, AS-set traversal, authoritative maintainer checks, NRTMv3
@@ -16,7 +18,7 @@ or releases are published from development. The self-hosted console remains
 public and MIT licensed. Community/project websites and sponsored-node operations
 are maintained in a separate private repository.
 
-## Private authoritative development
+## Private authoritative staging
 
 An [isolated Linux authority](operations/AUTHORITY.md) can run signed
 account operations, grant-scoped edits, API writes, Maildir processing,
@@ -25,9 +27,9 @@ have none of these features enabled. Existing IRRd identities require
 review and re-enrollment. Operators must provide the actual MTA, relay,
 trusted account proofs and a matched recovery set.
 
-## Optional RPKI on development builds
+## Optional RPKI in beta.6
 
-Development adds repository validation or trusted JSON export ingestion, optional
+Beta.6 adds repository validation or trusted JSON export ingestion, optional
 SLURM, route status and optional invalid-route suppression, origin/ASPA lookup APIs and an explicitly bound
 RTR listener. Without configuration these features are disabled. A request pins
 one validator generation with its registry view. Invalid routes remain visible
@@ -42,11 +44,13 @@ See [RPKI operation](operations/RPKI.md) and
 
 Set `http_public_queries = true` on a loopback HTTP listener behind a trusted
 reverse proxy. Disable HTTP authoritative updates. The proxy must overwrite
-`X-RIRRd-Client` with its immediate client address and expose only GET
-`/v1/whois/`, GET `/v1/irr/objects` and POST `/graphql/`. A development build
-with RPKI configured also permits the exact GET paths `/v1/rpki/status`,
-`/v1/rpki/validate`, `/v1/rpki/roas` and `/v1/rpki/aspa`; proxy only the capabilities you enable.
-Never expose `/ui/*`.
+`X-RIRRd-Client` with its immediate client address. Allow only enabled
+methods and paths. Basic queries use GET `/v1/whois/`, GET `/v1/irr/objects`
+and POST `/graphql/`. With RPKI configured, allow GET `/v1/rpki/status`,
+`/v1/rpki/validate`, `/v1/rpki/roas` and `/v1/rpki/aspa` if needed.
+For [native prefix lists](operations/NATIVE_PREFIX_LISTS.md), restrict
+GET to `/api/prefix-lists` and supported `/{vendor}/{mode}/{target}`
+requests. Keep all other routes private, including `/ui/*`.
 Local monitoring without the forwarded header is excluded from the public budget.
 
 The default policy remains two requests/second with a 20-request burst, grouped by IPv4
@@ -74,7 +78,7 @@ Named source groups expand in order and deduplicate physical sources. They are
 query-only: aliases cannot authorize updates, identify a mirror, or widen HTTP
 source visibility. See [configuration and exact behavior](operations/SOURCE_ALIASES.md).
 
-The development branch adds indexed GraphQL object filters (`mntBy`, `memberOf`,
+Beta.6 supports indexed GraphQL object filters (`mntBy`, `memberOf`,
 `mbrsByRef`, `adminC`, `techC`, `zoneC`, `members`, `mpMembers`, `person`,
 `role`, `origin`) and WHOIS `!j` journal-range discovery.
 Inverse predicates intersect in one committed snapshot before applying the result
@@ -127,5 +131,6 @@ green subset as full parity.
 
 See the [beta.6 notes](releases/v0.1.0-beta.6.md) for the private authority,
 GraphQL, policy, signing and collector profiles. The [checklist](PUBLIC_BETA_CHECKLIST.md)
-records evidence and outstanding promotion steps. Browser account workflows
-and automatic message delivery are outside the private update profile.
+records the evidence available at each test date. Browser account workflows
+and local mail queues require a private authority, explicit configuration
+and separate operator review. The public registry remains read-only.

@@ -35,12 +35,13 @@ measured development evidence. Public registry deployment is authorized for
 the experimental UK node, hosted by HYEHOST LLC.
 
 IRR-derived routing filters and cryptographic RPKI origin validation are
-complementary. The tagged beta.5 release is IRR-only. Development builds offer
+complementary. Beta.5 was IRR-only. Beta.6 offers
 optional validation or trusted-export ingestion, report-only query status and
 RTR, with separate refresh work and explicit resource budgets. See
-[RPKI operation](operations/RPKI.md). Validation does not silently suppress IRR
-records or change authoritative policy. BIRD/FRR consume generated policy and
-router validation data; RIRRd does not manage BGP sessions.
+[RPKI operation](operations/RPKI.md). WHOIS and GraphQL keep invalid
+routes visible by default. The native generator excludes invalid origins
+when RPKI is configured. Authoritative checks are opt-in per source.
+Operators manage BGP sessions separately in BIRD or FRR.
 
 See [router integration](operations/ROUTER_INTEGRATION.md),
 [small-host operation](operations/SMALL_HOSTS.md), and

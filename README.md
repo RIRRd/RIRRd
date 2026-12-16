@@ -1,14 +1,14 @@
 # RIRRd
 
-**[Beta.6 candidate](docs/releases/v0.1.0-beta.6.md)** · [MIT license](LICENSE) · [Project website](https://rirrd.net/)
+**[Beta.6](docs/releases/v0.1.0-beta.6.md)** · [MIT license](LICENSE) · [Project website](https://rirrd.net/)
 · [Community tools](https://irrd.tools/) · [Beta status](docs/BETA_STATUS.md)
 
 A Rust Internet Routing Registry daemon with embedded storage, bounded WHOIS,
 HTTP and GraphQL queries and a self-hosted console. PostgreSQL and Redis are not runtime dependencies. The project aims
 to make running an IRR service practical on smaller Linux hosts.
 
-**Development is on 0.1.0-beta.6.** The last published package is
-[beta.5](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.5).
+[**Download 0.1.0-beta.6**](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6)
+or [try the public read-only service](docs/operations/PUBLIC_ROUTER_QUERIES.md).
 The compatibility suite runs against official IRRd 4.5.4 and 4.5.6.
 Read the [GraphQL results](docs/compatibility/GRAPHQL_456.md),
 [release checklist](docs/PUBLIC_BETA_CHECKLIST.md),
@@ -32,7 +32,7 @@ We respect their work and welcome different approaches to the same problem.
 
 RIRRd is an independent implementation. Protocol compatibility work uses official
 IRRd as its reference; compatibility claims are limited to the documented tests
-and evidence. The optional development RPKI layer uses attributed, pinned
+and evidence. The optional RPKI layer uses attributed, pinned
 validator, export and RTR crates from
 [paradoxnetworks/rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
 
@@ -62,14 +62,14 @@ Start with [self-hosting](docs/operations/GETTING_STARTED.md),
 [API commands](docs/operations/API_COMMANDS.md),
 [local monitoring](docs/operations/MONITORING.md), [passive BGP observations](docs/operations/BGP_OBSERVATIONS.md), and
 [BIRD/FRR integration](docs/operations/ROUTER_INTEGRATION.md).
-The tagged beta.5 release focuses on IRR hosting. The `dev` branch adds optional
-RPKI repository validation or trusted-export ingestion, optional invalid-route
-filtering, selected authoritative route checks and RTR. These features require explicit configuration and are not in beta.5
-packages. See [RPKI operation](docs/operations/RPKI.md) and
+
+Beta.6 can validate RPKI repositories or ingest a trusted export. Operators
+can opt into query filtering, authoritative route checks on selected sources
+and an RTR listener. See [RPKI operation](docs/operations/RPKI.md) and
 [query status semantics](docs/compatibility/RPKI_QUERY_STATUS.md).
 
 See [source acquisition and mirror retries](docs/operations/SOURCE_ACQUISITION.md)
-for the development download workflow and [21-source measurements](docs/benchmarks/SET_PATHS_2026_12_15.md)
+for the download workflow and [21-source measurements](docs/benchmarks/SET_PATHS_2026_12_15.md)
 for the performance results, comparison fixtures and limits.
 
 ## Contributions and AI disclosure
@@ -87,7 +87,7 @@ With `http_listen` configured, open `/ui/` on that loopback listener. The bundle
 read-only dashboard queries the same local WHOIS/GraphQL APIs, shows source and
 replication status, and displays optional `[node]` name/location/sponsor labels.
 No Node process or external page assets are required. Missing freshness remains
-unreported. Check each source's actual age. Development builds provide a
+unreported. Check each source's actual age. Beta.6 provides a
 [private authority and account UI](docs/operations/AUTHORITY.md) on a
 separate opt-in listener. The public community service hosts a read-only registry at irrd.tools.
 Its node directory and submission service are deployed separately from the daemon.
@@ -108,9 +108,9 @@ isolated website checks, source coverage and dependency audit. Reports include
 individual JSON/JUnit outcomes and retained failure logs. Short RPSL/NRTMv3 fuzz
 runs and container smoke checks also run per push/PR. Read [the testing guide](docs/TESTING.md)
 or inspect [the recorded verification page](https://rirrd.net/testing/).
-The [latest optimization checkpoint](docs/benchmarks/OPTIMIZATION_2026_11_04.md)
+The [4 November optimization checkpoint](docs/benchmarks/OPTIMIZATION_2026_11_04.md)
 records exact artifacts, constrained-host measurements and observed trade-offs.
-The [current development review](docs/compatibility/DEVELOPMENT_REVIEW_2026_11_05.md)
+The [5 November development review](docs/compatibility/DEVELOPMENT_REVIEW_2026_11_05.md)
 records query memory bounds, authorization/concurrency fixes, indexed API additions
 and before/after measurements, including unchanged or lower normal-query rates.
 The [full-catalog storage checkpoint](docs/benchmarks/STORAGE_FULL_2026_11_05.md)
@@ -128,10 +128,11 @@ python3 tools/testing/run.py --profile web --out /tmp/rirrd-web
 
 ## Install a Linux beta
 
-[Release packages](https://github.com/RIRRd/RIRRd/releases) support Linux x86-64
+[Beta.6 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6) support Linux x86-64
 and ARM64. See [installation and configuration](docs/operations/GETTING_STARTED.md).
 For beta.6 and later, [authenticate the installer](docs/releases/v0.1.0-beta.6.md#installing-a-published-tag)
-before running it. It checks provenance and SHA-256 for the selected package.
+before running it. It verifies provenance for the package and checksum manifest
+against the release workflow and tag, then checks the package SHA-256 digest.
 Use `--download-only` for inspection. Service startup is always explicit.
 
 ## Local evaluation
@@ -231,7 +232,7 @@ cargo run --locked -- --config examples/irrd.toml export snapshot --source EXAMP
 Export reads one committed view, writes raw objects to a temporary file, then publishes it without overwriting an existing file. You can import the snapshot into a new database configured for that source. This source-level round trip carries the stored RPSL, with blank object separators added as needed. Use the full database backup below when you need replication and recovery metadata.
 
 Use the example on a trusted local machine. Keep database and snapshot files private because stored raw text can contain maintainer credentials. Public WHOIS rendering removes `auth` and supplied `rpki-ov-state` fields.
-On explicitly configured development builds, a fresh validator view can append
+When RPKI is configured, a fresh validator view can append
 a generated route status; it does not trust the supplied attribute.
 
 ## Full database backup and restore
@@ -255,7 +256,7 @@ With `http_listen` enabled, send a URL-encoded WHOIS command in the `q` paramete
 ## GraphQL
 
 Set `http_listen = "127.0.0.1:8080"` in TOML and send JSON by POST to
-`/graphql/` with a `query` field. Development builds support the
+`/graphql/` with a `query` field. Beta.6 supports the
 [IRRd 4.5.6 query schema](docs/compatibility/GRAPHQL_456.md), including
 all 19 RPSL classes, resource and status filters, contact traversal and
 bounded pages. `asnPrefixes` and `asSetPrefixes` return routing prefixes.
@@ -408,9 +409,10 @@ Route creation also checks the same-source parent when one exists. Exact or smal
 
 Configure `[authoritative_scope]` with `prefixes`, `asns` or both to reject overlapping routes and excluded origin ranges. Its `exempt_sources` applies only to scope. These policies apply to new and modified authoritative routes and leave existing and mirrored query results visible.
 
-The old authoritative ROA-file admission settings are unsupported. Optional
-[development RPKI support](docs/operations/RPKI.md) reports validation status
-without changing authoritative admission, stored objects or default query visibility.
+The old authoritative ROA-file admission settings are unsupported.
+[Optional RPKI validation](docs/operations/RPKI.md) leaves stored objects
+and default query visibility unchanged. To enforce origin checks on route
+writes, explicitly select sources with `authoritative_rpki_sources`.
 
 The submission applies atomically. Run `source history --source EXAMPLE` offline to read recent committed identities and actions. The history omits passwords, hashes and object bodies.
 
@@ -441,12 +443,20 @@ The [100,000-object Linux synthetic comparison](docs/benchmarks/LINUX_SYNTHETIC_
 
 ## Experimental public test service
 
-The live dashboard is https://irrd.tools/dashboard/ and read-only TCP WHOIS/bgpq4
-uses `irrd.tools:43`. Inspect the dashboard's loaded sources, missing feeds and
-snapshot times before testing. Fifteen sources follow NRTMv3 every sixty seconds; six use daily snapshots.
-Submissions and administration are not public; full parity and production
-qualification remain incomplete. See the [router guide](docs/operations/ROUTER_INTEGRATION.md)
-and [live deployment guide](docs/STATUS.md). Public IPv4/IPv6 and AS-set commands are in the [public query guide](docs/operations/PUBLIC_ROUTER_QUERIES.md).
+Use `irrd.tools:43` for read-only TCP WHOIS and bgpq4. The
+[UK node dashboard](https://irrd.tools/dashboard/) covers 21 sources and all
+19 standard classes. The node follows 14 NRTMv3 journals and checks seven
+snapshots, including the pinned NESTEGG archive at serial 49. Check
+[source freshness](docs/BETA_STATUS.md) and
+[RPKI coverage](https://irrd.tools/v1/rpki/status) separately.
+
+WHOIS and GraphQL report origin validation status and keep invalid routes
+visible. The [native prefix lists](docs/operations/NATIVE_PREFIX_LISTS.md)
+exclude invalid origins. Inspect the [read-only APIs](docs/operations/API_COMMANDS.md)
+and [router examples](docs/operations/PUBLIC_ROUTER_QUERIES.md) before
+generating policy. Registry updates, administration and mail processing are
+private installation features. Full parity and production qualification
+remain incomplete.
 
 `http_sources` optionally restricts HTTP WHOIS/GraphQL to a nonempty subset of
 `sources`. TCP uses the full source list. This supports per-source distribution

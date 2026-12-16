@@ -2,9 +2,8 @@
 
 Current implementation, migration and test evidence: [development status](../STATUS.md).
 
-> Release versus development: experimental embedded RPKI was removed in beta.2
-> on 4 November 2026, and tagged beta.5 remains IRR-only. Development builds now
-> have [optional RPKI validation, query status and RTR](../operations/RPKI.md).
+> Experimental embedded RPKI was removed in beta.2 on 4 November 2026.
+> Beta.5 was IRR-only. Beta.6 includes [optional RPKI validation, query status and RTR](../operations/RPKI.md).
 > Earlier measurements and commands remain historical evidence; they do not
 > qualify the new interface. The retired ROA-file setting remains unsupported. See [route admission](RPKI_QUERY_STATUS.md) for the current policy.
 > See [beta status](../BETA_STATUS.md) for release scope and current gaps.
@@ -37,7 +36,7 @@ open until the stated behaviour and safety checks are demonstrated.
 
 ## Current development
 
-For the December 16 candidate use [GraphQL parity](GRAPHQL_456.md),
+For beta.6 use [GraphQL parity](GRAPHQL_456.md),
 [writer migration](WRITER_MIGRATION.md), [publication](../operations/NRTMV4_PUBLISHER.md)
 and [policy and distribution](../operations/PUBLIC_VIEWS.md). Earlier dated
 sections describe the historical builds used for those measurements.
@@ -49,7 +48,7 @@ flags, matching 4.5.6. In 4.5.4 those fields caused errors. Physical sources
 still report explicit flags. Updates can opt into the new
 `authoritative_rpki_sources` check. The retired file settings remain invalid.
 
-Development-only RPKI support validates repositories or ingests trusted JSON,
+Optional RPKI support in beta.6 validates repositories or ingests trusted JSON,
 publishes fresh origin/ASPA status and optional RTR, and pins one validator view
 per request. [WHOIS/GraphQL status](RPKI_QUERY_STATUS.md) is report-only by default.
 Operators may enable invalid-route suppression with session and GraphQL
@@ -70,12 +69,12 @@ full-data checks, deployed HTTPS regression and measured performance trade-offs.
 Beta.4 adds authenticated `inetnum`, `inet6num` and `irt` updates, bringing the
 bounded authoritative profile to 18 of the 19 retained classes. The shared
 synthetic corpus and normal CLI/HTTP decisions are documented in
-[allocation/IRT qualification](AUTHORITATIVE_ALLOCATIONS.md). Development builds
-add [authenticated key-cert registration](AUTHORITATIVE_KEY_CERT.md), the
+[allocation/IRT qualification](AUTHORITATIVE_ALLOCATIONS.md). Beta.6
+adds [authenticated key-cert registration](AUTHORITATIVE_KEY_CERT.md), the
 nineteenth class. [Detached CLI signatures](SIGNED_CLI_UPDATES.md) require
 explicit delegation. [Signed mail](OFFLINE_SIGNED_MAIL.md) stages local
 notification reports. [Local accounts](LOCAL_ACCOUNTS.md) support migration,
-MFA, scoped API credentials and revocation. Additional development options
+MFA, scoped API credentials and revocation. Additional private options
 include a [signed browser editor](ACCOUNT_PORTAL.md), [mail intake](MAIL_INTAKE.md)
 and [private administration](../operations/AUTHORITY.md).
 
@@ -192,7 +191,7 @@ establish full authoritative attribute/reference validation, account workflows,
 OpenPGP or scoped-token authorization, notifications, NRTMv4 server scheduling,
 event streams, complete query parity or sustained-load release qualification.
 RPKI was outside the IRR-only scope for this recorded checkpoint. Current
-development support is described above and does not change its test evidence.
+beta.6 support is described above and does not change its test evidence.
 
 ## Scheduled mirror peer admission — 4 November 2026
 
@@ -306,7 +305,7 @@ includes cases for each behavior. [WHOIS manual][whois] ·
 | Maintainer authorization | [Database changes manual][changes], [object validation][validation], [RFC 2725][2725], [RFC 9580][9580] | Match old/new `mnt-by`, parent and route requirements, overrides, PGP signatures and key-certs, legacy password formats and their configured policy, API key scope and account authentication. | Bound total verification work and hash cost, including legacy stored hashes. Prevent cross-source authorization and strip credentials. | Permission matrix, known hashes, invalid signatures and UUIDs, source isolation and bounded-work tests from v4.5.4 security fixes. | [Local MFA](LOCAL_ACCOUNTS.md), [operator override](../operations/AUTHORITATIVE_OVERRIDE.md), delegated signatures and tokens. Prior web sessions require re-enrollment. |
 | Protected names, references and suspension | [Object validation][validation], [suspension][suspension] | Validate strong and weak references. Protect deleted person, role and maintainer names. Support protected-name override, maintainer suspension and reactivation with status/journal handling. | Enforce operator-only controls and preserve audit history. | Oracle cases for attempted name takeover, in-use deletes, overrides and suspension/reactivation. | [Atomic suspension and restore](../operations/AUTHORITY.md) with current route checks. Reserved identities cannot be reclaimed by override. |
 | Notifications and history | [Database changes manual][changes], [web UI][ui], [RFC 5322][5322] | Match submission result format, contact discovery, notification reason, auth redaction and source-scoped change history. | Validate and unfold email headers safely, scope historical access and bound deliveries. | Recipient, malformed mail, multi-address header, cross-source history and repeat-notification tests. | [Transactional mail plans](MAIL_INTAKE.md), local relay worker and journal. Reports are compact and delivery requires a trusted MTA. |
-| ROA ingestion and ROV | [RPKI integration][rpki], [RFC 6811][6811], [RFC 8481][8481], [RFC 9582][9582] | Periodically ingest validator JSON, atomically recompute valid/invalid/not-found and handle maxLength and ASN 0. Apply source exceptions, pseudo-source `RPKI`, `rpki-ov-state`, update checks and optional notifications. | Validate input and preserve last coherent dataset on fetch or parse failure. Reject a conflicting real `RPKI` source when enabled. | Compare overlaps, IP families, no covering ROA, AS mismatch, ASN 0, maxLength, exclusions, pseudo-objects and outage/recovery. | Partial, development only. Optional repository validation or trusted JSON ingestion, fresh WHOIS/GraphQL status, explicit indexed status filters, origin/ASPA APIs and RTR are implemented; see [operation](../operations/RPKI.md) and [query tests](RPKI_QUERY_STATUS.md). Tagged beta.5 remains IRR-only. Invalid-route filtering and authoritative route admission are opt-in. The [projection](../operations/PUBLIC_VIEWS.md) supports synthetic routes and visibility transitions in a separate journal. No automatic validation mail. Supplied derived metadata is redacted. Historical validator evidence does not qualify the new interface. |
+| ROA ingestion and ROV | [RPKI integration][rpki], [RFC 6811][6811], [RFC 8481][8481], [RFC 9582][9582] | Periodically ingest validator JSON, atomically recompute valid/invalid/not-found and handle maxLength and ASN 0. Apply source exceptions, pseudo-source `RPKI`, `rpki-ov-state`, update checks and optional notifications. | Validate input and preserve last coherent dataset on fetch or parse failure. Reject a conflicting real `RPKI` source when enabled. | Compare overlaps, IP families, no covering ROA, AS mismatch, ASN 0, maxLength, exclusions, pseudo-objects and outage/recovery. | Partial in beta.6. Optional repository validation or trusted JSON ingestion, fresh WHOIS/GraphQL status, explicit indexed status filters, origin/ASPA APIs and RTR are implemented; see [operation](../operations/RPKI.md) and [query tests](RPKI_QUERY_STATUS.md). Beta.5 was IRR-only. Invalid-route filtering and authoritative route admission are opt-in. The [projection](../operations/PUBLIC_VIEWS.md) supports synthetic routes and visibility transitions in a separate journal. No automatic validation mail. Supplied derived metadata is redacted. Historical validator evidence does not qualify the new interface. |
 | Scope filtering | [Scope filtering][scope] | Apply configured ASN and prefix exclusions with per-source opt-outs. Update status, normal query visibility and journal transitions. | Keep override permission explicit and avoid leaking suppressed data into default exports. | Boundary, source exception and filter change comparisons. | [IPv4/IPv6 and ASN exclusions, source exemptions and independent diagnostic overrides](../operations/PUBLIC_VIEWS.md). |
 | Route preference and combined suppression | [Route preference][pref], [suppression overview][suppression] | Resolve conflicting route objects by configured source preferences and apply suppression consistently across query, export and journal surfaces. | Ensure consistent data version and prevent visible journal from diverging from visible objects. | Overlap/tie, preference changes, interaction with ROV/scope and source serial policy comparisons. | [Query-time policy and offline distribution journal](../operations/PUBLIC_VIEWS.md). Upstream serials remain separate. |
 
