@@ -95,3 +95,21 @@ withdrawal. Validation uses the publication identified in the report at
 replay time. It cannot attest to historical ROA or ASPA validity. An
 unlisted adjacent AS alone does not identify the commercial relationship
 or path direction. No live feed is enabled by this command.
+
+Use a private copy of the native validator JSON which was current during
+the inspection. The independent Python cross-check compares every
+announcement's provider relationship with the export, recomputes origin
+validation for retained rows and counts withdrawals of previously seen
+routes by collector and peer.
+
+~~~sh
+python3 tools/router-integration/verify_ris.py sample.jsonl export.json report.json
+~~~
+
+A 16 December 2026 replay of rrc00 used a 75,000-event sample over
+90 peers. All wire paths and NLRI matched. The capture had 189,546
+announcements, 11,106 withdrawals and 4,483 withdrawals of previously
+observed routes. Of the announcements, 12,441 had a listed adjacent
+provider and 1,203 had an unlisted one. The remaining 175,902 had
+insufficient evidence. Both 1,000-change windows passed independent
+checks, including an exact-prefix window with 258 withdrawals.

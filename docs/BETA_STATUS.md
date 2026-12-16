@@ -1,4 +1,7 @@
-# RIRRd 0.1.0-beta.5
+# RIRRd public beta status
+
+The latest published package is beta.5. See [beta.6](releases/v0.1.0-beta.6.md)
+for the development build and [release gates](PUBLIC_BETA_CHECKLIST.md) for evidence.
 
 RIRRd is beta software. It aims to reduce the resources needed for a self-hosted
 Internet Routing Registry. This beta
@@ -39,12 +42,16 @@ operator safeguards and the distinction between a successful poll and fresh data
 
 ## Known gaps
 
-Accounts, scoped API tokens, override/suspension controls, maintainer provisioning,
-PGP/MIME and inline signatures, remaining attribute/reference behavior, mail submission and
-notification workflows need further parity work. Support for a class does not
-mean every upstream attribute or lifecycle is implemented. NRTMv4
-publication, scheduling, rollover, retention, recovery and bidirectional upstream
-interoperability are incomplete. Broader WHOIS/GraphQL behavior, live scope/route-preference suppression and journal transitions remain open.
+The [local authority profile](compatibility/WRITER_MIGRATION.md)
+covers scoped tokens, operator MFA, identity pinning, verified revocations
+and offline signed mail. Browser account enrollment, unattended mailbox
+operation, inline signatures, full suspension and override workflows and
+SMTP delivery remain outside this profile. The [GraphQL comparison](compatibility/GRAPHQL_456.md)
+records the unavailable write timestamps and query bounds. Signed
+[NRTMv4 publication](operations/NRTMV4_PUBLISHER.md) and
+[distribution journal generation](operations/PUBLIC_VIEWS.md) run offline.
+Schedule and serve those files separately. Check per-source age and RPKI
+coverage when deciding whether to use a node.
 
 The recorded 100,000-object benchmark uses historical tested commits, IRR-only
 profiles and synthetic data. It does not establish current release capacity. Linux x86-64 and ARM64 checks must be assessed

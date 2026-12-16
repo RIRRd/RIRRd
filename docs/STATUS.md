@@ -24,8 +24,8 @@ RTR listener. Without configuration these features are disabled. A request pins
 one validator generation with its registry view. Invalid routes remain visible
 by default. Expired or unavailable validation does not become a `not_found`
 result. An independent, opt-in `authoritative_rpki_sources` policy checks
-new or changed routes against a current publication. The retired raw file
-settings, IRRd pseudo-source and journal transitions remain unsupported.
+new or changed routes against a current publication. Generate [synthetic routes and a separate public journal](operations/PUBLIC_VIEWS.md)
+to distribute visibility changes. Retired raw file settings remain unsupported.
 See [RPKI operation](operations/RPKI.md) and
 [WHOIS/GraphQL semantics](compatibility/RPKI_QUERY_STATUS.md).
 
@@ -116,6 +116,7 @@ state, saturated-worker rejection, response-size/deadline handling and normal
 CLI/HTTP query checks. Read actual per-commit CI results rather than treating a
 green subset as full parity.
 
-Remaining work includes account/OpenPGP/token/mail flows, broader class/reference
-and query behavior, NRTMv4 publication and live recovery qualification, live
-scope and route preference semantics, and sustained release qualification.
+See the [beta.6 notes](releases/v0.1.0-beta.6.md) for the private authority,
+GraphQL, policy, signing and collector profiles. The [checklist](PUBLIC_BETA_CHECKLIST.md)
+records evidence and outstanding promotion steps. Browser account workflows
+and automatic message delivery are outside the private update profile.

@@ -1,15 +1,17 @@
 # RIRRd
 
-**Beta 0.1.0-beta.5** · [MIT license](LICENSE) · [Project website](https://rirrd.net/)
+**[Beta.6 candidate](docs/releases/v0.1.0-beta.6.md)** · [MIT license](LICENSE) · [Project website](https://rirrd.net/)
 · [Community tools](https://irrd.tools/) · [Beta status](docs/BETA_STATUS.md)
 
 A Rust Internet Routing Registry daemon with embedded storage, bounded WHOIS,
 HTTP and GraphQL queries and a self-hosted console. PostgreSQL and Redis are not runtime dependencies. The project aims
 to make running an IRR service practical on smaller Linux hosts.
 
-**This is beta software. Full IRRd parity and production qualification remain
-incomplete.** The baseline is official IRRd v4.5.4 at
-`8e8080dab744a348b7d0e6efcb53f403301dd075`. Check the
+**Development is on 0.1.0-beta.6.** The last published package is
+[beta.5](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.5).
+The compatibility suite runs against official IRRd 4.5.4 and 4.5.6.
+Read the [GraphQL results](docs/compatibility/GRAPHQL_456.md),
+[release checklist](docs/PUBLIC_BETA_CHECKLIST.md),
 [compatibility matrix](docs/compatibility/IRRD_FEATURE_MATRIX.md),
 [known gaps](docs/BETA_STATUS.md) and [development status](docs/STATUS.md).
 The MIT-licensed source and public issue tracker are hosted at
@@ -374,7 +376,10 @@ timeout_seconds = 600
 - One NRTMv4 poll at a time stages and verifies signed files outside the writer lock. `max_snapshot_bytes` independently bounds the combined compressed size and the combined decoded size. Downloads stream into a single private file per reference. Allow temporary space for the compressed files plus space for the database transaction. Shutdown cancels queued work and checks for cancellation between reads and records. In-flight network operations can wait for their timeout. A durable commit already in progress finishes before exit.
 - `/ui/mirrors.json` exposes `nrtm4_session_id` and reports the committed version as `serial`. The `rirrd_mirror_*` metrics track progress, failures and retries. Check the session before comparing versions across a rollover.
 
-NRTMv4 server publication and end-to-end interoperability with a live upstream remain open.
+Use the [offline NRTMv4 publisher](docs/operations/NRTMV4_PUBLISHER.md)
+for signed public snapshots and retained deltas. See
+[public views](docs/operations/PUBLIC_VIEWS.md) for query scope, route
+preference and a separate distribution journal including RPKI-derived routes.
 
 ## Authoritative submissions
 
@@ -382,7 +387,13 @@ Set `authoritative_sources = ["EXAMPLE"]` alongside `sources` in TOML. Bootstrap
 
 Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`. Pipe one password per line to standard input. Use `--delete` when every record in the file is a deletion. The supported write profile covers person, role, organisation, inetnum, inet6num, irt, key-cert, route, route6, AS-set, route-set, filter-set, peering-set, rtr-set, inet-rtr, aut-num, AS-block and domain creation, modification and deletion, and existing-maintainer changes. Operators bootstrap the first maintainer. AS-blocks can then be managed through authenticated updates. Domain objects require strong admin-c, tech-c and zone-c references and store delegation descriptions without changing DNS. New autonomous system records require authentication against the narrowest covering AS-block in the same source. Missing or equally specific overlapping AS-blocks cause creation to fail. Validation of aut-num identities and route origins rejects AS0, AS23456, AS65535 and AS4294967295 and accepts private-use ASNs. Authentication requires bounded `BCRYPT-PW` verification. An update requires a valid maintainer for both the existing and proposed record. A maintainer update also verifies the proposed credentials. Strong references are checked and can prevent deletion. New AS-, route-, filter-, peering- and router-sets require a leading ASN in their names. Creation also requires authentication against the same-source parent `aut-num` when it exists.
 
-Development builds support [OpenPGP public key registration](docs/compatibility/AUTHORITATIVE_KEY_CERT.md) through these same authenticated interfaces. Submit one armored public key in the `certif` fields. RIRRd verifies self-signatures and derives the owners and full fingerprint. Registration alone grants no privileges. Operators can separately enable [detached signatures for offline updates](docs/compatibility/SIGNED_CLI_UPDATES.md) using explicit per-source delegations and a current source serial.
+Operators can enable [key registration and revocation](docs/compatibility/AUTHORITATIVE_KEY_CERT.md),
+[detached signatures](docs/compatibility/SIGNED_CLI_UPDATES.md),
+[offline signed mail](docs/compatibility/OFFLINE_SIGNED_MAIL.md) or
+[local MFA and scoped API tokens](docs/compatibility/LOCAL_ACCOUNTS.md).
+Registration alone grants no write access. Follow the
+[writer migration guide](docs/compatibility/WRITER_MIGRATION.md) before
+transferring permissions from another authority.
 
 Route creation also checks the same-source parent when one exists. Exact or smallest enclosing address allocations take precedence over the closest strict covering route. Ambiguous equally specific parents reject creation. The authoritative parser requires unambiguous CIDR syntax and rejects AS0, default routes and unspecified host routes. Aggregate policy attributes are outside the supported profile.
 
