@@ -334,7 +334,7 @@ pub struct Store {
     query_gate: Arc<RwLock<()>>,
     legacy_md5_sources: HashSet<String>,
     accounts: Option<(crate::accounts::Config, std::path::PathBuf)>,
-    suspension_hash: Option<String>,
+    suspension_hash: Option<zeroize::Zeroizing<String>>,
     operator: Option<Arc<crate::submission_http::Operator>>,
     key_lifecycle_sources: HashSet<String>,
     route_policy: RoutePolicy,

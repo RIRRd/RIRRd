@@ -39,60 +39,13 @@ pub(crate) fn load_operator(
                 .all(|s| config.sources.contains(s)),
         "authoritative override requires private authoritative HTTP"
     );
-    ensure!(
-        path.symlink_metadata()?.is_file(),
-        "invalid authoritative override file"
-    );
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && (60..=62).contains(&meta.len()),
-        "invalid authoritative override file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            meta.mode() & 0o077 == 0 && meta.nlink() == 1,
-            "authoritative override file must be private"
-        );
-    }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(63));
-    file.take(63).read_to_end(&mut bytes)?;
-    let data =
-        std::str::from_utf8(&bytes).map_err(|_| anyhow!("invalid authoritative override hash"))?;
-    let hash = data
-        .strip_suffix("\r\n")
-        .or_else(|| data.strip_suffix('\n'))
-        .unwrap_or(data);
-    ensure!(
-        hash.len() == 60
-            && hash.is_ascii()
-            && matches!(&hash[..4], "$2b$" | "$2y$" | "$2a$")
-            && hash[4..6].bytes().all(|b| b.is_ascii_digit())
-            && hash.as_bytes()[6] == b'$',
-        "invalid authoritative override hash"
-    );
-    let parsed: bcrypt::HashParts = hash
-        .parse()
-        .map_err(|_| anyhow!("invalid authoritative override bcrypt hash"))?;
-    ensure!(
-        (10..=14).contains(&parsed.get_cost()),
-        "unsupported authoritative override hash work factor"
-    );
+    let hash = load_hash(path)?;
     ensure!(
         suspension.is_none_or(|other| other.get(4..) != Some(&hash[4..])),
         "authoritative override and suspension require separate credentials"
     );
     Ok(Some(Operator {
-        hash: Zeroizing::new(hash.to_owned()),
+        hash: Zeroizing::new(hash),
         sources: config.authoritative_sources.clone(),
     }))
 }
@@ -236,3 +189,54 @@ impl Approval {
 #[cfg(test)]
 #[path = "submission_operator_tests.rs"]
 mod tests;
+
+pub(crate) fn load_hash(path: &Path) -> Result<String> {
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "invalid administrative file"
+    );
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && (60..=62).contains(&meta.len()),
+        "invalid administrative file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.mode() & 0o077 == 0 && meta.nlink() == 1,
+            "administrative file must be private"
+        );
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(63));
+    file.take(63).read_to_end(&mut bytes)?;
+    let data = std::str::from_utf8(&bytes).map_err(|_| anyhow!("invalid administrative hash"))?;
+    let hash = data
+        .strip_suffix("\r\n")
+        .or_else(|| data.strip_suffix('\n'))
+        .unwrap_or(data);
+    ensure!(
+        hash.len() == 60
+            && hash.is_ascii()
+            && matches!(&hash[..4], "$2b$" | "$2y$" | "$2a$")
+            && hash[4..6].bytes().all(|b| b.is_ascii_digit())
+            && hash.as_bytes()[6] == b'$',
+        "invalid administrative hash"
+    );
+    let parsed: bcrypt::HashParts = hash
+        .parse()
+        .map_err(|_| anyhow!("invalid administrative bcrypt hash"))?;
+    ensure!(
+        (10..=14).contains(&parsed.get_cost()),
+        "unsupported administrative hash work factor"
+    );
+    Ok(hash.to_owned())
+}

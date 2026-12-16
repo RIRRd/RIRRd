@@ -159,6 +159,9 @@ enum Command {
     Server {
         #[command(flatten)]
         authority: Box<AuthorityServices>,
+        /// Separate bcrypt file enabling private operator submissions.
+        #[arg(long)]
+        authoritative_override_hash_file: Option<PathBuf>,
         /// Private bcrypt override file for /v1/suspension/ only.
         #[arg(long)]
         suspension_hash_file: Option<PathBuf>,
@@ -821,6 +824,7 @@ fn main() -> Result<()> {
 
         Command::Server {
             authority,
+            authoritative_override_hash_file,
             suspension_hash_file,
             prefix_lists,
             rpki_rov_filter,
@@ -835,33 +839,15 @@ fn main() -> Result<()> {
                         && config.http_listen.is_some_and(|a| a.ip().is_loopback()),
                     "suspension requires private authoritative HTTP"
                 );
-                let meta = file.symlink_metadata()?;
-                ensure!(
-                    meta.is_file() && meta.len() <= 80,
-                    "invalid suspension hash file"
-                );
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    ensure!(
-                        meta.mode() & 0o077 == 0 && meta.nlink() == 1,
-                        "suspension hash must be private"
-                    );
-                }
-                let hash = fs::read_to_string(&file)?
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned();
-                let parsed: bcrypt::HashParts = hash
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid suspension bcrypt hash"))?;
-                ensure!(
-                    (10..=14).contains(&parsed.get_cost()),
-                    "unsupported suspension hash work factor"
-                );
-                Some(hash)
+                Some(submission_http::load_hash(&file)?)
             } else {
                 None
             };
+            let operator = submission_http::load_operator(
+                &config,
+                authoritative_override_hash_file.as_deref(),
+                suspension.as_deref(),
+            )?;
             config.rpki_rov_filter |= rpki_rov_filter;
             ensure!(
                 !config.rpki_rov_filter || config.rpki.is_some(),
@@ -889,6 +875,7 @@ fn main() -> Result<()> {
                     config.database_cache_bytes(),
                 )?
                 .with_suspension(suspension)
+                .with_authoritative_override(operator)
                 .with_accounts(config.accounts.clone(), &config.database)
                 .with_key_lifecycle(config.key_lifecycle_sources.clone())
                 .with_legacy_md5_sources(config.legacy_md5_sources.clone())

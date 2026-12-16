@@ -113,7 +113,7 @@ pub(super) fn check_rebase(write: &WriteTransaction, source: &str) -> Result<()>
 
 impl Store {
     pub(crate) fn with_suspension(mut self, hash: Option<String>) -> Self {
-        self.suspension_hash = hash;
+        self.suspension_hash = hash.map(zeroize::Zeroizing::new);
         self
     }
     pub(crate) fn suspension_enabled(&self) -> bool {
@@ -121,7 +121,8 @@ impl Store {
     }
     pub(crate) fn check_suspension_password(&self, password: &str) -> bool {
         (15..=72).contains(&password.len())
-            && !password.as_bytes().contains(&0)
+            && !password.trim().is_empty()
+            && !password.chars().any(char::is_control)
             && self
                 .suspension_hash
                 .as_ref()

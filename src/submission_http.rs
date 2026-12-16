@@ -2,7 +2,7 @@
 
 #[path = "submission_operator.rs"]
 mod operator;
-pub(crate) use operator::{Approval, Operator, load_operator};
+pub(crate) use operator::{Approval, Operator, load_hash, load_operator};
 
 use std::{collections::HashSet, future::poll_fn, pin::Pin, sync::Arc, time::Duration};
 
@@ -300,6 +300,9 @@ struct SuspensionBatch {
 }
 
 async fn suspension(State(state): State<HttpState>, request: Request) -> Response {
+    if !operator::direct(&request) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Ok(body_slot) = state.body_slots.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
