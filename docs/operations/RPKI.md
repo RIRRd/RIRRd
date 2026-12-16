@@ -1,8 +1,33 @@
 # Optional origin validation and RTR
 
-This is a development feature. Check that your build has the `rpki` subcommand.
-The tagged beta.5 release predates this interface. Without configuration the server
-does no validation, opens no RTR socket and exposes no RPKI HTTP routes.
+RPKI support is optional in beta.6. Without configuration the server does
+no validation, opens no RTR socket and exposes no RPKI HTTP routes.
+Beta.5 predates this interface.
+
+## Check the public UK node
+
+Use these read-only HTTPS endpoints to inspect the current publication
+and validate one prefix and origin. The [API guide](API_COMMANDS.md)
+also covers querying ROAs and ASPA providers.
+
+```sh
+curl -fsS 'https://irrd.tools/v1/rpki/status'
+curl -fsS 'https://irrd.tools/v1/rpki/validate?prefix=1.0.0.0%2F24&asn=13335'
+```
+
+Inspect `available` and `degraded` together. A usable publication can
+have incomplete coverage. Check `generated`, `valid_until`,
+`unsynced_repositories` and `repository_health` for timing and publisher
+failures. Interpret `not_found` within that view. Check
+[registry freshness](https://irrd.tools/dashboard/#sources) separately.
+
+Public WHOIS and GraphQL report origin status and keep invalid routes
+visible. [Native prefix lists](NATIVE_PREFIX_LISTS.md) exclude invalid
+origins, allow unknown origins and fail with HTTP 503 when the validator
+view is unavailable or expires during generation. The public profile
+provides no RTR listener or authoritative submissions.
+
+## Configure your own server
 
 A separate process validates repositories or downloads a trusted JSON export.
 The IRR server reads that local publication. Mirror transactions, persisted

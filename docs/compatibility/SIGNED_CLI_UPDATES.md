@@ -1,6 +1,6 @@
 # Detached OpenPGP signatures for offline changes
 
-Development builds provide an opt-in `signed-update` command. It accepts one
+Beta.6 provides an opt-in `signed-update` command. It accepts one
 RPSL record and one detached binary signature. Only a separately authorized
 maintainer can use a registered key. The normal password-based `update` command,
 HTTP handlers and public query interfaces are independent. A separate

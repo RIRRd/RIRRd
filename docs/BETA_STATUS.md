@@ -1,12 +1,13 @@
 # RIRRd public beta status
 
-The latest published package is beta.5. See [beta.6](releases/v0.1.0-beta.6.md)
-for the development build and [release gates](PUBLIC_BETA_CHECKLIST.md) for evidence.
+[Download 0.1.0-beta.6](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6).
+Follow the [tag-pinned verification procedure](releases/v0.1.0-beta.6.md#installing-a-published-tag)
+to check the installer, package and checksum manifest against the release
+workflow and verify the package digest.
 
-RIRRd is beta software. It aims to reduce the resources needed for a self-hosted
-Internet Routing Registry. This beta
-is useful for isolated evaluation and read-only public tests; it is not a claim
-of full IRRd parity, security qualification or production readiness.
+RIRRd is beta software for isolated evaluation and read-only public tests.
+Full IRRd parity, security qualification and production readiness remain open.
+See the [release checklist](PUBLIC_BETA_CHECKLIST.md) for dated test evidence.
 
 ## Available for evaluation
 
@@ -15,26 +16,42 @@ of full IRRd parity, security qualification or production readiness.
   AS-set traversal and policy object browsing.
 - NRTMv3 mirroring with atomic updates and source serial tracking.
 - Snapshot import/export, verified backup/restore and bounded authoritative updates.
-- Beta.5 has authenticated updates for 18 standard classes, including IPv4/IPv6
-  allocations and IRT contacts. Development builds also support a bounded
-  [public key-cert profile](compatibility/AUTHORITATIVE_KEY_CERT.md) and opt-in
+- Beta.6 extends the 18-class private update profile in beta.5 with bounded
+  [key-cert registration](compatibility/AUTHORITATIVE_KEY_CERT.md) and opt-in
   [detached CLI signatures](compatibility/SIGNED_CLI_UPDATES.md).
+- [Native prefix lists](operations/NATIVE_PREFIX_LISTS.md) and optional
+  [RPKI validation](operations/RPKI.md) from repositories or a trusted export.
 - Coherent query snapshots during mirror commits, finite large-result budgets and
   explicit failures instead of successful partial routing lists.
 - Independent self-hosted console and separate community website at irrd.tools.
 - Source, activity, resource graphs from observed data.
 
-The public UK node now retains all 19 standard IRRd classes across 21 datasets.
-Fifteen sources follow NRTMv3 every sixty seconds; six use daily snapshots.
-The refreshed public catalog was activated on 2026-11-17 after verifying
-14,006,896 objects and their indexes. Subsequent totals change with live updates.
-This hosted dataset is separate from release packages and does not add
-authoritative authentication/account parity. Development follows the
-same source profile with independent storage and cursors, and tests unreleased
-engine changes separately. See live telemetry for current counts, serials and
-freshness. A source being loaded does not establish that its last check succeeded.
+## Public UK node
 
-Beta.5 fixes filtered RIPE NRTMv3 streams stopping at `poem`/`poetic-form`
+[irrd.tools](https://irrd.tools/dashboard/) serves all 19 standard IRRd classes
+across 21 sources. The registry offers read-only TCP WHOIS, HTTP WHOIS,
+GraphQL, [prefix lists and RPKI queries](operations/API_COMMANDS.md).
+Public submissions, mail updates, operator accounts and RTR are outside this
+profile. Self-hosted packages do not include the hosted data.
+
+| Update method | Sources |
+|---|---|
+| 14 NRTMv3 journals | ALTDB, ARIN, BBOI, BELL, CANARIE, IDNIC, LACNIC, NTTCOM, PANIX, RADB, REACH, RIPE, RIPE-NONAUTH, TC |
+| Six refreshable snapshots | AFRINIC, APNIC, INTERNAL, JPIRR, LEVEL3, REGISTROBR |
+| One pinned snapshot | NESTEGG, a retired six-object archive at serial 49 |
+
+The seven snapshot checks include verifying the NESTEGG archive against
+its pinned digest. Its serial stays fixed. Check the last successful
+refresh, source age and errors on the dashboard for each source. Check
+[validator coverage](https://irrd.tools/v1/rpki/status) independently.
+A loaded source can have a failed refresh, and an available validator can
+have incomplete repository coverage.
+
+The 2026-11-17 activation verified 14,006,896 objects and their indexes.
+That count describes the catalog at the time. Development tests use
+independent storage and cursors.
+
+Beta.5 fixed filtered RIPE NRTMv3 streams stopping at `poem`/`poetic-form`
 records. They are validated and excluded by the configured standard-class filter
 while the cursor advances. Other malformed records still fail atomically. See
 [source refresh and recovery](operations/SOURCE_RECOVERY.md) for package scope,
@@ -60,18 +77,18 @@ The recorded 100,000-object benchmark uses historical tested commits, IRR-only
 profiles and synthetic data. It does not establish current release capacity. Linux x86-64 and ARM64 checks must be assessed
 at the commits and environments documented in the source repository.
 
-## Release scope and development RPKI
+## RPKI policy
 
-The tagged beta.5 release is IRR-only. Earlier experimental RPKI components were
-removed in beta.2; beta.5 rejects their configuration. That release history does
-not describe the current `dev` interface.
+Beta.6 adds optional repository validation, trusted JSON export ingestion,
+configurable WHOIS and GraphQL status and filtering, HTTP validation queries
+and RTR. These require explicit configuration. Beta.5 was IRR-only. The
+experimental settings removed in beta.2 and old authoritative ROA-file
+admission settings remain unsupported. Use the [current guide](operations/RPKI.md).
 
-Development builds add optional repository validation, trusted JSON export
-ingestion, configurable WHOIS/GraphQL status and filtering, origin-validation HTTP queries and
-RTR. They are disabled without explicit configuration and are not in beta.5
-packages. Follow the [current RPKI guide](operations/RPKI.md), rather than old
-validator commands or authoritative ROA-file admission settings. Those admission
-settings remain unsupported.
+The public node uses report-only RPKI for WHOIS and GraphQL. Invalid routes
+remain visible. The native HTTP prefix generator excludes invalid origins,
+permits unknown origins and reports HTTP 503 if validation is unavailable.
+Check coverage and review the generated policy before use.
 
 Stored IRR objects, mirror serials and default route visibility remain independent
 of validation. An operator can require a current publication for authoritative
@@ -79,7 +96,7 @@ route writes on selected sources using `authoritative_rpki_sources`. For queries
 `rpkiRovFilter` reports the configured policy on physical sources. Alias
 flags are nullable as in IRRd 4.5.6.
 Supplied `rpki-ov-state` attributes are stripped from public output and rejected
-in authoritative updates. A configured development build generates WHOIS route
+in authoritative updates. A configured server generates WHOIS route
 status from a fresh validator view, and supports explicit GraphQL status filters;
 unavailable validation is distinct from `not_found`. See the
 [query contract](compatibility/RPKI_QUERY_STATUS.md).

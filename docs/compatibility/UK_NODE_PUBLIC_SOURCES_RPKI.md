@@ -3,8 +3,8 @@
 > Historical checkpoint: embedded RPKI and RTR were removed in beta.2 on
 > 4 November 2026. Validator measurements and commands below apply only to the
 > recorded historical source revisions and are not instructions for current
-> builds. Tagged beta.5 remains IRR-only; a different optional interface is now
-> available on `dev`. See [the current RPKI guide](../operations/RPKI.md).
+> builds. Beta.5 was IRR-only. Beta.6 provides a different optional
+> interface. See [the current RPKI guide](../operations/RPKI.md).
 
 The public node at **https://rirrd.co.uk/** now serves nineteen public IRR sources.
 It is **RIRRd UK 01**, hosted in the **United Kingdom by HYEHOST LLC**, as supplied

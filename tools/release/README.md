@@ -1,7 +1,7 @@
 # Beta publication
 
 The canonical repository is **RIRRd/RIRRd**.
-The [candidate release notes](../../docs/releases/v0.1.0-beta.6.md)
+The [release notes](../../docs/releases/v0.1.0-beta.6.md)
 cover version 0.1.0-beta.6.
 Use a reviewed PR into protected main. Never force-push main or bypass required
 reviews/checks. The first organization repository is initialized from the

@@ -6,7 +6,12 @@ bgpq4 1.12. The daemon never invokes a generator executable, contacts a router o
 changes its configuration. Review generated policy and retain a last-known-good
 copy before making changes to a network.
 
-## Enable on a development listener
+For a public preview, inspect [the UK node’s capabilities](https://irrd.tools/api/prefix-lists)
+and try the [read-only router examples](PUBLIC_ROUTER_QUERIES.md).
+The public generator excludes invalid origins even though public WHOIS
+and GraphQL report them.
+
+## Enable on your own listener
 
 The feature is off by default. Enable it for a server process with
 `rust-irrd --config irrd.toml server --prefix-lists`. Alternatively, add this
@@ -37,7 +42,7 @@ and refinement settings, limits and RPKI availability. Generated responses carry
 Each request pins its own IRR and validator view. Existing revision-aware set
 membership caching remains available.
 
-Use `GET /{vendor}/{mode}/{target}`. For example, on a development listener at
+Use `GET /{vendor}/{mode}/{target}`. For example, on a local listener at
 port 8080, try the following read-only queries after importing RIPE data.
 
 ```sh

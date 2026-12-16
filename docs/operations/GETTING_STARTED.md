@@ -3,23 +3,25 @@
 RIRRd is a Rust Internet Routing Registry daemon with embedded storage and a bundled
 console. It runs independently of the community service at [irrd.tools](https://irrd.tools/).
 
-For evaluation, select a tagged beta in
-[GitHub Releases](https://github.com/RIRRd/RIRRd/releases).
+For evaluation, download [beta.6 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6).
 Review the [beta status](../BETA_STATUS.md) for the supported profile and
 remaining gaps. The project is MIT licensed.
 
 ## Linux release packages
 
-The project builds x86-64 and ARM64 DEB and RPM packages. For beta.6 and
-later, use the [verified download procedure](../releases/v0.1.0-beta.6.md#installing-a-published-tag)
-in the release notes for your exact tag. Check the installer with GitHub CLI
-before executing it. The installer checks the package and checksum manifest
-against the release workflow and tag. Stop if any check fails. Review the
-download before using your system package manager to install it.
+[Beta.6](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6)
+provides x86-64 and ARM64 DEB and RPM packages. Follow the
+[verified download procedure](../releases/v0.1.0-beta.6.md#installing-a-published-tag)
+before executing `install.sh`. Use GitHub CLI and `provenance.sigstore.json`
+to verify the installer against the release workflow and
+`refs/tags/v0.1.0-beta.6`. The installer verifies the attestations for
+`SHA256SUMS` and the selected package, then compares the package SHA-256
+digest. Stop if any check fails. Review the download before using your
+system package manager to install it.
 
 Older packages through beta.5 have checksums only. A checksum from the same
 download location can detect corruption but cannot authenticate the publisher.
-The older release is IRR-only. Keep a copy of the previous package, settings,
+Beta.5 is IRR-only. Keep a copy of the previous package, settings,
 credentials and a verified backup of the closed database before upgrading.
 
 ### Download from a trusted source checkout
@@ -54,7 +56,7 @@ On Linux, install stable Rust, a C compiler/linker, pkg-config and CA certificat
 Build from the source checkout:
 
 ```sh
-git clone https://github.com/RIRRd/RIRRd.git
+git clone --branch v0.1.0-beta.6 --single-branch https://github.com/RIRRd/RIRRd.git
 cd RIRRd
 cargo build --locked --release
 ./target/release/rust-irrd --config examples/irrd.toml config check
@@ -95,9 +97,11 @@ refresh automation as described in [source recovery](SOURCE_RECOVERY.md).
 
 ## Connect routing tools
 
-See [BIRD and FRR examples](PUBLIC_ROUTER_QUERIES.md) for public bgpq4 queries and safe
-filter generation. The tagged beta.5 release supplies IRR data and queries.
-Development builds can additionally run optional RPKI validation or ingest a
-trusted export and serve report-only query status and RTR. Follow
-[the development RPKI guide](RPKI.md) for configuration, freshness and monitoring;
-these interfaces are not available in beta.5 packages.
+Try [public queries, bgpq4 and native filter generation](PUBLIC_ROUTER_QUERIES.md)
+against the read-only UK registry. Check [RPKI coverage](https://irrd.tools/v1/rpki/status)
+separately from registry freshness. Public WHOIS and GraphQL keep invalid
+registrations visible. The native prefix generator excludes invalid origins.
+
+On your own server, enable [native prefix lists](NATIVE_PREFIX_LISTS.md)
+and [RPKI validation](RPKI.md) explicitly. Beta.6 supports local validation
+or a trusted export. Configure RTR separately for your own clients.

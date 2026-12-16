@@ -1,6 +1,6 @@
 # Source freshness and recovery
 
-Beta.5 contains the public daemon fix for filtered RIPE NRTMv3 feeds stopping
+Beta.5 introduced the public daemon fix for filtered RIPE NRTMv3 feeds stopping
 on `poem` or `poetic-form`. Beta.4 and earlier release packages do not contain
 that fix. Upgrade before using a standard-class filtered RIPE feed. A version
 number in a checkout does not establish which binary your service is running;
@@ -16,7 +16,7 @@ starting serials and snapshot-only refresh scheduling remain operator tasks.
 The package does not include the community site's source catalog, download
 service, mirror selection or generation activation scripts.
 
-On filtered RIPE streams, beta.5 validates poetry extensions before discarding
+On filtered RIPE streams, beta.5 and later validate poetry extensions before discarding
 them through the configured standard-class filter. Later supported records and
 the cursor can commit. This does not accept arbitrary unknown classes, suppress
 source/framing errors, or permit poetry objects in authoritative submissions or
@@ -53,6 +53,10 @@ A successful HTTP health check, an active timer or an unchanged object count
 does not prove that a snapshot refreshed. A no-update reply can legitimately
 leave the serial unchanged. Snapshot-only feeds should retain their real import
 date and show an overdue warning when the expected interval is missed.
+
+The [current UK profile](../BETA_STATUS.md#public-uk-node) follows 14
+NRTMv3 journals and checks seven snapshots. One of the seven is the retired
+NESTEGG archive, pinned by digest at serial 49.
 
 The hosted nodes' 17 November recovery verified 14,006,896 objects and indexes
 before activation: 21 datasets, fifteen incremental feeds and six daily

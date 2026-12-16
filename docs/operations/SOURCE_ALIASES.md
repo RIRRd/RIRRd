@@ -1,8 +1,8 @@
 # Query source aliases and indexed object filters
 
-These features are part of the beta.4 development candidate. Check the running
-node's version and configuration before using a new alias; aliases are local
-operator configuration, not names automatically shared between IRR servers.
+Beta.6 supports source aliases and indexed object filters. Check the node’s
+version and configuration before using an alias. Each operator defines
+aliases locally.
 
 ## Name an ordered source selection
 
