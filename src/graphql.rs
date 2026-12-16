@@ -761,20 +761,28 @@ impl Output {
             Self::RoutePreference => parent
                 .route_preference
                 .map(|value| FieldValue::value(Value::Enum(Name::new(value)))),
-            Self::RpkiMaxLength => parent
-                .values("rpki-max-length")
-                .next()?
-                .parse::<u8>()
-                .ok()
-                .filter(|&length| {
-                    length
-                        <= if parent.object.class == "route" {
-                            32
+            Self::RpkiMaxLength => {
+                let span = crate::storage::graphql::IpSpan::for_key(
+                    &parent.object.class,
+                    &parent.object.key,
+                )?;
+                let length = parent
+                    .values("rpki-max-length")
+                    .next()
+                    .or_else(|| {
+                        // Only synthetic validated routes use the generic attribute.
+                        if parent.object.source == "RPKI" {
+                            parent.values("max-length").next()
                         } else {
-                            128
+                            None
                         }
-                })
-                .map(FieldValue::value),
+                    })?
+                    .parse::<u8>()
+                    .ok()?;
+                (span.length?..=if span.v6 { 128 } else { 32 })
+                    .contains(&length)
+                    .then(|| FieldValue::value(length))
+            }
             Self::Asn | Self::FirstAsn | Self::LastAsn => {
                 let (first, last) =
                     crate::storage::graphql::asn_range(&parent.object.class, &parent.object.key)?;
@@ -2426,6 +2434,48 @@ mod tests {
             file.to_str().unwrap()
         ))?;
         Ok(Arc::new(crate::rpki::read_snapshot(&cfg)?))
+    }
+
+    #[tokio::test]
+    async fn projected_max_length_only_trusts_the_synthetic_source_and_valid_lengths() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&dir.path().join("max-length.redb"))?);
+        for source in ["RPKI", "TEST"] {
+            let routes = [
+                "route: 192.0.2.0/24\nmax-length: 26",
+                "route6: 2001:db8::/32\nmax-length: 48",
+                "route: 198.51.100.0/24\nmax-length: 23",
+                "route6: 2001:db8:100::/48\nmax-length: 129",
+            ];
+            store.replace_source(
+                source,
+                routes.map(|row| {
+                    crate::rpsl::parse(&format!("{row}\norigin: AS64496\nsource: {source}\n"))
+                        .map_err(anyhow::Error::msg)
+                }),
+            )?;
+        }
+        let schema = make_schema(store, vec!["RPKI".into(), "TEST".into()], HashSet::new())?;
+        let response = schema.execute(r#"{
+            rpslObjects(rpslPk:["192.0.2.0/24AS64496","2001:DB8::/32AS64496","198.51.100.0/24AS64496","2001:DB8:100::/48AS64496"]){
+                source ...on RPSLRoute{rpkiMaxLength} ...on RPSLRoute6{rpkiMaxLength}
+            }
+        }"#).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let data = response.data.into_json()?;
+        let rows = data["rpslObjects"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| !row["rpkiMaxLength"].is_null())
+                .collect::<Vec<_>>(),
+            vec![
+                &json!({"source":"RPKI","rpkiMaxLength":26}),
+                &json!({"source":"RPKI","rpkiMaxLength":48})
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]
