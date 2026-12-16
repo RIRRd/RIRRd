@@ -380,7 +380,8 @@ fn logical_hash_with_cancel(
         NRTM4_STATE,
         JOURNAL,
         AUTH_AUDIT,
-        PROTECTED_NAMES
+        PROTECTED_NAMES,
+        projection::MARKER
     );
     tables += hash_multimap(read, EXACT, &mut hash, cancel)?;
     tables += hash_multimap(read, ORIGINS, &mut hash, cancel)?;
@@ -460,6 +461,7 @@ impl Store {
             JOURNAL.name(),
             AUTH_AUDIT.name(),
             PROTECTED_NAMES.name(),
+            projection::MARKER.name(),
         ];
         ensure!(
             read.list_tables()?
@@ -505,7 +507,8 @@ impl Store {
                 NRTM4_STATE,
                 JOURNAL,
                 AUTH_AUDIT,
-                PROTECTED_NAMES
+                PROTECTED_NAMES,
+                projection::MARKER
             );
             tables += copy_multimap(&read, &write, EXACT, &mut hash, cancel)?;
             tables += copy_multimap(&read, &write, ORIGINS, &mut hash, cancel)?;

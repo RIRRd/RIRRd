@@ -18,8 +18,17 @@ impl Store {
         let read = self.read_transaction()?;
         let serial = publication_serial(&read, source)?
             .context("publication requires an authoritative or unfiltered NRTMv3 serial")?;
+        let projection = match read.open_table(super::projection::MARKER) {
+            Ok(table) => table.get("input")?.is_some(),
+            Err(redb::TableError::TableDoesNotExist(_)) => false,
+            Err(error) => return Err(error.into()),
+        };
         ensure!(
-            read_serial(&read, AUTH_NRTM3_SERIALS, source)?.is_some() == local,
+            !projection || !local,
+            "a public projection cannot act as an authority"
+        );
+        ensure!(
+            read_serial(&read, AUTH_NRTM3_SERIALS, source)?.is_some() == (local || projection),
             "configured authority differs from stored publication mode"
         );
         match read.open_table(MIRROR_FILTERS) {

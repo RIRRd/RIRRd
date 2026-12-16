@@ -4,7 +4,7 @@ use super::*;
 use crate::{backup, config::Config, rov_filter::Visibility, rpki};
 use serde_json::{Value, json};
 
-const MARKER: TableDefinition<&str, &str> = TableDefinition::new("public_projection_v1");
+pub(super) const MARKER: TableDefinition<&str, &str> = TableDefinition::new("public_projection_v1");
 const SYNTHETIC: &str = "RPKI";
 
 pub(crate) fn project(config: &Config, file: &Path, include_rpki: bool) -> Result<Value> {
@@ -25,8 +25,15 @@ pub(crate) fn project(config: &Config, file: &Path, include_rpki: bool) -> Resul
     if include_rpki {
         sources.push(SYNTHETIC.into());
     }
-    let identity =
-        serde_json::to_string(&(config.database.canonicalize()?, &sources, include_rpki))?;
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let identity_bytes =
+        serde_json::to_vec(&(config.database.canonicalize()?, &sources, include_rpki))?;
+    let mut identity = String::with_capacity(64);
+    for byte in Sha256::digest(identity_bytes) {
+        write!(&mut identity, "{byte:02x}")?;
+    }
+
     let mut stage = None;
     let output = if file.try_exists()? {
         ensure!(
@@ -162,7 +169,9 @@ fn refresh(
             let mut visibility = Visibility::default();
             let mut scanned = 0u64;
             let mut visible = |id: Identity<'_>| -> Result<bool> {
-                if scanned.is_multiple_of(1024) {
+                // Even 256 higher sources * 129 IPv6 probes * 48 rows
+                // fit in the 2,000,000-probe query allowance.
+                if scanned.is_multiple_of(48) {
                     visibility = if input.rpki_rov_filter && pseudo.is_none() {
                         Visibility::filtered(view.rpki.clone())
                     } else {
@@ -282,8 +291,16 @@ mod tests {
         let raw = Store::open_existing(&cfg.database)?;
         assert_eq!(raw.verify()?, 1);
         assert_eq!(raw.nrtm3_journal_bounds("LOW")?, None);
+        let repack = dir.path().join("repacked");
+        public.repack(&repack, 64 * 1024 * 1024)?;
+        assert_eq!(public.publication("LOW", false)?.serial, 4);
+        assert!(public.publication("LOW", true).is_err());
         drop(public);
         drop(raw);
+        let report = project(&cfg, &repack, false)?;
+        assert_eq!(report["LOW"]["serial"], 4);
+        assert_eq!(report["LOW"]["add"], 0);
+        assert_eq!(report["LOW"]["del"], 0);
         let other = dir.path().join("other");
         drop(Store::open(&other)?);
         assert!(project(&cfg, &other, false).is_err());
