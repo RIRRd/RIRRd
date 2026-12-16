@@ -50,6 +50,7 @@ test "$(stat -c '%U:%G:%a' /var/lib/rust-irrd)" = rust-irrd:rust-irrd:700
 test "$(stat -c '%U:%G:%a' "$state")" = rust-irrd:rust-irrd:700
 test "$(systemctl --root=/ is-enabled rust-irrd.service 2>/dev/null || true)" = disabled
 systemd-analyze verify /usr/lib/systemd/system/rust-irrd.service
+runuser -u rust-irrd -- rsync --version >/dev/null
 runuser -u rust-irrd -- "$binary" --config "$config" config check
 if (( reuse )); then
     test -s "$state/irrd.redb"

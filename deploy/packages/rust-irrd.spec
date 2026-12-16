@@ -15,6 +15,7 @@ Source8:        THIRD_PARTY_NOTICES.md
 Source9:        THIRD_PARTY_LICENSES.txt
 Requires:       systemd
 Requires:       ca-certificates
+Requires:       rsync
 Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd
@@ -23,7 +24,7 @@ ExclusiveArch:  x86_64 aarch64
 %global _build_id_links none
 
 %description
-Rust Internet Routing Registry daemon. This test package requires an
+Rust Internet Routing Registry daemon. This package requires an
 operator-provided snapshot and explicit service startup.
 
 %install

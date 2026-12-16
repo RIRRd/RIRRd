@@ -15,6 +15,7 @@ mod legacy_md5;
 mod mail_intake;
 mod maintainer_auth;
 mod mirror_worker;
+mod network_prefix;
 mod nrtm3;
 mod nrtm4;
 mod nrtm4_apply;
@@ -142,6 +143,15 @@ impl AuthorityServices {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ValidationWorker {
+        tal_dir: PathBuf,
+        cache_dir: PathBuf,
+        parallel: usize,
+        #[arg(long)]
+        allow_nonstandard_authorities: bool,
+    },
     /// Inspect a local, digest-pinned RIPE RIS Live history against raw BGP UPDATEs.
     InspectRis(ris_history::Args),
     /// Manage optional private operator accounts and scoped HTTP credentials.
@@ -455,6 +465,21 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    #[cfg(target_os = "linux")]
+    if let Command::ValidationWorker {
+        tal_dir,
+        cache_dir,
+        parallel,
+        allow_nonstandard_authorities,
+    } = &cli.command
+    {
+        return rpki::collector::worker(
+            tal_dir,
+            cache_dir,
+            *parallel,
+            *allow_nonstandard_authorities,
+        );
+    }
     if let Command::MailDeliver(options) = cli.command {
         return delivery::run(options);
     }
@@ -524,6 +549,8 @@ fn main() -> Result<()> {
         Command::InspectRis(args) => {
             println!("{}", ris_history::inspect(args, config.rpki.as_ref())?)
         }
+        #[cfg(target_os = "linux")]
+        Command::ValidationWorker { .. } => unreachable!(),
         Command::Rpki { command } => rpki::execute(
             config.rpki.as_ref().context("configure [rpki] first")?,
             command,

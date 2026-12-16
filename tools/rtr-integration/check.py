@@ -52,6 +52,9 @@ protocol rpki cache{v} {{
     remote 127.0.0.1 port 19323;
     min version {v};
     max version {v};
+    # Keep the test's 12-second expiry observable even when the cache
+    # correctly coalesces notifications for one minute.
+    refresh keep 5;
     roa4 {{ table v4_{v}; }};
     roa6 {{ table v6_{v}; }};
     {aspa}

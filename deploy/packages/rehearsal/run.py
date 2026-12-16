@@ -11,11 +11,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
-BASE = "v0.1.0-beta.5"
-MANIFEST = "dfadef544b8f6b62f701441d2f5c2c1fd13690edfdbe27a6dbf0362999ecf373"
+BASE = "v0.1.0-beta.6"
+MANIFEST = "a0fb642d755f48d314fa82f594a1ac09d77bf9ffc79ab42ca8fe6301325f0dc5"
+PROVENANCE = "1cc3e270b5947b59dffc0cd907bc5f5e93e1e5b487264e33b09fd45180ed4c70"
 ORIGIN = "https://github.com/RIRRd/RIRRd/releases/download/" + BASE + "/"
 NATIVE = {
     "x86_64": ("amd64", "x86_64"),
@@ -65,11 +67,14 @@ def previous(work, cached, deb_arch, rpm_arch):
     assets = {item["name"]: item["digest"] for item in info["assets"]}
     require(sha(manifest) == MANIFEST and assets["SHA256SUMS"] == "sha256:" + MANIFEST,
             "published manifest hash changed")
-    subprocess.run([sys.executable, ROOT / "tools/release/check-assets.py", manifest, metadata],
-                   check=True)
+    name = "provenance.sigstore.json"
+    bundle = obtain(name, ORIGIN + name, 16 * 1024 * 1024)
+    require(sha(bundle) == PROVENANCE, "prior release attestation bundle changed")
+    subprocess.run([sys.executable, ROOT / "tools/release/check-assets.py", manifest, metadata,
+                    "--bundle", bundle, "--tag", BASE], check=True)
     packages = {
-        "deb": f"rust-irrd_0.1.0.beta.5-1_{deb_arch}.deb",
-        "rpm": f"rust-irrd-0.1.0-0.1.beta.5.{rpm_arch}.rpm",
+        "deb": f"rust-irrd_0.1.0.beta.6-1_{deb_arch}.deb",
+        "rpm": f"rust-irrd-0.1.0-0.1.beta.6.{rpm_arch}.rpm",
     }
     for name in packages.values():
         package = obtain(name, ORIGIN + name, 64 * 1024 * 1024)
@@ -81,6 +86,10 @@ def previous(work, cached, deb_arch, rpm_arch):
 def stage(work, candidates, prior, deb_arch, rpm_arch):
     out = work / "input"
     out.mkdir()
+    with (ROOT / "Cargo.toml").open("rb") as manifest:
+        version = tomllib.load(manifest)["package"]["version"]
+    require("v" + version != BASE, "candidate must differ from the published baseline")
+    (out / "candidate-version").write_text(version + "\n")
     folders = {"deb": "apt", "rpm": "rpm"}
     for kind, old in prior.items():
         directory = out / folders[kind]

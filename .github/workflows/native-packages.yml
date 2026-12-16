@@ -8,6 +8,9 @@ on:
     paths:
       - '.github/workflows/native-packages.yml'
       - 'deploy/packages/**'
+      - 'tools/release/**'
+      - 'tools/install.sh'
+      - 'tools/testing/test_installer.py'
       - 'deploy/rust-irrd.service'
       - 'deploy/irrd.toml'
       - 'examples/example.rpsl'
@@ -39,13 +42,17 @@ jobs:
         run: |
           work="$RUNNER_TEMP/native-packages"
           mkdir -p "$work"
+          docker build -t rirrd-native-build:bookworm - <<'DOCKER'
+          FROM docker.io/library/rust:1.99.1-bookworm@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b
+          RUN apt-get update && apt-get install -y --no-install-recommends cmake
+          DOCKER
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             --env HOME=/tmp --env CARGO_HOME=/tmp/cargo --env CARGO_TARGET_DIR=/build/target \
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/source,readonly" \
             --mount "type=bind,source=$work,target=/build" \
             --workdir /source \
-            docker.io/library/rust:1.99.1-bookworm@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b \
+            rirrd-native-build:bookworm \
             cargo build --locked --release
       - name: Build and inspect both native archives
         env:
@@ -72,6 +79,8 @@ jobs:
           test "${#rpms[@]}" = 1
           test "$(dpkg-deb --field "${debs[0]}" Architecture)" = "$DEB_ARCH"
           test "$(rpm -qp --queryformat '%{ARCH}' "${rpms[0]}")" = "$RPM_ARCH"
+          dpkg-deb --field "${debs[0]}" Depends | grep -E '(^|, )rsync(,|$)'
+          rpm -qp --requires "${rpms[0]}" | grep -Fx rsync
           dpkg-deb --info "${debs[0]}"
           dpkg-deb --contents "${debs[0]}"
           rpm -qip "${rpms[0]}"
@@ -103,24 +112,30 @@ jobs:
         run: |
           # Use the job's read-only API quota. Keep credentials out of the
           # signing process and containers. The rehearsal verifies this cache.
-          base=v0.1.0-beta.5
+          base=v0.1.0-beta.6
           prior="$RUNNER_TEMP/native-packages/previous"
           mkdir -m 700 "$prior"
           gh api "repos/RIRRd/RIRRd/releases/tags/$base" > "$prior/release.json"
           gh release download "$base" --repo RIRRd/RIRRd --dir "$prior" \
-            --pattern SHA256SUMS \
-            --pattern "rust-irrd_0.1.0.beta.5-1_${DEB_ARCH}.deb" \
-            --pattern "rust-irrd-0.1.0-0.1.beta.5.${RPM_ARCH}.rpm"
+            --pattern SHA256SUMS --pattern provenance.sigstore.json \
+            --pattern "rust-irrd_0.1.0.beta.6-1_${DEB_ARCH}.deb" \
+            --pattern "rust-irrd-0.1.0-0.1.beta.6.${RPM_ARCH}.rpm"
+          for asset in "$prior"/{SHA256SUMS,*.deb,*.rpm}; do
+            gh attestation verify "$asset" --hostname github.com --repo RIRRd/RIRRd \
+              --bundle "$prior/provenance.sigstore.json" --deny-self-hosted-runners \
+              --signer-workflow RIRRd/RIRRd/.github/workflows/beta-release.yml \
+              --source-ref "refs/tags/$base" --source-digest 3be04ad4860e6330c1df6143d97bc6c9e57a523a
+          done
       - name: Rehearse signed fresh installs, upgrades and rollback
         run: |
           sudo apt-get install -y --no-install-recommends apt-utils gnupg
           docker build -t rirrd-rehearsal-debian:13 - <<'DOCKER'
           FROM debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
-          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates systemd util-linux sqv
+          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates systemd util-linux sqv rsync
           DOCKER
           docker build -t rirrd-rehearsal-fedora:43 - <<'DOCKER'
           FROM registry.fedoraproject.org/fedora:43@sha256:d3a43e7fcc63b7098ddcaa3356baabe5fd5f3001b1d84fafef9545d352871970
-          RUN dnf -y --setopt=install_weak_deps=False install systemd util-linux gnupg2 && dnf clean all
+          RUN dnf -y --setopt=install_weak_deps=False install systemd util-linux gnupg2 rsync && dnf clean all
           DOCKER
           python3 -B deploy/packages/rehearsal/run.py \
             --packages "$RUNNER_TEMP/native-packages/dist" \

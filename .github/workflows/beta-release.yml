@@ -1,13 +1,14 @@
-name: Beta release
+# Keep the workflow path stable for verification of existing signed releases.
+name: Tagged release
 on:
   push:
-    tags: ['v*-beta.*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build-suite:
-    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-beta.')
+    if: startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/ci.yml
   oracle:
     needs: build-suite
@@ -23,7 +24,7 @@ jobs:
     uses: ./.github/workflows/fuzz.yml
   verify:
     needs: [build-suite, oracle, routers, deployment, fuzz]
-    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-beta.')
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -37,13 +38,13 @@ jobs:
           image=docker.io/zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
           docker run --rm --network none --mount "type=bind,source=$PWD,target=/repo,readonly" \
             --entrypoint /bin/sh "$image" -c 'git config --global --add safe.directory /repo; exec gitleaks git /repo --log-opts=--all --redact --config /repo/.gitleaks.toml'
-      - name: Verify tag matches package beta version
+      - name: Verify tag matches package version, notes and installer
         run: |
           python3 - <<'PY'
-          import os,tomllib
+          import os,re,tomllib
           with open('Cargo.toml','rb') as f: version=tomllib.load(f)['package']['version']
           assert os.environ['GITHUB_REF_NAME']=='v'+version
-          assert '-beta.' in version
+          assert re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-beta\.[1-9][0-9]*)?',version)
           from pathlib import Path
           assert (Path('docs/releases')/f'v{version}.md').stat().st_size > 0
           assert f'version={version}' in Path('tools/install.sh').read_text().splitlines()
@@ -91,15 +92,21 @@ jobs:
         run: |
           bash tools/release/verify-provenance.sh release-assets "$BUNDLE"
           cp "$BUNDLE" release-assets/provenance.sigstore.json
-      - name: Publish an explicit prerelease
+      - name: Publish the verified tag in its release channel
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           sed "s|](\\.\\./|](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/|g" \
             "docs/releases/$TAG.md" > "$RUNNER_TEMP/release-notes.md"
+          channel=()
+          title="RIRRd $TAG"
+          if [[ $TAG == *-beta.* ]]; then
+            channel=(--prerelease)
+            title="$title — beta"
+          fi
           gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --prerelease --title "RIRRd $TAG — beta" \
+            --verify-tag "${channel[@]}" --title "$title" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
       - name: Verify published names and server-side SHA-256 digests
         env:
@@ -107,7 +114,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/published-assets.json"
-          python3 tools/release/check-assets.py release-assets/SHA256SUMS "$RUNNER_TEMP/published-assets.json" --bundle release-assets/provenance.sigstore.json
+          python3 tools/release/check-assets.py release-assets/SHA256SUMS "$RUNNER_TEMP/published-assets.json" --bundle release-assets/provenance.sigstore.json --tag "$TAG"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/public"
           diff -qr release-assets "$RUNNER_TEMP/public"
           bash tools/release/verify-provenance.sh "$RUNNER_TEMP/public" "$RUNNER_TEMP/public/provenance.sigstore.json"

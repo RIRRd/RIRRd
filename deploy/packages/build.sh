@@ -57,7 +57,7 @@ output=$(realpath -- "$2")
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-# The artifact records its real ABI floor; a host-built beta must not advertise
+# The artifact records its real ABI floor; a host-built binary must not advertise
 # Debian 12 support when linked against a newer libc.
 glibc_floor=$(LC_ALL=C readelf --version-info "$binary" | sed -nE 's/.*Name: GLIBC_([0-9]+\.[0-9]+).*/\1/p' | sort -V | tail -1)
 [[ $glibc_floor =~ ^[0-9]+\.[0-9]+$ ]] || die "cannot determine binary glibc requirement"
@@ -92,7 +92,7 @@ Section: net
 Priority: optional
 Architecture: $deb_arch
 Maintainer: Rirrd packaging <noreply@github.com>
-Depends: libc6 (>= $glibc_floor), libgcc-s1, ca-certificates, systemd, init-system-helpers
+Depends: libc6 (>= $glibc_floor), libgcc-s1, ca-certificates, rsync, systemd, init-system-helpers
 Homepage: https://github.com/RIRRd/RIRRd
 Description: Rust Internet Routing Registry daemon
  The service requires an operator-provided snapshot and explicit startup.

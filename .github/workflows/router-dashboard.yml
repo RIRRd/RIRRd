@@ -30,12 +30,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: cargo build --locked --release
       - name: Install real client and isolated router parsers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bgpq4 python3-cryptography
+          sudo apt-get install -y --no-install-recommends bgpq4 python3-cryptography cmake rsync
           docker build -t rirrd-router-tools:local tools/router-integration
+      - run: cargo build --locked --release
       - name: Check client profiles, failed generations and browser workflows
         shell: bash
         run: |

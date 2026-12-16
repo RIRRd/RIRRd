@@ -1,8 +1,8 @@
 # Native HTTP prefix lists and AS paths
 
 RIRRd can produce candidate router configuration from the same local snapshot
-used for IRR queries. The renderer uses the pinned `irrd_core::bgpq4` port of
-bgpq4 1.12. The daemon never invokes a generator executable, contacts a router or
+used for IRR queries. RIRRd renders these formats directly in Rust and checks
+its output against bgpq4 1.12. The daemon never invokes a generator executable, contacts a router or
 changes its configuration. Review generated policy and retain a last-known-good
 copy before making changes to a network.
 

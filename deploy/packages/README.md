@@ -3,7 +3,9 @@
 These definitions build a Debian package and an RPM for an `x86_64` or
 `aarch64` release binary. The default target is the packaging host architecture. Use a Debian 12 build environment
 for the same glibc baseline as CI. The Linux packaging host needs Bash,
-`dpkg-deb`, `readelf` and `rpmbuild`.
+`dpkg-deb`, `readelf`, `rpmbuild`, Cargo, a C toolchain, CMake and Python 3.
+Both Linux packages depend on `rsync` for native RPKI repository sync.
+The installation checks run `rsync --version` as the daemon account.
 
 ```sh
 cargo build --locked --release
@@ -91,9 +93,10 @@ sudo systemctl enable --now rust-irrd.service
 ## Licensing
 
 Project code is MIT-licensed. Debian and RPM archives include the MIT license
-and project copyright notice; RPM metadata identifies MIT. The workflow does
-not sign archives or publish a release. Third-party dependency terms and
-release notice/SBOM qualification remain separate requirements.
+and project copyright notice; RPM metadata identifies MIT. The package workflow checks both
+archives. A separate [tagged release workflow](../../tools/release/README.md)
+attests and publishes the exact verified files. Third-party dependencies
+retain their own licences.
 
 ## Packaging references
 
@@ -101,7 +104,12 @@ release notice/SBOM qualification remain separate requirements.
 - RPM metadata and binary packaging. [RPM spec](https://rpm.org/docs/latest/manual/spec.html)
 - Declarative system account and filesystem permissions. [sysusers.d](https://manpages.debian.org/bookworm/systemd/sysusers.d.5.en.html) · [tmpfiles.d](https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html)
 
-## Beta versions and binary ABI
+## Package versions and binary ABI
+
+Version `0.1.0` produces Debian `0.1.0-1` and RPM `0.1.0-1`. The matching
+Linux amd64 packages are `rust-irrd_0.1.0-1_amd64.deb` and
+`rust-irrd-0.1.0-1.x86_64.rpm`. On arm64 the package suffixes are
+`_arm64.deb` and `.aarch64.rpm`.
 
 Semver `0.1.0-beta.1` becomes Debian `0.1.0~beta.1-1` and RPM
 `0.1.0-0.1.beta.1`, sorting below the stable release. The Debian libc dependency

@@ -14,10 +14,12 @@ ROOT=Path(__file__).resolve().parents[2]
 class Installer(unittest.TestCase):
     def run_installer(self,arch,format,manifest='valid',version=None):
         selected=version or tomllib.loads((ROOT/'Cargo.toml').read_text())['package']['version']
-        base,beta=selected.split('-',1)
+        base,_,beta=selected.partition('-')
+        deb_version=f'{base}.{beta}' if beta else base
+        rpm_release=f'0.1.{beta}' if beta else '1'
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);bin_dir=root/'bin';bin_dir.mkdir();output=root/'out'
-            archive=f'rust-irrd_{base}.{beta}-1_{"amd64" if arch=="x86_64" else "arm64"}.deb' if format=='deb' else f'rust-irrd-{base}-0.1.{beta}.{arch}.rpm'
+            archive=f'rust-irrd_{deb_version}-1_{"amd64" if arch=="x86_64" else "arm64"}.deb' if format=='deb' else f'rust-irrd-{base}-{rpm_release}.{arch}.rpm'
             content=b'isolated synthetic package';digest=hashlib.sha256(content).hexdigest()
             text=f'{digest}  ./{archive}\n'
             if manifest=='corrupt':text='0'*64+f'  ./{archive}\n'
@@ -55,7 +57,7 @@ if os.environ['PROOF_FAILURE']=='bad-archive-proof' and name!='SHA256SUMS':sys.e
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual((output/archive).read_bytes(),content)
                 self.assertEqual((output/archive).stat().st_mode&0o777,0o644)
-                if version is None:
+                if selected not in {f'0.1.0-beta.{n}' for n in range(1,6)}:
                     self.assertEqual((root/'verified').read_text().splitlines(),['SHA256SUMS',archive])
                     self.assertTrue((output/'provenance.sigstore.json').is_file())
                 else:
@@ -69,6 +71,21 @@ if os.environ['PROOF_FAILURE']=='bad-archive-proof' and name!='SHA256SUMS':sys.e
     def test_debian_arm(self):self.run_installer('aarch64','deb')
     def test_rpm_x86(self):self.run_installer('x86_64','rpm')
     def test_rpm_arm(self):self.run_installer('aarch64','rpm')
+    def test_current_and_previous_signed_packages(self):
+        for version in ('0.1.0','0.1.0-beta.6'):
+            for arch in ('x86_64','aarch64'):
+                for package in ('deb','rpm'):
+                    with self.subTest(version=version,arch=arch,package=package):
+                        self.run_installer(arch,package,version=version)
+
+    def test_malformed_versions_are_rejected(self):
+        for version in ('0.1.0-beta.06','0.1.0-beta.0','0.1.0-rc.1','0.1.0/../beta','0.1.0+local','01.1.0'):
+            with self.subTest(version=version):
+                result = subprocess.run(['/bin/bash', str(ROOT/'tools/install.sh'), '--version', version],
+                                        env={'PATH': '/nonexistent'}, text=True, capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn('Select an explicit',result.stderr)
+
     def test_explicit_older_release(self):self.run_installer('x86_64','deb',version='0.1.0-beta.2')
     def test_checksum_mismatch(self):self.run_installer('x86_64','deb','corrupt')
     def test_duplicate_manifest(self):self.run_installer('x86_64','deb','duplicate')
