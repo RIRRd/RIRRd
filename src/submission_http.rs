@@ -1,4 +1,8 @@
-//! Decode password or scoped-token IRRd HTTP submissions.
+//! Decode private IRRd HTTP submissions with mutually exclusive proofs.
+
+#[path = "submission_operator.rs"]
+mod operator;
+pub(crate) use operator::{Approval, Operator, load_operator};
 
 use std::{collections::HashSet, future::poll_fn, pin::Pin, sync::Arc, time::Duration};
 
@@ -32,6 +36,7 @@ pub struct Submission {
     pub changes: Vec<Change>,
     pub passwords: Zeroizing<Vec<String>>,
     api_key: Option<Zeroizing<String>>,
+    operator: Option<Zeroizing<String>>,
 }
 
 struct SecretText(Zeroizing<String>);
@@ -81,7 +86,7 @@ enum AttributeValue {
 /// Decode one HTTP request. POST means upsert and DELETE means delete every
 /// supplied object. The caller owns the raw request bytes and must limit and
 /// protect them before calling this function.
-fn decode(body: &[u8], delete: bool, accounts: bool) -> Result<Submission> {
+fn decode_http(body: &[u8], delete: bool, accounts: bool, operator: bool) -> Result<Submission> {
     ensure!(
         body.len() <= MAX_BODY_BYTES,
         "HTTP submission exceeds byte limit"
@@ -89,7 +94,8 @@ fn decode(body: &[u8], delete: bool, accounts: bool) -> Result<Submission> {
     let wire: WireSubmission =
         serde_json::from_slice(body).map_err(|_| anyhow!("invalid HTTP submission JSON"))?;
     ensure!(
-        wire.override_password.is_none()
+        (wire.override_password.is_none()
+            || (operator && wire.passwords.is_empty() && wire.api_keys.is_empty()))
             && wire.api_keys.len() <= usize::from(accounts)
             && (wire.api_keys.is_empty() || wire.passwords.is_empty()),
         "invalid or mixed HTTP submission credentials"
@@ -99,7 +105,10 @@ fn decode(body: &[u8], delete: bool, accounts: bool) -> Result<Submission> {
         "invalid number of HTTP submission objects"
     );
     let api_key = wire.api_keys.into_iter().next().map(|secret| secret.0);
-    let passwords = if let Some(token) = &api_key {
+    let operator = wire.override_password.map(|secret| secret.0);
+    let passwords = if operator.is_some() {
+        Zeroizing::new(Vec::new())
+    } else if let Some(token) = &api_key {
         ensure!(
             crate::accounts::valid_token(token),
             "invalid HTTP submission token"
@@ -139,6 +148,7 @@ fn decode(body: &[u8], delete: bool, accounts: bool) -> Result<Submission> {
         changes,
         passwords,
         api_key,
+        operator,
     })
 }
 
@@ -339,12 +349,13 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let delete = request.method() == Method::DELETE;
+    let operator = state.store.operator().is_some() && operator::direct(&request);
     let body = match tokio::time::timeout(state.timeout, read_body(request.into_body())).await {
         Ok(Ok(body)) => body,
         Ok(Err(status)) => return status.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    let submission = decode(&body, delete, state.store.accounts_enabled());
+    let submission = decode_http(&body, delete, state.store.accounts_enabled(), operator);
     drop(body);
     drop(body_slot);
     let Ok(submission) = submission else {
@@ -364,13 +375,44 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
     let Ok(slot) = state.write_slot.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Validate the high-cost proof on a blocking worker before taking the
+    // registry lock. Keep admission bounded even if the caller disconnects.
+    let (slot, approval) = if let Some(password) = submission.operator {
+        let store = state.store.clone();
+        let source = submission.source.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            (slot, Approval::authenticate(&store, source, password))
+        })
+        .await;
+        match checked {
+            Ok((slot, Some(proof))) => (slot, Some(proof)),
+            Ok((_, None)) => {
+                tracing::warn!(source=%submission.source, "authoritative override authentication rejected");
+                return report(identities, delete, None);
+            }
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        (slot, None)
+    };
     // Never occupy a blocking worker while waiting for a coherent query view.
     // With a one-worker pool, a reader may own that view while its actual lookup
     // is queued for the same worker. Acquire asynchronously before enqueueing.
     let gate = Arc::clone(state.store.query_gate()).write_owned().await;
     let result = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        if let Some(token) = submission.api_key {
+        if let Some(proof) = approval {
+            let result = state.store.apply_operator_with_guard(
+                &submission.source,
+                submission.changes,
+                proof,
+                &gate,
+            );
+            if result.is_err() {
+                tracing::warn!(source=%submission.source, "authoritative override write rejected");
+            }
+            result
+        } else if let Some(token) = submission.api_key {
             state.store.apply_token_report_with_guard(
                 &submission.source,
                 submission.changes,
@@ -486,7 +528,7 @@ mod tests {
     }
 
     fn run(body: &Value, delete: bool) -> Result<Submission> {
-        decode(&serde_json::to_vec(body)?, delete, false)
+        decode_http(&serde_json::to_vec(body)?, delete, false, false)
     }
 
     fn rejected(body: &Value, delete: bool) -> String {
@@ -631,8 +673,8 @@ mod tests {
     fn scoped_api_token_requires_explicit_enablement_and_no_other_credential() -> Result<()> {
         let key = format!("{}-0000-4000-8000-{}", "0".repeat(8), "0".repeat(12));
         let mut input = json!({"objects":[contact("TEST")],"api_keys":[key]});
-        assert!(decode(&serde_json::to_vec(&input)?, false, false).is_err());
-        let parsed = decode(&serde_json::to_vec(&input)?, false, true)?;
+        assert!(decode_http(&serde_json::to_vec(&input)?, false, false, false).is_err());
+        let parsed = decode_http(&serde_json::to_vec(&input)?, false, true, false)?;
         assert!(parsed.passwords.is_empty());
         assert!(parsed.api_key.is_some());
         for (field, value) in [
@@ -642,7 +684,7 @@ mod tests {
             ("api_keys", json!(["invalid"])),
         ] {
             input[field] = value;
-            assert!(decode(&serde_json::to_vec(&input)?, false, true).is_err());
+            assert!(decode_http(&serde_json::to_vec(&input)?, false, true, false).is_err());
             input.as_object_mut().unwrap().remove(field);
         }
         Ok(())
@@ -674,12 +716,18 @@ mod tests {
         assert!(rejected(&body(vec![contact("TEST"); MAX_CHANGES + 1]), false).contains("number"));
         let oversized = vec![b' '; MAX_BODY_BYTES + 1];
         assert_eq!(
-            decode(&oversized, false, false).err().unwrap().to_string(),
+            decode_http(&oversized, false, false, false)
+                .err()
+                .unwrap()
+                .to_string(),
             "HTTP submission exceeds byte limit"
         );
         let malformed = b"{\"passwords\":[\"sensitive-token\"],\"objects\":[";
         assert_eq!(
-            decode(malformed, false, false).err().unwrap().to_string(),
+            decode_http(malformed, false, false, false)
+                .err()
+                .unwrap()
+                .to_string(),
             "invalid HTTP submission JSON"
         );
     }

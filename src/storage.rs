@@ -70,6 +70,10 @@ mod mail;
 mod signed_update;
 
 enum Submission<'a> {
+    Operator {
+        changes: Vec<Change>,
+        approval: &'a crate::submission_http::Approval,
+    },
     Token {
         changes: Vec<Change>,
         access: &'a crate::accounts::Access,
@@ -331,6 +335,7 @@ pub struct Store {
     legacy_md5_sources: HashSet<String>,
     accounts: Option<(crate::accounts::Config, std::path::PathBuf)>,
     suspension_hash: Option<String>,
+    operator: Option<Arc<crate::submission_http::Operator>>,
     key_lifecycle_sources: HashSet<String>,
     route_policy: RoutePolicy,
     mirror_status:
@@ -437,7 +442,7 @@ impl Store {
                     let (identity, metadata) = entry?;
                     let (source, _) = identity.value();
                     let (_, class, key, action) = metadata.value();
-                    if action == "delete"
+                    if matches!(action, "delete" | "override-delete")
                         && let Some(name) = protected_name((source, class, key))
                     {
                         protected.insert(name, ())?;
@@ -518,6 +523,7 @@ impl Store {
             legacy_md5_sources: HashSet::new(),
             accounts: None,
             suspension_hash: None,
+            operator: None,
             key_lifecycle_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -1391,6 +1397,35 @@ impl Store {
         self.apply_http_submission(source, Submission::Passwords { changes, passwords })
     }
 
+    pub(crate) fn with_authoritative_override(
+        mut self,
+        operator: Option<crate::submission_http::Operator>,
+    ) -> Self {
+        self.operator = operator.map(Arc::new);
+        self
+    }
+
+    pub(crate) fn operator(&self) -> Option<&Arc<crate::submission_http::Operator>> {
+        self.operator.as_ref()
+    }
+
+    pub(crate) fn apply_operator_with_guard(
+        &self,
+        source: &str,
+        changes: Vec<Change>,
+        approval: crate::submission_http::Approval,
+        guard: &OwnedRwLockWriteGuard<()>,
+    ) -> Result<Vec<&'static str>> {
+        self.require_write_guard(guard)?;
+        self.apply_authoritative_report_inner(
+            source,
+            Submission::Operator {
+                changes,
+                approval: &approval,
+            },
+        )
+    }
+
     pub(crate) fn apply_signed_update(
         &self,
         request: crate::signed_update::Request<'_>,
@@ -1441,6 +1476,10 @@ impl Store {
                 _ => None,
             };
             let (mut changes, credentials) = match submission {
+                Submission::Operator { changes, approval } => {
+                    approval.require_grant(self, &source)?;
+                    (changes, Credentials::Operator(approval))
+                }
                 Submission::Token { changes, access } => {
                     account_access::verify(&write, &records, &source, &changes, access)?;
                     token_access = Some(access);
@@ -1633,7 +1672,15 @@ impl Store {
                 sequence = sequence
                     .checked_add(1)
                     .context("authoritative audit sequence exhausted")?;
-                audit.insert((source, sequence), (timestamp, class, key, audit_action))?;
+                // The journal still describes the actual ADD/DEL. Keep the
+                // privileged provenance private to the authoritative audit.
+                let audit_label = match (credentials, audit_action) {
+                    (Credentials::Operator(_), "create") => "override-create",
+                    (Credentials::Operator(_), "update") => "override-update",
+                    (Credentials::Operator(_), "delete") => "override-delete",
+                    _ => audit_action,
+                };
+                audit.insert((source, sequence), (timestamp, class, key, audit_label))?;
                 ensure!(
                     journal
                         .insert(

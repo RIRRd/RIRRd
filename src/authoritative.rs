@@ -34,6 +34,9 @@ pub(crate) enum Credentials<'a> {
         passwords: &'a [String],
         legacy_md5: bool,
     },
+    // The proof is checked only on direct, private HTTP. It can never be
+    // reused as a replacement password or as a maintainer credential.
+    Operator(&'a crate::submission_http::Approval),
     Token(&'a crate::accounts::Access),
     Signature(crate::signed_update::Verified<'a>),
 }
@@ -42,6 +45,7 @@ impl<'a> Credentials<'a> {
     pub(crate) fn passwords(self) -> Result<&'a [String]> {
         match self {
             Self::Passwords { passwords, .. } => Ok(passwords),
+            Self::Operator(_) => anyhow::bail!("operator proof is not a maintainer password"),
             Self::Token(_) => anyhow::bail!("account tokens cannot manage credentials"),
             Self::Signature(_) => anyhow::bail!("signed requests cannot manage credentials"),
         }
@@ -78,6 +82,8 @@ pub fn authorize(
         (1..=MAX_CHANGES).contains(&changes.len()),
         "invalid number of authoritative changes"
     );
+    let operator = matches!(credentials, Credentials::Operator(_));
+    let mut budget = AuthBudget::default();
     let mut pending = HashMap::new();
     for change in changes {
         let object = change.object();
@@ -116,7 +122,16 @@ pub fn authorize(
                 .is_none(),
             "duplicate authoritative object identity in submission"
         );
-        if matches!(change, Change::Upsert(_)) {
+        if let Credentials::Operator(proof) = credentials {
+            // A key transfer requires the ordinary old and new owner proofs.
+            // Keep every key operation on its existing authenticated path.
+            ensure!(
+                object.class != "key-cert",
+                "operator cannot manage key certificates"
+            );
+            validate(object)?;
+            proof.check_object(object, &mut budget)?;
+        } else if matches!(change, Change::Upsert(_)) {
             validate(object)?;
             if object.class == "mntner" && !dummy_update(object)? {
                 validate_new(object)?;
@@ -130,12 +145,11 @@ pub fn authorize(
             None => Ok(existing(class, key)?.is_some()),
         }
     };
-    let mut budget = AuthBudget::default();
     let mut authenticated = HashMap::new();
     for change in changes {
         let object = change.object();
         let previous = existing(&object.class, &object.key)?;
-        if let Some(previous) = &previous {
+        if !operator && let Some(previous) = &previous {
             ensure!(
                 any_maintainer(
                     previous,
@@ -160,7 +174,7 @@ pub fn authorize(
             continue;
         }
 
-        if object.class == "mntner" {
+        if object.class == "mntner" && !operator {
             ensure!(
                 previous.is_some(),
                 "new maintainers require operator provisioning"
@@ -175,13 +189,14 @@ pub fn authorize(
             }
         }
         ensure!(
-            any_maintainer(
-                object,
-                &existing,
-                credentials,
-                &mut budget,
-                &mut authenticated,
-            )?,
+            operator
+                || any_maintainer(
+                    object,
+                    &existing,
+                    credentials,
+                    &mut budget,
+                    &mut authenticated,
+                )?,
             Denial {
                 maintainers: maintainers(previous.as_ref().unwrap_or(object))?,
                 stored: previous.is_some(),
@@ -219,13 +234,14 @@ pub fn authorize(
                 "parent object would be deleted by this submission"
             );
             ensure!(
-                any_maintainer(
-                    &parent,
-                    &existing,
-                    credentials,
-                    &mut budget,
-                    &mut authenticated,
-                )?,
+                operator
+                    || any_maintainer(
+                        &parent,
+                        &existing,
+                        credentials,
+                        &mut budget,
+                        &mut authenticated,
+                    )?,
                 Denial {
                     maintainers: maintainers(&parent)?,
                     stored: true,
@@ -269,6 +285,7 @@ fn any_maintainer(
                         passwords,
                         legacy_md5,
                     } => authenticates_existing(&maintainer, passwords, budget, legacy_md5)?,
+                    Credentials::Operator(_) => anyhow::bail!("operator is not a maintainer"),
                     Credentials::Token(access) => access.authorizes(&key),
                     Credentials::Signature(verified) => verified.authorizes(&key),
                 };
