@@ -63,11 +63,12 @@ database), snapshot import/export targets, or source-status CLI identities.
 
 `rpslObjects` accepts `mntBy`, `memberOf`, `mbrsByRef`, `adminC`, `techC`, `zoneC`,
 `members`, `mpMembers`, `person`, `role` and `origin`. Values are alternatives
-within an argument; different arguments must all match. Filters can be combined
-with `rpslPk`, `sources`, `objectClass` and `recordLimit` (0–8). Explicit empty
-lists match nothing; null omits that filter. `origin` takes strings such as
-`"AS64496"`, not integers. Source, class and complete object identity remain
-separate, including identical routes in multiple sources.
+within an argument. Different arguments must all match. Combine these
+filters with `rpslPk`, `sources`, `objectClass`, `recordLimit` (1–128,
+default eight) and `recordOffset` (0–2,048). Empty lists select nothing.
+A null value omits that filter. `origin` accepts strings such as `"AS64496"`.
+Source, class and complete object identity remain separate, including
+identical routes in multiple sources.
 
 ```graphql
 {
@@ -83,9 +84,10 @@ within a shared 131,072-operation work ceiling. At most 4,096 candidate
 identities may be examined; raw object materialization remains capped at 2 MiB.
 Deadline and cancellation checks apply during probes, seeks and predicate reads.
 An exhausted budget fails the query rather than returning a partial intersection.
-The response limit is explicit pagination-free truncation to `recordLimit` for
-object search; it is not a claim that every matching object was returned. Complete
-routing-prefix queries use their separate all-or-error budgets.
+Object search applies the offset and limit to visible matches. Requests
+for separate pages can observe different commits. See the
+[GraphQL page and filter examples](../compatibility/GRAPHQL_456.md).
+Routing-prefix queries have their own all-or-error budgets.
 
 ## Pinned comparison and deliberate differences
 

@@ -1,0 +1,186 @@
+{
+  "reference": "IRRd 4.5.6",
+  "types": 36,
+  "object_classes": 19,
+  "fields": 513,
+  "arguments": 40,
+  "missing": [],
+  "changed": [],
+  "extensions": [
+    "Float.kind",
+    "ID.kind",
+    "OriginValidation.fields.asn",
+    "OriginValidation.fields.enabled",
+    "OriginValidation.fields.prefix",
+    "OriginValidation.fields.status",
+    "OriginValidation.kind",
+    "Query.args.recursiveSetMembers.rootSource",
+    "Query.args.rpslObjects.recordOffset",
+    "Query.args.validateOrigin.asn",
+    "Query.args.validateOrigin.prefix",
+    "Query.fields.validateOrigin",
+    "RPSLDomain.fields.resolvedZoneCObjs",
+    "RPSLRtrSet.fields.resolvedMpMembersObjs"
+  ],
+  "objects": {
+    "checked": 426,
+    "matching": 407,
+    "unavailable_timestamp_count": 19,
+    "intentional": [
+      "RPSLAsBlock.updated",
+      "RPSLAsSet.updated",
+      "RPSLAutNum.updated",
+      "RPSLDomain.updated",
+      "RPSLFilterSet.updated",
+      "RPSLInet6Num.updated",
+      "RPSLInetRtr.updated",
+      "RPSLInetnum.updated",
+      "RPSLIrt.updated",
+      "RPSLKeyCert.updated",
+      "RPSLMntner.updated",
+      "RPSLOrganisation.updated",
+      "RPSLPeeringSet.updated",
+      "RPSLPerson.updated",
+      "RPSLRole.updated",
+      "RPSLRoute.updated",
+      "RPSLRoute6.updated",
+      "RPSLRouteSet.updated",
+      "RPSLRtrSet.updated"
+    ],
+    "differences": []
+  },
+  "queries": {
+    "checked": 71,
+    "cases": {
+      "asn-first": 7,
+      "asn-list": 8,
+      "asn-empty": 0,
+      "asn-with-class": 1,
+      "asn-with-inverse": 4,
+      "exact-v4": 2,
+      "covering-v4": 4,
+      "nearest-tied": 2,
+      "nearest-host": 1,
+      "nearest-filtered": 1,
+      "strict-descendants": 2,
+      "overlap": 4,
+      "exact-v6": 2,
+      "covering-v6": 3,
+      "nearest-v6": 2,
+      "descendants-v6": 1,
+      "overlap-v6": 3,
+      "overlap-and-asn": 1,
+      "ip-with-origin-and-mnt": 1,
+      "ip-with-pk": 0,
+      "two-ip-filters": 1,
+      "zero-v4": 4,
+      "zero-v6": 3,
+      "text-asn": 3,
+      "text-as-block": 1,
+      "text-asdot-disabled": 0,
+      "text-key": 1,
+      "text-person": 1,
+      "text-role": 1,
+      "text-contact-inverse": 2,
+      "text-not-partial-handle": 0,
+      "text-ip": 4,
+      "text-prefix": 3,
+      "limit": 26,
+      "limited-exact": 1,
+      "null-limit-exact": 1,
+      "trace-off": 1,
+      "valid": 0,
+      "invalid": 0,
+      "unknown": 7,
+      "conjunctive-status": 7,
+      "unresolved-handle": 1,
+      "weak-set-members": 1,
+      "suppression-ordinary": 1,
+      "suppression-ordinary-exact": 0,
+      "suppression-preference": 2,
+      "suppression-preference-exact": 1,
+      "suppression-preference-coverage": 1,
+      "suppression-scope-as": 2,
+      "suppression-scope-prefix": 0,
+      "suppression-double-hidden": 1,
+      "suppression-partial-override": 1,
+      "suppression-all-selected": 6,
+      "origin": "values",
+      "origin-v6": "values",
+      "set-prefix": "values",
+      "set-exclude": "values",
+      "recursive": "values",
+      "recursive-depth": "values",
+      "policy-status": "values",
+      "references": "values",
+      "aliases": "values",
+      "variables": 1,
+      "reject-objectClass:\"route\"": "denied",
+      "reject-rpkiStatus:not_found": "denied",
+      "reject-routePreferenceStatus:suppressed": "denied",
+      "reject-scopeFilterStatus:out_scope_as": "denied",
+      "reject-recordLimit:0": "denied",
+      "reject-recordLimit:-1": "denied",
+      "reject-ipExact:\"192.0.2.1/24\"": "denied",
+      "reject-ipMoreSpecific:\"bad\"": "denied"
+    },
+    "differences": []
+  },
+  "journal": {
+    "denied_classes": 19,
+    "authorized_empty": 1,
+    "authorized_entries": 2,
+    "serials": [
+      1,
+      2
+    ],
+    "normalized": [
+      "timestamp precision and wall time",
+      "IRRd-generated last-modified",
+      "attribute padding"
+    ],
+    "denied_response": {
+      "reference": "journal null with error",
+      "candidate": "data null with error"
+    }
+  },
+  "pagination": [
+    {
+      "query": "{rpslObjects(sources:[\"DIFFERENTIAL\",\"QUERY-LOOKUP\"],recordLimit:128){__typename rpslPk objectClass source}}",
+      "rows": 26,
+      "page_sizes": [
+        5,
+        5,
+        5,
+        5,
+        5,
+        1,
+        0
+      ]
+    },
+    {
+      "query": "{rpslObjects(sources:[\"DIFFERENTIAL\",\"QUERY-LOOKUP\"],ipAny:\"192.0.2.0/25\"){__typename rpslPk objectClass source}}",
+      "rows": 4,
+      "page_sizes": [
+        2,
+        2,
+        0
+      ]
+    },
+    {
+      "query": "{rpslObjects(sources:\"QUERY-SECOND\",mntBy:\"LOW-MNT\",routePreferenceStatus:suppressed){__typename rpslPk objectClass source}}",
+      "rows": 2,
+      "page_sizes": [
+        1,
+        1,
+        0
+      ]
+    }
+  ],
+  "unexpected_difference_counts": {
+    "missing": 0,
+    "changed": 0,
+    "objects": 0,
+    "queries": 0
+  }
+}

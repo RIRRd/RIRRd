@@ -250,7 +250,14 @@ With `http_listen` enabled, send a URL-encoded WHOIS command in the `q` paramete
 
 ## GraphQL
 
-Set `http_listen = "127.0.0.1:8080"` in TOML. Send JSON by POST to `/graphql/` with a `query` field. The implemented subset accepts bounded exact-key and indexed inverse queries through `rpslObjects`, prefix queries through `asnPrefixes` and `asSetPrefixes`, set expansion through `recursiveSetMembers`, and configured-source and replication metadata through `databaseStatus`. The optional `rootSource` argument selects the root independently of the source order used for nested set lookups. For example:
+Set `http_listen = "127.0.0.1:8080"` in TOML and send JSON by POST to
+`/graphql/` with a `query` field. Development builds support the
+[IRRd 4.5.6 query schema](docs/compatibility/GRAPHQL_456.md), including
+all 19 RPSL classes, resource and status filters, contact traversal and
+bounded pages. `asnPrefixes` and `asSetPrefixes` return routing prefixes.
+`recursiveSetMembers` expands sets and accepts an optional `rootSource` to
+pin the root independently of nested source order. `databaseStatus` returns
+source and replication metadata. This example reads a route by primary key.
 
 ```graphql
 {

@@ -108,16 +108,18 @@ curl --fail https://dev.rirrd.net/graphql/ -H 'Content-Type: application/json' \
   --data '{"query":"{ rpslObjects(mntBy:[\"EXAMPLE-MNT\"],sources:[\"RIPE\"],objectClass:[\"as-set\"],recordLimit:8) { rpslPk source objectText } }"}'
 ```
 
-Supported inverse filters in the beta.4 candidate are `mntBy`, `memberOf`,
-`mbrsByRef`, `adminC`, `techC`, `zoneC`, `members`, `mpMembers`, `person`, `role`
-and `origin`. Values within a filter are alternatives; different filters must
-all match. They can be combined with `rpslPk`, source and class filters. Reads
-use one database snapshot and existing indexes, and return at most eight objects.
-Bounded index-cardinality probes choose a selective filter first. Intersections
-that inspect over 4,096 candidates or exhaust their shared work budget fail as a whole;
-narrow the keys, sources or classes instead of treating that error as no match.
-An explicitly empty filter matches nothing; null means no filter. This bounded
-profile does not provide the complete upstream GraphQL filter schema.
+Development builds accept `mntBy`, `memberOf`, `mbrsByRef`, `adminC`,
+`techC`, `zoneC`, `members`, `mpMembers`, `person`, `role` and `origin`.
+Values within a filter are alternatives. Different filters must all match.
+Combine them with `rpslPk`, source, class, ASN, IP, text and status filters.
+Reads share a single database snapshot. The default page has at most eight
+objects. Request 1 through 128 with `recordLimit` and skip up to 2,048
+visible results using `recordOffset`.
+
+Intersections exceeding 4,096 candidates or the shared work budget fail as
+a whole. Narrow the keys, sources or classes on a limit error. Empty filter
+lists select nothing. A null value omits that filter. See the
+[GraphQL query examples and compatibility report](../compatibility/GRAPHQL_456.md).
 
 Development object queries check a 2 MiB raw text/identity budget before copying
 records. An oversized query returns a limit error, never a partial routing list.

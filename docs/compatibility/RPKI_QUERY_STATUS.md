@@ -10,9 +10,11 @@ With a current validator snapshot, WHOIS object replies append a generated
 annotation. The public renderer removes stored status, auth and private
 attributes before generating the annotation. GraphQL exposes nullable
 `rpkiStatus` on route types and keeps `objectText` as ordinary public RPSL.
-The states are `valid`, `invalid` and `not_found`. A missing or expired snapshot
-leaves the WHOIS annotation absent and the GraphQL status null. All registrations
-remain discoverable in report-only mode.
+The states are `valid`, `invalid` and `not_found`. With no configured
+validator, GraphQL uses the IRRd default `not_found`. If a configured
+validator has no current snapshot, route status is null in report-only
+mode. WHOIS omits the annotation in either case. Report-only RPKI policy
+leaves registrations discoverable.
 
 ## Opt-in suppression
 
@@ -60,9 +62,10 @@ not expand source access or bypass credential redaction. See the
 An explicit GraphQL `rpkiStatus` selection such as
 `rpslObjects(rpslPk:["192.0.2.0/24AS64496"], rpkiStatus:[invalid])` overrides
 the normal state selection while preserving class, source and inverse predicates.
-Empty lists return no rows. A disabled validator in report-only mode cannot
-match any explicit status. RIRRd still requires an indexed key or inverse
-predicate, including for a status query. See the
+Empty lists return no rows. An explicit `not_found` also includes non-route
+records. A single `valid` or `invalid` filter can stand alone under the
+[bounded search rules](GRAPHQL_456.md). Other status queries need an
+additional predicate or positive `recordLimit`. See the
 [IRRd GraphQL query contract](https://irrd.readthedocs.io/en/stable/users/queries/graphql/).
 
 ```graphql

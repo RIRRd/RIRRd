@@ -222,6 +222,15 @@ and `synchronisedSerials`. RIRRd follows this contract. For 4.5.4 the tests
 require the older error on the reference and a null value on the candidate.
 Those five cases are compatibility checks with a known difference.
 
+## GraphQL schema, values and policy
+
+The [4.5.6 GraphQL comparison](../../docs/compatibility/GRAPHQL_456.md)
+uses `run_graphql_parity.py` to start an isolated reference and a fresh
+candidate with scope, preference and restricted history. It covers every
+RPSL class and checks concrete query results, failures and paging. The
+read-only `compare_graphql_parity.py` accepts `--schema-only` for an
+introspection comparison without loading the synthetic fixture.
+
 ## Signed NRTMv4 publications
 
 The [IRRd 4.5.6 interoperability check](NRTMV4_INTEROP.md) runs a disposable
