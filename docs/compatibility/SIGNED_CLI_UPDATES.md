@@ -3,7 +3,9 @@
 Development builds provide an opt-in `signed-update` command. It accepts one
 RPSL record and one detached binary signature. Only a separately authorized
 maintainer can use a registered key. The normal password-based `update` command,
-HTTP handlers and mail configuration are independent of this feature. Existing
+HTTP handlers and public query interfaces are independent. A separate
+[offline signed mail command](OFFLINE_SIGNED_MAIL.md) can reuse explicitly
+mail-enabled delegations. Existing
 databases need no migration and no additional storage tables.
 
 [IRRd's e-mail submission workflow](https://irrd.readthedocs.io/en/v4.5.4/users/database-changes/#submitting-over-e-mail)

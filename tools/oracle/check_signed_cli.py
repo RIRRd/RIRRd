@@ -38,6 +38,34 @@ public = gpg("--armor", "--export", fp).decode()
 fixture_hash = bcrypt.hashpw(b"synthetic owner", bcrypt.gensalt(rounds=4)).decode()
 print(json.dumps([fp, public, fixture_hash, gpg("--version").splitlines()[0].decode()]), flush=True)
 for line in sys.stdin:
+    if line.startswith("SIGN-MAIL "):
+        signed = gpg("--local-user", fp + "!", "--digest-algo", "SHA256", "--output", "-",
+                     "--armor", "--textmode", "--detach-sign", data=base64.b64decode(line.split()[1]))
+        print(base64.b64encode(signed).decode(), flush=True)
+        continue
+    if line.startswith("READ-MAIL "):
+        import contextlib
+        from pathlib import Path
+        from importlib.metadata import version
+        from irrd.conf import config_init
+        from irrd.utils.email import EmailParser
+        from irrd.utils.pgp import get_gpg_instance
+        with contextlib.redirect_stdout(sys.stderr):
+            # Import only the public key to a separate, temporary IRRd keyring.
+            Path("/tmp/reader/gnupg").mkdir(parents=True, mode=0o700)
+            config = Path("/tmp/reader/config.yaml")
+            config.write_text(Path("/etc/irrd.yaml").read_text().replace("/var/lib/irrd", "/tmp/reader"))
+            config_init(str(config))
+            imported = get_gpg_instance().import_keys(public)
+            assert imported.fingerprints == [fp], "public key import failed"
+            parsed = EmailParser(base64.b64decode(line.split()[1]).decode("ascii"))
+            assert parsed.pgp_fingerprint == fp, "IRRd verification failed"
+            assert parsed.message_from == "signer@example.invalid"
+            assert parsed.message_subject == "RIRRd update"
+            assert parsed.message_id == "<test-3@example.invalid>"
+            assert "route: 198.18.18.0/24" in parsed.body
+        print("IRRd " + version("irrd") + " verified signed MIME body and sender metadata", flush=True)
+        continue
     if line.strip() == "REVOKE":
         # GnuPG guards its generated public revocation certificate with a colon.
         with open(f"/tmp/gnupg/openpgp-revocs.d/{fp}.rev", "rb") as revocation:
@@ -72,7 +100,7 @@ def exercise(binary, signer, root):
 
     bootstrap = root / "bootstrap.rpsl"
     bootstrap.write_text(
-        "mntner: OWNER-MNT\nadmin-c: ADMIN-TEST\nupd-to: test@example.invalid\n"
+        "mntner: OWNER-MNT\nadmin-c: ADMIN-TEST\nupd-to: test@example.invalid\nmnt-nfy: notices@example.invalid\n"
         f"auth: BCRYPT-PW {fixture_hash}\nmnt-by: OWNER-MNT\nsource: TEST\n\n"
         "person: Test Administrator\naddress: Test Road\nphone: +1 202 555 0100\n"
         "e-mail: test@example.invalid\nnic-hdl: ADMIN-TEST\nmnt-by: OWNER-MNT\nsource: TEST\n"
@@ -88,6 +116,7 @@ def exercise(binary, signer, root):
     config.write_text(
         config.read_text() + '[[signed_cli_delegations]]\nsource="TEST"\nmaintainer="OWNER-MNT"\n'
         f'context="{context}"\nfingerprint="{fingerprint}"\nkey_serial=1\n'
+        'mail_from="signer@example.invalid"\nmail_to="registry@example.invalid"\n'
     )
     request = root / "request.txt"
     packet = root / "request.sig"
@@ -112,6 +141,50 @@ def exercise(binary, signer, root):
     status = json.loads(run("source", "status", "--source", "TEST"))
     if status["local_serial"] != 3:
         raise RuntimeError("unexpected final local serial")
+    spool = root / "spool"
+    spool.mkdir(mode=0o700)
+    date = "Wed, 16 Dec 2026 09:00:00 +0000"
+    signed = (
+        "Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 7bit\n\n"
+        "RIRRd-Signed-Mail-v1\nfrom: signer@example.invalid\nto: registry@example.invalid\n"
+        f"date: {date}\nmessage-id: <test-3@example.invalid>\nsubject: RIRRd update\n\n"
+        f"RIRRd-Signed-Update-v1\ncontext: {context}\nsource: TEST\nmaintainer: OWNER-MNT\n"
+        f"fingerprint: {fingerprint}\nkey-serial: 1\naction: upsert\nserial: 3\n\n"
+        "route: 198.18.18.0/24\norigin: AS64496\nmnt-by: OWNER-MNT\nsource: TEST\n"
+    ).replace("\n", "\r\n").encode()
+    signer.stdin.write("SIGN-MAIL " + base64.b64encode(signed).decode() + "\n")
+    signer.stdin.flush()
+    signature = base64.b64decode(signer.stdout.readline()).decode().strip().replace("\n", "\r\n")
+    message = (
+        "From: signer@example.invalid\r\nTo: registry@example.invalid\r\n"
+        f"Date: {date}\r\nMessage-ID: <test-3@example.invalid>\r\nSubject: RIRRd update\r\n"
+        'MIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol="application/pgp-signature";\r\n'
+        ' micalg=pgp-sha256; boundary="irr-lab"\r\n\r\n--irr-lab\r\n'
+        + signed.decode()
+        + "\r\n--irr-lab\r\nContent-Type: application/pgp-signature\r\n"
+        "Content-Transfer-Encoding: 7bit\r\n\r\n" + signature + "\r\n--irr-lab--\r\n"
+    ).encode()
+    signer.stdin.write("READ-MAIL " + base64.b64encode(message).decode() + "\n")
+    signer.stdin.flush()
+    comparison = signer.stdout.readline().strip()
+    if not comparison.startswith("IRRd "):
+        raise RuntimeError("upstream PGP/MIME comparison failed")
+    print(comparison)
+    command = ["mail-update", "--source", "TEST", "--file", request, "--spool", spool]
+    request.write_bytes(message.replace(b"AS64496", b"AS64497"))
+    run(*command, reject=b"invalid or stale signed CLI update")
+    if any(spool.iterdir()):
+        raise RuntimeError("unexpected mail for unverified request")
+    request.write_bytes(message)
+    run(*command)
+    run(*command, reject=b"current authoritative serial")
+    reports = list(spool.iterdir())
+    if len(reports) != 1 or reports[0].suffix != ".json":
+        raise RuntimeError("expected one committed mail batch")
+    report = json.loads(reports[0].read_text())
+    if report["notifications"] != ["notices@example.invalid"] or report["status"] != "accepted":
+        raise RuntimeError("wrong notification routing")
+    print("RIRRd accepted matching signed mail, rejected tampering and replay, spooled one report")
     signer.stdin.write("REVOKE\n")
     signer.stdin.flush()
     revocation = base64.b64decode(signer.stdout.readline())

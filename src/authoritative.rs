@@ -46,6 +46,23 @@ impl<'a> Credentials<'a> {
     }
 }
 
+/// Preserve the exact failing authority for local mail reporting. The error
+/// display contains no maintainer names or addresses.
+#[derive(Debug)]
+pub(crate) struct Denial {
+    pub(crate) maintainers: Vec<String>,
+    parent: bool,
+}
+impl std::fmt::Display for Denial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.parent {
+            f.write_str("parent ")?;
+        }
+        f.write_str("maintainer authentication failed")
+    }
+}
+impl std::error::Error for Denial {}
+
 pub fn authorize(
     source: &str,
     changes: &[Change],
@@ -124,7 +141,10 @@ pub fn authorize(
                     &mut budget,
                     &mut authenticated,
                 )?,
-                "maintainer authentication failed"
+                Denial {
+                    maintainers: maintainers(previous)?,
+                    parent: false
+                }
             );
         }
         if matches!(change, Change::Delete(_)) {
@@ -158,7 +178,10 @@ pub fn authorize(
                 &mut budget,
                 &mut authenticated,
             )?,
-            "maintainer authentication failed"
+            Denial {
+                maintainers: maintainers(previous.as_ref().unwrap_or(object))?,
+                parent: false
+            }
         );
         // A missing contact can still have inbound references after an operator
         // snapshot restore. Do not let an ordinary update claim that identity:
@@ -198,7 +221,10 @@ pub fn authorize(
                     &mut budget,
                     &mut authenticated,
                 )?,
-                "parent maintainer authentication failed"
+                Denial {
+                    maintainers: maintainers(&parent)?,
+                    parent: true
+                }
             );
         }
         for maintainer in maintainers(object)? {

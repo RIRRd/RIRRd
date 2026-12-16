@@ -1381,6 +1381,8 @@ impl Store {
         write.set_durability(Durability::Immediate);
         let mut actions = Vec::new();
         let mut admission = None;
+        let mut notice = None;
+        let mut staged = None;
         {
             reject_nrtm4_source(&write, &source)?;
             let serials = write.open_table(SERIALS)?;
@@ -1406,7 +1408,9 @@ impl Store {
                     },
                 ),
                 Submission::Signed(request) => {
-                    let (change, verified) = signed_update::verify(&write, &records, *request)?;
+                    let (change, verified, plan) =
+                        signed_update::verify(&write, &records, *request)?;
+                    notice = plan;
                     (vec![change], Credentials::Signature(verified))
                 }
             };
@@ -1417,7 +1421,7 @@ impl Store {
                     Change::Upsert(_) => None,
                 })
                 .collect();
-            authorize(
+            let admission_result = authorize(
                 &source,
                 &changes,
                 credentials,
@@ -1426,25 +1430,48 @@ impl Store {
                     indexes.has_strong_reference_excluding(&source, class, key, &deleted_identities)
                 },
                 |object| indexes.allocation_parent(&records, object),
-            )?;
-            for change in &changes {
-                if let Change::Upsert(object) = change
-                    && let Some((prefix, origin)) = route_index_parts(&object.class, &object.key)?
-                {
-                    let origin = origin
-                        .strip_prefix("AS")
-                        .context("invalid route origin")?
-                        .parse()?;
-                    // Only route upserts depend on the validator. Pin the same
-                    // publication for every such object in this transaction.
-                    if admission.is_none() && self.route_policy.requires_rpki(&source) {
-                        admission = self.current_rpki();
+            )
+            .and_then(|()| {
+                for change in &changes {
+                    if let Change::Upsert(object) = change
+                        && let Some((prefix, origin)) =
+                            route_index_parts(&object.class, &object.key)?
+                    {
+                        let origin = origin
+                            .strip_prefix("AS")
+                            .context("invalid route origin")?
+                            .parse()?;
+                        // Only route upserts depend on the validator. Pin the same
+                        // publication for every such object in this transaction.
+                        if admission.is_none() && self.route_policy.requires_rpki(&source) {
+                            admission = self.current_rpki();
+                        }
+                        self.route_policy.validate(
+                            &source,
+                            prefix,
+                            origin,
+                            admission.as_deref(),
+                        )?;
                     }
-                    self.route_policy
-                        .validate(&source, prefix, origin, admission.as_deref())?;
+                }
+
+                Ok(())
+            });
+            if let Some(notice) = notice {
+                // A plan exists only after cryptographic verification. Resolve
+                // recipients against the pre-change snapshot in this transaction.
+                let batch = notice.stage(
+                    &changes[0],
+                    admission_result.as_ref().err(),
+                    |class, key| read_object(&records, &source, class, key),
+                )?;
+                if admission_result.is_err() {
+                    batch.publish()?;
+                } else {
+                    staged = Some(batch);
                 }
             }
-
+            admission_result?;
             crate::authoritative_validation::key_cert::prepare(&mut changes, |key| {
                 read_object(&records, &source, "key-cert", key)
             })?;
@@ -1574,7 +1601,15 @@ impl Store {
                 "authoritative RPKI publication changed during update"
             );
         }
+        if let Some(batch) = &mut staged {
+            batch.preserve_for_commit();
+        }
         self.commit_source_write(&source, write, set_changes)?;
+        if let Some(batch) = staged {
+            batch.publish().context(
+                "registry write committed but spool publication failed; check pending batch",
+            )?;
+        }
         Ok(actions)
     }
 

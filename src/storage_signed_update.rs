@@ -17,7 +17,7 @@ pub(super) fn verify<'a>(
     write: &WriteTransaction,
     records: &ObjectWriteTable<'_>,
     request: Request<'a>,
-) -> Result<(Change, Verified<'a>)> {
+) -> Result<(Change, Verified<'a>, Option<crate::offline_mail::Notice>)> {
     let grant = request.grant();
     let source = grant.source.as_str();
     let key_id = grant.key_id();

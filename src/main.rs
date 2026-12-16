@@ -20,6 +20,7 @@ mod nrtm4_records;
 mod nrtm4_remote;
 mod nrtm4_state;
 mod nrtm_client;
+mod offline_mail;
 mod operations;
 mod prefix_lists;
 mod public_http;
@@ -130,6 +131,18 @@ enum Command {
     Source {
         #[command(subcommand)]
         command: SourceCommand,
+    },
+    /// Verify one offline PGP/MIME update and spool local notification metadata.
+    MailUpdate {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        file: PathBuf,
+        /// Existing private directory. No messages are transmitted.
+        #[arg(long)]
+        spool: PathBuf,
+        #[arg(long)]
+        delete: bool,
     },
     /// Apply one offline update using an explicitly delegated OpenPGP signing key.
     SignedUpdate {
@@ -947,6 +960,22 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Command::MailUpdate {
+            source,
+            file,
+            spool,
+            delete,
+        } => {
+            let request =
+                signed_update::Request::read_mail(&config, &source, &file, &spool, delete)?;
+            let store =
+                open_update_store(&config, &source, std::slice::from_ref(request.change()))?;
+            store.apply_signed_update(request)?;
+            println!(
+                "{}",
+                serde_json::json!({"source":source,"changed":1,"spooled":true})
+            );
         }
         Command::SignedUpdate {
             source,

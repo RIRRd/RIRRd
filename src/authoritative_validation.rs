@@ -481,6 +481,25 @@ pub fn contacts(object: &Object) -> Result<Vec<String>> {
     Ok(contacts)
 }
 
+/// Extract individual notification recipients without ever treating a folded
+/// or otherwise malformed value as a list of additional addresses.
+pub(crate) fn notice_addresses(object: &Object, name: &str) -> Result<Vec<String>> {
+    let mut recipients = Vec::new();
+    for field in attributes(object)?
+        .iter()
+        .filter(|field| field.name == name)
+    {
+        let address =
+            scalar(field).ok_or_else(|| anyhow!("ambiguous stored notification address"))?;
+        ensure!(
+            !field.raw.contains('\n') && valid_email(address) && recipients.len() < 64,
+            "invalid or excessive stored notification addresses"
+        );
+        recipients.push(address.to_string());
+    }
+    Ok(recipients)
+}
+
 fn attributes(object: &Object) -> Result<Vec<Attribute<'_>>> {
     let parsed = parse(&object.text).map_err(anyhow::Error::msg)?;
     ensure!(
@@ -793,7 +812,7 @@ fn valid_geofeed(value: &str) -> bool {
     true
 }
 
-fn valid_email(value: &str) -> bool {
+pub(crate) fn valid_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };

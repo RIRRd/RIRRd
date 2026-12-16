@@ -436,3 +436,6 @@ fn signed_cli_respects_scope_and_rejects_rebased_or_unretained_registrations() {
 
 #[path = "key_lifecycle.rs"]
 mod key_lifecycle;
+
+#[path = "offline_mail.rs"]
+mod offline_mail;

@@ -33,6 +33,9 @@ pub(crate) struct Delegation {
     fingerprint: String,
     pub(crate) key_serial: u64,
     context: String,
+    /// Both fields are required to opt into the offline mail transport.
+    mail_from: Option<String>,
+    mail_to: Option<String>,
 }
 
 pub(crate) fn validate_delegations(
@@ -50,6 +53,14 @@ pub(crate) fn validate_delegations(
             && value.bytes().any(|b| b != b'0')
     };
     for grant in grants {
+        match (&grant.mail_from, &grant.mail_to) {
+            (None, None) => (),
+            (Some(from), Some(to))
+                if crate::offline_mail::mailbox(from)
+                    && crate::offline_mail::mailbox(to)
+                    && !from.eq_ignore_ascii_case(to) => {}
+            _ => anyhow::bail!("mail_from and mail_to require distinct plain addresses"),
+        }
         ensure!(
             authoritative.contains(&grant.source)
                 && grant.maintainer.len() <= 64
@@ -85,6 +96,7 @@ pub(crate) struct Request<'a> {
     document: Zeroizing<Vec<u8>>,
     signature: Zeroizing<Vec<u8>>,
     change: Change,
+    notice: Option<crate::offline_mail::Notice>,
 }
 
 /// Only a successful check of both the request and registered primary key can
@@ -138,6 +150,64 @@ impl<'a> Request<'a> {
         let document = read_bounded(file, MAX_HEADER_BYTES + limit)?;
         let signature = read_bounded(signature, MAX_SIGNATURE_BYTES)?;
         let text = std::str::from_utf8(&document).context("expected UTF-8 signed update")?;
+        let (grant, serial, change) = Self::parse(config, source, text, delete, limit)?;
+        Ok(Self {
+            grant,
+            serial,
+            document,
+            signature,
+            change,
+            notice: None,
+        })
+    }
+
+    pub(crate) fn read_mail(
+        config: &'a Config,
+        source: &str,
+        file: &Path,
+        spool: &Path,
+        delete: bool,
+    ) -> Result<Self> {
+        ensure!(
+            config.authoritative_sources.contains(source)
+                && config
+                    .signed_cli_delegations
+                    .iter()
+                    .any(|g| g.source == source && g.mail_from.is_some()),
+            "signed mail disabled for this source"
+        );
+        let raw = read_bounded(file, crate::offline_mail::MAX_BYTES)?;
+        let message = crate::offline_mail::parse(&raw)?;
+        let (grant, serial, change) = Self::parse(
+            config,
+            source,
+            &message.request,
+            delete,
+            config.max_snapshot_bytes.min(MAX_OBJECT_BYTES as u64) as usize,
+        )?;
+        ensure!(
+            grant.mail_from.as_deref() == Some(message.from.as_str())
+                && grant.mail_to.as_deref() == Some(message.to.as_str()),
+            "mail addresses not delegated"
+        );
+        let notice = message.notice(spool, serial)?;
+        Ok(Self {
+            grant,
+            serial,
+            document: Zeroizing::new(message.document),
+            signature: Zeroizing::new(message.signature),
+            change,
+            notice: Some(notice),
+        })
+    }
+
+    fn parse(
+        config: &'a Config,
+        source: &str,
+        text: &str,
+        delete: bool,
+        limit: usize,
+    ) -> Result<(&'a Delegation, u64, Change)> {
         ensure!(
             text.ends_with('\n') && !text.contains('\r'),
             "signed updates require LF line endings"
@@ -173,13 +243,7 @@ impl<'a> Request<'a> {
         } else {
             Change::Upsert(object)
         };
-        Ok(Self {
-            grant,
-            serial,
-            document,
-            signature,
-            change,
-        })
+        Ok((grant, serial, change))
     }
     pub(crate) fn grant(&self) -> &Delegation {
         self.grant
@@ -196,10 +260,10 @@ impl<'a> Request<'a> {
         key: &Object,
         last_change: u64,
         now: u64,
-    ) -> Result<(Change, Verified<'a>)> {
+    ) -> Result<(Change, Verified<'a>, Option<crate::offline_mail::Notice>)> {
         self.verify_signature(key, last_change, now)
             .map_err(|_| anyhow!("invalid or stale signed CLI update"))?;
-        Ok((self.change, Verified(&self.grant.maintainer)))
+        Ok((self.change, Verified(&self.grant.maintainer), self.notice))
     }
 
     fn verify_signature(&self, key: &Object, last_change: u64, now: u64) -> Result<()> {
@@ -227,7 +291,9 @@ impl<'a> Request<'a> {
         let cfg = signature.config().context("missing signature metadata")?;
         ensure!(
             signature.version() == SignatureVersion::V4
-                && cfg.typ == SignatureType::Binary
+                && (cfg.typ == SignatureType::Binary
+                    || self.notice.is_some() && cfg.typ == SignatureType::Text)
+                && (self.notice.is_none() || cfg.hash_alg == HashAlgorithm::Sha256)
                 && cfg.pub_alg == cert.algorithm()
                 && matches!(
                     cfg.hash_alg,
