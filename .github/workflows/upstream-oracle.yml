@@ -140,6 +140,7 @@ jobs:
         run: python3 tools/oracle/check_key_cert.py
       - name: Check offline signatures, scoped authorization and public route projections
         run: |
+          python3 -B tools/oracle/check_account_migration.py --version "$IRRD_ORACLE_VERSION" --image irrd-454-oracle-reference:latest
           for checker in check_signed_cli check_account_tokens check_mail_intake check_projection; do
             python3 "tools/oracle/$checker.py" --binary target/release/rust-irrd --image irrd-454-oracle-reference:latest
           done
