@@ -46,9 +46,15 @@ For a development branch without a published tag, build the local fixture
 below. Keep downloaded archives outside your working tree when publishing
 source changes.
 
-Configure `/etc/rust-irrd/irrd.toml`, import a source snapshot while the daemon is
-stopped, run `config check` and `database verify`, then start
-`rust-irrd.service` explicitly. Keep HTTP on loopback behind your own proxy.
+Follow the [package bootstrap steps](../../deploy/packages/README.md#install-and-bootstrap).
+Configure `/etc/rust-irrd/irrd.toml` and run `config check`. With the daemon
+stopped, import the snapshot and run `database verify` as the `rust-irrd`
+service account. Start `rust-irrd.service` explicitly. Keep HTTP on loopback
+behind your own proxy.
+
+When upgrading the [native RPKI validator](RPKI.md#operate-and-monitor),
+stop the previous validator and use a new empty cache directory. Keep the
+old cache and export for rollback.
 
 ## Build and try a local fixture
 

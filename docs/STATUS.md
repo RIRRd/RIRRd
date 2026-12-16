@@ -27,9 +27,9 @@ have none of these features enabled. Existing IRRd identities require
 review and re-enrollment. Operators must provide the actual MTA, relay,
 trusted account proofs and a matched recovery set.
 
-## Optional RPKI in beta.6
+## Optional RPKI
 
-Beta.6 adds repository validation or trusted JSON export ingestion, optional
+0.1.0 supports repository validation or trusted JSON export ingestion, optional
 SLURM, route status and optional invalid-route suppression, origin/ASPA lookup APIs and an explicitly bound
 RTR listener. Without configuration these features are disabled. A request pins
 one validator generation with its registry view. Invalid routes remain visible

@@ -8,8 +8,9 @@ to the RIRRd source. Linux packages include the dependency notices.
 
 The [community node](https://irrd.tools/) serves read-only TCP WHOIS, HTTP
 WHOIS, GraphQL, a registry explorer and routing policy previews. Its 21
-sources use 14 NRTMv3 journals and seven snapshot feeds. Check each source's
-latest serial and import time separately from listener health.
+sources include 14 NRTMv3 journals and six scheduled snapshots. The remaining
+source, NESTEGG, is an archive pinned at serial 49. Check [source freshness](https://irrd.tools/dashboard/#sources)
+separately from listener health.
 
 [Origin validation](operations/RPKI.md) runs independently of IRR imports.
 WHOIS and GraphQL retain invalid registrations. The public prefix generator

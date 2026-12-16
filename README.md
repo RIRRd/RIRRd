@@ -11,7 +11,7 @@ to make running an IRR service practical on smaller Linux hosts.
 or [try the public read-only service](docs/operations/PUBLIC_ROUTER_QUERIES.md).
 The compatibility suite runs against official IRRd 4.5.4 and 4.5.6.
 Read the [GraphQL results](docs/compatibility/GRAPHQL_456.md),
-[release checklist](docs/PUBLIC_BETA_CHECKLIST.md),
+[historical beta checklist](docs/PUBLIC_BETA_CHECKLIST.md),
 [compatibility matrix](docs/compatibility/IRRD_FEATURE_MATRIX.md),
 [known gaps](docs/RELEASE_STATUS.md) and [development status](docs/STATUS.md).
 The MIT-licensed source and public issue tracker are hosted at
@@ -440,7 +440,7 @@ Use `irrd.tools:43` for read-only TCP WHOIS and bgpq4. The
 [UK node dashboard](https://irrd.tools/dashboard/) covers 21 sources and all
 19 standard classes. The node follows 14 NRTMv3 journals and checks seven
 snapshots, including the pinned NESTEGG archive at serial 49. Check
-[source freshness](docs/RELEASE_STATUS.md) and
+[source freshness](https://irrd.tools/dashboard/#sources) and
 [RPKI coverage](https://irrd.tools/v1/rpki/status) separately.
 
 WHOIS and GraphQL report origin validation status and keep invalid routes
@@ -456,4 +456,4 @@ remain incomplete.
 requirements. The current public deployment exposes all twenty-one loaded
 sources, including ARIN, through TCP WHOIS, HTTP WHOIS and GraphQL.
 
-Track upcoming changes in the [public beta release checklist](docs/PUBLIC_BETA_CHECKLIST.md).
+See the [current release scope](docs/RELEASE_STATUS.md) and [development status](docs/STATUS.md).

@@ -6,7 +6,7 @@ Current implementation, migration and test evidence: [development status](../STA
 > Beta.5 was IRR-only. Beta.6 includes [optional RPKI validation, query status and RTR](../operations/RPKI.md).
 > Earlier measurements and commands remain historical evidence; they do not
 > qualify the new interface. The retired ROA-file setting remains unsupported. See [route admission](RPKI_QUERY_STATUS.md) for the current policy.
-> See [beta status](../BETA_STATUS.md) for release scope and current gaps.
+> See [release status](../RELEASE_STATUS.md) for the current scope and gaps.
 
 
 The historical reference is **IRRd v4.5.4**, released 19 October 2026, at commit
@@ -36,7 +36,7 @@ open until the stated behaviour and safety checks are demonstrated.
 
 ## Current development
 
-For beta.6 use [GraphQL parity](GRAPHQL_456.md),
+For 0.1.0 see [GraphQL parity](GRAPHQL_456.md),
 [writer migration](WRITER_MIGRATION.md), [publication](../operations/NRTMV4_PUBLISHER.md)
 and [policy and distribution](../operations/PUBLIC_VIEWS.md). Earlier dated
 sections describe the historical builds used for those measurements.
@@ -48,7 +48,7 @@ flags, matching 4.5.6. In 4.5.4 those fields caused errors. Physical sources
 still report explicit flags. Updates can opt into the new
 `authoritative_rpki_sources` check. The retired file settings remain invalid.
 
-Optional RPKI support in beta.6 validates repositories or ingests trusted JSON,
+Optional RPKI support in 0.1.0 validates repositories or ingests trusted JSON,
 publishes fresh origin/ASPA status and optional RTR, and pins one validator view
 per request. [WHOIS/GraphQL status](RPKI_QUERY_STATUS.md) is report-only by default.
 Operators may enable invalid-route suppression with session and GraphQL
@@ -319,7 +319,7 @@ includes cases for each behavior. [WHOIS manual][whois] ·
 | CLI maintenance | [Pinned CLI entry points][cli], [architecture][arch] | Provide safe lifecycle, config checks, load/update/export/status, force reload, journal maintenance, key generation and database integrity/maintenance commands. | Require explicit opt-in for destructive operations and restrict privileges. | Exit status, machine output, recovery, offline operation and secret redaction tests. | Partial. The [CLI](../../src/main.rs) provides server, config check, database verify and snapshot import. The [smoke test](../../tests/smoke.rs) exercises each. |
 | Backup and migration | [Availability and migration][migration], [storage][storage] | Use supported exports and source metadata. Document differences in stored auth, journal and synchronization state. Provide consistent verified backup, atomic restore, side-by-side comparison and rollback. | Require private backup storage and verify provenance, format and data integrity before restoring. | Restore on clean instance, kill during restore, migration count/query comparison and rollback rehearsal. | Partial. Offline full database backup and verified no-clobber restore preserve objects, journals and replication metadata. Cross-version migration, interruption and rollback rehearsal remain open. |
 | Management REST API | Project extension. Upstream compatibility routes are tracked above. | Versioned API, validation and OpenAPI, paginated source and object controls. | RBAC, audit, request IDs and rate limits. Default administrative access restricted. | Contract and negative authorization tests, OpenAPI validation and abuse tests. | Open |
-| Deployment | [Deployment manual][deploy]. Native packaging and multi-architecture artefacts are project requirements. | Provide Linux x86_64/ARM64 builds, Debian/RPM, OCI image, Compose and systemd configuration, backup and migration docs. | Non-root, controlled secrets, reproducible builds, SBOM and security audit. | Clean-machine install, graceful stop, upgrade/rollback, package and multi-architecture verification. | Partial. Debian and RPM install and daemon smoke tests passed on native x86-64 and ARM64. The Debian package also passed supervised systemd startup and shutdown on both architectures. Signing and SBOM remain open. |
+| Deployment | [Deployment manual][deploy]. Native packaging and multi-architecture artefacts are project requirements. | Provide Linux x86_64/ARM64 builds, Debian/RPM, OCI image, Compose and systemd configuration, backup and migration docs. | Non-root, controlled secrets, reproducible builds, SBOM and security audit. | Clean-machine install, graceful stop, upgrade/rollback, package and multi-architecture verification. | Partial. Debian and RPM install and daemon smoke tests passed on native x86-64 and ARM64. The Debian package also passed supervised systemd startup and shutdown on both architectures. The [GitHub workflow](../releases/v0.1.0.md#download-and-verify) attests the packages, installer and checksum manifest. Native package signatures and an SBOM remain open. |
 | Differential and performance qualification | [Pinned end-to-end tests][integration], [reference release][release] | Run both implementations on the same datasets and measured hardware under equivalent semantics and durability settings. Record resource use, latency distributions, throughput and variance. | Compare sanitized or public data, exercise abuse and failure modes and resolve high/critical vulnerabilities before release. | Results with exact configuration, dataset hashes, workloads, build and hardware details, reproducibility and long-run stability evidence. | Partial. The [100k synthetic checkpoint](../benchmarks/LINUX_SYNTHETIC_100K.md) records repeated imports, WHOIS/GraphQL latency and throughput, whole-stack idle PSS and allocated storage. Broader datasets, mixed/concurrent updates, open-loop saturation and sustained qualification remain open. |
 
 [arch]: https://github.com/irrdnet/irrd/blob/v4.5.4/docs/development/architecture.rst
