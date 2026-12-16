@@ -725,6 +725,13 @@ impl VisibleObject {
         })
     }
 
+    fn comma_values(&self, attribute: &str) -> impl Iterator<Item = &str> {
+        self.values(attribute)
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
     fn values(&self, attribute: &str) -> impl Iterator<Item = &str> {
         self.attributes()
             .get(attribute)
@@ -755,8 +762,11 @@ impl Output {
             Self::Key => Some(FieldValue::value(parent.object.key.clone())),
             // Imported records do not store a reliable per-object write time.
             Self::Updated | Self::Unresolved(_) => None,
-            Self::Auth => (!parent.auth.is_empty())
-                .then(|| FieldValue::list(parent.auth.iter().copied().map(FieldValue::value))),
+            Self::Auth => (!parent.auth.is_empty()).then(|| {
+                FieldValue::value(Value::List(
+                    parent.auth.iter().copied().map(Value::from).collect(),
+                ))
+            }),
             Self::Reference(_) => unreachable!("references have a dedicated resolver"),
             Self::RoutePreference => parent
                 .route_preference
@@ -779,7 +789,8 @@ impl Output {
                     })?
                     .parse::<u8>()
                     .ok()?;
-                (span.length?..=if span.v6 { 128 } else { 32 })
+                let prefix_length = span.length?;
+                (prefix_length..=if span.v6 { 128 } else { 32 })
                     .contains(&length)
                     .then(|| FieldValue::value(length))
             }
@@ -839,12 +850,10 @@ impl Output {
                     values.iter().cloned().map(Value::String).collect(),
                 ))
             }),
-            Self::CommaList(attribute) => parent.attributes().get(attribute).map(|values| {
+            Self::CommaList(attribute) => parent.attributes().get(attribute).map(|_| {
                 FieldValue::value(Value::List(
-                    values
-                        .iter()
-                        .flat_map(|value| value.split(',').map(str::trim))
-                        .filter(|value| !value.is_empty())
+                    parent
+                        .comma_values(attribute)
                         .map(|value| {
                             Value::String(
                                 if parent.object.class == "route-set" && value.contains('/') {
@@ -860,12 +869,39 @@ impl Output {
         }
     }
 
+    fn validate_size(
+        self,
+        parent: &VisibleObject,
+        ctx: &ResolverContext<'_>,
+    ) -> async_graphql::Result<()> {
+        let budget = || {
+            ctx.data_unchecked::<Arc<PrefixListCache>>()
+                .2
+                .get_or_init(Default::default)
+        };
+        match self {
+            Self::First(field) | Self::AsnText(field) => {
+                budget().charge_values(parent.values(field).take(1))
+            }
+            Self::Repeated(field) => budget().charge_values(parent.values(field)),
+            Self::CommaList(field) => budget().charge_values(parent.comma_values(field)),
+            Self::Auth => budget().charge_values(parent.auth.iter().copied()),
+            _ => Ok(()),
+        }
+    }
+
     fn field(self, name: impl Into<String>) -> Field {
         if let Self::Reference(reference) = self {
             return reference.field(name);
         }
         Field::new(name, self.graphql_type(), move |ctx| {
-            match ctx.parent_value.try_downcast_ref::<VisibleObject>() {
+            match ctx
+                .parent_value
+                .try_downcast_ref::<VisibleObject>()
+                .and_then(|parent| {
+                    self.validate_size(parent, &ctx)?;
+                    Ok(parent)
+                }) {
                 Ok(parent) => FieldFuture::Value(self.value(parent)),
                 Err(error) => {
                     FieldFuture::new(async move { Err::<Option<FieldValue<'_>>, _>(error) })

@@ -126,9 +126,13 @@ cannot request [journal history](../operations/GRAPHQL_JOURNAL.md).
 - The operation permits 512 root objects and 8 MiB of root identity/text
   accounting, including repeated `objectText` selections. Descendants
   share 64 lookups, 1,024 keys, 256 rows and 2 MiB of accounting. Each
-  link field accepts at most 256 distinct keys. A resource error discards
-  all aliases. The existing 16 KiB request, depth eight and complexity
-  24 limits also apply.
+  link field accepts at most 256 distinct keys.
+- Root and nested objects share an additional 131,072 input-line ceiling
+  and a combined 65,536 attribute items and 8 MiB of attribute strings.
+  The service charges repeated aliases and comma-separated members before
+  allocating their GraphQL strings. A resource error discards all aliases.
+  The existing 16 KiB request, depth eight and complexity 24 limits also
+  apply.
 
 ## Remaining differences
 

@@ -6,10 +6,16 @@ const MAX_KEYS: usize = 1024;
 const MAX_KEYS_PER_FIELD: usize = 256;
 const MAX_OBJECTS: usize = 256;
 const MAX_ROOTS: usize = 512;
+const MAX_RECORD_LINES: usize = 131_072;
+const MAX_ATTRIBUTE_ITEMS: usize = 65_536;
+const MAX_ATTRIBUTE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROOT_BYTES: usize = 4 * crate::storage::MAX_QUERY_OBJECT_BYTES;
 
 #[derive(Default)]
 pub(super) struct Budget {
+    lines: AtomicUsize,
+    items: AtomicUsize,
+    attribute_bytes: AtomicUsize,
     roots: AtomicUsize,
     root_bytes: AtomicUsize,
     lookups: AtomicUsize,
@@ -19,7 +25,47 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    // Limit expansion of tiny attributes before allocating the per-parent
+    // map or the redacted auth list. Identity projections have no text.
+    fn charge_lines(&self, rows: &[Object]) -> Result<()> {
+        let count = rows.iter().map(|row| row.text.lines().count()).sum();
+        if count == 0 {
+            return Ok(());
+        }
+        charge(&self.lines, count, MAX_RECORD_LINES)
+    }
+
+    // Count borrowed slices first. This includes duplicates, repeated field
+    // aliases, and values reached through nested references. A small raw
+    // record can expand to many independently allocated GraphQL strings.
+    pub(super) fn charge_values<'a>(
+        &self,
+        values: impl Iterator<Item = &'a str>,
+    ) -> async_graphql::Result<()> {
+        let exhausted = || {
+            query_error(
+                QueryFailure::Limit,
+                "GraphQL attribute result exceeds resource limits.",
+            )
+        };
+        let mut count = 0;
+        let mut bytes = 0;
+        for value in values {
+            count += 1;
+            bytes += value.len();
+            if count > MAX_ATTRIBUTE_ITEMS || bytes > MAX_ATTRIBUTE_BYTES {
+                return Err(exhausted());
+            }
+        }
+        if count > 0 {
+            charge(&self.items, count, MAX_ATTRIBUTE_ITEMS).map_err(|_| exhausted())?;
+            charge(&self.attribute_bytes, bytes, MAX_ATTRIBUTE_BYTES).map_err(|_| exhausted())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn charge_roots(&self, rows: &[Object], copies: usize) -> Result<()> {
+        self.charge_lines(rows)?;
         charge(&self.roots, rows.len(), MAX_ROOTS)?;
         charge(&self.root_bytes, size(rows, copies), MAX_ROOT_BYTES)
     }
@@ -116,12 +162,8 @@ impl Reference {
         };
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
-        for key in parent
-            .values(self.attribute)
-            .flat_map(|v| v.split(','))
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-        {
+        budget.charge_values(parent.comma_values(self.attribute))?;
+        for key in parent.comma_values(self.attribute) {
             if key.len() > MAX_FILTER_BYTES {
                 return Err(query_error(QueryFailure::Limit, "Reference key too long."));
             }
@@ -150,6 +192,7 @@ impl Reference {
                         .collect::<Vec<_>>();
                     let records =
                         store.exact_objects(&keys, &sources, &classes, MAX_OBJECTS + 1)?;
+                    budget.charge_lines(&records)?;
                     charge(&budget.rows, records.len(), MAX_OBJECTS)?;
                     charge(
                         &budget.bytes,
@@ -299,6 +342,52 @@ mod tests {
         assert_eq!(
             response.data.into_json()?["rpslObjects"][0]["membersObjs"][0]["membersObjs"][0]["rpslPk"],
             "AS-SMALL"
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn repeated_values_and_nested_member_aliases_are_charged_before_cloning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&dir.path().join("strings.redb"))?);
+        let members = "AS1,".repeat(MAX_ATTRIBUTE_ITEMS / 2 + 1);
+        let remarks = "x".repeat(MAX_ATTRIBUTE_BYTES / 6 + 1);
+        let records = [
+            "as-set: AS-ROOT\nmembers: AS-CHILD\nsource: TEST".to_owned(),
+            format!("as-set: AS-CHILD\nmembers: {members}AS2\nsource: TEST"),
+            format!("aut-num: AS64496\nremarks: {remarks}\nsource: TEST"),
+        ];
+        store.replace_source(
+            "TEST",
+            records
+                .into_iter()
+                .map(|text| crate::rpsl::parse_snapshot_owned(text).map_err(anyhow::Error::msg)),
+        )?;
+        let schema = make_schema(store, vec!["TEST".into()], HashSet::new())?;
+        for document in [
+            r#"{rpslObjects(rpslPk:"AS-ROOT"){...on RPSLAsSet{membersObjs{one:members two:members}}}}"#,
+            r#"{rpslObjects(rpslPk:"AS64496"){a:remarks b:remarks c:remarks d:remarks e:remarks f:remarks}}"#,
+        ] {
+            let response = schema.execute(document).await;
+            assert_eq!(response.data, Value::Null);
+            assert!(
+                response
+                    .errors
+                    .iter()
+                    .any(|e| query_failure(e) == Some(QueryFailure::Limit)),
+                "{:?}",
+                response.errors
+            );
+        }
+        let response = schema
+            .execute(r#"{rpslObjects(rpslPk:"AS-CHILD"){...on RPSLAsSet{members}}}"#)
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json()?["rpslObjects"][0]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            MAX_ATTRIBUTE_ITEMS / 2 + 2
         );
         Ok(())
     }
