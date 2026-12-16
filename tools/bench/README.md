@@ -45,6 +45,15 @@ Optional `--before /absolute/path/to/previous-binary` adds three alternating
 The checked-in site renderer currently expects this optimization comparison.
 Record the previous binary's source revision separately; its SHA is automatic.
 
+Use `--graphql-path /graphql` for servers that require the path without a
+trailing slash. The default is `/graphql/`. Verify that both endpoints answer
+the query directly. A redirect or HTML response invalidates the run.
+
+On a four-core server, measure `worker_threads = 2` alongside automatic
+detection. The setting controls asynchronous socket workers. Database reads
+also use blocking workers on the same cores. Compare throughput and tail
+latency at the same concurrency before choosing a configuration.
+
 ## Scope
 
 ### Constrained before/after checks

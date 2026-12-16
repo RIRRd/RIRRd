@@ -1120,7 +1120,13 @@ fn frame_irrd(body: &str) -> String {
     if body.is_empty() {
         return "C\n".to_owned();
     }
-    format!("A{}\n{body}\nC\n", body.len() + 1)
+    use std::fmt::Write as _;
+    let bytes = body.len() + 1;
+    let mut frame = String::with_capacity(body.len() + bytes.ilog10() as usize + 6);
+    writeln!(frame, "A{bytes}").expect("writing to a String");
+    frame.push_str(body);
+    frame.push_str("\nC\n");
+    frame
 }
 
 fn frame_values(values: Vec<String>) -> String {

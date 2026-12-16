@@ -155,7 +155,7 @@ type ObjectReader = redb::ReadOnlyTable<Identity<'static>, &'static str>;
 #[derive(Clone)]
 struct SharedRead {
     transaction: Arc<ReadTransaction>,
-    objects: Arc<std::sync::OnceLock<ObjectReader>>,
+    objects: Arc<std::sync::OnceLock<Arc<ObjectReader>>>,
 }
 
 /// One immutable redb snapshot for an entire logical query. It is registry
@@ -166,7 +166,7 @@ struct SharedRead {
 pub(crate) struct QueryView {
     visibility: crate::rov_filter::Visibility,
     rpki: Option<Arc<crate::rpki::Snapshot>>,
-    objects: Arc<std::sync::OnceLock<ObjectReader>>,
+    objects: Arc<std::sync::OnceLock<Arc<ObjectReader>>>,
     set_revision: Option<crate::sets::cache::Revision>,
     registry: Arc<RwLock<()>>,
     transaction: Arc<ReadTransaction>,
@@ -703,6 +703,25 @@ impl Store {
                 .as_ref()
                 .filter(|view| Arc::ptr_eq(&view.registry, &self.query_gate))
                 .and_then(|view| view.set_revision)
+        })
+    }
+
+    /// Only share a table with the transaction that opened it. Reads outside
+    /// a query scope have independent lifetimes and must not populate a slot.
+    fn object_reader(read: &Arc<ReadTransaction>) -> Result<Arc<ObjectReader>> {
+        QUERY_VIEW.with(|active| {
+            let active = active.borrow();
+            let Some(view) = active
+                .as_ref()
+                .filter(|v| Arc::ptr_eq(read, &v.transaction))
+            else {
+                return Ok(Arc::new(read.open_table(OBJECTS)?));
+            };
+            if let Some(table) = view.objects.get() {
+                return Ok(table.clone());
+            }
+            let table = Arc::new(read.open_table(OBJECTS)?);
+            Ok(view.objects.get_or_init(|| table).clone())
         })
     }
 
@@ -1991,16 +2010,7 @@ impl Store {
             visibility.require_snapshot()?;
         }
         let read = self.read_transaction()?;
-        let slot = QUERY_VIEW
-            .with(|active| active.borrow().as_ref().map(|view| view.objects.clone()))
-            .unwrap_or_default();
-        let records = match slot.get() {
-            Some(table) => table,
-            None => {
-                let table = read.open_table(OBJECTS)?;
-                slot.get_or_init(|| table)
-            }
-        };
+        let records = Self::object_reader(&read)?;
         let mut objects = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         // A single requested class supplies the entire primary key. Preserve
@@ -2010,7 +2020,7 @@ impl Store {
                 for source in sources {
                     check_query_deadline()?;
                     if let Some(object) = read_visible_object(
-                        records,
+                        records.as_ref(),
                         source,
                         class,
                         &key,
@@ -2037,7 +2047,7 @@ impl Store {
                         && visibility.object_at(source, class, &key)?
                     {
                         let object = read_visible_object(
-                            records,
+                            records.as_ref(),
                             source,
                             class,
                             &key,
@@ -2142,11 +2152,11 @@ impl Store {
             visibility.require_snapshot()?;
         }
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
+        let records = Self::object_reader(&read)?;
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
             if let Some(object) = read_visible_object(
-                &records,
+                records.as_ref(),
                 source,
                 class,
                 key,
@@ -6564,7 +6574,17 @@ mod tests {
         store.replace_source("TEST", [Ok(object("TEST", "person", "ONE"))])?;
         let new = store.query_view()?;
         assert!(!Arc::ptr_eq(&old.transaction, &new.transaction));
+        assert!(
+            new.run(|| store.first("person", "ONE", &sources))?
+                .is_some()
+        );
+        let reader = new.objects.get().unwrap().clone();
         assert_eq!(new.run(count)?, 1);
+        assert!(Arc::ptr_eq(&reader, new.objects.get().unwrap()));
+        assert!(
+            old.run(|| store.first("person", "ONE", &sources))?
+                .is_none()
+        );
         assert_eq!(old.run(count)?, 0);
         Ok(())
     }
