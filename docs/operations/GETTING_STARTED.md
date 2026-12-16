@@ -22,6 +22,28 @@ download location can detect corruption but cannot authenticate the publisher.
 The older release is IRR-only. Keep a copy of the previous package, settings,
 credentials and a verified backup of the closed database before upgrading.
 
+### Download from a trusted source checkout
+
+If you already have a trusted checkout of the **published tag**, you can
+use its installer instead of downloading a script separately. Confirm the
+tag and commit against your trusted release record first. Run the complete
+block from the repository root. It stops on a different revision or a
+modified installer. The download directory must be new.
+
+~~~sh
+(
+set -eu
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.0-beta.6^{commit}')"
+git diff --quiet HEAD -- tools/install.sh
+cd tools
+bash install.sh --version 0.1.0-beta.6 --download-only "$HOME/rirrd-packages"
+)
+~~~
+
+For a development branch without a published tag, build the local fixture
+below. Keep downloaded archives outside your working tree when publishing
+source changes.
+
 Configure `/etc/rust-irrd/irrd.toml`, import a source snapshot while the daemon is
 stopped, run `config check` and `database verify`, then start
 `rust-irrd.service` explicitly. Keep HTTP on loopback behind your own proxy.
