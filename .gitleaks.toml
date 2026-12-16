@@ -68,3 +68,11 @@ condition = "AND"
 paths = ['''(^|/)tests/authoritative_allocations\.rs$''', '''(^|/)src/authoritative_validation/key_cert\.rs$''', '''(^|/)src/storage_key_lifecycle\.rs$''']
 regexTarget = "match"
 regexes = ['''^key-cert: PGPKEY-0783A18D(?:\\n|")$''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Two identical synthetic public PGP IDs used for the suspension comparison"
+condition = "AND"
+paths = ['''(^|/)src/storage_suspension\.rs$''', '''(^|/)tools/oracle/suspension_case\.py$''']
+regexTarget = "line"
+regexes = ['''^\s*"mntner: [AB]-MNT\\nmnt-by: [AB]-MNT\\nauth: PGPKEY-12345678(?:\\n)?",\s*$''']
