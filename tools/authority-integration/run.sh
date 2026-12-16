@@ -19,3 +19,6 @@ docker run --rm --network none --read-only --security-opt no-new-privileges --ca
     --mount "type=bind,source=$base/lab.conf,target=/fixture.conf,readonly" \
     --mount "type=bind,source=$base/case.py,target=/case.py,readonly" \
     "$image" python3 -IBu /case.py
+
+# Reuse the same tested image. Neither test joins the host network.
+sh "$base/relay/run.sh" "$binary" "$image"

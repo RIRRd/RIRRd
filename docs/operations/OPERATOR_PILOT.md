@@ -15,7 +15,10 @@ override, suspension, public HTTP or network mirror configuration.
 
 The [loopback unit](../../examples/operator-pilot/rirrd-pilot.service)
 and [isolated Exim service](../../examples/operator-pilot/mail/README.md)
-provide a complete private delivery path with separate queues and Maildirs.
+provide a private delivery path with separate queues and Maildirs.
+See the [authenticated SMTP rehearsal](PILOT_SMTP.md) for a separate
+submission relay with mandatory TLS, an explicit recipient list and
+private delivery failure reports. Do not route the local fixture externally.
 
 ## Keep signing on a trusted workstation
 
