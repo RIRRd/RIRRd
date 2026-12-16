@@ -141,6 +141,71 @@ A failed sync can leave only previously cached material for validation. A cold
 cache may have none. Keep expiry and validation checks enabled and investigate
 recurring failures before relying on coverage.
 
+### Isolate resolver changes to the validator
+
+A final rsync DNS failure can follow a failed HTTPS lookup. Check the
+validator journal for both publisher names. Compare their A and AAAA
+answers from the validator network using two approved DNSSEC-validating
+resolvers. Use the names in the published repository URIs. Keep private
+destinations blocked, even when public DNS returns a private address.
+
+For each approved resolver, set `RESOLVER` to its IP address and `PUBLISHER`
+to the repository hostname. These requests query DNS only.
+
+```sh
+dig @"$RESOLVER" +dnssec +noall +comments +answer . SOA
+dig @"$RESOLVER" +dnssec +noall +comments +answer dnssec-failed.org. A
+dig @"$RESOLVER" +dnssec +noall +comments +answer "$PUBLISHER" A
+dig @"$RESOLVER" +dnssec +noall +comments +answer "$PUBLISHER" AAAA
+```
+
+Look for an authenticated answer (`ad`) for the signed root and `SERVFAIL`
+for the [deliberately invalid test zone](https://developers.google.com/speed/public-dns/docs/troubleshooting/domains).
+Review any extended DNS errors. Failure across independent resolvers can
+indicate an unreachable delegation or broken DNSSEC chain. Keep validation
+enabled and report the failure to the publisher. A DNS change cannot repair
+a refused connection, an unreachable route or a failed TLS handshake.
+
+On Linux with systemd and glibc using `hosts: files dns`, a separate
+one-shot refresh service can have its own [resolver file](https://man7.org/linux/man-pages/man5/resolv.conf.5.html).
+Check the host's name-service configuration first. A local resolver daemon
+or NSS module may handle lookups independently of this file. Use resolvers
+available under the service's existing egress policy. Public resolvers can
+observe the queried hostnames.
+
+For example, if both public resolvers are approved locally, create a
+root-owned file at `/etc/rirrd-rpki/resolv.conf` readable by the validator
+and writable only by root.
+
+```text
+nameserver 9.9.9.9
+nameserver 8.8.8.8
+options timeout:3 attempts:2
+```
+
+Add this [read-only bind mount](https://man7.org/linux/man-pages/man5/systemd.exec.5.html)
+in a drop-in for the dedicated refresh service. Leave the host resolver file,
+registry service, outbound address restrictions, TLS checks and trust
+anchors unchanged.
+
+```ini
+[Service]
+BindReadOnlyPaths=/etc/rirrd-rpki/resolv.conf:/etc/resolv.conf
+```
+
+Before rollout, test a separate refresh with the same service account,
+resource limits and network policy. Use an empty private cache and a separate
+export path. Verify the affected repository is synchronized, all trust anchors
+still contribute records and the expected authorizations pass `rpki validate`.
+Check `repository_health` for remaining or new failures. A successful
+notification download alone does not establish valid coverage.
+
+After installing the drop-in, use `systemctl daemon-reload` and check the
+next scheduled run. The registry consumes the new export on its normal
+reload interval. To revert, remove only this drop-in, reload systemd and
+verify the next run. Keep the service-specific resolver file until no
+running refresh depends on it.
+
 ## Query
 
 Use **Registry explorer** on the dashboard. Enter a prefix and origin for
