@@ -1,0 +1,7 @@
+[env]
+# aws-lc-sys 0.48 compiles bcm.c with _GNU_SOURCE. On recent glibc this
+# selects C23 scanf/strtol symbols unavailable in our Debian 12 oracle.
+# Select the GNU17 default feature set before bcm.c defines _GNU_SOURCE.
+# Scope these defaults to this dependency and the supported glibc targets.
+AWS_LC_SYS_CFLAGS_x86_64_unknown_linux_gnu = "-std=gnu17 -D_DEFAULT_SOURCE -include features.h"
+AWS_LC_SYS_CFLAGS_aarch64_unknown_linux_gnu = "-std=gnu17 -D_DEFAULT_SOURCE -include features.h"

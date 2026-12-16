@@ -1,19 +1,19 @@
 # RIRRd
 
-**[Beta.6](docs/releases/v0.1.0-beta.6.md)** · [MIT license](LICENSE) · [Project website](https://rirrd.net/)
-· [Community tools](https://irrd.tools/) · [Beta status](docs/BETA_STATUS.md)
+**[0.1.0](docs/releases/v0.1.0.md)** · [MIT license](LICENSE) · [Project website](https://rirrd.net/)
+· [Community tools](https://irrd.tools/) · [Release status](docs/RELEASE_STATUS.md)
 
 A Rust Internet Routing Registry daemon with embedded storage, bounded WHOIS,
 HTTP and GraphQL queries and a self-hosted console. PostgreSQL and Redis are not runtime dependencies. The project aims
 to make running an IRR service practical on smaller Linux hosts.
 
-[**Download 0.1.0-beta.6**](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6)
+[**Download 0.1.0**](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0)
 or [try the public read-only service](docs/operations/PUBLIC_ROUTER_QUERIES.md).
 The compatibility suite runs against official IRRd 4.5.4 and 4.5.6.
 Read the [GraphQL results](docs/compatibility/GRAPHQL_456.md),
 [release checklist](docs/PUBLIC_BETA_CHECKLIST.md),
 [compatibility matrix](docs/compatibility/IRRD_FEATURE_MATRIX.md),
-[known gaps](docs/BETA_STATUS.md) and [development status](docs/STATUS.md).
+[known gaps](docs/RELEASE_STATUS.md) and [development status](docs/STATUS.md).
 The MIT-licensed source and public issue tracker are hosted at
 [RIRRd/RIRRd](https://github.com/RIRRd/RIRRd).
 Release artifacts are published only after the release checks pass.
@@ -28,13 +28,11 @@ modify and contribute to. Development and maintenance happen as time allows.
 RIRRd uses official IRRd as the reference for protocol compatibility. See the
 [compatibility matrix](docs/compatibility/IRRD_FEATURE_MATRIX.md) for tested
 behaviour and known differences. The [third-party notices](THIRD_PARTY_NOTICES.md)
-identify the components used for BGP, RPKI, RTR and routing policy generation
-and link to their licences.
+explain how the package includes dependency licences.
 
-**Use RIRRd at your own risk and do your own testing.** It remains beta software
-with incomplete IRRd parity. Validate its behaviour, data and generated routing
+**Use RIRRd at your own risk and do your own testing.** The [tested scope](docs/RELEASE_STATUS.md) lists the differences from IRRd. Validate its behaviour, data and generated routing
 policies in your own environment before relying on it. The MIT license provides
-the software as is, without warranty; ongoing support and development schedules
+the software as is, without warranty. Ongoing support and development schedules
 are not guaranteed.
 
 ## Development
@@ -47,7 +45,7 @@ maintained separately in a private repository.
 
 ## Software and community network
 
-- **rirrd.net** showcases the project, measured benchmarks and beta documentation.
+- **rirrd.net** showcases the project, measured benchmarks and operator documentation.
 - **irrd.tools** hosts public routing tools, the reviewed node directory and
   private node submissions. The first node is in the UK, hosted by HYEHOST LLC.
 - The Rust daemon and `web/dashboard/` run independently. Running your own instance
@@ -58,7 +56,7 @@ Start with [self-hosting](docs/operations/GETTING_STARTED.md),
 [local monitoring](docs/operations/MONITORING.md), [passive BGP observations](docs/operations/BGP_OBSERVATIONS.md), and
 [BIRD/FRR integration](docs/operations/ROUTER_INTEGRATION.md).
 
-Beta.6 can validate RPKI repositories or ingest a trusted export. Operators
+0.1.0 can validate RPKI repositories or ingest a trusted export. Operators
 can opt into query filtering, authoritative route checks on selected sources
 and an RTR listener. See [RPKI operation](docs/operations/RPKI.md) and
 [query status semantics](docs/compatibility/RPKI_QUERY_STATUS.md).
@@ -73,7 +71,7 @@ RIRRd is built with AI assistance. Human and AI-assisted contributions are welco
 with review, reproducible tests and clear provenance. Code can be used, modified
 and redistributed under MIT. Authorship does not establish correctness or security.
 See [CONTRIBUTING](CONTRIBUTING.md), [AI disclosure](docs/AI_DISCLOSURE.md) and
-[SECURITY](SECURITY.md). Report beta bugs using
+[SECURITY](SECURITY.md). Report bugs using
 [GitHub Issues](https://github.com/RIRRd/RIRRd/issues) for reproducible bugs and feature requests.
 
 ## Dashboard and router integration
@@ -82,7 +80,7 @@ With `http_listen` configured, open `/ui/` on that loopback listener. The bundle
 read-only dashboard queries the same local WHOIS/GraphQL APIs, shows source and
 replication status, and displays optional `[node]` name/location/sponsor labels.
 No Node process or external page assets are required. Missing freshness remains
-unreported. Check each source's actual age. Beta.6 provides a
+unreported. Check each source's actual age. 0.1.0 provides a
 [private authority and account UI](docs/operations/AUTHORITY.md) on a
 separate opt-in listener. The public community service hosts a read-only registry at irrd.tools.
 Its node directory and submission service are deployed separately from the daemon.
@@ -94,7 +92,7 @@ Start with [the small-host profile](examples/small-host/irrd.toml),
 The console includes light and dark themes, source receipts and optional
 validation views. Enable [native prefix lists](docs/operations/NATIVE_PREFIX_LISTS.md)
 for configuration previews and downloads. Check the
-[public beta checklist](docs/PUBLIC_BETA_CHECKLIST.md) for remaining release gates.
+[release guide](docs/RELEASE_STATUS.md) for current deployment boundaries.
 
 ## Automated verification
 
@@ -121,11 +119,11 @@ python3 tools/testing/run.py --profile web --out /tmp/rirrd-web
 [RPSL/NRTMv3 fuzzing](https://github.com/RIRRd/RIRRd/actions/workflows/fuzz.yml) ·
 [Pinned upstream oracle](https://github.com/RIRRd/RIRRd/actions/workflows/upstream-oracle.yml)
 
-## Install a Linux beta
+## Install on Linux
 
-[Beta.6 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6) support Linux x86-64
+[0.1.0 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0) support Linux x86-64
 and ARM64. See [installation and configuration](docs/operations/GETTING_STARTED.md).
-For beta.6 and later, [authenticate the installer](docs/releases/v0.1.0-beta.6.md#installing-a-published-tag)
+For 0.1.0, [authenticate the installer](docs/releases/v0.1.0.md#download-and-verify)
 before running it. It verifies provenance for the package and checksum manifest
 against the release workflow and tag, then checks the package SHA-256 digest.
 Use `--download-only` for inspection. Service startup is always explicit.
@@ -251,7 +249,7 @@ With `http_listen` enabled, send a URL-encoded WHOIS command in the `q` paramete
 ## GraphQL
 
 Set `http_listen = "127.0.0.1:8080"` in TOML and send JSON by POST to
-`/graphql/` with a `query` field. Beta.6 supports the
+`/graphql/` with a `query` field. 0.1.0 supports the
 [IRRd 4.5.6 query schema](docs/compatibility/GRAPHQL_456.md), including
 all 19 RPSL classes, resource and status filters, contact traversal and
 bounded pages. `asnPrefixes` and `asSetPrefixes` return routing prefixes.
@@ -442,7 +440,7 @@ Use `irrd.tools:43` for read-only TCP WHOIS and bgpq4. The
 [UK node dashboard](https://irrd.tools/dashboard/) covers 21 sources and all
 19 standard classes. The node follows 14 NRTMv3 journals and checks seven
 snapshots, including the pinned NESTEGG archive at serial 49. Check
-[source freshness](docs/BETA_STATUS.md) and
+[source freshness](docs/RELEASE_STATUS.md) and
 [RPKI coverage](https://irrd.tools/v1/rpki/status) separately.
 
 WHOIS and GraphQL report origin validation status and keep invalid routes

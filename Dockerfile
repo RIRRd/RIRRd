@@ -4,6 +4,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo/config.toml ./.cargo/
 COPY src ./src
 COPY web ./web
 COPY LICENSE NOTICE.md THIRD_PARTY_NOTICES.md ./

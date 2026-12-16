@@ -34,7 +34,9 @@ def main():
     evidence = [v for v in publication['roas'] if v['prefix'].lower() in needed]
     del publication
     changes = Counter()
-    relations = Counter()
+    # inspect-ris always reports all three fields, even for short captures
+    # where an entire category of announcements never occurred.
+    relations = Counter(listed=0, not_listed=0, unknown=0)
     digest = hashlib.sha256()
     by_row = {}
     for e in checked:

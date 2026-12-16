@@ -14,3 +14,4 @@
 **/accounts-v1.json
 **/accounts.lock
 !tools/release/license-notices.py
+!.cargo/config.toml

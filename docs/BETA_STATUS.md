@@ -1,4 +1,6 @@
-# RIRRd public beta status
+# Historical public beta status
+
+See the [current release](RELEASE_STATUS.md) for supported deployments.
 
 [Download 0.1.0-beta.6](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6).
 Follow the [tag-pinned verification procedure](releases/v0.1.0-beta.6.md#installing-a-published-tag)

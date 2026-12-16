@@ -1,6 +1,6 @@
 # Optional origin validation and RTR
 
-RPKI support is optional in beta.6. Without configuration the server does
+RPKI support is optional in 0.1.0. Without configuration the server does
 no validation, opens no RTR socket and exposes no RPKI HTTP routes.
 Beta.5 predates this interface.
 
@@ -97,10 +97,25 @@ their own publisher instead of the refresh command. Reload intervals are 1 to
 
 Native refresh on Linux locks the cache directory itself. Use a local
 filesystem that supports exclusive directory locks. Stop older validators
-before upgrading. Existing marked caches still work. Some older builds left
-`.rirrd-validation.lock` in an otherwise empty directory after a failed first
-run. If the cache has no `.irrd-rpki-cache` marker, point `cache_dir` at a new
-empty directory. Never add a marker to bypass the validator's safety check.
+before upgrading. Start the 0.1.0 validator with an empty dedicated cache
+directory. Keep the previous cache and current export for rollback. The worker
+creates its repository subtree after checking the directory is empty.
+Never create a marker manually. Run a separate test refresh and check every
+trust anchor and the publisher failures before switching the reader.
+
+Install ca-certificates and /usr/bin/rsync on Linux. Each TAL can have a
+matching .constraints file. The worker checks the entire ROA prefix against
+the IP ranges and the ASPA customer against the ASN ranges. SLURM applies
+after expiration filtering. The parent process owns the export and stops
+stalled validation workers at the configured deadline. A failed pass leaves
+the previous publication available until expiry.
+
+Nonstandard ports and literal repository addresses are disabled by default.
+If a publisher requires them, set `allow_nonstandard_authorities = true` only
+in a dedicated validator service with enforced outbound restrictions, including
+protection for loopback, private, link-local, metadata and local service addresses.
+The option applies to discovery across all trust anchors. TLS and signed resource
+validation remain mandatory.
 
 - Native RRDP/rsync validation requires every configured trust anchor to produce
   VRPs. An unsynced repository can still leave incomplete coverage. Inspect
@@ -159,7 +174,7 @@ latest attempted synchronization and its warning summary.
   allow any required local resolver. Test DNS after applying these restrictions.
 - For `tls`, check the publisher certificate, hostname and local clock.
   Keep TLS verification enabled.
-- For `not_fetched`, check the run deadline and per-anchor repository limit.
+- For `not_fetched`, check the run deadline and repository transport logs.
   For `other`, inspect the validator journal for the specific transfer error.
 
 A failed sync can leave only previously cached material for validation. A cold

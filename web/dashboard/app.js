@@ -339,7 +339,7 @@
       latest = await json(publicMode() ? 'live.json' : 'mirrors.json');
       if (publicMode() && latest.service !== 'online') throw new Error('Node service is unavailable');
       if (publicMode() && latest.observed_at && (!Number.isFinite(Date.parse(latest.observed_at)) || Math.abs(Date.now() - Date.parse(latest.observed_at)) > 90000)) throw new Error('The latest observation is stale or its clock cannot be verified');
-      text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Beta' : 'Private instance'); el('mode-badge').classList.remove('warning');
+      text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Read-only' : 'Private instance'); el('mode-badge').classList.remove('warning');
       const totals = {};
       for (const group of Object.values(latest.class_counts || {})) for (const [name, value] of Object.entries(group)) totals[name] = (totals[name] || 0) + value;
       text('live-objects', count(latest.total_objects)); text('count-route', count(totals.route)); text('count-route6', count(totals.route6)); text('count-as-set', count(totals['as-set']));
@@ -598,12 +598,12 @@
         if (location.hash === '#validation') page();
       }
       if (publicMode() && location.hash === '#network') { location.replace('/#nodes'); return; }
-      text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Beta' : 'Private instance'); text('brand-caption', publicMode() ? 'Public node' : 'Your instance');
+      text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Read-only' : 'Private instance'); text('brand-caption', publicMode() ? 'Public node' : 'Your instance');
       if (publicMode()) { const brand=metadata.node?.environment==='development'?'RIRRd dev':'irrd.tools';document.querySelector('.brand>span:last-child').firstChild.nodeValue = brand; document.querySelector('.mobile-brand').textContent = brand; }
       text('node-name', metadata.node?.name || 'RIRRd instance');
       text('node-description', publicMode() ? [metadata.node?.location, metadata.node?.provider ? 'Hosted by ' + metadata.node.provider : ''].filter(Boolean).join(' · ') : 'Your independently operated Internet Routing Registry.');
       text('instance-label', publicMode() ? 'Public read-only node' : 'Independent self-hosted instance'); el('community-link').hidden = !publicMode();
-      text('mode-notice', publicMode() ? 'Public beta · Read-only access' : 'Independent instance · Local registry data');
+      text('mode-notice', publicMode() ? 'Public registry · Read-only access' : 'Independent instance · Local registry data');
       if (metadata.node?.environment === 'development') {
         el('mode-notice').classList.add('development');
         text('mode-notice','Development · '+metadata.version+' · Separate mirror database. Check source freshness before use. Not a production endpoint.');

@@ -1,10 +1,10 @@
 # Development status
 
-[Beta.6](releases/v0.1.0-beta.6.md) is available for read-only public
+[0.1.0](releases/v0.1.0.md) is available for read-only public
 evaluation and private authority staging. The compatibility suite checks
 official IRRd 4.5.4 (baseline `8e8080dab744a348b7d0e6efcb53f403301dd075`)
 and [4.5.6](compatibility/GRAPHQL_456.md). Full parity and production
-qualification remain incomplete. See the [current public node profile](BETA_STATUS.md)
+qualification remain incomplete. See the [current public node profile](RELEASE_STATUS.md)
 for the 14 NRTMv3 journals, seven snapshots and reporting policy.
 
 The implemented profile includes transactional embedded storage, bounded WHOIS,
