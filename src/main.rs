@@ -7,6 +7,7 @@ mod backup;
 mod bgp;
 mod config;
 mod dashboard;
+mod delivery;
 mod graphql;
 mod import;
 mod irr_api;
@@ -105,7 +106,12 @@ enum Command {
         #[command(subcommand)]
         command: rpki::Command,
     },
+    /// Transfer a private notification queue to a trusted local SMTP server.
+    MailDeliver(delivery::Options),
     Server {
+        /// Private bcrypt override file for /v1/suspension/ only.
+        #[arg(long)]
+        suspension_hash_file: Option<PathBuf>,
         /// Enable native read-only HTTP prefix-list and AS-path generation.
         #[arg(long)]
         prefix_lists: bool,
@@ -396,6 +402,9 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    if let Command::MailDeliver(options) = cli.command {
+        return delivery::run(options);
+    }
     if let Command::Source {
         command:
             SourceCommand::FetchSnapshots {
@@ -451,6 +460,7 @@ fn main() -> Result<()> {
         );
     }
     match cli.command {
+        Command::MailDeliver(_) => unreachable!(),
         Command::Account { command } => accounts::run(&config, command)?,
         Command::Source {
             command: SourceCommand::FetchSnapshots { .. },
@@ -760,11 +770,46 @@ fn main() -> Result<()> {
         }
 
         Command::Server {
+            suspension_hash_file,
             prefix_lists,
             rpki_rov_filter,
             repack_to,
             repack_cache_mib,
         } => {
+            let suspension = if let Some(file) = suspension_hash_file {
+                ensure!(
+                    config.http_authoritative_updates
+                        && !config.http_public_queries
+                        && config.http_listen.is_some_and(|a| a.ip().is_loopback()),
+                    "suspension requires private authoritative HTTP"
+                );
+                let meta = file.symlink_metadata()?;
+                ensure!(
+                    meta.is_file() && meta.len() <= 80,
+                    "invalid suspension hash file"
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    ensure!(
+                        meta.mode() & 0o077 == 0 && meta.nlink() == 1,
+                        "suspension hash must be private"
+                    );
+                }
+                let hash = fs::read_to_string(&file)?
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned();
+                let parsed: bcrypt::HashParts = hash
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid suspension bcrypt hash"))?;
+                ensure!(
+                    (10..=14).contains(&parsed.get_cost()),
+                    "unsupported suspension hash work factor"
+                );
+                Some(hash)
+            } else {
+                None
+            };
             config.rpki_rov_filter |= rpki_rov_filter;
             ensure!(
                 !config.rpki_rov_filter || config.rpki.is_some(),
@@ -791,6 +836,7 @@ fn main() -> Result<()> {
                     &config.database,
                     config.database_cache_bytes(),
                 )?
+                .with_suspension(suspension)
                 .with_accounts(config.accounts.clone(), &config.database)
                 .with_key_lifecycle(config.key_lifecycle_sources.clone())
                 .with_legacy_md5_sources(config.legacy_md5_sources.clone())

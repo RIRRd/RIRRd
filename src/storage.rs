@@ -35,6 +35,8 @@ use crate::{
 
 #[path = "storage_accounts.rs"]
 mod account_access;
+#[path = "storage_suspension.rs"]
+pub(crate) mod suspension;
 
 #[path = "storage_maintenance.rs"]
 mod maintenance;
@@ -321,6 +323,7 @@ pub struct Store {
     query_gate: Arc<RwLock<()>>,
     legacy_md5_sources: HashSet<String>,
     accounts: Option<(crate::accounts::Config, std::path::PathBuf)>,
+    suspension_hash: Option<String>,
     key_lifecycle_sources: HashSet<String>,
     route_policy: RoutePolicy,
     mirror_status:
@@ -506,6 +509,7 @@ impl Store {
             query_policy: None,
             legacy_md5_sources: HashSet::new(),
             accounts: None,
+            suspension_hash: None,
             key_lifecycle_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -929,6 +933,7 @@ impl Store {
                 |_, _| false,
             )?;
 
+            suspension::check_rebase(&write, &source)?;
             clear_source_objects(&mut records, &mut indexes, &source, || true)?;
             for object in objects {
                 let object = object?;
@@ -1553,6 +1558,7 @@ impl Store {
                 let (identity, audit_action, report_action, journal_text) = match change {
                     Change::Upsert(object) => {
                         let identity = validate_identity(&source, object)?;
+                        suspension::check_name(&write, identity)?;
                         if let Some(name) = protected_name(identity)
                             && (pending_deletions.contains(&name) || protected.get(name)?.is_some())
                         {
@@ -2499,6 +2505,7 @@ impl Store {
             Err(redb::TableError::TableDoesNotExist(_)) => {}
             Err(error) => return Err(error.into()),
         }
+        suspension::verify(&read, cancel)?;
         verify_journal(&read)?;
         verify_mirror_filters(&read)?;
         verify_nrtm4_state(&read)?;

@@ -24,7 +24,7 @@ impl Store {
         self.accounts.is_some()
     }
 
-    /// Only the offline admin migration command calls this against an existing
+    /// Admin migration and the private account portal prove control against an existing
     /// registry. No ACL, password or synthetic auth marker enters the database.
     pub(crate) fn account_binding(
         &self,

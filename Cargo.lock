@@ -2514,6 +2514,7 @@ dependencies = [
  "irrd-core",
  "irrd-rpki",
  "irrd-rtr",
+ "libc",
  "md-5",
  "p256",
  "pgp",

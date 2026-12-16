@@ -381,6 +381,7 @@ fn logical_hash_with_cancel(
         JOURNAL,
         AUTH_AUDIT,
         PROTECTED_NAMES,
+        suspension::ARCHIVE,
         projection::MARKER
     );
     tables += hash_multimap(read, EXACT, &mut hash, cancel)?;
@@ -461,6 +462,7 @@ impl Store {
             JOURNAL.name(),
             AUTH_AUDIT.name(),
             PROTECTED_NAMES.name(),
+            suspension::ARCHIVE.name(),
             projection::MARKER.name(),
         ];
         ensure!(
@@ -508,6 +510,7 @@ impl Store {
                 JOURNAL,
                 AUTH_AUDIT,
                 PROTECTED_NAMES,
+                suspension::ARCHIVE,
                 projection::MARKER
             );
             tables += copy_multimap(&read, &write, EXACT, &mut hash, cancel)?;

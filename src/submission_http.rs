@@ -274,9 +274,64 @@ pub fn router(store: Arc<Store>, sources: HashSet<String>, timeout: Duration) ->
         body_slots: Arc::new(Semaphore::new(MAX_BODY_READERS)),
         write_slot: Arc::new(Semaphore::new(1)),
     };
-    Router::new()
-        .route("/v1/submit/", post(submit).delete(submit))
-        .with_state(state)
+    let mut routes = Router::new().route("/v1/submit/", post(submit).delete(submit));
+    if state.store.suspension_enabled() {
+        routes = routes.route("/v1/suspension/", post(suspension).delete(suspension));
+    }
+    routes.with_state(state)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuspensionBatch {
+    #[serde(rename = "override")]
+    password: SecretText,
+    objects: Vec<crate::storage::suspension::Request>,
+}
+
+async fn suspension(State(state): State<HttpState>, request: Request) -> Response {
+    let Ok(body_slot) = state.body_slots.try_acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let body = match tokio::time::timeout(state.timeout, read_body(request.into_body())).await {
+        Ok(Ok(data)) => data,
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    let Ok(batch) = serde_json::from_slice::<SuspensionBatch>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    drop(body);
+    drop(body_slot);
+    if !(1..=32).contains(&batch.objects.len())
+        || batch.objects.iter().any(|obj| {
+            obj.mntner.len() > 255 || !state.sources.contains(&obj.source.to_ascii_uppercase())
+        })
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(slot) = state.write_slot.try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let store = state.store.clone();
+    let password = batch.password;
+    match tokio::task::spawn_blocking(move || store.check_suspension_password(&password.0)).await {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::FORBIDDEN.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    let count = batch.objects.len();
+    let gate = state.store.query_gate().clone().write_owned().await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        state.store.change_suspension(&batch.objects, &gate)
+    })
+    .await;
+    match result {
+        Ok(Ok(objects))=>Json(json!({"summary":{"objects_found":count,"successful":count,"failed":0},"objects":objects})).into_response(),
+        Ok(Err(_))=>(StatusCode::CONFLICT,Json(json!({"summary":{"objects_found":count,"successful":0,"failed":count},"objects":[],"error":"suspension batch rejected"}))).into_response(),
+        Err(_)=>StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn submit(State(state): State<HttpState>, request: Request) -> Response {
