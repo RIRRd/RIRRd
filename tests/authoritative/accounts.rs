@@ -146,6 +146,78 @@ fn now() -> u64 {
 const CONTACT: &str = "person: Account Test\naddress: Documentation Road\nphone: +1 202 555 0100\ne-mail: account@example.invalid\nnic-hdl: SCOPED-TEST\nmnt-by: OWNER-MNT\nsource: TEST\n";
 
 #[test]
+fn authoritative_operator_bootstrap_and_rotation_invalidate_same_text_account_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = registry(dir.path());
+    let admin = Operator::new(&config, "admin", "fixture enrollment password");
+    admin.init();
+    let scope = json!({"classes":["person"],"operations":["create","modify"],"expires":now()+3600});
+    let grant = admin.ok(
+        &json!({"action":"migrate","user":"admin","source":"TEST","maintainer":"OWNER-MNT","scope":scope}),
+        Some(OWNER),
+    )["grant"].clone();
+    let issued = admin.ok(
+        &json!({"action":"issue_token","grant":grant,"scope":scope}),
+        None,
+    );
+    let token = issued["api_key"].as_str().unwrap();
+    let password = "fixture override operator";
+    let file = dir.path().join("operator.hash");
+    fs::write(&file, bcrypt::hash(password, 10).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let raw = fs::read_to_string(dir.path().join("bootstrap.rpsl")).unwrap();
+    let same = raw.split("\n\n").nth(1).unwrap().to_owned() + "\n";
+    let new_owner = same.replace("source: TEST", "source: OTHER");
+    let contact = CONTACT
+        .replace("SCOPED-TEST", "BOOT-TEST")
+        .replace("source: TEST", "source: OTHER");
+    {
+        let (_server, address) = Server::start_with_args(
+            &config,
+            &["--authoritative-override-hash-file", file.to_str().unwrap()],
+        );
+        let write = |objects: &[&str], result: &str| {
+            let body = json!({"objects":objects.iter().map(|s|json!({"object_text":s})).collect::<Vec<_>>(),"override":password});
+            let report = http(address, "POST", "/v1/submit/", body);
+            for secret in [password, token, "BCRYPT-PW", "$2"] {
+                assert!(!report.to_string().contains(secret));
+            }
+            assert_eq!(report["summary"][result], objects.len(), "{report}");
+        };
+        // No preexisting record in OTHER. The mutually referencing owner
+        // and contact must enter in one transaction, in either input order.
+        submit(address, &[&new_owner, &contact], &[OWNER], false, "failed");
+        write(&[&new_owner], "failed");
+        write(&[&contact, &new_owner], "successful_create");
+        submit(address, &[&contact], &[OWNER], false, "successful_modify");
+        token_submit(address, token, &[CONTACT], false, "successful_create");
+        write(&[&same], "successful_modify");
+        token_submit(address, token, &[CONTACT], false, "failed");
+        submit(address, &[CONTACT], &[OWNER], false, "successful_modify");
+    }
+    let history = |source: &str| -> Vec<Value> {
+        let data = success(
+            cli(&config)
+                .args(["source", "history", "--source", source])
+                .output()
+                .unwrap(),
+        );
+        assert!(!String::from_utf8_lossy(&data).contains(password));
+        serde_json::from_slice(&data).unwrap()
+    };
+    assert_eq!(history("TEST")[1]["action"], "override-update");
+    let bootstrap = history("OTHER");
+    assert_eq!(bootstrap.len(), 3);
+    assert_eq!(bootstrap[1]["action"], "override-create");
+    assert_eq!(bootstrap[2]["action"], "override-create");
+    success(cli(&config).args(["database", "verify"]).output().unwrap());
+}
+
+#[test]
 fn accounts_require_both_factors_single_use_and_migration_proof() {
     let dir = tempfile::tempdir().unwrap();
     let config = registry(dir.path());
