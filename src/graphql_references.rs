@@ -178,6 +178,10 @@ impl Reference {
         if keys.is_empty() {
             return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
         }
+        let updated = ctx
+            .field()
+            .selection_set()
+            .any(|field| field.name() == "updated");
         let rows = lookup
             .run(
                 ctx.data::<QueryView>()?.clone(),
@@ -199,16 +203,25 @@ impl Reference {
                         size(&records, copies),
                         crate::storage::MAX_QUERY_OBJECT_BYTES,
                     )?;
-                    Ok(records)
+                    let times = store.graphql_times(updated)?;
+                    records
+                        .into_iter()
+                        .map(|record| {
+                            let stamp = times.updated(&record)?;
+                            Ok((record, stamp))
+                        })
+                        .collect::<Result<Vec<_>>>()
                 },
             )
             .await?;
         let children = rows
             .into_iter()
-            .map(|record| {
+            .map(|(record, stamp)| {
                 let name =
                     type_name(&record.class).ok_or_else(|| Error::new("Unknown stored class."))?;
-                let value = FieldValue::owned_any(VisibleObject::new(record));
+                let mut object = VisibleObject::new(record);
+                object.updated = stamp;
+                let value = FieldValue::owned_any(object);
                 Ok(if self.target == "RPSLContactUnion" {
                     value.with_type(name)
                 } else {

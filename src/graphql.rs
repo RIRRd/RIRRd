@@ -632,6 +632,7 @@ struct HttpLimits {
 }
 
 struct VisibleObject {
+    updated: Option<String>,
     journal: Option<Box<[crate::storage::graphql_journal::Entry]>>,
     object: Object,
     rpki_status: Option<&'static str>,
@@ -682,6 +683,7 @@ impl VisibleObject {
         };
         Self {
             object,
+            updated: None,
             rpki_status: None,
             route_preference: None,
             auth,
@@ -760,8 +762,8 @@ impl Output {
     fn value(self, parent: &VisibleObject) -> Option<FieldValue<'_>> {
         match self {
             Self::Key => Some(FieldValue::value(parent.object.key.clone())),
-            // Imported records do not store a reliable per-object write time.
-            Self::Updated | Self::Unresolved(_) => None,
+            Self::Updated => parent.updated.clone().map(FieldValue::value),
+            Self::Unresolved(_) => None,
             Self::Auth => (!parent.auth.is_empty()).then(|| {
                 FieldValue::value(Value::List(
                     parent.auth.iter().copied().map(Value::from).collect(),
@@ -1018,14 +1020,16 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     // Derive the projection from validated field names, including fragment
     // selections. Aliases do not change the underlying name. Every other
     // field keeps the normal materialization and public text redaction.
-    let fields = if filters.is_empty()
-        && !extended
-        && ctx.field().selection_set().all(|field| {
-            matches!(
-                field.name(),
-                "rpslPk" | "objectClass" | "source" | "__typename"
-            )
-        }) {
+    let mut updated = false;
+    let mut identity = filters.is_empty() && !extended;
+    for field in ctx.field().selection_set() {
+        match field.name() {
+            "rpslPk" | "objectClass" | "source" | "__typename" => {}
+            "updated" => updated = true,
+            _ => identity = false,
+        }
+    }
+    let fields = if identity {
         ExactFields::Identity
     } else {
         ExactFields::Complete
@@ -1081,6 +1085,7 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                     store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)?
                 };
                 budget.charge_roots(&records, copies)?;
+                let times = store.graphql_times(updated)?;
                 let histories = journal
                     .map(|(budget, copies)| store.graphql_journal(&records, &budget, copies))
                     .transpose()?
@@ -1107,7 +1112,8 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                         } else {
                             None
                         };
-                        Ok((record, status, preference))
+                        let stamp = times.updated(&record)?;
+                        Ok((record, status, preference, stamp))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 Ok((records, histories))
@@ -1118,10 +1124,11 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     let mut histories = histories.into_iter();
     let objects = records
         .into_iter()
-        .map(|(record, status, preference)| {
+        .map(|(record, status, preference, stamp)| {
             let class = type_name(&record.class)
                 .ok_or_else(|| Error::new("Unknown stored object class."))?;
             let mut object = VisibleObject::new(record);
+            object.updated = stamp;
             object.rpki_status = status;
             object.route_preference = preference;
             object.journal = histories.next();
@@ -2470,6 +2477,49 @@ mod tests {
             file.to_str().unwrap()
         ))?;
         Ok(Arc::new(crate::rpki::read_snapshot(&cfg)?))
+    }
+
+    #[tokio::test]
+    async fn updated_resolves_on_exact_aliases_filters_and_nested_contacts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&dir.path().join("times.redb"))?);
+        let parse = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        let root = parse(
+            "aut-num: AS64496\nas-name: TEST\nadmin-c: OP1-EXAMPLE\nlast-modified: 1999-01-01T00:00:00Z\nupdated: untrusted\nsource: TEST\n",
+        )?;
+        let contact = parse("person: Person One\nnic-hdl: OP1-EXAMPLE\nsource: TEST\n")?;
+        store.replace_source("TEST", [Ok(root.clone()), Ok(contact.clone())])?;
+        let times = store.graphql_times(true)?;
+        let parent = times.updated(&root)?.expect("missing local write time");
+        let child = times.updated(&contact)?.expect("missing contact time");
+        assert!(parent.ends_with("+00:00") && !parent.starts_with("1999"));
+        let schema = make_schema(store, vec!["TEST".into()], HashSet::new())?;
+        let query = r#"
+            query {
+                exact:rpslObjects(rpslPk:"AS64496") { ...When }
+                filtered:rpslObjects(asn:64496) {
+                    updated
+                    ...on RPSLAutNum {
+                        adminCObjs { ...on RPSLContact { nicHdl at:updated } }
+                    }
+                }
+                child:rpslObjects(rpslPk:"OP1-EXAMPLE") { updated }
+            }
+            fragment When on RPSLObject { rpslPk at:updated }
+        "#;
+        for _ in 0..2 {
+            let response = schema.execute(query).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            assert_eq!(
+                response.data.into_json()?,
+                json!({
+                    "exact": [{"rpslPk":"AS64496","at":parent}],
+                    "filtered": [{"updated":parent,"adminCObjs":[{"nicHdl":"OP1-EXAMPLE","at":child}]}],
+                    "child": [{"updated":child}]
+                })
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

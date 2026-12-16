@@ -51,6 +51,9 @@ pub(crate) mod publication;
 #[path = "storage_graphql_journal.rs"]
 pub(crate) mod graphql_journal;
 
+#[path = "storage_object_times.rs"]
+mod object_times;
+
 #[path = "storage_graphql.rs"]
 pub(crate) mod graphql;
 
@@ -2424,10 +2427,26 @@ impl Store {
         let mut indexed_attributes = 0;
         let mut indexed_inetnum_blocks = 0;
         let mut indexed_as_blocks = 0;
+        // Merge the optional sparse timestamp index in object key order.
+        // Older rows have no local write time. Orphaned timestamps are invalid.
+        let times = object_times::read(&read)?;
+        let mut entries = times
+            .as_ref()
+            .map(|table| table.iter())
+            .transpose()?
+            .into_iter()
+            .flatten();
+        let mut next_time = entries.next().transpose()?;
         for entry in records.iter()? {
             maintenance::check_cancelled(cancel)?;
             let (identity, text) = entry?;
             let (source, class, key) = identity.value();
+            if let Some((id, value)) = &next_time
+                && id.value() == (source, class, key)
+            {
+                object_times::validate(value.value())?;
+                next_time = entries.next().transpose()?;
+            }
             if (source, class) != (count_group.0.as_str(), count_group.1.as_str()) {
                 let next = (source.to_owned(), class.to_owned());
                 let previous = std::mem::replace(&mut count_group, next);
@@ -2470,6 +2489,10 @@ impl Store {
                 indexed_attributes += 1;
             }
         }
+        ensure!(
+            next_time.is_none(),
+            "timestamp points to a missing registry object"
+        );
         if group_count > 0 {
             expected_counts.insert(count_group, group_count);
         }
@@ -2928,6 +2951,7 @@ fn verify_journal(read: &ReadTransaction) -> Result<()> {
 }
 
 struct WriteIndexes<'txn> {
+    updated: object_times::Writer<'txn>,
     changes: crate::sets::cache::Changes,
     exact: MultimapTable<'txn, ExactKey, &'static str>,
     origins: MultimapTable<'txn, Identity<'static>, &'static str>,
@@ -2941,6 +2965,7 @@ struct WriteIndexes<'txn> {
 impl<'txn> WriteIndexes<'txn> {
     fn open(write: &'txn WriteTransaction) -> Result<Self> {
         Ok(Self {
+            updated: object_times::Writer::new(write),
             changes: Default::default(),
             exact: write.open_multimap_table(EXACT)?,
             origins: write.open_multimap_table(ORIGINS)?,
@@ -3111,6 +3136,7 @@ impl<'txn> WriteIndexes<'txn> {
             (source, class),
             count.checked_add(1).context("object count overflow")?,
         )?;
+        self.updated.upsert((source, class, key))?;
         Ok(attributes.skipped_invalid_values)
     }
 
@@ -3302,6 +3328,7 @@ fn clear_source_objects(
         ensure!(active(), "source replacement cancelled");
         let (identity, text) = entry?;
         indexes.remove(identity.value(), text.value())?;
+        indexes.updated.remove(identity.value())?;
     }
     Ok(())
 }
@@ -3330,6 +3357,7 @@ fn delete_object(
         return Ok(false);
     };
     indexes.remove(identity, previous.value())?;
+    indexes.updated.remove(identity)?;
     Ok(true)
 }
 

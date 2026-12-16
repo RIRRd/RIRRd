@@ -369,6 +369,7 @@ fn logical_hash_with_cancel(
     }; }
     table!(
         OBJECTS,
+        object_times::TABLE,
         PREFIXES,
         INETNUM_COVER,
         AS_BLOCK_COVER,
@@ -450,6 +451,7 @@ impl Store {
         let read = self.db.begin_read()?;
         let normal = [
             OBJECTS.name(),
+            object_times::TABLE.name(),
             PREFIXES.name(),
             INETNUM_COVER.name(),
             AS_BLOCK_COVER.name(),
@@ -498,6 +500,7 @@ impl Store {
             macro_rules! copy { ($($definition:expr),*) => { $(tables += copy_table(&read, &write, $definition, &mut hash, cancel)?;)* }; }
             copy!(
                 OBJECTS,
+                object_times::TABLE,
                 PREFIXES,
                 INETNUM_COVER,
                 AS_BLOCK_COVER,
