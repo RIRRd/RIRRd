@@ -160,6 +160,8 @@ IRRd 4.5.4 and 4.5.6 parsers verified the same signed MIME body and metadata.
 The Rust tests cover rejection, authorization, recipient selection, rollback
 on spool failure, redaction and replay. This comparison covers the MIME and
 signature layer. The signed request body uses RIRRd's explicit serial and
-delegation format. General inbound mail, inline signatures, mixed authentication,
+delegation format. The separate [Maildir worker](MAIL_INTAKE.md) supports
+unattended submission and a [local SMTP worker](../operations/AUTHORITY.md).
+For this offline command, inline signatures, mixed authentication,
 arbitrary MIME encodings, upstream e-mail report formatting and outbound delivery
 remain outside this implementation.

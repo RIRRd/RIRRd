@@ -42,12 +42,14 @@ operator safeguards and the distinction between a successful poll and fresh data
 
 ## Known gaps
 
-The [local authority profile](compatibility/WRITER_MIGRATION.md)
-covers scoped tokens, operator MFA, identity pinning, verified revocations
-and offline signed mail. Browser account enrollment, unattended mailbox
-operation, inline signatures, full suspension and override workflows and
-SMTP delivery remain outside this profile. The [GraphQL comparison](compatibility/GRAPHQL_456.md)
-records the unavailable write timestamps and query bounds. Signed
+The [private authority](operations/AUTHORITY.md) supports signed browser
+edits, scoped tokens, invitations, verified recovery, suspension, operator
+bootstrap and bounded Maildir processing with a local SMTP worker. Legacy
+accounts require separate enrollment. The signed mail profile uses explicit
+delegations. Inline cleartext signatures and byte-identical upstream report
+templates are outside this profile. The [GraphQL comparison](compatibility/GRAPHQL_456.md)
+covers local update times. Older rows remain null until a real write or
+fresh import. Signed
 [NRTMv4 publication](operations/NRTMV4_PUBLISHER.md) and
 [distribution journal generation](operations/PUBLIC_VIEWS.md) run offline.
 Schedule and serve those files separately. Check per-source age and RPKI

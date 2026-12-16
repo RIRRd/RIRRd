@@ -16,6 +16,15 @@ or releases are published from development. The self-hosted console remains
 public and MIT licensed. Community/project websites and sponsored-node operations
 are maintained in a separate private repository.
 
+## Private authoritative development
+
+An [isolated Linux authority](operations/AUTHORITY.md) can run signed
+account operations, grant-scoped edits, API writes, Maildir processing,
+administrative overrides and suspension on one registry. Public mirrors
+have none of these features enabled. Existing IRRd identities require
+review and re-enrollment. Operators must provide the actual MTA, relay,
+trusted account proofs and a matched recovery set.
+
 ## Optional RPKI on development builds
 
 Development adds repository validation or trusted JSON export ingestion, optional

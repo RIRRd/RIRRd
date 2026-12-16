@@ -44,6 +44,12 @@ public export to initialize a writable registry.
 
 ## Transfer access
 
+Start with the [private service runbook](../operations/AUTHORITY.md).
+Run the [read-only permission inventory](ACCOUNT_MIGRATION.md) on a
+protected SQL copy. Keep pending, disabled and orphaned permissions on
+hold. Reconcile every row and retire the old API tokens at cutover.
+The inventory itself cannot authorize an update.
+
 1. Freeze source writes and record the last upstream serial. Retain a
    closed private export, verified database backup, configuration, binary
    and key fingerprints. Store account and signing state separately.

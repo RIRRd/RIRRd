@@ -55,12 +55,15 @@ classes, a separate filtered publication, collector replay and RTR.
 The validator reported incomplete repository coverage. A successful
 listener test does not imply a complete RPKI view.
 
-Private authority checks cover local enrollment, delegation, revocation,
-migration of an existing fixture maintainer and a bounded signed mail
-profile with local spooling. Full upstream account migration, general
-mail processing and public writer deployment remain unqualified. See
-[writer migration](compatibility/WRITER_MIGRATION.md). Signed package
-tests used disposable lab keys. The public attestation gate remains open.
+### December 16 private authority follow-up
+
+The [development qualification](compatibility/AUTHORITY_QUALIFICATION.md)
+covers a separately running TEST authority, the browser editor, independent
+proofs, permission inventory, mail through Exim, suspension and restoration
+against official IRRd. See the [private runbook](operations/AUTHORITY.md).
+Synthetic users and isolated SMTP delivery leave real permission transfer,
+mail routing, degraded validator coverage and the public release decision
+open. The hosted read-only mirror and the private writer are separate.
 
 ### December 15 candidate evidence
 

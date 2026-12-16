@@ -93,6 +93,22 @@ require both, the exact Origin and JSON. Private responses are marked
 no-store. Sign out explicitly when done. The portal expires sessions after
 ten idle minutes or thirty minutes total. A restart discards every session.
 
+## Submit a registry object
+
+Choose **Edit object** on your own maintainer grant, select a permitted
+operation and enter one complete RPSL record. No password, inline control
+metadata or auth attribute belongs in the record. Use a separate maintainer
+procedure for credentials. The request including its JSON representation
+must fit 8 KiB. To delete, paste the current record. Confirm the exact
+object, operation, grant and source serial on the signing device.
+
+The server rechecks the enrollment, parent grant, scope, maintainer binding,
+current serial and registry policy. A concurrent registry change invalidates
+a prepared signature. Refresh, inspect the latest object and prepare a new
+challenge. A successful edit uses the same atomic audit, journal and
+configured notification path as scoped HTTP writes. No bearer token is
+created by the editor.
+
 ## Manage access and recover
 
 - An administrator uses **Link maintainer** to select the owner, source,

@@ -3,8 +3,10 @@
 This opt-in profile links an existing authoritative maintainer to a local
 operator. It lets that operator delegate a smaller set of permissions, issue a
 short-lived HTTP credential, and revoke it while the server is running. Default
-configurations have no account store. No account management route, browser
-session, mail delivery, or public write service is added.
+configurations have no account store. The CLI alone adds no management routes.
+Use the optional [private portal](ACCOUNT_PORTAL.md) for signed browser
+actions, verified contact changes, invitations and recovery. Review
+[prior IRRd account permissions](ACCOUNT_MIGRATION.md) before enrollment.
 
 An operator authenticates every account action with two factors. One is a
 password verified with bcrypt. The other is a fresh signature from their

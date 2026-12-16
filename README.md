@@ -87,8 +87,9 @@ With `http_listen` configured, open `/ui/` on that loopback listener. The bundle
 read-only dashboard queries the same local WHOIS/GraphQL APIs, shows source and
 replication status, and displays optional `[node]` name/location/sponsor labels.
 No Node process or external page assets are required. Missing freshness remains
-unreported; a configured source is not a freshness claim. Account/update UI is
-not implemented. The public community service hosts a real, read-only registry at irrd.tools.
+unreported. Check each source's actual age. Development builds provide a
+[private authority and account UI](docs/operations/AUTHORITY.md) on a
+separate opt-in listener. The public community service hosts a read-only registry at irrd.tools.
 Its node directory and submission service are deployed separately from the daemon.
 
 Start with [the small-host profile](examples/small-host/irrd.toml),
@@ -387,6 +388,13 @@ preference and a separate distribution journal including RPKI-derived routes.
 Set `authoritative_sources = ["EXAMPLE"]` alongside `sources` in TOML. Bootstrap operator-managed records and maintainers through a trusted snapshot using `import snapshot --authoritative-restore`. This flag explicitly permits full source replacement. The NRTMv3 client rejects authoritative sources.
 
 Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`. Pipe one password per line to standard input. Use `--delete` when every record in the file is a deletion. The supported write profile covers person, role, organisation, inetnum, inet6num, irt, key-cert, route, route6, AS-set, route-set, filter-set, peering-set, rtr-set, inet-rtr, aut-num, AS-block and domain creation, modification and deletion, and existing-maintainer changes. Operators bootstrap the first maintainer. AS-blocks can then be managed through authenticated updates. Domain objects require strong admin-c, tech-c and zone-c references and store delegation descriptions without changing DNS. New autonomous system records require authentication against the narrowest covering AS-block in the same source. Missing or equally specific overlapping AS-blocks cause creation to fail. Validation of aut-num identities and route origins rejects AS0, AS23456, AS65535 and AS4294967295 and accepts private-use ASNs. Authentication requires bounded `BCRYPT-PW` verification. An update requires a valid maintainer for both the existing and proposed record. A maintainer update also verifies the proposed credentials. Strong references are checked and can prevent deletion. New AS-, route-, filter-, peering- and router-sets require a leading ASN in their names. Creation also requires authentication against the same-source parent `aut-num` when it exists.
+
+For a private installation, follow the [Linux authority runbook](docs/operations/AUTHORITY.md).
+It covers the [signed account editor](docs/compatibility/ACCOUNT_PORTAL.md),
+[Maildir and SMTP queues](docs/compatibility/MAIL_INTAKE.md), suspension,
+[operator provisioning](docs/operations/AUTHORITATIVE_OVERRIDE.md) and
+[review of legacy IRRd permissions](docs/compatibility/ACCOUNT_MIGRATION.md).
+Each extra service requires explicit configuration.
 
 Operators can enable [key registration and revocation](docs/compatibility/AUTHORITATIVE_KEY_CERT.md),
 [detached signatures](docs/compatibility/SIGNED_CLI_UPDATES.md),
