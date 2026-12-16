@@ -38,6 +38,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 48
     steps:
+      - name: Use isolated Docker settings for public images
+        run: |
+          config=$(mktemp -d "$RUNNER_TEMP/docker.XXXXXXXX")
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build a native release binary on the Debian 12 baseline
         run: |
