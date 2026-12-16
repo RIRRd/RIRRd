@@ -92,6 +92,9 @@ def main():
         else:
             for blocked in ['protocols', 'http-load']:
                 report['groups'].append({'id':blocked,'status':'blocked','tests':0,'passed':0,'failed':0,'skipped':0,'seconds':0,'exit_code':None})
+        # The signed migration fixture uses Linux libcrypt and the built daemon.
+        if built and sys.platform.startswith('linux'):
+            os.environ['RIRRD_BINARY'] = str(binary)
         group('report-exporter',[python,'tools/testing/unit.py','--suite','reports','--report',str(out/'report-cases')],case_file=out/'report-cases')
     else:
         built=group('web-build',['cargo','build','--locked'])
