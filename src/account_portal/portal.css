@@ -73,3 +73,4 @@ nav{gap:.1rem}nav button{padding:.62rem .55rem}
 #workspace>nav{margin-bottom:1.5rem}.actions button{padding:.6rem .75rem}
 }
 @media(max-width:400px){.private{font-size:.76rem}.bar .quiet{padding:.4rem .6rem}.brand{font-size:1.15rem}.entry{padding:1.1rem}}
+.rpsl{min-height:14rem;resize:vertical;font: .87rem/1.55 ui-monospace,Consolas,monospace;tab-size:2}

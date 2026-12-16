@@ -114,6 +114,40 @@ impl Operator {
     }
 }
 
+fn publication(
+    grant: &super::Grant,
+    actor: &str,
+    action: &str,
+    text: &str,
+) -> Result<crate::authoritative::Change> {
+    use crate::authoritative::Change;
+    ensure!(
+        grant.user == actor && grant.scope.operations.contains(action),
+        "operation denied"
+    );
+    ensure!(
+        !text
+            .lines()
+            .any(|line| crate::submission_http::inline_metadata(line)
+                || line
+                    .trim_start_matches(['+', ' ', '\t'])
+                    .split_once(':')
+                    .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("auth"))),
+        "credentials or metadata in editor"
+    );
+    let object =
+        crate::rpsl::parse(text).map_err(|_| anyhow::anyhow!("invalid registry object"))?;
+    ensure!(
+        object.source == grant.source && grant.scope.classes.contains(&object.class),
+        "object outside grant"
+    );
+    Ok(if action == "delete" {
+        Change::Delete(object)
+    } else {
+        Change::Upsert(object)
+    })
+}
+
 struct Pending {
     intent: Intent,
     actor: String,
@@ -124,13 +158,36 @@ struct Pending {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Intent {
-    Login { user: String },
-    Enroll { user: String, public_key: String },
-    Recover { user: String },
-    Invite { user: String, email: String },
-    Address { email: String },
-    CancelInvite { user: String },
-    Manage { request: Action },
+    Publish {
+        grant: String,
+        action: String,
+        object_text: String,
+        #[serde(default)]
+        serial: u64,
+    },
+    Login {
+        user: String,
+    },
+    Enroll {
+        user: String,
+        public_key: String,
+    },
+    Recover {
+        user: String,
+    },
+    Invite {
+        user: String,
+        email: String,
+    },
+    Address {
+        email: String,
+    },
+    CancelInvite {
+        user: String,
+    },
+    Manage {
+        request: Action,
+    },
 }
 
 // No password, proof, token secret or code is stored in a pending challenge.
@@ -272,6 +329,25 @@ impl Portal {
             }
             (Some(op), Intent::Address { email }) => {
                 mail::validate(email)?;
+                op.user.clone()
+            }
+            (
+                Some(op),
+                Intent::Publish {
+                    grant,
+                    action,
+                    object_text,
+                    serial,
+                },
+            ) => {
+                let grant = state.grant(grant, time)?;
+                let change = publication(grant, &op.user, action, object_text)?;
+                let store = self
+                    .authority
+                    .store
+                    .as_ref()
+                    .context("no active registry")?;
+                *serial = store.portal_serial(change.object(), action)?;
                 op.user.clone()
             }
             (Some(op), Intent::Manage { .. }) => op.user.clone(),
@@ -416,6 +492,34 @@ impl Portal {
                     let mut invitation = None;
                     let data = match intent {
                         Intent::Login { .. } => unreachable!(),
+                        Intent::Publish {
+                            grant,
+                            action,
+                            object_text,
+                            serial,
+                        } => {
+                            let grant = state.grant(&grant, time)?;
+                            let change = publication(grant, &actor, &action, &object_text)?;
+                            let store = self
+                                .authority
+                                .store
+                                .as_ref()
+                                .context("no active registry")?;
+                            // Move the ACL lock into the same access check used by tokens.
+                            // No nested lock, no durable token and no ACL mutation.
+                            let access = super::Access {
+                                _lock,
+                                source: grant.source.clone(),
+                                maintainer: grant.maintainer.clone(),
+                                binding: grant.binding.clone(),
+                                scope: grant.scope.clone(),
+                            };
+                            let outcome = store.portal_apply(change, access, &action, serial)?;
+                            return Ok(http::Reply {
+                                data: json!({"published":outcome}),
+                                cookie: None,
+                            });
+                        }
                         Intent::Enroll { public_key, .. } => {
                             ensure!(!state.users.contains_key(&actor), "operator exists");
                             let email = self.mail.redeem(&state, &actor, &proof.code, time)?;

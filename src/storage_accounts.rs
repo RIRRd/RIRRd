@@ -53,6 +53,58 @@ impl Store {
         })
     }
 
+    pub(crate) fn portal_serial(&self, object: &crate::rpsl::Object, action: &str) -> Result<u64> {
+        let read = self.read_transaction()?;
+        let current = read_object(
+            &read.open_table(OBJECTS)?,
+            &object.source,
+            &object.class,
+            &object.key,
+        )?;
+        match action {
+            "create" => ensure!(current.is_none(), "object already exists"),
+            "modify" => ensure!(current.is_some(), "missing object"),
+            "delete" => ensure!(
+                current.is_some_and(|old| old.text.trim() == object.text.trim()),
+                "delete requires current object"
+            ),
+            _ => anyhow::bail!("unknown operation"),
+        }
+        read_serial(&read, AUTH_NRTM3_SERIALS, &object.source)?.context("missing serial")
+    }
+
+    pub(crate) fn portal_apply(
+        &self,
+        change: Change,
+        access: Access,
+        action: &str,
+        serial: u64,
+    ) -> Result<&'static str> {
+        // An HTTP token writer may already hold this gate while waiting for the
+        // ACL lock. Never wait on the gate while the portal owns that lock.
+        let guard = self
+            .query_gate()
+            .clone()
+            .try_write_owned()
+            .context("registry busy")?;
+        self.require_write_guard(&guard)?;
+        ensure!(
+            self.portal_serial(change.object(), action)? == serial,
+            "registry changed since signing"
+        );
+        let source = change.object().source.clone();
+        self.apply_authoritative_report_inner(
+            &source,
+            Submission::Token {
+                changes: vec![change],
+                access: &access,
+            },
+        )?
+        .into_iter()
+        .next()
+        .context("no registry result")
+    }
+
     pub(crate) fn apply_token_report_with_guard(
         &self,
         source: &str,

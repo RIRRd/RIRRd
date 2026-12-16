@@ -245,7 +245,7 @@ fn append_value(output: &mut String, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn inline_metadata(line: &str) -> bool {
+pub(crate) fn inline_metadata(line: &str) -> bool {
     let line = line.trim_ascii_start();
     let line = line.strip_prefix('+').map_or(line, str::trim_ascii_start);
     line.split_once(':').is_some_and(|(name, _)| {

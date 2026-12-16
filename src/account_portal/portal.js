@@ -226,9 +226,33 @@ async function challenge(intent) {
     }
     if (op === "login") tab = "Maintainers";
     await refresh();
-    if (op === "invite") notify("Invitation queued. The code expires in 15 minutes.");
+    if (output.published) notify("Registry change committed.");
+    else if (op === "invite") notify("Invitation queued. The code expires in 15 minutes.");
     else if (!output.api_key && op !== "login") notify("Changes saved.");
   });
+}
+
+function publish(grant) {
+  dialog("Edit a registry object");
+  const form = node("form");
+  const label = node("label", "Operation");
+  const operation = node("select");
+  operation.id = operation.name = "action";
+  for (const value of grant.scope.operations) {
+    const option = node("option", value[0].toUpperCase() + value.slice(1));
+    option.value = value;
+    operation.append(option);
+  }
+  label.append(operation);
+  form.append(label);
+  const editor = input(form, "RPSL object", "object_text", "textarea");
+  editor.className = "rpsl";
+  editor.maxLength = 7600;
+  editor.rows = 10;
+  editor.placeholder = "Paste one complete object including mnt-by and source";
+  body.append(node("p", grant.maintainer + " · " + grant.source + " · " + grant.scope.classes.join(", ")),
+    node("p", "Leave out credentials. For deletion, paste the current object exactly. Review the full change before signing."), form);
+  submit(form, "Review change", fields => challenge({operation:"publish", grant:grant.grant,...Object.fromEntries(fields)}));
 }
 
 function request(action, fields = {}) {
@@ -341,6 +365,7 @@ function render() {
     for (const grant of data.grants) {
       const own = grant.user === me;
       const actions = [];
+      if (own) actions.push(button("Edit object",()=>publish(grant),"primary"));
       if (own) actions.push(button("Issue token",()=>grantForm("issue_token",grant)));
       if (own && !grant.parent) actions.push(button("Delegate",()=>grantForm("delegate",grant)));
       actions.push(button("Revoke",()=>request("revoke_grant",{grant:grant.grant}),"danger"));

@@ -285,7 +285,7 @@ pub(super) struct Authority {
     pub authoritative_sources: std::collections::HashSet<String>,
     legacy_md5_sources: std::collections::HashSet<String>,
     cache: usize,
-    store: Option<std::sync::Arc<Store>>,
+    pub(super) store: Option<std::sync::Arc<Store>>,
 }
 
 impl Authority {
