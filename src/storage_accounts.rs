@@ -93,7 +93,7 @@ impl Store {
             "registry changed since signing"
         );
         let source = change.object().source.clone();
-        self.apply_authoritative_report_inner(
+        self.apply_http_submission(
             &source,
             Submission::Token {
                 changes: vec![change],

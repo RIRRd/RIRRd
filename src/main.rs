@@ -12,6 +12,7 @@ mod graphql;
 mod import;
 mod irr_api;
 mod legacy_md5;
+mod mail_intake;
 mod maintainer_auth;
 mod mirror_worker;
 mod nrtm3;
@@ -92,6 +93,53 @@ fn database_file_usage(path: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"apparent_bytes":metadata.len(),"allocated_bytes":allocated_bytes}))
 }
 
+#[derive(clap::Args)]
+struct AuthorityServices {
+    /// Private loopback account UI, on its own listener.
+    #[arg(long, requires = "account_outbox")]
+    account_listen: Option<SocketAddr>,
+    /// Existing private directory for account verification messages.
+    #[arg(long, requires = "account_listen")]
+    account_outbox: Option<PathBuf>,
+    #[command(flatten)]
+    mail: Option<mail_intake::Options>,
+}
+
+impl AuthorityServices {
+    fn check(&self, config: &Config) -> Result<()> {
+        if let Some(options) = &self.mail {
+            mail_intake::check(config, options)?;
+        }
+        if let Some(address) = self.account_listen {
+            ensure!(
+                address.ip().is_loopback()
+                    && address.port() != 0
+                    && config.accounts.is_some()
+                    && config.http_authoritative_updates
+                    && config
+                        .http_listen
+                        .is_some_and(|a| a.ip().is_loopback() && a != address)
+                    && !config.http_public_queries,
+                "account portal requires a dedicated loopback port, accounts and private updates"
+            );
+            let outbox = self
+                .account_outbox
+                .as_ref()
+                .context("missing account outbox")?;
+            delivery::check_directory(outbox)?;
+            if let Some(inbox) = self.mail.as_ref().and_then(|m| m.mail_inbox.as_ref()) {
+                let inbox = inbox.canonicalize()?;
+                let outbox = outbox.canonicalize()?;
+                ensure!(
+                    !inbox.starts_with(&outbox) && !outbox.starts_with(inbox),
+                    "separate incoming and outgoing mail directories required"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Inspect a local, digest-pinned RIPE RIS Live history against raw BGP UPDATEs.
@@ -109,6 +157,8 @@ enum Command {
     /// Transfer a private notification queue to a trusted local SMTP server.
     MailDeliver(delivery::Options),
     Server {
+        #[command(flatten)]
+        authority: Box<AuthorityServices>,
         /// Private bcrypt override file for /v1/suspension/ only.
         #[arg(long)]
         suspension_hash_file: Option<PathBuf>,
@@ -770,12 +820,14 @@ fn main() -> Result<()> {
         }
 
         Command::Server {
+            authority,
             suspension_hash_file,
             prefix_lists,
             rpki_rov_filter,
             repack_to,
             repack_cache_mib,
         } => {
+            authority.check(&config)?;
             let suspension = if let Some(file) = suspension_hash_file {
                 ensure!(
                     config.http_authoritative_updates
@@ -852,10 +904,12 @@ fn main() -> Result<()> {
             if let Some(threads) = config.max_blocking_threads {
                 runtime.max_blocking_threads(threads);
             }
-            runtime
-                .enable_all()
-                .build()?
-                .block_on(serve(config, store, maintenance))?;
+            runtime.enable_all().build()?.block_on(serve(
+                config,
+                store,
+                maintenance,
+                *authority,
+            ))?;
         }
         Command::Export {
             command:
@@ -1206,6 +1260,7 @@ async fn serve(
     config: Config,
     store: Arc<Store>,
     maintenance: Option<(PathBuf, usize)>,
+    authority: AuthorityServices,
 ) -> Result<()> {
     for (source, mirror) in &config.nrtm4_sync {
         mirror_worker::v4::validate_start(&store, source, mirror)?;
@@ -1234,6 +1289,23 @@ async fn serve(
     }
     let (stop, stopped) = watch::channel(false);
     let mut services = JoinSet::new();
+    if let Some((address, outbox)) = authority.account_listen.zip(authority.account_outbox) {
+        services.spawn(accounts::serve_portal(
+            &config,
+            store.clone(),
+            address,
+            outbox,
+            stopped.clone(),
+        ));
+    }
+    if let Some(options) = authority.mail {
+        services.spawn(mail_intake::serve(
+            &config,
+            store.clone(),
+            options,
+            stopped.clone(),
+        ));
+    }
     if let Some(rpki) = config.rpki.clone() {
         services.spawn(crate::rpki::serve(rpki, store.clone(), stopped.clone()));
     }
