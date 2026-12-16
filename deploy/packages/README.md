@@ -26,6 +26,13 @@ WHOIS, stops it through systemd and verifies the database. Both supervised
 checks passed in the linked run.
 [Workflow](../../.github/workflows/native-packages.yml) · [Passing run](https://github.com/Peravix/Rirrd/actions/runs/41615975939)
 
+## Signed installation and rollback
+
+The [private package rehearsal](rehearsal/README.md) verifies the previous
+public beta, signs disposable copies of the local candidate and exercises
+fresh installs, upgrades and rollback in clean Debian and Fedora containers.
+Run it on both native architectures before release.
+
 ## Explicit architecture and cross builds
 
 `--arch amd64` and `--arch arm64` select package metadata and the required ELF

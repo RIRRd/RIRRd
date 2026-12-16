@@ -8,6 +8,11 @@ if [[ ${1-} == --systemd ]]; then
     supervised=1
     shift
 fi
+reuse=0
+if [[ ${1-} == --reuse ]]; then
+    reuse=1
+    shift
+fi
 [[ $# -eq 1 ]]
 if (( supervised )); then
     [[ -d /run/systemd/system ]]
@@ -44,14 +49,18 @@ test "$(stat -c '%U:%G:%a' "$config")" = root:rust-irrd:640
 test "$(stat -c '%U:%G:%a' /var/lib/rust-irrd)" = rust-irrd:rust-irrd:700
 test "$(stat -c '%U:%G:%a' "$state")" = rust-irrd:rust-irrd:700
 test "$(systemctl --root=/ is-enabled rust-irrd.service 2>/dev/null || true)" = disabled
-test ! -e "$state/irrd.redb"
 systemd-analyze verify /usr/lib/systemd/system/rust-irrd.service
 runuser -u rust-irrd -- "$binary" --config "$config" config check
-bootstrap=$(mktemp "$state/package-smoke.XXXXXXXX")
-install -m 0600 -o rust-irrd -g rust-irrd -- "$fixture" "$bootstrap"
-runuser -u rust-irrd -- sh -c 'umask 077
+if (( reuse )); then
+    test -s "$state/irrd.redb"
+else
+    test ! -e "$state/irrd.redb"
+    bootstrap=$(mktemp "$state/package-smoke.XXXXXXXX")
+    install -m 0600 -o rust-irrd -g rust-irrd -- "$fixture" "$bootstrap"
+    runuser -u rust-irrd -- sh -c 'umask 077
     exec "$1" --config "$2" import snapshot --source EXAMPLE --file "$3"
 ' sh "$binary" "$config" "$bootstrap"
+fi
 test "$(stat -c '%U:%G:%a' "$state/irrd.redb")" = rust-irrd:rust-irrd:600
 
 if (( supervised )); then
