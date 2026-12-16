@@ -16,6 +16,7 @@ mod nrtm3;
 mod nrtm4;
 mod nrtm4_apply;
 mod nrtm4_local;
+mod nrtm4_publish;
 mod nrtm4_records;
 mod nrtm4_remote;
 mod nrtm4_state;
@@ -175,6 +176,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SourceCommand {
+    /// Publish signed redacted NRTMv4 files locally from an offline registry.
+    PublishNrtm4(nrtm4_publish::Options),
     /// Fetch ordered public HTTPS snapshot pieces without opening a registry.
     FetchSnapshots {
         #[arg(long)]
@@ -472,6 +475,11 @@ fn main() -> Result<()> {
                 Duration::from_secs(timeout_seconds),
             )?;
             println!("{report}");
+        }
+        Command::Source {
+            command: SourceCommand::PublishNrtm4(options),
+        } => {
+            println!("{}", nrtm4_publish::run(&config, options)?);
         }
         Command::Source {
             command:

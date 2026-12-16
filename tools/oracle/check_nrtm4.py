@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify Rust's NRTMv4 client against the pinned IRRd 4.5.6 publisher."""
+"""Qualify Rust NRTMv4 file interoperability with the pinned IRRd 4.5.6 release."""
 
 import argparse
 from contextlib import contextmanager
@@ -50,6 +50,37 @@ DATABASE = "postgresql://publisher@127.0.0.1:55432/postgres"
 REDIS = "redis://127.0.0.1:56379/0"
 
 
+def configure_irrd(root, settings, migrate):
+    from irrd.conf import config_init, get_setting
+
+    config = {"irrd": {
+        "database_url": DATABASE,
+        "redis_url": REDIS,
+        "piddir": "/tmp",
+        "email": {"from": "admin@example.invalid", "smtp": "127.0.0.1"},
+        "auth": {"gnupg_keyring": "/tmp"},
+        "rpki": {"roa_source": None},
+        "server": {"http": {"url": "http://127.0.0.1:8080"}},
+        "sources": {SOURCE: settings},
+    }}
+    path = root / "irrd.yaml"
+    path.write_text(json.dumps(config))
+    config_init(str(path))
+    same(get_setting("database_url"), DATABASE, "disposable database")
+    same(get_setting("redis_url"), REDIS, "disposable Redis")
+    if migrate:
+        # Refuse to run migrations or a source reset against any other DB.
+        from sqlalchemy import create_engine
+        engine = create_engine(DATABASE)
+        with engine.connect() as connection:
+            same(connection.exec_driver_sql("SHOW cluster_name").scalar_one(),
+                 "rirrd_disposable_nrtm4", "private PostgreSQL fixture")
+        engine.dispose()
+        subprocess.run(["irrd_database_upgrade", "--config", path], check=True,
+                       timeout=30, capture_output=True)
+    path.unlink()
+
+
 class Publisher:
     """Use the release migrations, SQL storage, journal and real publisher."""
 
@@ -62,7 +93,6 @@ class Publisher:
         self.db = DatabaseHandler()
 
     def configure(self, signer, successor, migrate=False):
-        from irrd.conf import config_init, get_setting
         from irrd.utils.crypto import eckey_private_key_as_str
 
         settings = {
@@ -73,32 +103,7 @@ class Publisher:
         }
         if successor:
             settings["nrtm4_server_private_key_next"] = eckey_private_key_as_str(successor)
-        config = {"irrd": {
-            "database_url": DATABASE,
-            "redis_url": REDIS,
-            "piddir": "/tmp",
-            "email": {"from": "admin@example.invalid", "smtp": "127.0.0.1"},
-            "auth": {"gnupg_keyring": "/tmp"},
-            "rpki": {"roa_source": None},
-            "server": {"http": {"url": "http://127.0.0.1:8080"}},
-            "sources": {SOURCE: settings},
-        }}
-        path = self.directory.parent / "irrd.yaml"
-        path.write_text(json.dumps(config))
-        config_init(str(path))
-        same(get_setting("database_url"), DATABASE, "disposable database")
-        same(get_setting("redis_url"), REDIS, "disposable Redis")
-        if migrate:
-            # Refuse to run migrations or a source reset against any other DB.
-            from sqlalchemy import create_engine
-            engine = create_engine(DATABASE)
-            with engine.connect() as connection:
-                same(connection.exec_driver_sql("SHOW cluster_name").scalar_one(),
-                     "rirrd_disposable_nrtm4", "private PostgreSQL fixture")
-            engine.dispose()
-            subprocess.run(["irrd_database_upgrade", "--config", path], check=True,
-                           timeout=30, capture_output=True)
-        path.unlink()
+        configure_irrd(self.directory.parent, settings, migrate)
 
     def change(self, text, *, delete=False):
         from irrd.storage.models import JournalEntryOrigin
@@ -158,10 +163,10 @@ max_snapshot_bytes = 65536
 ''')
         self.export = root / f"{name}.rpsl"
 
-    def command(self, *args, reject=None):
+    def command(self, *args, reject=None, stdin=None):
         completed = subprocess.run(
             [BINARY, "--config", self.config, *args],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=5, input=stdin,
         )
         if reject is not None:
             if completed.returncode <= 0 or reject not in completed.stderr:
@@ -210,10 +215,8 @@ max_snapshot_bytes = 65536
         same(dict(canonical(record) for record in records), publication.objects, "public records")
 
 
-def exercise(root):
+def wait_for_services():
     import irrd
-    from irrd.utils.crypto import eckey_public_key_as_str
-    from joserfc.jwk import ECKey
 
     same(irrd.__version__, VERSION, "installed IRRd")
     for port in [55432, 56379]:
@@ -226,6 +229,12 @@ def exercise(root):
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"isolated service unavailable on {port}")
                 time.sleep(0.1)
+
+
+def exercise(root):
+    from irrd.utils.crypto import eckey_public_key_as_str
+    from joserfc.jwk import ECKey
+
     first = ECKey.generate_key()
     second = ECKey.generate_key()
     a = root / "a.pem"
@@ -352,7 +361,7 @@ def service(user, image, network, memory, volume, command):
                        timeout=10, check=True, stdout=subprocess.DEVNULL)
 
 
-def run_isolated(candidate, image):
+def run_isolated(candidate, image, rust_publisher):
     postgres = [
         "/bin/sh", "-ec",
         "initdb -D /tmp/db -U publisher --locale=C --encoding=UTF8 --auth=trust --no-sync "
@@ -368,11 +377,16 @@ def run_isolated(candidate, image):
     with service("postgres", POSTGRES, "none", 192, "/var/lib/postgresql", postgres) as db:
         namespace = "container:" + db
         with service("redis", REDIS_IMAGE, namespace, 64, "/data", redis):
-            subprocess.run(container("irrd", namespace, 384) + [
+            extra = []
+            if rust_publisher:
+                fixture = Path(__file__).resolve().with_name("nrtm4_consumer.py")
+                extra = ["--mount", f"type=bind,src={fixture},dst=/consumer.py,readonly"]
+            subprocess.run(container("irrd", namespace, 384) + extra + [
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
                 "--mount", f"type=bind,src={candidate},dst={BINARY},readonly",
                 "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/case.py,readonly",
-                image, "--kill-after=2s", "90s", "python", "-I", "-B", "-u", "/case.py", "--inside",
+                image, "--kill-after=2s", "90s", "python", "-I", "-B", "-u", "/case.py",
+                "--inside-consumer" if rust_publisher else "--inside",
             ], check=True, timeout=110)
 
 
@@ -382,6 +396,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="rirrd-456-check-reference:latest")
     parser.add_argument("--binary", default="target/release/rust-irrd", type=Path)
+    parser.add_argument("--rust-publisher", action="store_true",
+                        help="Consume Rust publications using IRRd's NRTM4Client")
     args = parser.parse_args()
     candidate = args.binary.resolve(strict=True)
     with candidate.open("rb") as binary:
@@ -395,17 +411,22 @@ def main():
     same(labels["org.opencontainers.image.revision"], RELEASES[VERSION][0], "image revision")
     print("IRRd", VERSION, RELEASES[VERSION][0], "image", image, flush=True)
     print("Candidate SHA-256", digest, flush=True)
-    run_isolated(candidate, image)
+    run_isolated(candidate, image, args.rust_publisher)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--inside"]:
+    if sys.argv[1:] in (["--inside"], ["--inside-consumer"]):
         same(Path(__file__).resolve(), Path("/case.py"), "isolated test entrypoint")
         same([name for _, name in socket.if_nameindex()], ["lo"], "network isolation")
         if os.geteuid() == 0:
             raise SystemExit("unprivileged container required")
         os.umask(0o077)
+        wait_for_services()
         with tempfile.TemporaryDirectory() as folder:
-            exercise(Path(folder))
+            if sys.argv[1] == "--inside-consumer":
+                import runpy
+                runpy.run_path("/consumer.py")["exercise"](Path(folder), sys.modules[__name__])
+            else:
+                exercise(Path(folder))
     else:
         main()

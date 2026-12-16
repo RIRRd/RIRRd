@@ -76,3 +76,6 @@ gzip deltas containing seven journal operations in total.
 - IRRd 4.5.6 revision `9ed2efcd952c34b60cacd4b24c0df06f60774e32`
 - Reference image ID `sha256:22e1d6cb11b843c1bfbd454474cd040459e66626496020797eac7aba8a9453a7`
 - Candidate SHA-256 `98179a5f8ee350b39b2a5c69fe40f0698d790f70cae8c0766788b049e9f1ed18`
+
+For the opposite direction, see the [Rust publisher and IRRd consumer
+check](../../docs/operations/NRTMV4_PUBLISHER.md#repeatable-verification).

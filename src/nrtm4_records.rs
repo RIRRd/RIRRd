@@ -281,7 +281,7 @@ fn parse_object(text: &str, source: &str) -> Result<Object> {
     Ok(object)
 }
 
-fn delete_identity(source: &str, class: &str, key: &str) -> Result<Record> {
+pub(crate) fn delete_identity(source: &str, class: &str, key: &str) -> Result<Record> {
     ensure!(
         !class.is_empty()
             && class.len() <= 32

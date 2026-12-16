@@ -38,6 +38,9 @@ mod maintenance;
 #[path = "storage_policy.rs"]
 pub(crate) mod policy;
 
+#[path = "storage_publication.rs"]
+pub(crate) mod publication;
+
 #[path = "storage_graphql_journal.rs"]
 pub(crate) mod graphql_journal;
 

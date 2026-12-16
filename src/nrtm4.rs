@@ -68,6 +68,10 @@ pub struct FileReference {
 }
 
 impl FileReference {
+    pub(crate) fn new(version: u64, url: String, hash: [u8; 32]) -> Self {
+        Self { version, url, hash }
+    }
+
     pub fn sha256(&self) -> [u8; 32] {
         self.hash
     }
