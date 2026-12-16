@@ -327,6 +327,67 @@ impl Snapshot {
         )
     }
 
+    // The registry's route index has one row per (prefix, origin). Emit
+    // the union with a reversible list of individual signed payloads. The
+    // origin API below also serves one canonical /ML object per payload.
+    pub(crate) fn pseudo_routes(
+        &self,
+        mut emit: impl FnMut(crate::rpsl::Object) -> Result<()>,
+    ) -> Result<()> {
+        use std::fmt::Write as _;
+        for (v6, buckets) in self.by_family.iter().enumerate() {
+            for bucket in buckets {
+                for group in bucket.rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+                    let (net, asn, max_length, _, _) = *group.last().context("empty VRP group")?;
+                    let prefix = Prefix {
+                        net,
+                        len: bucket.len,
+                        v6: v6 == 1,
+                    };
+                    let class = if prefix.v6 { "route6" } else { "route" };
+                    let mut text = format!(
+                        "{class}: {prefix}\ndescr: RPKI ROA for {prefix} / AS{asn}\nmax-length: {max_length}\norigin: AS{asn}\n"
+                    );
+                    for &(_, _, length, ta, _) in group {
+                        writeln!(
+                            &mut text,
+                            "remarks: {prefix}AS{asn}/ML{length} # Trust Anchor: {}",
+                            self.safe_anchor(ta)?
+                        )?;
+                        ensure!(
+                            text.len() < crate::rpsl::MAX_OBJECT_BYTES - 16,
+                            "too many VRPs for one route"
+                        );
+                    }
+                    text.push_str("source: RPKI\n");
+                    emit(crate::rpsl::parse(&text).map_err(anyhow::Error::msg)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn safe_anchor(&self, ta: u16) -> Result<&str> {
+        let anchor = &self.anchors[ta as usize];
+        ensure!(
+            anchor.len() <= 255 && !anchor.chars().any(char::is_control),
+            "invalid trust anchor label"
+        );
+        Ok(anchor)
+    }
+    pub(crate) fn has_pseudo(&self, key: &str) -> Result<bool> {
+        let (prefix, asn) = key.rsplit_once("AS").context("bad pseudo route key")?;
+        let prefix = Prefix::parse(prefix).context("bad pseudo route prefix")?;
+        let target = (prefix.net, asn.parse::<u32>()?);
+        Ok(self.by_family[prefix.v6 as usize]
+            .iter()
+            .find(|b| b.len == prefix.len)
+            .is_some_and(|bucket| {
+                bucket
+                    .rows
+                    .binary_search_by_key(&target, |x| (x.0, x.1))
+                    .is_ok()
+            }))
+    }
     fn origin_page(&self, q: OriginInput) -> Result<Value, StatusCode> {
         if (q.offset > 0 || q.revision.is_some()) && q.revision.as_deref() != Some(&self.revision) {
             return Err(StatusCode::CONFLICT);
@@ -347,9 +408,16 @@ impl Snapshot {
                 v6: family == 1,
                 len: bucket.len,
             };
+            let class = if prefix.v6 { "route6" } else { "route" };
+            let label = self
+                .safe_anchor(ta)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let text = format!(
+                "{class}: {prefix}\ndescr: RPKI ROA for {prefix} / AS{asn}\nremarks: Generated from a validated payload\nmax-length: {max_len}\norigin: AS{asn}\nsource: RPKI  # Trust Anchor: {label}\n"
+            );
             rows.push(
                 json!({"prefix":prefix.to_string(),"asn":asn,"maxLength":max_len,
-                "ta":self.anchors[ta as usize],"expires":(expiry!=i64::MAX).then_some(expiry)}),
+                "ta":label, "rpslPk":format!("{prefix}AS{asn}/ML{max_len}"),"objectText":text,"expires":(expiry!=i64::MAX).then_some(expiry)}),
             );
         }
         Ok(

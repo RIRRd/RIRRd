@@ -310,6 +310,14 @@ enum ExportCommand {
 #[derive(Subcommand)]
 enum DatabaseCommand {
     Verify,
+    /// Materialize a public, locally journalled view into a separate offline database.
+    Project {
+        #[arg(long)]
+        file: PathBuf,
+        /// Also derive the RPKI pseudo-source from the current validated export.
+        #[arg(long)]
+        include_rpki: bool,
+    },
     /// Report offline storage use by table; does not replace integrity checks.
     Stats,
     /// Repack an offline registry into a new, verified file without replacing it.
@@ -566,6 +574,14 @@ fn main() -> Result<()> {
         } => {
             RoutePolicy::load(&config)?;
             println!("configuration valid");
+        }
+        Command::Database {
+            command: DatabaseCommand::Project { file, include_rpki },
+        } => {
+            println!(
+                "{}",
+                storage::projection::project(&config, &file, include_rpki)?
+            );
         }
         Command::Database {
             command: DatabaseCommand::Verify,
