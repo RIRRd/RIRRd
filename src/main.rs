@@ -154,6 +154,9 @@ enum Command {
         /// Treat every record in the file as a deletion.
         #[arg(long)]
         delete: bool,
+        /// Permanently revoke a single active key-cert using one binary OpenPGP revocation signature.
+        #[arg(long, requires = "delete")]
+        revocation: Option<PathBuf>,
     },
 }
 
@@ -744,6 +747,7 @@ fn main() -> Result<()> {
                     &config.database,
                     config.database_cache_bytes(),
                 )?
+                .with_key_lifecycle(config.key_lifecycle_sources.clone())
                 .with_legacy_md5_sources(config.legacy_md5_sources.clone())
                 .with_query_policy(crate::storage::policy::Policy::load(&config)?)
                 .with_route_policy(route_policy)
@@ -961,6 +965,7 @@ fn main() -> Result<()> {
             source,
             file,
             delete,
+            revocation,
         } => {
             ensure!(
                 config.authoritative_sources.contains(&source),
@@ -981,7 +986,13 @@ fn main() -> Result<()> {
             }
             let passwords = read_update_passwords()?;
             let store = open_update_store(&config, &source, &changes)?;
-            let changed = store.apply_authoritative(&source, changes, &passwords)?;
+            let changed = if let Some(path) = revocation {
+                let signature = signed_update::read_bounded(&path, 2048)?;
+                store.apply_key_revocation(&source, changes, &passwords, &signature)?;
+                1
+            } else {
+                store.apply_authoritative(&source, changes, &passwords)?
+            };
             println!(
                 "{}",
                 serde_json::json!({ "source": source, "changed": changed })
@@ -1061,6 +1072,7 @@ fn open_source(config: &Config, source: &str) -> Result<Store> {
     );
     Ok(
         Store::open_for_service_with_cache(&config.database, config.database_cache_bytes())?
+            .with_key_lifecycle(config.key_lifecycle_sources.clone())
             .with_legacy_md5_sources(config.legacy_md5_sources.clone()),
     )
 }

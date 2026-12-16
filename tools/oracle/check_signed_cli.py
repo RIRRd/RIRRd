@@ -38,6 +38,13 @@ public = gpg("--armor", "--export", fp).decode()
 fixture_hash = bcrypt.hashpw(b"synthetic owner", bcrypt.gensalt(rounds=4)).decode()
 print(json.dumps([fp, public, fixture_hash, gpg("--version").splitlines()[0].decode()]), flush=True)
 for line in sys.stdin:
+    if line.strip() == "REVOKE":
+        # GnuPG guards its generated public revocation certificate with a colon.
+        with open(f"/tmp/gnupg/openpgp-revocs.d/{fp}.rev", "rb") as revocation:
+            armor = revocation.read().split(b":-----BEGIN PGP PUBLIC KEY BLOCK-----", 1)[1]
+        packet = gpg("--dearmor", data=b"-----BEGIN PGP PUBLIC KEY BLOCK-----" + armor)
+        print(base64.b64encode(packet).decode(), flush=True)
+        continue
     signature = gpg("--local-user", fp + "!", "--digest-algo", "SHA256", "--output", "-",
                     "--detach-sign", data=base64.b64decode(line))
     print(base64.b64encode(signature).decode(), flush=True)
@@ -50,7 +57,7 @@ def exercise(binary, signer, root):
     config.write_text(
         'database = "registry.redb"\nsources = ["TEST"]\nauthoritative_sources = ["TEST"]\n'
         'listen = "127.0.0.1:0"\nmax_connections = 8\nio_timeout_seconds = 5\n'
-        'max_snapshot_bytes = 65536\n'
+        'max_snapshot_bytes = 65536\nkey_lifecycle_sources = ["TEST"]\n'
     )
 
     def run(*args, stdin=b"", reject=None):
@@ -105,6 +112,16 @@ def exercise(binary, signer, root):
     status = json.loads(run("source", "status", "--source", "TEST"))
     if status["local_serial"] != 3:
         raise RuntimeError("unexpected final local serial")
+    signer.stdin.write("REVOKE\n")
+    signer.stdin.flush()
+    revocation = base64.b64decode(signer.stdout.readline())
+    packet.write_bytes(revocation[:-1] + bytes([revocation[-1] ^ 1]))
+    command = ["update", "--source", "TEST", "--file", key, "--delete", "--revocation", packet]
+    run(*command, stdin=b"synthetic owner\n", reject=b"invalid OpenPGP key revocation")
+    packet.write_bytes(revocation)
+    run(*command, stdin=b"synthetic owner\n")
+    run("update", "--source", "TEST", "--file", key, stdin=b"synthetic owner\n", reject=b"has been revoked")
+    print(f"{version} verified primary key revocation, rejected tampering and reuse")
 
 
 def main():

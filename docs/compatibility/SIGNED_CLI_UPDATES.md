@@ -114,7 +114,7 @@ signature and serial are valid.
 ## Revocation and recovery
 
 - Remove the delegation to revoke it. RIRRd does not poll OpenPGP revocation
-  services. Never reuse a context after revocation or on a cloned installation.
+  services. [Optional local primary revocation](AUTHORITATIVE_KEY_CERT.md#persistent-identity-and-local-primary-revocation) permanently retires a registered key. Never reuse a context after revocation or on a cloned installation.
 - Updating or deleting the key or maintainer invalidates the grant, even if
   the original key is later registered again. An authoritative snapshot rebase
   clears the required journal anchor. Only registrations in the current

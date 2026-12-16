@@ -59,6 +59,9 @@ pub struct Config {
     pub authoritative_rpki_sources: HashSet<String>,
     #[serde(default)]
     pub legacy_md5_sources: HashSet<String>,
+    /// Pin authenticated primary key identities and accept verified revocations.
+    #[serde(default)]
+    pub key_lifecycle_sources: HashSet<String>,
     pub authoritative_scope: Option<ScopeConfig>,
     pub listen: SocketAddr,
     pub http_listen: Option<SocketAddr>,
@@ -348,6 +351,12 @@ impl Config {
                 .legacy_md5_sources
                 .is_subset(&config.authoritative_sources),
             "legacy_md5_sources must be authoritative"
+        );
+        ensure!(
+            config
+                .key_lifecycle_sources
+                .is_subset(&config.authoritative_sources),
+            "key_lifecycle_sources must be authoritative sources"
         );
         crate::signed_update::validate_delegations(
             &config.signed_cli_delegations,

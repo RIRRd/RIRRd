@@ -433,3 +433,6 @@ fn signed_cli_respects_scope_and_rejects_rebased_or_unretained_registrations() {
         "left the retained journal",
     );
 }
+
+#[path = "key_lifecycle.rs"]
+mod key_lifecycle;

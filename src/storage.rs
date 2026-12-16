@@ -44,6 +44,9 @@ pub(crate) mod graphql_journal;
 #[path = "storage_reconcile.rs"]
 mod reconcile;
 
+#[path = "storage_key_lifecycle.rs"]
+mod key_lifecycle;
+
 #[path = "storage_signed_update.rs"]
 mod signed_update;
 
@@ -51,6 +54,11 @@ enum Submission<'a> {
     Passwords {
         changes: Vec<Change>,
         passwords: &'a [String],
+    },
+    Revocation {
+        changes: Vec<Change>,
+        passwords: &'a [String],
+        signature: &'a [u8],
     },
     Signed(Box<crate::signed_update::Request<'a>>),
 }
@@ -297,6 +305,7 @@ pub struct Store {
     db: Database,
     query_gate: Arc<RwLock<()>>,
     legacy_md5_sources: HashSet<String>,
+    key_lifecycle_sources: HashSet<String>,
     route_policy: RoutePolicy,
     mirror_status:
         std::sync::Mutex<std::collections::BTreeMap<String, crate::mirror_worker::Status>>,
@@ -480,6 +489,7 @@ impl Store {
             rpki_rov_filter: false,
             query_policy: None,
             legacy_md5_sources: HashSet::new(),
+            key_lifecycle_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             snapshot_comparisons: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -794,6 +804,11 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn with_key_lifecycle(mut self, sources: HashSet<String>) -> Self {
+        self.key_lifecycle_sources = sources;
+        self
+    }
+
     pub fn with_legacy_md5_sources(mut self, sources: HashSet<String>) -> Self {
         self.legacy_md5_sources = sources;
         self
@@ -899,8 +914,14 @@ impl Store {
 
             clear_source_objects(&mut records, &mut indexes, &source, || true)?;
             for object in objects {
+                let object = object?;
+                if matches!(mode, SourceReplacement::Authoritative { .. })
+                    && object.class == "key-cert"
+                {
+                    key_lifecycle::check_existing(&write, &object)?;
+                }
                 skipped_lookup_values +=
-                    insert_snapshot_object(&mut records, &mut indexes, &source, &object?)?;
+                    insert_snapshot_object(&mut records, &mut indexes, &source, &object)?;
                 count += 1;
             }
             set_changes = indexes.changes;
@@ -1369,8 +1390,15 @@ impl Store {
             );
             let mut records = write.open_table(OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
+            let revocation = match &submission {
+                Submission::Revocation { signature, .. } => Some(*signature),
+                _ => None,
+            };
             let (mut changes, credentials) = match submission {
-                Submission::Passwords { changes, passwords } => (
+                Submission::Passwords { changes, passwords }
+                | Submission::Revocation {
+                    changes, passwords, ..
+                } => (
                     changes,
                     Credentials::Passwords {
                         passwords,
@@ -1420,6 +1448,14 @@ impl Store {
             crate::authoritative_validation::key_cert::prepare(&mut changes, |key| {
                 read_object(&records, &source, "key-cert", key)
             })?;
+
+            key_lifecycle::apply(
+                &write,
+                &records,
+                &changes,
+                self.key_lifecycle_sources.contains(&source),
+                revocation,
+            )?;
 
             // Authentication and all admission checks precede expensive replacement
             // hashing. No placeholder credential can enter storage or a journal.

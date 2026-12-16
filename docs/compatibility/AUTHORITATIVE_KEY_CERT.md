@@ -26,9 +26,56 @@ Register a new primary under its own ID.
 Deletion authenticates against a stored maintainer. A record with just the
 key name and source suffices, including for expired keys or historical imports
 that the current parser cannot read. If a certificate is supplied on deletion,
-it must pass the same checks. Identity comparison against an existing key
-applies while that record exists. There is no permanent reservation of a deleted
-short ID. Use the full verified fingerprint for comparisons outside the registry.
+it must pass the same checks. Use the full verified fingerprint for comparisons
+outside the registry.
+
+## Persistent identity and local primary revocation
+
+Set `key_lifecycle_sources = ["EXAMPLE"]` at the top level of the configuration
+for selected authoritative sources. Enrollment starts with each authenticated
+registration, replacement or deletion while enabled. To enroll existing keys,
+resubmit each current public record with its maintainer credentials. This does
+not reconstruct records deleted before enrollment. Snapshot imports alone
+cannot establish a new binding.
+
+Within the same transaction as each change, RIRRd retains the primary's full
+fingerprint and a SHA-256 digest of its sorted maintainer set in the existing
+protected-name table. An ordinary deletion permits re-registration only with
+the same primary and maintainers. To transfer ownership, authenticate both the
+old and new maintainer sets while the key is active. If an authenticated legacy
+deletion has no recoverable primary identity, the short ID remains unavailable.
+Already recorded reservations survive configuration removal, journal expiry,
+repacking and authoritative snapshot replacement. Keep the full database backup
+to preserve reservations. Raw RPSL export does not include them.
+
+To retire an active primary permanently, submit a one-record deletion with the
+registered name and source and the original maintainer's password on standard
+input. Supply a detached **binary v4 primary-key revocation packet** separately.
+
+```sh
+rust-irrd update --source EXAMPLE --file identity.rpsl --delete --revocation revoke.pgp
+```
+
+The packet must be at most 2048 bytes and must include the hashed primary
+fingerprint and creation time. RIRRd checks a [primary-key revocation
+signature](https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1.11) by
+that primary using SHA-256, SHA-384 or SHA-512. An optional short issuer ID
+must agree. A reason can contain up to 512 bytes. Subkey, user-ID, delegated
+and third-party revocations are unsupported. Never submit secret keys. The
+command accepts no passphrase or secret key input.
+
+Revocation deletes the record and blocks further registration, including
+restores into this database. The journal contains the ordinary public deletion.
+For an already deleted primary, re-register it under its original maintainer
+set before using this command. If compromise is suspected, remove all signing
+delegations first. This profile has no external revocation polling or
+publication. Older binaries cannot enforce the new policy. Before restoring a
+whole database from an older backup, disable signing and reapply intervening
+revocations before enabling signatures again.
+
+Run `cargo test --locked key_lifecycle` and
+`python3 tools/oracle/check_signed_cli.py` with a local oracle image and release
+binary for lifecycle and GnuPG interoperability checks.
 
 ## What the validator checks
 
@@ -41,7 +88,7 @@ short ID. Use the full verified fingerprint for comparisons outside the registry
 - The supported profile requires one to four signed UTF-8 user IDs, each at
   most 256 bytes, and allows up to four bound public subkeys. Each ID or subkey
   has exactly one v4 binding signature with SHA-256, SHA-384 or SHA-512.
-  Revocations, third-party certifications, multiple historical bindings, photo
+  Embedded revocations, third-party certifications, multiple historical bindings, photo
   attributes and v6 keys are outside this profile. A key exported with extra
   signatures may therefore be rejected even if GnuPG can import it.
 - Supported primary algorithms are RSA (2048–4096 bits), ECDSA, legacy EdDSA

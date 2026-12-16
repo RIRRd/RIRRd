@@ -40,6 +40,7 @@ pub(super) fn verify<'a>(
     let key =
         read_object(records, source, "key-cert", &key_id)?.context("missing delegated key")?;
 
+    super::key_lifecycle::check_existing(write, &key)?;
     // Authoritative rebases clear the journal and advance the source cursor.
     // A snapshot-only key has never been registered via authenticated writes.
     let journal = write.open_table(JOURNAL)?;

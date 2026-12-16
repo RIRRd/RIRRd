@@ -361,6 +361,75 @@ fn render(
     Ok(rendered)
 }
 
+/// Recover identity from the actual public certificate, even after expiry.
+pub(crate) fn fingerprint(object: &Object) -> Result<String> {
+    let key = certificate(&attributes(object)?).map_err(|_| anyhow!("invalid stored key-cert"))?;
+    let fp = format!("{:X}", key.fingerprint());
+    ensure!(
+        object.key == format!("PGPKEY-{}", &fp[32..]),
+        "invalid key-cert identity"
+    );
+    Ok(fp)
+}
+
+pub(crate) fn verify_revocation(object: &Object, raw: &[u8]) -> Result<()> {
+    use pgp::{composed::DetachedSignature, packet::SubpacketData};
+    ensure!(raw.len() <= 2048, "oversized revocation");
+    let mut bytes = raw;
+    let header = PacketHeader::try_from_reader(&mut bytes)?;
+    ensure!(
+        header.tag() == Tag::Signature
+            && matches!(header.packet_length(), PacketLength::Fixed(n) if n as usize==bytes.len())
+            && bytes.first() == Some(&4),
+        "expected one v4 signature packet"
+    );
+    let key = certificate(&attributes(object)?)?;
+    let now = u64::from(Timestamp::now().as_secs());
+    check_key(&key, now)?;
+    let fp = format!("{:X}", key.fingerprint());
+    ensure!(
+        object.key == format!("PGPKEY-{}", &fp[32..]),
+        "invalid key-cert identity"
+    );
+    let packet = DetachedSignature::from_bytes(raw)?;
+    ensure!(packet.to_bytes()? == raw, "invalid signature framing");
+    let signature = &packet.signature;
+    let cfg = signature
+        .config()
+        .context("missing revocation configuration")?;
+    ensure!(
+        signature.typ() == Some(SignatureType::KeyRevocation) && cfg.pub_alg == key.algorithm(),
+        "expected primary revocation"
+    );
+    let mut reason = false;
+    let mut issuer = false;
+    let mut creation = false;
+    for field in &cfg.hashed_subpackets {
+        match &field.data {
+            SubpacketData::IssuerFingerprint(value) if !issuer && value == &key.fingerprint() => {
+                issuer = true
+            }
+            SubpacketData::SignatureCreationTime(_) if !creation => creation = true,
+            SubpacketData::RevocationReason(_, text) if !reason && text.len() <= 512 => {
+                reason = true
+            }
+            _ => anyhow::bail!("unsupported revocation metadata"),
+        }
+    }
+    ensure!(
+        creation
+            && issuer
+            && cfg.unhashed_subpackets.len() <= 1
+            && cfg.unhashed_subpackets.iter().all(
+                |s| matches!(&s.data,SubpacketData::IssuerKeyId(id) if id==&key.legacy_key_id())
+            ),
+        "invalid revocation issuer"
+    );
+    check_signature(&key, signature, &key, now)?;
+    signature.verify_key(&key.primary_key)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

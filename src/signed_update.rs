@@ -98,7 +98,7 @@ impl Verified<'_> {
     }
 }
 
-fn read_bounded(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_bounded(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     let metadata = path.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() <= max as u64,
