@@ -41,8 +41,8 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 release="https://github.com/RIRRd/RIRRd/releases/download/v$version"
-curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --output "$work/$archive" "$release/$archive"
-curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --output "$work/SHA256SUMS" "$release/SHA256SUMS"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --max-filesize 268435456 --output "$work/$archive" "$release/$archive"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --max-filesize 65536 --output "$work/SHA256SUMS" "$release/SHA256SUMS"
 # Signed releases use the exact tag and release workflow. Only the five
 # explicit historical tags predate the provenance bundle.
 case $version in
