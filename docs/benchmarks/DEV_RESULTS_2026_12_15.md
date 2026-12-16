@@ -5,27 +5,23 @@ The optimized binary was built at 350927b. Only the separate fuzz targets
 changed between those commits. Its SHA-256 is
 `9dbd1a6516fc90d90da0982c97fc7944c9862de6fb286028f60296a2beb6ad0b`.
 
-## Published release comparison
+## Synthetic protocol measurements
 
-The [same isolated protocol harness](REFERENCE_PROTOCOL_2026_12_15.md)
-ran against the official [ParadoxNetworks rust-irrd v0.1.0](https://github.com/paradoxnetworks/rust-irrd/releases/tag/v0.1.0)
-Linux executable. The SHA-256 identities of the reference executable and
-generated fixture match the earlier run. The comparison used 4,105 objects,
-one client, 20 warm-up requests and five alternating rounds of 800 measured
-requests per workload. The table shows median queries per second. All five
-workloads returned the expected answers.
+The [isolated protocol harness](REFERENCE_PROTOCOL_2026_12_15.md) used
+the same 4,105-object fixture as the earlier run. Each workload used one
+client, 20 warm-up requests and five rounds of 800 measured requests.
+The table shows the median throughput and the median of round p95
+latencies. All five workloads returned the expected answers.
 
-| Query | Reference | RIRRd | Change |
-|---|---:|---:|---:|
-| WHOIS exact | 11,800 | 13,002 | +10.2% |
-| WHOIS origin, 512 prefixes | 2,618 | 4,894 | +87.0% |
-| WHOIS set, 4,096 prefixes | 408 | 1,530 | +275.1% |
-| GraphQL exact object | 5,206 | 3,943 | -24.3% |
-| GraphQL origin, 512 prefixes | 1,577 | 1,700 | +7.8% |
+| Query | RIRRd queries/s | p95 ms |
+|---|---:|---:|
+| WHOIS exact | 13,002 | 0.084 |
+| WHOIS origin, 512 prefixes | 4,894 | 0.202 |
+| WHOIS set, 4,096 prefixes | 1,530 | 0.534 |
+| GraphQL exact object | 3,943 | 0.336 |
+| GraphQL origin, 512 prefixes | 1,700 | 0.653 |
 
-Exact-object GraphQL remained slower. The GraphQL origin result changed
-direction across runs, so treat that small advantage cautiously. The
-[raw measurements](DEV_REFERENCE_2026_12_15.json) include server CPU,
+The [RIRRd measurements](DEV_REFERENCE_2026_12_15.json) include server CPU,
 resident memory, latency and response digests. This fixture cannot predict
 concurrent capacity, cold-start behavior, large-catalog storage or update speed.
 

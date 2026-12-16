@@ -1,16 +1,10 @@
 # Protocol path comparison, 2026-12-15
 
-Compared our dev baseline `c1fe0c4` with independently written protocol changes.
-Reference inspected: `paradoxnetworks/rust-irrd` commit `4a473e98d2eb18e6b7591c396af3873e48b5296c`, especially
-`crates/irrd-web/src/lib.rs` (parsed document cache) and
-`crates/irrd-whois/src/server.rs` (TCP_NODELAY and connection handling).
-No reference code was copied.
-
-The reference retains parsed documents globally using a cache weighted by query
-text, and sets TCP_NODELAY on accepted WHOIS connections. This change uses a
-schema-local FIFO of at most 64 documents, 128 KiB of retained query text and
-4 KiB per eligible document. Literal-string/comment queries are not retained.
-The cache shares only syntax; validation, operation selection, variables,
+The test measured protocol changes against RIRRd development build `c1fe0c4`.
+The tested GraphQL schema retained parsed documents in a FIFO capped at
+64 entries, 128 KiB of query text in total and 4 KiB per eligible document.
+It excluded queries with literal strings or comments.
+The cache shares only syntax. Validation, operation selection, variables,
 visibility, admission, cancellation and MVCC views remain per request. Cache
 contention falls back to parsing. Existing depth and complexity limits apply to
 hits. A cache never owns Store, QueryView, variables or resolved object data.

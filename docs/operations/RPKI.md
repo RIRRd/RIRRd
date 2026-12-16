@@ -260,9 +260,9 @@ keep the unencrypted transport off the public Internet. The server supplies
 IPv4 and IPv6 VRPs in protocol versions 0, 1 and 2, and ASPAs in version 2.
 Router keys and BGP session management are outside this interface.
 
-The validator, export parsing and RTR protocol crates are pinned to
-[paradoxnetworks/rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
-Review versions and license notices when packaging or updating dependencies.
+When packaging or updating the validator, export parser or RTR server, review
+the pinned revisions in [Cargo.lock](../../Cargo.lock) and the
+[third-party notices](../../THIRD_PARTY_NOTICES.md).
 
 ### Optional retry on a regression
 

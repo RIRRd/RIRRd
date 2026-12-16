@@ -845,7 +845,6 @@
       "objects": 4105,
       "routes": 4096,
       "fixture_sha256": "4adc502f4964b3cc87c98537a11f8ffa1c2eaf08443ce386cdb64f690edb6f9d",
-      "reference_sha256": "582a9c1fdc65b0815cb5f504c68fe638de8b3477fe49194f42ae1d50132009cb",
       "candidate_sha256": "edf51fc3541937d8c119135670dc0b22b0a74bcab6a8a72922d738fb27bd9b75",
       "uid": 65534,
       "network_interfaces": [
@@ -854,81 +853,6 @@
       "queries": 800,
       "rounds": 5,
       "records": [
-        {
-          "implementation": "reference",
-          "round": 0,
-          "workload": "tcp_exact",
-          "queries": 800,
-          "qps": 11312.681268865937,
-          "p50_ms": 0.08799599999999999,
-          "p95_ms": 0.099975,
-          "server_cpu_ms_per_query": 0.07500000000000001,
-          "last_response_bytes": 51,
-          "wire_sha256": "e1906cb7e009ecee5c433af1b02b85d653cf26784ed2ad7c123f764a8dc7ce0e",
-          "semantic_sha256": "8588e9435a1f48bfc65b5d851df9f6976aafab9dd359fe137a6d2b67fd11ca82",
-          "server_rss_kib": 57624,
-          "server_peak_rss_kib": 57624
-        },
-        {
-          "implementation": "reference",
-          "round": 0,
-          "workload": "tcp_origin",
-          "queries": 800,
-          "qps": 2785.451291642974,
-          "p50_ms": 0.329532,
-          "p95_ms": 0.371492,
-          "server_cpu_ms_per_query": 0.31249999999999994,
-          "last_response_bytes": 7120,
-          "wire_sha256": "d0263313c7a4a0a512378448a6a29e4f36f5be271b1ffdbbc23037e00069619d",
-          "semantic_sha256": "57d3589fedc47b49cbb3cb19cb22b912e85cb9157ec0515cb2e4207fca493597",
-          "server_rss_kib": 57604,
-          "server_peak_rss_kib": 57604
-        },
-        {
-          "implementation": "reference",
-          "round": 0,
-          "workload": "tcp_set",
-          "queries": 800,
-          "qps": 415.47287480282057,
-          "p50_ms": 2.1977710000000004,
-          "p95_ms": 2.416307,
-          "server_cpu_ms_per_query": 2.2125,
-          "last_response_bytes": 57120,
-          "wire_sha256": "6ad9b2934ef984a9e980b19c9a044e4627e26d2a14fe2c92ea73ff5f1a072aca",
-          "semantic_sha256": "1618136132aef39a193bca81d23c99367141b1b634e6b3bb97cb0597dbdf09bf",
-          "server_rss_kib": 56856,
-          "server_peak_rss_kib": 57560
-        },
-        {
-          "implementation": "reference",
-          "round": 0,
-          "workload": "graphql_exact",
-          "queries": 800,
-          "qps": 5560.442877759214,
-          "p50_ms": 0.17623,
-          "p95_ms": 0.187165,
-          "server_cpu_ms_per_query": 0.10000000000000009,
-          "last_response_bytes": 87,
-          "wire_sha256": "070ca4986eee3331a0b2e5dabe9c9ddef71ff1a76d08b20d109b6cd035fa91ba",
-          "semantic_sha256": "301a1b15b8762f0e0aaf26ee5aa6f1731107e856cd1162190d2c0e37b6591540",
-          "server_rss_kib": 58052,
-          "server_peak_rss_kib": 58052
-        },
-        {
-          "implementation": "reference",
-          "round": 0,
-          "workload": "graphql_origin",
-          "queries": 800,
-          "qps": 1865.3529046094056,
-          "p50_ms": 0.506396,
-          "p95_ms": 0.552421,
-          "server_cpu_ms_per_query": 0.4125000000000001,
-          "last_response_bytes": 8197,
-          "wire_sha256": "45efe8a891f1163c4c5ce6ab3cce17174d27d4b13dcfdece86746d8403fc7ed0",
-          "semantic_sha256": "513259c83d31910e63b4298026c4f88177940a626ef7735bc5fd6853d17276a4",
-          "server_rss_kib": 57336,
-          "server_peak_rss_kib": 57560
-        },
         {
           "implementation": "candidate",
           "round": 0,
@@ -1078,156 +1002,6 @@
           "semantic_sha256": "513259c83d31910e63b4298026c4f88177940a626ef7735bc5fd6853d17276a4",
           "server_rss_kib": 13920,
           "server_peak_rss_kib": 13920
-        },
-        {
-          "implementation": "reference",
-          "round": 1,
-          "workload": "tcp_exact",
-          "queries": 800,
-          "qps": 11887.708010093447,
-          "p50_ms": 0.0816895,
-          "p95_ms": 0.094746,
-          "server_cpu_ms_per_query": 0.075,
-          "last_response_bytes": 51,
-          "wire_sha256": "e1906cb7e009ecee5c433af1b02b85d653cf26784ed2ad7c123f764a8dc7ce0e",
-          "semantic_sha256": "8588e9435a1f48bfc65b5d851df9f6976aafab9dd359fe137a6d2b67fd11ca82",
-          "server_rss_kib": 57264,
-          "server_peak_rss_kib": 57264
-        },
-        {
-          "implementation": "reference",
-          "round": 1,
-          "workload": "tcp_origin",
-          "queries": 800,
-          "qps": 2842.03213713683,
-          "p50_ms": 0.32732249999999996,
-          "p95_ms": 0.356959,
-          "server_cpu_ms_per_query": 0.30000000000000004,
-          "last_response_bytes": 7120,
-          "wire_sha256": "d0263313c7a4a0a512378448a6a29e4f36f5be271b1ffdbbc23037e00069619d",
-          "semantic_sha256": "57d3589fedc47b49cbb3cb19cb22b912e85cb9157ec0515cb2e4207fca493597",
-          "server_rss_kib": 57220,
-          "server_peak_rss_kib": 57220
-        },
-        {
-          "implementation": "reference",
-          "round": 1,
-          "workload": "tcp_set",
-          "queries": 800,
-          "qps": 408.53650047736255,
-          "p50_ms": 2.243124,
-          "p95_ms": 2.4824,
-          "server_cpu_ms_per_query": 2.2625,
-          "last_response_bytes": 57120,
-          "wire_sha256": "6ad9b2934ef984a9e980b19c9a044e4627e26d2a14fe2c92ea73ff5f1a072aca",
-          "semantic_sha256": "1618136132aef39a193bca81d23c99367141b1b634e6b3bb97cb0597dbdf09bf",
-          "server_rss_kib": 56448,
-          "server_peak_rss_kib": 57512
-        },
-        {
-          "implementation": "reference",
-          "round": 1,
-          "workload": "graphql_exact",
-          "queries": 800,
-          "qps": 5081.369203991389,
-          "p50_ms": 0.18063849999999998,
-          "p95_ms": 0.221649,
-          "server_cpu_ms_per_query": 0.10000000000000009,
-          "last_response_bytes": 87,
-          "wire_sha256": "070ca4986eee3331a0b2e5dabe9c9ddef71ff1a76d08b20d109b6cd035fa91ba",
-          "semantic_sha256": "301a1b15b8762f0e0aaf26ee5aa6f1731107e856cd1162190d2c0e37b6591540",
-          "server_rss_kib": 57928,
-          "server_peak_rss_kib": 57928
-        },
-        {
-          "implementation": "reference",
-          "round": 1,
-          "workload": "graphql_origin",
-          "queries": 800,
-          "qps": 1881.5059226347655,
-          "p50_ms": 0.5022105,
-          "p95_ms": 0.546809,
-          "server_cpu_ms_per_query": 0.4249999999999999,
-          "last_response_bytes": 8197,
-          "wire_sha256": "45efe8a891f1163c4c5ce6ab3cce17174d27d4b13dcfdece86746d8403fc7ed0",
-          "semantic_sha256": "513259c83d31910e63b4298026c4f88177940a626ef7735bc5fd6853d17276a4",
-          "server_rss_kib": 57488,
-          "server_peak_rss_kib": 57512
-        },
-        {
-          "implementation": "reference",
-          "round": 2,
-          "workload": "tcp_exact",
-          "queries": 800,
-          "qps": 13060.099515143154,
-          "p50_ms": 0.0771395,
-          "p95_ms": 0.08034,
-          "server_cpu_ms_per_query": 0.0625,
-          "last_response_bytes": 51,
-          "wire_sha256": "e1906cb7e009ecee5c433af1b02b85d653cf26784ed2ad7c123f764a8dc7ce0e",
-          "semantic_sha256": "8588e9435a1f48bfc65b5d851df9f6976aafab9dd359fe137a6d2b67fd11ca82",
-          "server_rss_kib": 56972,
-          "server_peak_rss_kib": 56972
-        },
-        {
-          "implementation": "reference",
-          "round": 2,
-          "workload": "tcp_origin",
-          "queries": 800,
-          "qps": 2916.1796638260366,
-          "p50_ms": 0.3211625,
-          "p95_ms": 0.336122,
-          "server_cpu_ms_per_query": 0.30000000000000004,
-          "last_response_bytes": 7120,
-          "wire_sha256": "d0263313c7a4a0a512378448a6a29e4f36f5be271b1ffdbbc23037e00069619d",
-          "semantic_sha256": "57d3589fedc47b49cbb3cb19cb22b912e85cb9157ec0515cb2e4207fca493597",
-          "server_rss_kib": 56952,
-          "server_peak_rss_kib": 56952
-        },
-        {
-          "implementation": "reference",
-          "round": 2,
-          "workload": "tcp_set",
-          "queries": 800,
-          "qps": 401.14956531677103,
-          "p50_ms": 2.2857304999999997,
-          "p95_ms": 2.761778,
-          "server_cpu_ms_per_query": 2.3249999999999997,
-          "last_response_bytes": 57120,
-          "wire_sha256": "6ad9b2934ef984a9e980b19c9a044e4627e26d2a14fe2c92ea73ff5f1a072aca",
-          "semantic_sha256": "1618136132aef39a193bca81d23c99367141b1b634e6b3bb97cb0597dbdf09bf",
-          "server_rss_kib": 56392,
-          "server_peak_rss_kib": 57004
-        },
-        {
-          "implementation": "reference",
-          "round": 2,
-          "workload": "graphql_exact",
-          "queries": 800,
-          "qps": 5302.624982167357,
-          "p50_ms": 0.18269449999999998,
-          "p95_ms": 0.203914,
-          "server_cpu_ms_per_query": 0.10000000000000009,
-          "last_response_bytes": 87,
-          "wire_sha256": "070ca4986eee3331a0b2e5dabe9c9ddef71ff1a76d08b20d109b6cd035fa91ba",
-          "semantic_sha256": "301a1b15b8762f0e0aaf26ee5aa6f1731107e856cd1162190d2c0e37b6591540",
-          "server_rss_kib": 57760,
-          "server_peak_rss_kib": 57760
-        },
-        {
-          "implementation": "reference",
-          "round": 2,
-          "workload": "graphql_origin",
-          "queries": 800,
-          "qps": 1701.8022278294204,
-          "p50_ms": 0.513666,
-          "p95_ms": 0.69733,
-          "server_cpu_ms_per_query": 0.4250000000000004,
-          "last_response_bytes": 8197,
-          "wire_sha256": "45efe8a891f1163c4c5ce6ab3cce17174d27d4b13dcfdece86746d8403fc7ed0",
-          "semantic_sha256": "513259c83d31910e63b4298026c4f88177940a626ef7735bc5fd6853d17276a4",
-          "server_rss_kib": 57192,
-          "server_peak_rss_kib": 57560
         },
         {
           "implementation": "candidate",
@@ -1380,156 +1154,6 @@
           "server_peak_rss_kib": 14196
         },
         {
-          "implementation": "reference",
-          "round": 3,
-          "workload": "tcp_exact",
-          "queries": 800,
-          "qps": 13752.691403589439,
-          "p50_ms": 0.0709705,
-          "p95_ms": 0.076131,
-          "server_cpu_ms_per_query": 0.05000000000000001,
-          "last_response_bytes": 51,
-          "wire_sha256": "e1906cb7e009ecee5c433af1b02b85d653cf26784ed2ad7c123f764a8dc7ce0e",
-          "semantic_sha256": "8588e9435a1f48bfc65b5d851df9f6976aafab9dd359fe137a6d2b67fd11ca82",
-          "server_rss_kib": 57612,
-          "server_peak_rss_kib": 57612
-        },
-        {
-          "implementation": "reference",
-          "round": 3,
-          "workload": "tcp_origin",
-          "queries": 800,
-          "qps": 2919.5060592154377,
-          "p50_ms": 0.3210325,
-          "p95_ms": 0.340221,
-          "server_cpu_ms_per_query": 0.3125,
-          "last_response_bytes": 7120,
-          "wire_sha256": "d0263313c7a4a0a512378448a6a29e4f36f5be271b1ffdbbc23037e00069619d",
-          "semantic_sha256": "57d3589fedc47b49cbb3cb19cb22b912e85cb9157ec0515cb2e4207fca493597",
-          "server_rss_kib": 57516,
-          "server_peak_rss_kib": 57516
-        },
-        {
-          "implementation": "reference",
-          "round": 3,
-          "workload": "tcp_set",
-          "queries": 800,
-          "qps": 414.6894150207088,
-          "p50_ms": 2.216849,
-          "p95_ms": 2.405961,
-          "server_cpu_ms_per_query": 2.2125,
-          "last_response_bytes": 57120,
-          "wire_sha256": "6ad9b2934ef984a9e980b19c9a044e4627e26d2a14fe2c92ea73ff5f1a072aca",
-          "semantic_sha256": "1618136132aef39a193bca81d23c99367141b1b634e6b3bb97cb0597dbdf09bf",
-          "server_rss_kib": 58580,
-          "server_peak_rss_kib": 58580
-        },
-        {
-          "implementation": "reference",
-          "round": 3,
-          "workload": "graphql_exact",
-          "queries": 800,
-          "qps": 5236.118682781957,
-          "p50_ms": 0.181591,
-          "p95_ms": 0.21681,
-          "server_cpu_ms_per_query": 0.08750000000000036,
-          "last_response_bytes": 87,
-          "wire_sha256": "070ca4986eee3331a0b2e5dabe9c9ddef71ff1a76d08b20d109b6cd035fa91ba",
-          "semantic_sha256": "301a1b15b8762f0e0aaf26ee5aa6f1731107e856cd1162190d2c0e37b6591540",
-          "server_rss_kib": 59848,
-          "server_peak_rss_kib": 59848
-        },
-        {
-          "implementation": "reference",
-          "round": 3,
-          "workload": "graphql_origin",
-          "queries": 800,
-          "qps": 1768.9595533822119,
-          "p50_ms": 0.5218345,
-          "p95_ms": 0.618381,
-          "server_cpu_ms_per_query": 0.44999999999999984,
-          "last_response_bytes": 8197,
-          "wire_sha256": "45efe8a891f1163c4c5ce6ab3cce17174d27d4b13dcfdece86746d8403fc7ed0",
-          "semantic_sha256": "513259c83d31910e63b4298026c4f88177940a626ef7735bc5fd6853d17276a4",
-          "server_rss_kib": 59224,
-          "server_peak_rss_kib": 59540
-        },
-        {
-          "implementation": "reference",
-          "round": 4,
-          "workload": "tcp_exact",
-          "queries": 800,
-          "qps": 13185.040547378287,
-          "p50_ms": 0.0724535,
-          "p95_ms": 0.080192,
-          "server_cpu_ms_per_query": 0.0625,
-          "last_response_bytes": 51,
-          "wire_sha256": "e1906cb7e009ecee5c433af1b02b85d653cf26784ed2ad7c123f764a8dc7ce0e",
-          "semantic_sha256": "8588e9435a1f48bfc65b5d851df9f6976aafab9dd359fe137a6d2b67fd11ca82",
-          "server_rss_kib": 57416,
-          "server_peak_rss_kib": 57416
-        },
-        {
-          "implementation": "reference",
-          "round": 4,
-          "workload": "tcp_origin",
-          "queries": 800,
-          "qps": 2901.954390625393,
-          "p50_ms": 0.321507,
-          "p95_ms": 0.339142,
-          "server_cpu_ms_per_query": 0.3125,
-          "last_response_bytes": 7120,
-          "wire_sha256": "d0263313c7a4a0a512378448a6a29e4f36f5be271b1ffdbbc23037e00069619d",
-          "semantic_sha256": "57d3589fedc47b49cbb3cb19cb22b912e85cb9157ec0515cb2e4207fca493597",
-          "server_rss_kib": 57324,
-          "server_peak_rss_kib": 57324
-        },
-        {
-          "implementation": "reference",
-          "round": 4,
-          "workload": "tcp_set",
-          "queries": 800,
-          "qps": 406.4121939855307,
-          "p50_ms": 2.246251,
-          "p95_ms": 2.458585,
-          "server_cpu_ms_per_query": 2.2500000000000004,
-          "last_response_bytes": 57120,
-          "wire_sha256": "6ad9b2934ef984a9e980b19c9a044e4627e26d2a14fe2c92ea73ff5f1a072aca",
-          "semantic_sha256": "1618136132aef39a193bca81d23c99367141b1b634e6b3bb97cb0597dbdf09bf",
-          "server_rss_kib": 56940,
-          "server_peak_rss_kib": 57528
-        },
-        {
-          "implementation": "reference",
-          "round": 4,
-          "workload": "graphql_exact",
-          "queries": 800,
-          "qps": 5453.1276774152175,
-          "p50_ms": 0.179133,
-          "p95_ms": 0.196033,
-          "server_cpu_ms_per_query": 0.09999999999999953,
-          "last_response_bytes": 87,
-          "wire_sha256": "070ca4986eee3331a0b2e5dabe9c9ddef71ff1a76d08b20d109b6cd035fa91ba",
-          "semantic_sha256": "301a1b15b8762f0e0aaf26ee5aa6f1731107e856cd1162190d2c0e37b6591540",
-          "server_rss_kib": 58164,
-          "server_peak_rss_kib": 58164
-        },
-        {
-          "implementation": "reference",
-          "round": 4,
-          "workload": "graphql_origin",
-          "queries": 800,
-          "qps": 1825.8545770841565,
-          "p50_ms": 0.5216885,
-          "p95_ms": 0.561914,
-          "server_cpu_ms_per_query": 0.43750000000000017,
-          "last_response_bytes": 8197,
-          "wire_sha256": "45efe8a891f1163c4c5ce6ab3cce17174d27d4b13dcfdece86746d8403fc7ed0",
-          "semantic_sha256": "513259c83d31910e63b4298026c4f88177940a626ef7735bc5fd6853d17276a4",
-          "server_rss_kib": 57436,
-          "server_peak_rss_kib": 57844
-        },
-        {
           "implementation": "candidate",
           "round": 4,
           "workload": "tcp_exact",
@@ -1607,12 +1231,6 @@
       ],
       "summary": {
         "tcp_exact": {
-          "reference": {
-            "qps": 13060.099515143154,
-            "p50_ms": 0.0771395,
-            "p95_ms": 0.08034,
-            "server_cpu_ms_per_query": 0.0625
-          },
           "candidate": {
             "qps": 13998.674470251046,
             "p50_ms": 0.0695265,
@@ -1621,12 +1239,6 @@
           }
         },
         "tcp_origin": {
-          "reference": {
-            "qps": 2901.954390625393,
-            "p50_ms": 0.321507,
-            "p95_ms": 0.340221,
-            "server_cpu_ms_per_query": 0.31249999999999994
-          },
           "candidate": {
             "qps": 5021.697753180612,
             "p50_ms": 0.177397,
@@ -1635,12 +1247,6 @@
           }
         },
         "tcp_set": {
-          "reference": {
-            "qps": 408.53650047736255,
-            "p50_ms": 2.243124,
-            "p95_ms": 2.458585,
-            "server_cpu_ms_per_query": 2.2500000000000004
-          },
           "candidate": {
             "qps": 1623.6919087036604,
             "p50_ms": 0.466866,
@@ -1649,12 +1255,6 @@
           }
         },
         "graphql_exact": {
-          "reference": {
-            "qps": 5302.624982167357,
-            "p50_ms": 0.18063849999999998,
-            "p95_ms": 0.203914,
-            "server_cpu_ms_per_query": 0.10000000000000009
-          },
           "candidate": {
             "qps": 4490.013088527017,
             "p50_ms": 0.21666449999999998,
@@ -1663,12 +1263,6 @@
           }
         },
         "graphql_origin": {
-          "reference": {
-            "qps": 1825.8545770841565,
-            "p50_ms": 0.513666,
-            "p95_ms": 0.561914,
-            "server_cpu_ms_per_query": 0.4250000000000004
-          },
           "candidate": {
             "qps": 1766.4749720488553,
             "p50_ms": 0.529124,
@@ -1678,11 +1272,6 @@
         }
       },
       "database_files": {
-        "reference": {
-          "file_count": 32,
-          "logical_bytes": 773218,
-          "allocated_bytes": 847872
-        },
         "candidate": {
           "file_count": 1,
           "logical_bytes": 4747264,
@@ -1690,5 +1279,10 @@
         }
       }
     }
+  },
+  "source_report": {
+    "selection": "RIRRd measurements only",
+    "commit": "3be04ad4860e6330c1df6143d97bc6c9e57a523a",
+    "sha256": "2567b78faffa2f1ea74cde1f975b5dce7f722de2cca1a6f2ab6e6eba2063ea6e"
   }
 }

@@ -25,16 +25,11 @@ personal repository, with roughly three months of work before the project was
 shared publicly. It is now open source for the community to use, learn from,
 modify and contribute to. Development and maintenance happen as time allows.
 
-RIRRd is one of several Rust IRR implementations. The idea of writing an IRR
-daemon in Rust is not unique, and this project does not claim otherwise. It is
-not intended to take credit from, undermine or detract from other projects.
-We respect their work and welcome different approaches to the same problem.
-
-RIRRd is an independent implementation. Protocol compatibility work uses official
-IRRd as its reference; compatibility claims are limited to the documented tests
-and evidence. The optional RPKI layer uses attributed, pinned
-validator, export and RTR crates from
-[paradoxnetworks/rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
+RIRRd uses official IRRd as the reference for protocol compatibility. See the
+[compatibility matrix](docs/compatibility/IRRD_FEATURE_MATRIX.md) for tested
+behaviour and known differences. The [third-party notices](THIRD_PARTY_NOTICES.md)
+identify the components used for BGP, RPKI, RTR and routing policy generation
+and link to their licences.
 
 **Use RIRRd at your own risk and do your own testing.** It remains beta software
 with incomplete IRRd parity. Validate its behaviour, data and generated routing

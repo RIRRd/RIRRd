@@ -4,8 +4,7 @@ A standalone node can accept routes from an explicitly configured BGP
 collector. The optional listener is passive and receive-only. It replies to
 session setup and keepalives and can end a session. It never originates
 UPDATEs, changes the host routing table or writes learned routes into the
-registry. The independent [Rust BGP receiver](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c/crates/irrd-bgp)
-is pinned alongside the validator. No collector is configured by default.
+registry. No collector is configured by default.
 
 ## Local lab
 

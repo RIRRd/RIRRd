@@ -11,12 +11,11 @@ coverage is incomplete even where the feature is implemented. See the
 [issue backlog](compatibility/IRRD_ISSUE_BACKLOG.md) and
 [query semantics](compatibility/RPKI_QUERY_STATUS.md).
 
-The two references cover different products. Compare upstream
-[IRRd 4.5.4](https://github.com/irrdnet/irrd/tree/v4.5.4) for registry
-semantics and the [standalone Rust mirror](https://github.com/paradoxnetworks/rust-irrd)
-for deployment, routing tools, validation and operator workflows. Record
-differences explicitly. A successful read-only beta does not qualify a node
-to take authoritative updates or replace an existing validator unattended.
+Use official IRRd for registry semantics, starting with the pinned
+[4.5.4 source](https://github.com/irrdnet/irrd/tree/v4.5.4).
+Record differences explicitly and test deployment, routing tools and
+validation separately. A successful read-only beta does not qualify a
+node to take authoritative updates or replace a validator unattended.
 
 ## Evidence and scope
 
@@ -95,12 +94,11 @@ open. The hosted read-only mirror and the private writer are separate.
 - Real bgpq3 passed 40 cases. The bgpq4 comparison matched 126 accepted
   results and rejected the remaining 26 unsupported requests with HTTP 400.
   BIRD exercised BGP route changes and RTR versions 0, 1 and 2.
-- In the five-round synthetic loopback comparison, eight large identities
-  reached 3,774 queries/s against 1,646 on the earlier native build. The
-  standalone Rust reference reached 799 versus 3,790 in its paired run.
-  Small single-identity queries remained slower than that reference at
-  5,110 versus 5,317 queries/s. These are single-client samples on a shared
-  VM. See the [benchmark procedure](../tools/bench/README.md).
+- A five-round synthetic loopback test of eight large identities reached
+  3,774 queries/s on the candidate and 1,646 on the earlier RIRRd build.
+  These are single-client samples on a shared VM. See the
+  [identity lookup workload](bench/GRAPHQL_IDENTITY_20261215.md) for the
+  fixture, commands and separate results from an earlier build.
 
 ### December 15 hosted decision and measurements
 
@@ -183,8 +181,8 @@ checks byte identity and cannot establish publisher identity on its own.
   denial, redaction, record limits, retained history and rebase handling.
 - [x] Complete GraphQL schema comparison, pagination and unresolved
   reference tests for every class and argument.
-- [x] Compare release latency and throughput with the previous build and
-  the pinned Rust peer. Validate response equivalence before timing.
+- [x] Validate response equivalence before measuring release latency
+  and throughput against the previous RIRRd build.
 - [x] Exercise real routing clients and test generated IPv4, IPv6, AS-set,
   prefix-list and AS-path output against independent parsers or tools.
 - [x] Exercise opt-in ROV filtering and diagnostics over WHOIS, GraphQL,
