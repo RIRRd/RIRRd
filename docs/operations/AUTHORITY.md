@@ -6,6 +6,9 @@ a separate service identity from public mirrors. Keep external SMTP and
 public HTTP writes off during qualification. The public dashboard stays
 read-only.
 
+For a first human operator, follow the [separate private pilot](OPERATOR_PILOT.md)
+with a fresh ACL, encrypted workstation signing key and verified mailbox.
+
 ## Commission the TEST profile
 
 1. Select a dedicated service account without a login shell. Check the
