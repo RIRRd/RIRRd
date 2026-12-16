@@ -200,7 +200,7 @@ impl Store {
                 }
             }
             // Explicit GraphQL statuses override only default visibility.
-            if statuses.is_empty() && !visibility.object(class, key)? {
+            if !visibility.selected(source, class, key, false, false, !statuses.is_empty())? {
                 return Ok(false);
             }
             if !statuses.is_empty()

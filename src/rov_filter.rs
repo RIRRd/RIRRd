@@ -25,7 +25,10 @@ impl std::fmt::Display for Unavailable {
 impl std::error::Error for Unavailable {}
 
 #[derive(Clone, Default)]
-pub(crate) struct Visibility(Option<Arc<Filter>>);
+pub(crate) struct Visibility(
+    Option<Arc<Filter>>,
+    pub(crate) Option<Arc<crate::storage::policy::Pinned>>,
+);
 
 struct Filter {
     snapshot: Option<Arc<Snapshot>>,
@@ -34,12 +37,43 @@ struct Filter {
 
 impl Visibility {
     pub fn filtered(snapshot: Option<Arc<Snapshot>>) -> Self {
-        Self(Some(Arc::new(Filter {
-            snapshot,
-            checks: AtomicUsize::new(0),
-        })))
+        Self(
+            Some(Arc::new(Filter {
+                snapshot,
+                checks: AtomicUsize::new(0),
+            })),
+            None,
+        )
     }
 
+    pub fn object_at(&self, source: &str, class: &str, key: &str) -> Result<bool> {
+        self.selected(source, class, key, false, false, false)
+    }
+    pub fn selected(
+        &self,
+        source: &str,
+        class: &str,
+        key: &str,
+        scope: bool,
+        pref: bool,
+        rov: bool,
+    ) -> Result<bool> {
+        if let Some(filter) = &self.1
+            && !filter.permits(source, class, key, scope, pref)?
+        {
+            return Ok(false);
+        }
+        Ok(rov || self.object(class, key)?)
+    }
+    pub fn route_at(&self, source: &str, class: &str, prefix: &str, origin: &str) -> Result<bool> {
+        if let Some(filter) = &self.1 {
+            let key = format!("{prefix}AS{}", origin.strip_prefix("AS").unwrap_or(origin));
+            if !filter.permits(source, class, &key, false, false)? {
+                return Ok(false);
+            }
+        }
+        self.route(prefix, origin)
+    }
     pub fn require_snapshot(&self) -> Result<()> {
         if let Some(filter) = &self.0 {
             ensure!(filter.snapshot.is_some(), Unavailable);

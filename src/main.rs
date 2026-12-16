@@ -739,6 +739,7 @@ fn main() -> Result<()> {
                     config.database_cache_bytes(),
                 )?
                 .with_legacy_md5_sources(config.legacy_md5_sources.clone())
+                .with_query_policy(crate::storage::policy::Policy::load(&config)?)
                 .with_route_policy(route_policy)
                 .with_rpki(config.rpki.is_some())
                 .with_rpki_filter(config.rpki_rov_filter),

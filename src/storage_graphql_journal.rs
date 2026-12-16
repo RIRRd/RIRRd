@@ -66,7 +66,7 @@ impl Store {
         let mut result: Vec<Vec<Entry>> = records.iter().map(|_| Vec::new()).collect();
         for (index, parent) in records.iter().enumerate() {
             ensure!(
-                visibility.object(&parent.class, &parent.key)?,
+                visibility.object_at(&parent.source, &parent.class, &parent.key)?,
                 "hidden parent"
             );
             let source = parent.source.as_str();

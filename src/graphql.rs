@@ -1463,6 +1463,8 @@ async fn validate_origin(
 }
 
 struct DatabaseStatus {
+    scope: bool,
+    preference: Option<i32>,
     source: String,
     rpki_rov_filter: bool,
     alias: Option<Vec<String>>,
@@ -1488,7 +1490,7 @@ fn database_status_type() -> GraphqlObject {
     let boolean = TypeRef::named(TypeRef::BOOLEAN);
     let int = TypeRef::named(TypeRef::INT);
     type StatusValue = fn(&DatabaseStatus) -> Option<Value>;
-    let fields: [(&str, TypeRef, StatusValue); 12] = [
+    let fields: [(&str, TypeRef, StatusValue); 13] = [
         ("source_type", string.clone(), |status| {
             Some(Value::from(if status.alias.is_some() {
                 "alias"
@@ -1512,7 +1514,10 @@ fn database_status_type() -> GraphqlObject {
                 .then(|| Value::from(status.rpki_rov_filter))
         }),
         ("scopefilterEnabled", boolean.clone(), |status| {
-            status.alias.is_none().then(|| Value::from(false))
+            status.alias.is_none().then(|| Value::from(status.scope))
+        }),
+        ("routePreference", int.clone(), |status| {
+            status.preference.map(Value::from)
         }),
         ("localJournalKept", boolean.clone(), |status| {
             status
@@ -1561,7 +1566,6 @@ fn database_status_type() -> GraphqlObject {
     }
     for (name, ty) in [
         ("objectClassFilter", TypeRef::named_nn_list(TypeRef::STRING)),
-        ("routePreference", int.clone()),
         ("serialLastExport", int.clone()),
         ("nrtm4ServerSessionId", TypeRef::named(TypeRef::STRING)),
         ("nrtm4ServerVersion", int.clone()),
@@ -1622,6 +1626,8 @@ async fn database_status(
                         if let Some(members) = aliases.get(&source) {
                             return Ok(DatabaseStatus {
                                 source,
+                                scope: false,
+                                preference: None,
                                 rpki_rov_filter: false,
                                 alias: Some(members.clone()),
                                 authoritative: false,
@@ -1639,6 +1645,14 @@ async fn database_status(
                             .nrtm4_state(&source)?
                             .map(|state| (state.session_id, state.version));
                         Ok(DatabaseStatus {
+                            scope: store
+                                .query_policy
+                                .as_ref()
+                                .is_some_and(|p| p.scope_enabled(&source)),
+                            preference: store
+                                .query_policy
+                                .as_ref()
+                                .and_then(|p| p.priority(&source)),
                             source,
                             rpki_rov_filter: store.rpki_rov_filter,
                             alias: None,

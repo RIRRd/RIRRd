@@ -589,7 +589,7 @@ async fn generate(
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         worker_control.run(|| {
-            let view = store.query_view()?;
+            let view = store.selected_query_view(true, false, false)?;
             view.run(|| request.render(&store))
         })
     });

@@ -25,6 +25,9 @@ pub struct Config {
     pub rpki: Option<crate::rpki::Config>,
     #[serde(default)]
     pub rpki_rov_filter: bool,
+    pub query_scope: Option<ScopeConfig>,
+    #[serde(default)]
+    pub route_object_preference: HashMap<String, i32>,
     #[serde(default)]
     pub prefix_lists: crate::prefix_lists::Config,
     #[serde(default)]
@@ -227,6 +230,7 @@ impl Config {
             .with_context(|| format!("reading config {}", path.display()))?;
         let mut config: Self = toml::from_str(&contents).context("invalid configuration")?;
         config.http_public_policy.validate()?;
+        crate::storage::policy::Policy::load(&config)?;
         if let Some(bgp) = &config.bgp {
             bgp.checked()?;
             ensure!(

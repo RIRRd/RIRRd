@@ -35,6 +35,8 @@ use crate::{
 
 #[path = "storage_maintenance.rs"]
 mod maintenance;
+#[path = "storage_policy.rs"]
+pub(crate) mod policy;
 
 #[path = "storage_graphql_journal.rs"]
 pub(crate) mod graphql_journal;
@@ -289,6 +291,7 @@ pub struct Store {
     pub(crate) bgp: std::sync::OnceLock<irrd_bgp::BgpView>,
     pub(crate) rpki_configured: bool,
     pub(crate) rpki_rov_filter: bool,
+    pub(crate) query_policy: Option<Arc<policy::Policy>>,
     rpki: std::sync::RwLock<Option<Arc<crate::rpki::Snapshot>>>,
     pub(crate) set_cache: crate::sets::cache::Cache,
     db: Database,
@@ -475,6 +478,7 @@ impl Store {
             bgp: Default::default(),
             rpki_configured: false,
             rpki_rov_filter: false,
+            query_policy: None,
             legacy_md5_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -501,18 +505,35 @@ impl Store {
     /// Only public query entry points opt into suppression. Normal read
     /// snapshots, exports, authorisation, journals and imports remain raw.
     pub(crate) fn public_query_view(&self) -> Result<QueryView> {
+        self.selected_query_view(false, false, false)
+    }
+    pub(crate) fn selected_query_view(
+        &self,
+        include_invalid: bool,
+        include_scope: bool,
+        include_suppressed: bool,
+    ) -> Result<QueryView> {
         let mut view = self.query_view()?;
-        if self.rpki_rov_filter {
+        if self.rpki_rov_filter && !include_invalid {
             view.visibility = crate::rov_filter::Visibility::filtered(view.rpki.clone());
             // Set cache revisions track IRR commits but cannot identify
             // concurrent validator publications or expiry.
+            view.set_revision = None;
+        }
+        if let Some(policy) = &self.query_policy {
+            view.visibility.1 = Some(Arc::new(policy::Pinned::new(
+                policy.clone(),
+                view.transaction.clone(),
+                include_scope,
+                include_suppressed,
+            )));
             view.set_revision = None;
         }
         Ok(view)
     }
 
     pub(crate) fn visibility(&self) -> crate::rov_filter::Visibility {
-        if !self.rpki_rov_filter {
+        if !self.rpki_rov_filter && self.query_policy.is_none() {
             return Default::default();
         }
         QUERY_VIEW.with(|active| {
@@ -677,7 +698,7 @@ impl Store {
         ))? {
             let (key, _) = entry?;
             let value = key.value().2;
-            if visibility.object(class, value)? {
+            if visibility.object_at(source, class, value)? {
                 keys.push(value.to_owned());
                 if keys.len() > limit {
                     break;
@@ -1742,7 +1763,7 @@ impl Store {
                     let entry = entry?;
                     let class = entry.value();
                     if (classes.is_empty() || classes.iter().any(|filter| filter == class))
-                        && visibility.object(class, &key)?
+                        && visibility.object_at(source, class, &key)?
                     {
                         let object = read_visible_object(
                             &records,
@@ -1795,7 +1816,7 @@ impl Store {
             for entry in inverse.range(lower..upper)? {
                 let (identity, _) = entry?;
                 let (source, _, _, class, key) = identity.value();
-                if !visibility.object(class, key)? {
+                if !visibility.object_at(source, class, key)? {
                     continue;
                 }
                 let object = read_query_object(&records, source, class, key, &mut remaining_bytes)?
@@ -1826,7 +1847,7 @@ impl Store {
             for class in ["route", "route6"] {
                 for prefix in origins.get((source.as_str(), class, origin))? {
                     let prefix = prefix?;
-                    if !visibility.route(prefix.value(), origin)? {
+                    if !visibility.route_at(source, class, prefix.value(), origin)? {
                         continue;
                     }
                     let key = format!("{}{origin}", prefix.value());
@@ -1905,7 +1926,7 @@ impl Store {
             for entry in records.range(lower..upper)? {
                 let (identity, text) = entry?;
                 let (source, class, key) = identity.value();
-                if !visibility.object(class, key)? {
+                if !visibility.object_at(source, class, key)? {
                     continue;
                 }
                 routes.push(materialize_query_object(
@@ -1982,7 +2003,7 @@ impl Store {
                         let (identity, _) = entry?;
                         let origin = identity.value().4;
                         let key = route_key(class, network, length, origin)?;
-                        if !visibility.object(class, &key)? {
+                        if !visibility.object_at(source, class, &key)? {
                             continue;
                         }
                         objects.push(
@@ -2067,7 +2088,7 @@ impl Store {
                 let (index_key, _) = entry?;
                 let (source, class, network, length, origin) = index_key.value();
                 let key = route_key(class, network, length, origin)?;
-                if !visibility.object(class, &key)? {
+                if !visibility.object_at(source, class, &key)? {
                     continue;
                 }
                 let object =
@@ -2142,7 +2163,7 @@ impl Store {
             for prefix in origins.get((source.as_str(), class, origin))? {
                 check_query_deadline()?;
                 let prefix = prefix?;
-                if visibility.route(prefix.value(), origin)? {
+                if visibility.route_at(source, class, prefix.value(), origin)? {
                     result.push(prefix.value().to_ascii_lowercase());
                     if result.len() == limit {
                         break;
@@ -2160,7 +2181,7 @@ impl Store {
                 check_query_deadline()?;
                 remaining_scans = remaining_scans.checked_sub(1).ok_or(QueryScanLimit)?;
                 let prefix = prefix?;
-                if visibility.route(prefix.value(), origin)?
+                if visibility.route_at(source, class, prefix.value(), origin)?
                     && !seen.contains(prefix.value())
                     && seen.insert(prefix.value().to_owned())
                 {
@@ -2478,7 +2499,7 @@ impl SetReader {
                         }
                     }
                 }
-                if !allowed || !self.visibility.object(class, member_key)? {
+                if !allowed || !self.visibility.object_at(source, class, member_key)? {
                     continue;
                 }
                 let member = if as_set {
@@ -2535,7 +2556,7 @@ fn visit_prefixes(
         for prefix in origins.get((source.as_str(), class, origin))? {
             check_query_deadline()?;
             let prefix = prefix?;
-            if visibility.route(prefix.value(), origin)? {
+            if visibility.route_at(source, class, prefix.value(), origin)? {
                 visit(prefix.value())?;
             }
         }
@@ -3415,7 +3436,7 @@ fn read_visible_object(
     let Some(text) = records.get((source, class, key))? else {
         return Ok(None);
     };
-    if !visibility.object(class, key)? {
+    if !visibility.object_at(source, class, key)? {
         return Ok(None);
     }
     materialize_query_object(source, class, key, text.value(), remaining_bytes, fields).map(Some)

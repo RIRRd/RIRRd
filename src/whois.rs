@@ -55,6 +55,8 @@ struct Client {
     access: Arc<Access>,
     peer: IpAddr,
     include_invalid: bool,
+    include_scope: bool,
+    include_suppressed: bool,
 }
 
 impl Client {
@@ -187,6 +189,8 @@ pub fn http_router_with_aliases(
                 nrtm3: HashMap::new(),
             }),
             include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         },
         store,
@@ -255,6 +259,8 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
                 nrtm3: HashMap::new(),
             }),
             include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
             peer: state.client.peer,
         }
     } else {
@@ -462,7 +468,7 @@ pub async fn serve(
                 if let Some(permit) = admit(
                     &slots, &mut peers, ip, peer_limit, config.max_connections,
                 ) {
-                    let client = Client { access: access.clone(), peer: ip, include_invalid: false };
+                    let client = Client { access: access.clone(), peer: ip, include_invalid:false,include_scope:false,include_suppressed:false };
                     clients.spawn(handle(socket, store.clone(), client, deadline, permit, stopped.clone()));
                 }
             }
@@ -522,6 +528,14 @@ async fn handle(
         let mut response_control = None;
         let response = match prepared.and_then(session_command) {
             Some(SessionCommand::Quit) => return,
+            Some(SessionCommand::IncludeScope) => {
+                client.include_scope = true;
+                "C\n".to_owned()
+            }
+            Some(SessionCommand::IncludeSuppressed) => {
+                client.include_suppressed = true;
+                "C\n".to_owned()
+            }
             Some(SessionCommand::IncludeInvalid) => {
                 client.include_invalid = true;
                 "C\n".to_owned()
@@ -620,6 +634,8 @@ async fn handle(
 enum SessionCommand<'a> {
     Quit,
     IncludeInvalid,
+    IncludeScope,
+    IncludeSuppressed,
     Persistent,
     ListSources,
     SelectSources(&'a str),
@@ -634,6 +650,8 @@ fn session_command(command: &str) -> Option<SessionCommand<'_>> {
     match command {
         "!!" => Some(SessionCommand::Persistent),
         "!fno-rpki-filter" | "!fno-rpki-mode-filter" => Some(SessionCommand::IncludeInvalid),
+        "!fno-scope-filter" => Some(SessionCommand::IncludeScope),
+        "!fno-route-preference-filter" => Some(SessionCommand::IncludeSuppressed),
         "!q" | "!Q" => Some(SessionCommand::Quit),
         "!s-lc" => Some(SessionCommand::ListSources),
         "!s-*" => Some(SessionCommand::Noop),
@@ -773,12 +791,16 @@ async fn with_query_view<T: Send + 'static>(
     include_invalid: bool,
     work: impl FnOnce(&Store) -> T + Send + 'static,
 ) -> Result<T> {
+    with_selected_view(store, (include_invalid, false, false), work).await
+}
+
+async fn with_selected_view<T: Send + 'static>(
+    store: Arc<Store>,
+    flags: (bool, bool, bool),
+    work: impl FnOnce(&Store) -> T + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(move || {
-        let view = if include_invalid {
-            store.query_view()?
-        } else {
-            store.public_query_view()?
-        };
+        let view = store.selected_query_view(flags.0, flags.1, flags.2)?;
         Ok(view.run(|| work(&store)))
     })
     .await?
@@ -801,12 +823,16 @@ async fn lookup(
     let worker_control = control.clone();
     // Database diagnostics are scoped to this connection. IRRd's origin,
     // set and prefix expansion commands always retain suppression.
-    let diagnostic = client.include_invalid
-        && matches!(
-            query,
-            Query::Text { .. } | Query::Object { .. } | Query::Route { .. } | Query::Inverse { .. }
-        );
-    let lookup = with_query_view(store, diagnostic, move |store| {
+    let diagnostic = matches!(
+        query,
+        Query::Text { .. } | Query::Object { .. } | Query::Route { .. } | Query::Inverse { .. }
+    );
+    let flags = (
+        diagnostic && client.include_invalid,
+        diagnostic && client.include_scope,
+        diagnostic && client.include_suppressed,
+    );
+    let lookup = with_selected_view(store, flags, move |store| {
         let result =
             worker_control.run(|| execute_resolved(query, store, &sources, &excluded, &client));
         (result, permit)
@@ -1857,6 +1883,8 @@ mod tests {
                 nrtm3: HashMap::new(),
             }),
             include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
             peer: "127.0.0.1".parse()?,
         };
         let query = |q| execute_http(q, &store, &client);
@@ -2043,6 +2071,8 @@ mod tests {
                 nrtm3: HashMap::new(),
             }),
             include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
             peer: "127.0.0.1".parse()?,
         };
         for query in [
