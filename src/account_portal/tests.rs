@@ -265,3 +265,128 @@ fn restoring_a_previous_key_does_not_restore_browser_sessions() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn retired_authority_cannot_publish_delegate_or_issue_but_can_revoke() -> Result<()> {
+    use crate::accounts::Scope;
+
+    let mut lab = Fixture::new()?;
+    let mut state = lab.portal.acl.load(&lab.portal.authority.database)?;
+    let store = Arc::new(Store::open(&lab.portal.authority.database)?);
+    let time = now()?;
+    let scope = Scope {
+        classes: ["person".to_owned()].into(),
+        operations: ["create".to_owned()].into(),
+        expires: time + 3600,
+    };
+    let maintainer = "OWNER-MNT";
+    let secret = random::<24>()?;
+    let hash = bcrypt::hash(&secret, 4)?;
+    let mut links = BTreeMap::new();
+    lab.portal.authority.store = Some(store.clone());
+    lab.portal
+        .authority
+        .authoritative_sources
+        .insert("OLD".into());
+    for source in ["TEST", "OLD"] {
+        let text = format!(
+            "mntner: {maintainer}\nauth: BCRYPT-PW {hash}\nmnt-by: {maintainer}\nsource: {source}\n"
+        );
+        store.replace_authoritative_source(
+            source,
+            [crate::rpsl::parse(&text).map_err(anyhow::Error::msg)],
+            None,
+        )?;
+        let result = state.apply(
+            &lab.portal.authority,
+            "admin",
+            Action::Migrate {
+                user: "admin".into(),
+                source: source.into(),
+                maintainer: maintainer.into(),
+                scope: scope.clone(),
+            },
+            Some(&secret),
+            time,
+        )?;
+        let grant = serde_json::from_slice::<Value>(&result)?["grant"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        links.insert(source, grant);
+    }
+    lab.portal.acl.save(&state, false)?;
+    let guest = lab.portal.open(None, time)?;
+    let proof = lab.login(&guest)?;
+    let session = call(&mut lab.portal, &guest, "finish", &proof)?;
+    let create = |source: &str| {
+        serde_json::to_vec(&json!({
+            "operation":"publish",
+            "grant":links[source],
+            "action":"create",
+            "object_text":format!("person: Portal Test\naddress: Example Street\nphone: +1 202 555 0100\ne-mail: test@example.invalid\nnic-hdl: ID7-TEST\nmnt-by: OWNER-MNT\nsource: {source}\n")
+        }))
+    };
+    let sign = |reply: &http::Reply| {
+        let sig: Signature = lab
+            .signer
+            .sign(reply.data["message"].as_str().unwrap().as_bytes());
+        serde_json::to_vec(
+            &json!({"password":"fixture-only operator","signature":STANDARD.encode(sig.to_der())}),
+        )
+    };
+
+    // Simulate a narrower authority list over the same ACL and store. Check
+    // both preparing a new operation and revalidating a signed one.
+    let old = create("OLD")?;
+    let prepared = call(&mut lab.portal, &session, "start", &old)?;
+    let proof = sign(&prepared)?;
+    lab.portal.authority.authoritative_sources.remove("OLD");
+    assert!(call(&mut lab.portal, &session, "finish", &proof).is_err());
+    assert!(call(&mut lab.portal, &session, "start", &old).is_err());
+    assert_eq!(store.source_local_serial("OLD")?, Some(0));
+    let prepared = call(&mut lab.portal, &session, "start", &create("TEST")?)?;
+    let result = call(&mut lab.portal, &session, "finish", &sign(&prepared)?)?;
+    assert_eq!(result.data["published"], "create");
+    assert_eq!(store.source_local_serial("TEST")?, Some(1));
+
+    let colleague = Fixture::new()?;
+    let staff = colleague
+        .portal
+        .acl
+        .load(&colleague.portal.authority.database)?
+        .users
+        .remove("admin")
+        .unwrap();
+    state.users.insert("staff".into(), staff);
+    let grant = links["OLD"].clone();
+    for request in [
+        Action::IssueToken {
+            grant: grant.clone(),
+            scope: scope.clone(),
+        },
+        Action::Delegate {
+            grant: grant.clone(),
+            user: "staff".into(),
+            scope,
+        },
+    ] {
+        assert!(
+            state
+                .apply(&lab.portal.authority, "admin", request, None, time)
+                .is_err()
+        );
+    }
+    assert!(state.tokens.is_empty());
+    assert_eq!(state.grants.len(), 2);
+    state.apply(
+        &lab.portal.authority,
+        "admin",
+        Action::RevokeGrant { grant },
+        None,
+        time,
+    )?;
+    assert_eq!(state.grants.len(), 1);
+    assert!(state.grants.contains_key(&links["TEST"]));
+    Ok(())
+}

@@ -289,6 +289,22 @@ pub(super) struct Authority {
 }
 
 impl Authority {
+    /// A saved link can outlive the source's authority configuration. Keep it
+    /// visible and revocable, but never turn it into write access while retired.
+    pub(super) fn current_grant<'a>(
+        &self,
+        state: &'a State,
+        id: &str,
+        time: u64,
+    ) -> Result<&'a Grant> {
+        let grant = state.grant(id, time)?;
+        ensure!(
+            self.authoritative_sources.contains(&grant.source),
+            "source is not currently authoritative"
+        );
+        Ok(grant)
+    }
+
     pub(super) fn new(config: &Config, store: Option<std::sync::Arc<Store>>) -> Self {
         Self {
             database: config.database.clone(),
@@ -605,7 +621,7 @@ impl State {
                 target
             }
             Action::Delegate { grant, user, scope } => {
-                let parent = self.grant(&grant, time)?;
+                let parent = config.current_grant(self, &grant, time)?;
                 ensure!(
                     parent.parent.is_none() && parent.user == actor && user != actor,
                     "delegation denied"
@@ -627,7 +643,7 @@ impl State {
                 format!("{id} {user} {grant}")
             }
             Action::IssueToken { grant, scope } => {
-                let owner = self.grant(&grant, time)?;
+                let owner = config.current_grant(self, &grant, time)?;
                 ensure!(
                     owner.user == actor,
                     "only the grant holder may issue a token"

@@ -340,7 +340,7 @@ impl Portal {
                     serial,
                 },
             ) => {
-                let grant = state.grant(grant, time)?;
+                let grant = self.authority.current_grant(state, grant, time)?;
                 let change = publication(grant, &op.user, action, object_text)?;
                 let store = self
                     .authority
@@ -498,7 +498,7 @@ impl Portal {
                             object_text,
                             serial,
                         } => {
-                            let grant = state.grant(&grant, time)?;
+                            let grant = self.authority.current_grant(&state, &grant, time)?;
                             let change = publication(grant, &actor, &action, &object_text)?;
                             let store = self
                                 .authority
