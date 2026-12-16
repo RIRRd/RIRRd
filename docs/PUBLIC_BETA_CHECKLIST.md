@@ -1,8 +1,8 @@
 # Public beta release checklist
 
-See [beta status](BETA_STATUS.md) for the published package and the current
-read-only service. The dated results and checkboxes below record the
-candidate assessments before publication. They retain the original totals.
+See [release status](RELEASE_STATUS.md) for the current package and read-only
+service. This checklist and the [beta archive](BETA_STATUS.md) preserve the
+dated candidate assessments and their original totals.
 
 Use this acceptance plan for the development branch. A check requires a repeatable
 test or an inspection of the release binary. An unchecked box can mean

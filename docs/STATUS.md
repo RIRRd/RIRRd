@@ -1,6 +1,6 @@
 # Development status
 
-[0.1.0](releases/v0.1.0.md) is available for read-only public
+[0.1.1](releases/v0.1.1.md) is available for read-only public
 evaluation and private authority staging. The compatibility suite checks
 official IRRd 4.5.4 (baseline `8e8080dab744a348b7d0e6efcb53f403301dd075`)
 and [4.5.6](compatibility/GRAPHQL_456.md). Full parity and production
@@ -27,9 +27,9 @@ have none of these features enabled. Existing IRRd identities require
 review and re-enrollment. Operators must provide the actual MTA, relay,
 trusted account proofs and a matched recovery set.
 
-## Optional RPKI in beta.6
+## Optional RPKI
 
-Beta.6 adds repository validation or trusted JSON export ingestion, optional
+0.1.1 supports repository validation or trusted JSON export ingestion, optional
 SLURM, route status and optional invalid-route suppression, origin/ASPA lookup APIs and an explicitly bound
 RTR listener. Without configuration these features are disabled. A request pins
 one validator generation with its registry view. Invalid routes remain visible

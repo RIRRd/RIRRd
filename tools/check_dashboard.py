@@ -17,10 +17,21 @@ from urllib.parse import urlsplit
 
 
 class Browser:
-    def __init__(self, executable, profile, extra_args=(), startup_timeout=60):
+    def __init__(self, executable, profile, extra_args=(), startup_timeout=60, startup=None):
         command=[executable,'--headless','--no-sandbox','--disable-gpu','--disable-background-networking','--no-first-run','--remote-debugging-pipe','--user-data-dir='+profile, *extra_args]
+        self.startup = startup
+        self.started = time.monotonic()
+        if startup is not None:
+            startup.update(phase='spawn', spawned=False, requests=0, bytes_read=0, frames=0,
+                           first_byte_ms=None, eof=False, completed=[])
         self.stderr=tempfile.TemporaryFile()
-        self.child=subprocess.Popen(['bash','-c','exec '+shlex.join(command)+' 3<&0 4>&1'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.stderr,start_new_session=True)
+        try:
+            self.child=subprocess.Popen(['bash','-c','exec '+shlex.join(command)+' 3<&0 4>&1'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.stderr,start_new_session=True)
+        except OSError:
+            self.stderr.close()
+            raise
+        if startup is not None:
+            startup['spawned'] = True
         self.sequence=0;self.buffer=b'';self.events=[]
         try:
             target=self.call('Target.createTarget',{'url':'about:blank'},timeout=startup_timeout)['targetId']
@@ -28,28 +39,60 @@ class Browser:
             self.call('Page.enable',session=True);self.call('Network.enable',session=True)
             self.call('Runtime.enable',session=True)
         except Exception as error:
+            if startup is not None:
+                self.record_startup()
+                startup['failure'] = ('timeout' if str(error).startswith('browser timed out:')
+                                      else type(error).__name__)
+                self.close()
+                raise
             self.stderr.seek(0,os.SEEK_END);self.stderr.seek(max(0,self.stderr.tell()-4000))
             diagnostic=self.stderr.read().decode('utf-8',errors='replace')
             self.close()
             raise RuntimeError(str(error)+(('\nBrowser startup diagnostics:\n'+diagnostic) if diagnostic else '')) from error
 
+        if startup is not None:
+            startup['phase'] = 'ready'
+            self.record_startup()
+        self.startup = None
+
+    def record_startup(self):
+        self.startup.update(exit_code=self.child.poll(), elapsed_ms=self.elapsed_ms(),
+                            stderr_bytes=os.fstat(self.stderr.fileno()).st_size)
+
+    def elapsed_ms(self):
+        return round((time.monotonic() - self.started) * 1000)
+
     def call(self,method,params=None,session=False,timeout=25):
+        startup = self.startup
+        if startup is not None:
+            startup['phase'] = method
         self.sequence+=1
         message={'id':self.sequence,'method':method,'params':params or {}}
         if session:message['sessionId']=self.session
         self.child.stdin.write(json.dumps(message).encode()+b'\0');self.child.stdin.flush()
+        if startup is not None:
+            startup['requests'] += 1
         deadline=time.monotonic()+timeout
         while True:
             if b'\0' not in self.buffer:
                 remaining=deadline-time.monotonic()
                 if remaining<=0 or not select.select([self.child.stdout],[],[],remaining)[0]:raise RuntimeError('browser timed out: '+method)
                 block=os.read(self.child.stdout.fileno(),65536)
+                if startup is not None:
+                    if block and not startup['bytes_read']:
+                        startup['first_byte_ms'] = self.elapsed_ms()
+                    startup['bytes_read'] += len(block)
+                    startup['eof'] = not block
                 if not block:raise RuntimeError('browser exited: '+method)
                 self.buffer+=block;continue
             raw,self.buffer=self.buffer.split(b'\0',1)
             response=json.loads(raw)
+            if startup is not None:
+                startup['frames'] += 1
             if response.get('id')==self.sequence:
                 if 'error' in response:raise RuntimeError(response['error'])
+                if startup is not None:
+                    startup['completed'].append(method)
                 return response.get('result',{})
             self.events.append(response)
 

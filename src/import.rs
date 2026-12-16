@@ -16,7 +16,7 @@ const INITIAL_RECORD_BYTES: usize = 512;
 pub fn snapshot(path: &Path, max_bytes: u64) -> Result<impl Iterator<Item = Result<Object>>> {
     let file = File::open(path).context("opening snapshot")?;
     let mut file = BufReader::with_capacity(INPUT_BUFFER_BYTES, file);
-    let reader: Box<dyn Read> = if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+    let reader: Box<dyn Read + Send> = if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
         Box::new(MultiGzDecoder::new(file))
     } else {
         Box::new(file)
@@ -44,6 +44,44 @@ pub fn snapshot(path: &Path, max_bytes: u64) -> Result<impl Iterator<Item = Resu
         finished = !matches!(result, Ok(Some(_)));
         result.transpose()
     }))
+}
+
+/// Overlap decompression and parsing with the single durable writer. A
+/// rendezvous channel keeps at most one batch on each side. Only explicit
+/// EOF can commit the replacement, even if the producer exits unexpectedly.
+pub fn replace(
+    store: &crate::storage::Store,
+    source: &str,
+    records: impl Iterator<Item = Result<Object>> + Send,
+) -> Result<u64> {
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut batch = Vec::new();
+            let mut bytes = 0;
+            for item in records {
+                let stop = item.is_err();
+                if let Ok(object) = &item {
+                    bytes += object.text.len();
+                }
+                batch.push(item);
+                if stop || bytes >= 256 * 1024 || batch.len() == 512 {
+                    if tx.send(Some(std::mem::take(&mut batch))).is_err() || stop {
+                        return;
+                    }
+                    bytes = 0;
+                }
+            }
+            if batch.is_empty() || tx.send(Some(batch)).is_ok() {
+                let _ = tx.send(None);
+            }
+        })?;
+        let batches = std::iter::from_fn(move || {
+            rx.recv()
+                .unwrap_or_else(|_| Some(vec![Err(anyhow!("snapshot reader stopped before EOF"))]))
+        });
+        store.replace_source(source, batches.flatten())
+    })
 }
 
 fn next_record(input: &mut impl BufRead, remaining: &mut u64) -> Result<Option<String>> {
@@ -89,6 +127,30 @@ fn next_record(input: &mut impl BufRead, remaining: &mut u64) -> Result<Option<S
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn pipelined_replacement_rolls_back_a_late_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = crate::storage::Store::open(&dir.path().join("db"))?;
+        let records = || {
+            (1..=1100).map(|n| {
+                parse_snapshot_owned(format!("aut-num: AS{n}\nsource: TEST\n"))
+                    .map_err(anyhow::Error::msg)
+            })
+        };
+        assert_eq!(replace(&store, "TEST", records())?, 1100);
+        assert!(
+            replace(
+                &store,
+                "TEST",
+                records().skip(1).chain([Err(anyhow!("late failure"))])
+            )
+            .is_err()
+        );
+        assert_eq!(store.exact("AS1", &["TEST".into()], 1)?.len(), 1);
+        assert!(replace(&store, "TEST", records().take(1).chain(records())).is_err());
+        Ok(())
+    }
 
     #[test]
     fn record_buffer_preserves_bytes_and_budgets_across_comments_and_crlf() -> Result<()> {

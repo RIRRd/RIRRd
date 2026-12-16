@@ -37,6 +37,9 @@ def main():
     # A failed rerun must not leave an earlier successful artifact in place.
     for name in ['report.json','summary.md','junit.json','junit.xml',*[base+ext for base in ['protocol-cases','http-load-cases','report-cases','gateway-cases','community-cases','web-cases'] for ext in ['.json','.xml']]]:
         (out/name).unlink(missing_ok=True)
+    if args.profile == 'web':
+        for name in ['web.log', 'browser-startup.log']:
+            (out/name).unlink(missing_ok=True)
     report={'schema_version':1,'profile':args.profile,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),'source_dirty':bool(subprocess.check_output(['git','status','--porcelain'],cwd=ROOT)),'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'platform':platform.system()+' '+platform.machine(),'origin':'github_actions' if os.environ.get('GITHUB_ACTIONS')=='true' else 'local','run_url':None,'groups':[]}
     if report['origin']=='github_actions':
         report['run_url']='https://github.com/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+os.environ['GITHUB_RUN_ID']
@@ -89,12 +92,18 @@ def main():
         else:
             for blocked in ['protocols', 'http-load']:
                 report['groups'].append({'id':blocked,'status':'blocked','tests':0,'passed':0,'failed':0,'skipped':0,'seconds':0,'exit_code':None})
+        # The signed migration fixture uses Linux libcrypt and the built daemon.
+        if built and sys.platform.startswith('linux'):
+            os.environ['RIRRD_BINARY'] = str(binary)
         group('report-exporter',[python,'tools/testing/unit.py','--suite','reports','--report',str(out/'report-cases')],case_file=out/'report-cases')
     else:
         built=group('web-build',['cargo','build','--locked'])
         if built:
             binary=built_binary()
             group('web',[python,'tools/testing/web.py','--binary',str(binary),'--work',str(out/'web-state'),'--report',str(out/'web-cases')],case_file=out/'web-cases',timeout=300)
+            # Launch independently after the application checks, even on setup
+            # failure. Neither gate retries or overrides the other's result.
+            group('browser-startup', [python, 'tools/testing/probe_browser.py'], timeout=180)
     report['completed_at']=datetime.datetime.now(datetime.timezone.utc).isoformat()
     report['status']='passed' if all(g['status']=='passed' for g in report['groups']) else 'failed'
     report['counts']={key:sum(g[key] for g in report['groups']) for key in ['tests','passed','failed','skipped']}

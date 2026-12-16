@@ -1,0 +1,96 @@
+{
+  "before": [
+    {
+      "vrps": 1048605,
+      "decode_ms": 690,
+      "ready_ms": 932,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 1591,
+      "peak_kib": 344904
+    },
+    {
+      "vrps": 1048605,
+      "decode_ms": 695,
+      "ready_ms": 937,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 1596,
+      "peak_kib": 344684
+    },
+    {
+      "vrps": 1048605,
+      "decode_ms": 689,
+      "ready_ms": 930,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 1602,
+      "peak_kib": 345164
+    },
+    {
+      "vrps": 1048605,
+      "decode_ms": 692,
+      "ready_ms": 933,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 1657,
+      "peak_kib": 345148
+    },
+    {
+      "vrps": 1048605,
+      "decode_ms": 677,
+      "ready_ms": 917,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 1643,
+      "peak_kib": 344592
+    }
+  ],
+  "after": [
+    {
+      "vrps": 1048605,
+      "decode_ms": 493,
+      "ready_ms": 719,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 998,
+      "peak_kib": 197888
+    },
+    {
+      "vrps": 1048605,
+      "decode_ms": 488,
+      "ready_ms": 711,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 976,
+      "peak_kib": 197840
+    },
+    {
+      "vrps": 1048605,
+      "decode_ms": 488,
+      "ready_ms": 716,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 980,
+      "peak_kib": 197776
+    },
+    {
+      "vrps": 1048605,
+      "decode_ms": 489,
+      "ready_ms": 714,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 979,
+      "peak_kib": 197684
+    },
+    {
+      "vrps": 1048605,
+      "decode_ms": 479,
+      "ready_ms": 697,
+      "queries": 500000,
+      "valid": 171537,
+      "lookup_ms": 1028,
+      "peak_kib": 197704
+    }
+  ]
+}

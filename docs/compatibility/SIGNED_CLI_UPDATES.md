@@ -125,7 +125,7 @@ signature and serial are valid.
   new grant with its new serial and fresh context.
 - **Before restoring an older whole database, remove all signing grants.**
   A backup can roll back both the journal and serial. Follow the
-  [serial-floor recovery steps](../../README.md#offline-nrtmv3-mirroring),
+  [serial-floor recovery steps](../RUNBOOK.md#offline-nrtmv3-mirroring),
   register again and provision new contexts before re-enabling signed requests.
   The database alone cannot detect rollback of its own backup together with
   an old configuration. Do not run two independent writers with the same grant.

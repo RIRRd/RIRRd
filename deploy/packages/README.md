@@ -106,13 +106,13 @@ retain their own licences.
 
 ## Package versions and binary ABI
 
-Version `0.1.0` produces Debian `0.1.0-1` and RPM `0.1.0-1`. The matching
-Linux amd64 packages are `rust-irrd_0.1.0-1_amd64.deb` and
-`rust-irrd-0.1.0-1.x86_64.rpm`. On arm64 the package suffixes are
+Version `0.1.1` produces Debian `0.1.1-1` and RPM `0.1.1-1`. The matching
+Linux amd64 packages are `rust-irrd_0.1.1-1_amd64.deb` and
+`rust-irrd-0.1.1-1.x86_64.rpm`. On arm64 the package suffixes are
 `_arm64.deb` and `.aarch64.rpm`.
 
-Semver `0.1.0-beta.1` becomes Debian `0.1.0~beta.1-1` and RPM
-`0.1.0-0.1.beta.1`, sorting below the stable release. The Debian libc dependency
+Semver `0.1.0-beta.1` becomes Debian `0.1.1~beta.1-1` and RPM
+`0.1.1-0.1.beta.1`, sorting below the stable release. The Debian libc dependency
 uses the actual ELF GLIBC symbol requirements, with a supported floor of 2.36.
 A binary built on Debian 13 must not advertise compatibility with Debian 12 when
 it needs newer symbols. The native CI builds inside the Debian 12 baseline.

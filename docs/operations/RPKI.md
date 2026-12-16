@@ -76,16 +76,17 @@ For an operator-supplied JSON file, omit `tal_dir` and `cache_dir`. Publish it
 by atomic replacement on the same filesystem. For HTTPS downloads, set `roa_url`
 instead of the two directories and run `rpki refresh`. Use the final HTTPS URL.
 Proxy discovery, redirects and user information are disabled. Remote JSON must
-come from a validator you trust. Downloading JSON does not verify certificates.
+come from a validator you trust. RIRRd verifies the HTTPS server certificate.
+It relies on the JSON publisher to validate the underlying RPKI objects.
 
 ## Operate and monitor
 
 ```sh
-rust-irrd --config /etc/rirrd/irrd.toml config check
-rust-irrd --config /etc/rirrd/irrd.toml rpki refresh
-rust-irrd --config /etc/rirrd/irrd.toml rpki status
-rust-irrd --config /etc/rirrd/irrd.toml rpki validate 1.0.0.0/24 13335
-rust-irrd --config /etc/rirrd/irrd.toml server
+rust-irrd --config /etc/rust-irrd/irrd.toml config check
+rust-irrd --config /etc/rust-irrd/irrd.toml rpki refresh
+rust-irrd --config /etc/rust-irrd/irrd.toml rpki status
+rust-irrd --config /etc/rust-irrd/irrd.toml rpki validate 1.0.0.0/24 13335
+rust-irrd --config /etc/rust-irrd/irrd.toml server
 ```
 
 Run the refresh command under a timer, for example every 30 minutes, with separate

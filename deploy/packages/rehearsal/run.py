@@ -15,9 +15,9 @@ import tomllib
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
-BASE = "v0.1.0-beta.6"
-MANIFEST = "a0fb642d755f48d314fa82f594a1ac09d77bf9ffc79ab42ca8fe6301325f0dc5"
-PROVENANCE = "1cc3e270b5947b59dffc0cd907bc5f5e93e1e5b487264e33b09fd45180ed4c70"
+BASE = "v0.1.0"
+MANIFEST = "042858a0fde31a5fac3d4706a99267fba0c901f1d58ca510a812e54621b6550b"
+PROVENANCE = "f506f9d053cf6a3fd6b5f287fa126d4d1fb5043fe087e293439381542575ec38"
 ORIGIN = "https://github.com/RIRRd/RIRRd/releases/download/" + BASE + "/"
 NATIVE = {
     "x86_64": ("amd64", "x86_64"),
@@ -62,7 +62,7 @@ def previous(work, cached, deb_arch, rpm_arch):
     metadata = obtain("release.json", "https://api.github.com/repos/RIRRd/RIRRd/releases/tags/" + BASE,
                       2 * 1024 * 1024)
     info = json.loads(metadata.read_text())
-    require(info["tag_name"] == BASE and info["prerelease"] and not info["draft"], "wrong release")
+    require(info["tag_name"] == BASE and info["prerelease"] is False and info["draft"] is False, "wrong release")
     manifest = obtain("SHA256SUMS", ORIGIN + "SHA256SUMS", 65536)
     assets = {item["name"]: item["digest"] for item in info["assets"]}
     require(sha(manifest) == MANIFEST and assets["SHA256SUMS"] == "sha256:" + MANIFEST,
@@ -73,8 +73,8 @@ def previous(work, cached, deb_arch, rpm_arch):
     subprocess.run([sys.executable, ROOT / "tools/release/check-assets.py", manifest, metadata,
                     "--bundle", bundle, "--tag", BASE], check=True)
     packages = {
-        "deb": f"rust-irrd_0.1.0.beta.6-1_{deb_arch}.deb",
-        "rpm": f"rust-irrd-0.1.0-0.1.beta.6.{rpm_arch}.rpm",
+        "deb": f"rust-irrd_0.1.0-1_{deb_arch}.deb",
+        "rpm": f"rust-irrd-0.1.0-1.{rpm_arch}.rpm",
     }
     for name in packages.values():
         package = obtain(name, ORIGIN + name, 64 * 1024 * 1024)

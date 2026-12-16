@@ -3,18 +3,18 @@
 RIRRd is a Rust Internet Routing Registry daemon with embedded storage and a bundled
 console. It runs independently of the community service at [irrd.tools](https://irrd.tools/).
 
-Download [0.1.0 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0).
+Download [0.1.1 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.1).
 Review the [release status](../RELEASE_STATUS.md) for the supported profile and
 remaining gaps. The project is MIT licensed.
 
 ## Linux release packages
 
-[0.1.0](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0)
+[0.1.1](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.1)
 provides x86-64 and ARM64 DEB and RPM packages. Follow the
-[verified download procedure](../releases/v0.1.0.md#download-and-verify)
+[verified download procedure](../releases/v0.1.1.md#download-and-verify)
 before executing `install.sh`. Use GitHub CLI and `provenance.sigstore.json`
 to verify the installer against the release workflow and
-`refs/tags/v0.1.0`. The installer verifies the attestations for
+`refs/tags/v0.1.1`. The installer verifies the attestations for
 `SHA256SUMS` and the selected package, then compares the package SHA-256
 digest. Stop if any check fails. Review the download before using your
 system package manager to install it.
@@ -35,10 +35,10 @@ modified installer. The download directory must be new.
 ~~~sh
 (
 set -eu
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.0^{commit}')"
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.1^{commit}')"
 git diff --quiet HEAD -- tools/install.sh
 cd tools
-bash install.sh --version 0.1.0 --download-only "$HOME/rirrd-packages"
+bash install.sh --version 0.1.1 --download-only "$HOME/rirrd-packages"
 )
 ~~~
 
@@ -46,9 +46,15 @@ For a development branch without a published tag, build the local fixture
 below. Keep downloaded archives outside your working tree when publishing
 source changes.
 
-Configure `/etc/rust-irrd/irrd.toml`, import a source snapshot while the daemon is
-stopped, run `config check` and `database verify`, then start
-`rust-irrd.service` explicitly. Keep HTTP on loopback behind your own proxy.
+Follow the [package bootstrap steps](../../deploy/packages/README.md#install-and-bootstrap).
+Configure `/etc/rust-irrd/irrd.toml` and run `config check`. With the daemon
+stopped, import the snapshot and run `database verify` as the `rust-irrd`
+service account. Start `rust-irrd.service` explicitly. Keep HTTP on loopback
+behind your own proxy.
+
+When upgrading the [native RPKI validator](RPKI.md#operate-and-monitor),
+stop the previous validator and use a new empty cache directory. Keep the
+old cache and export for rollback.
 
 ## Build and try a local fixture
 
@@ -56,7 +62,7 @@ On Linux, install stable Rust, a C compiler/linker, pkg-config and CA certificat
 Build from the source checkout:
 
 ```sh
-git clone --branch v0.1.0 --single-branch https://github.com/RIRRd/RIRRd.git
+git clone --branch v0.1.1 --single-branch https://github.com/RIRRd/RIRRd.git
 cd RIRRd
 cargo build --locked --release
 ./target/release/rust-irrd --config examples/irrd.toml config check
@@ -103,5 +109,5 @@ separately from registry freshness. Public WHOIS and GraphQL keep invalid
 registrations visible. The native prefix generator excludes invalid origins.
 
 On your own server, enable [native prefix lists](NATIVE_PREFIX_LISTS.md)
-and [RPKI validation](RPKI.md) explicitly. 0.1.0 supports local validation
+and [RPKI validation](RPKI.md) explicitly. 0.1.1 supports local validation
 or a trusted export. Configure RTR separately for your own clients.

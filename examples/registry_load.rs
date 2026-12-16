@@ -33,6 +33,9 @@ struct Options {
     endpoint: SocketAddr,
     #[arg(long, value_enum)]
     mode: Mode,
+    /// Select the native endpoint without following HTTP redirects.
+    #[arg(long, default_value = "/graphql/", value_parser = ["/graphql/", "/graphql"])]
+    graphql_path: String,
     #[arg(long, value_enum, default_value = "reused")]
     connections: Connections,
     #[arg(long, default_value_t = 8)]
@@ -229,7 +232,7 @@ async fn worker(options: Arc<Options>, id: usize, warm: Instant, end: Instant) -
                 Mode::Graphql => {
                     let body=json!({"query":format!("{{ rpslObjects(rpslPk:[\"{key}\"],sources:[\"PERF\"],objectClass:[\"aut-num\"]) {{ rpslPk source objectClass }} }}")}).to_string();
                     let keep=if matches!(options.connections,Connections::Reused) {"keep-alive"} else {"close"};
-                    socket.get_mut().write_all(format!("POST /graphql/ HTTP/1.1\r\nHost: {}\r\nConnection: {keep}\r\nAccept-Encoding: identity\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",options.endpoint,body.len()).as_bytes()).await?;
+                    socket.get_mut().write_all(format!("POST {} HTTP/1.1\r\nHost: {}\r\nConnection: {keep}\r\nAccept-Encoding: identity\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",options.graphql_path,options.endpoint,body.len()).as_bytes()).await?;
                     let (data,close)=http_body(socket).await?;
                     validate_graphql(&data,&key)?;
                     (data.len(),close)

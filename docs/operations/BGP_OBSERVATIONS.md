@@ -75,11 +75,16 @@ Capture a short public [RIS Live](https://ris-live.ripe.net/manual/) stream
 on a staging machine. Keep the private raw file and independent manifest.
 
 ~~~sh
+set -eu
+umask 077
 python3 tools/router-integration/capture_ris.py sample.jsonl --host rrc00 --seconds 90
 hash=$(python3 -c "import json; print(json.load(open('sample.manifest.json'))['sha256'])")
 rust-irrd --config irrd.toml --rpki-config rpki.toml inspect-ris \
-  --file sample.jsonl --sha256 "$hash" --prefix 198.143.54.0/24 --limit 100
+  --file sample.jsonl --sha256 "$hash" --limit 100 > report.json
 ~~~
+
+To inspect one prefix, add `--prefix` with a prefix observed in the capture.
+The cross-check below requires a report with at least one matching change.
 
 Each UPDATE must have matching wire NLRI, withdrawals and AS path. Two- and
 four-byte peers can share a collector. The collector supplies the peer, ID,

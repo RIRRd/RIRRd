@@ -232,6 +232,68 @@ remote_as=64497
                 os.close(with_writer)
             registry.close()
 
+    def test_rpki_index_matches_linear_coverage(self):
+        """Use independent address arithmetic across directory spans and truncation."""
+        import ipaddress
+        import random
+
+        rng = random.Random(6482)
+        records = []
+        queries = []
+        for version, length in [(4, 24), (6, 48)]:
+            network = ipaddress.IPv4Network if version == 4 else ipaddress.IPv6Network
+            width = 32 if version == 4 else 128
+            for index in range(800):
+                net = network((rng.getrandbits(width), length), strict=False)
+                origin = index + 64496
+                records.append((net, origin, length + 1))
+                if index % 50 == 0:
+                    queries.extend([(net, origin), (net, 0),
+                                    (network((int(net.network_address), length + 2)), origin)])
+            queries.append((network((0, 0)), 64496))
+        # The only valid authorization appears after the evidence limit.
+        same = ipaddress.ip_network('192.0.2.0/24')
+        records.extend((same, asn, 24) for asn in range(101))
+        records.append((same, 4294967295, 24))
+        queries.append((same, 4294967295))
+
+        registry = Registry()
+        self.addCleanup(registry.close)
+        feed = registry.root / 'large.json'
+        sidecar = registry.root / 'rpki.toml'
+        sidecar.write_text('export = ' + json.dumps(str(feed)) + '\n')
+        feed.write_text(json.dumps({
+            'metadata': {'generated': int(time.time())},
+            'roas': [dict(prefix=str(net), asn=asn, maxLength=limit, ta='lab')
+                     for net, asn, limit in records],
+        }))
+        registry.start('--rpki-config', str(sidecar))
+        deadline = time.monotonic() + 8
+        while not json.loads(registry.request('/v1/rpki/status')[1])['available']:
+            self.assertLess(time.monotonic(), deadline, 'RPKI export never became ready')
+            time.sleep(.03)
+        for net, origin in queries:
+            with self.subTest(prefix=str(net), origin=origin):
+                covering = [(asn, limit) for prefix, asn, limit in records
+                            if net.version == prefix.version and net.subnet_of(prefix)]
+                limits = [limit for asn, limit in covering if asn and asn == origin]
+                if not covering:
+                    expected = ('not_found', 'no_covering_roa')
+                elif not limits:
+                    expected = ('invalid', 'invalid_asn')
+                elif max(limits) < net.prefixlen:
+                    expected = ('invalid', 'invalid_length')
+                else:
+                    expected = ('valid', 'authorized')
+                params = urlencode(dict(prefix=str(net), asn=origin))
+                code, body, _ = registry.request('/v1/rpki/validate?' + params)
+                self.assertEqual(code, 200)
+                result = json.loads(body)
+                self.assertEqual((result['status'], result['reason']), expected)
+                self.assertEqual(result['covering_count'], len(covering))
+                self.assertEqual(len(result['covering']), min(100, len(covering)))
+                self.assertEqual(result['truncated'], len(covering) > 100)
+
     def test_rpki_offline_and_atomic_reload(self):
         registry = Registry()
         try:
