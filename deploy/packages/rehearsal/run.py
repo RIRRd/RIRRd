@@ -62,7 +62,7 @@ def previous(work, cached, deb_arch, rpm_arch):
     metadata = obtain("release.json", "https://api.github.com/repos/RIRRd/RIRRd/releases/tags/" + BASE,
                       2 * 1024 * 1024)
     info = json.loads(metadata.read_text())
-    require(info["tag_name"] == BASE and info["prerelease"] and not info["draft"], "wrong release")
+    require(info["tag_name"] == BASE and info["prerelease"] is False and info["draft"] is False, "wrong release")
     manifest = obtain("SHA256SUMS", ORIGIN + "SHA256SUMS", 65536)
     assets = {item["name"]: item["digest"] for item in info["assets"]}
     require(sha(manifest) == MANIFEST and assets["SHA256SUMS"] == "sha256:" + MANIFEST,
