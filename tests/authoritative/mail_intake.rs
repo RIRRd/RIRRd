@@ -254,6 +254,16 @@ fn intake_signed_mail_checks_delegation_and_never_downgrades_to_password() {
     for (i, invalid) in [
         plain_bad,
         message.replace("Signed Contact", "Other Contact"),
+        message.replacen(
+            "Content-Type: multipart/signed",
+            "Content-Transfer-Encoding: base64\r\nContent-Type: multipart/signed",
+            1,
+        ),
+        message.replacen(
+            "Content-Transfer-Encoding: 7bit",
+            "Content-Transfer-Encoding: quoted-printable",
+            1,
+        ),
         message.replace("updates@example.invalid", "other@example.invalid"),
         message.replace("subject: RIRRd update", "subject: different"),
         message.replacen("From: signer", "From: wrong", 1),
@@ -436,4 +446,59 @@ fn intake_needs_a_private_single_consumer_and_an_authoritative_source() {
     try_start("TEST");
     drop(lock);
     let (_server, _) = lab.consume(true);
+}
+
+#[test]
+fn intake_decodes_plain_transfer_encodings_before_auth_and_source_checks() {
+    use base64::engine::general_purpose::STANDARD;
+    let lab = MailLab::new();
+    lab.prepare();
+    let encoded = |id, body: &str| {
+        let bytes = STANDARD.encode(body.replace('\n', "\r\n"));
+        let lines = bytes
+            .as_bytes()
+            .chunks(76)
+            .map(|s| std::str::from_utf8(s).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        plain(id, &lines).replace("8bit", "base64")
+    };
+    let body = format!("{CONTACT}password: {OWNER}\n");
+    let create =
+        plain(1, &body.replace("password:", "passwo=\nrd=3A")).replace("8bit", "quoted-printable");
+    let changed = body.replace("Documentation Road", "Latest Street");
+    let update = encoded(2, &changed);
+    let forged = encoded(3, &body.replace("source: TEST", "source: OTHER"));
+    let mixed = encoded(4, &format!("{body}override: forbidden\n"));
+    let duplicate = update.replace(
+        "Content-Transfer-Encoding: base64",
+        "Content-Transfer-Encoding: base64\nContent-Transfer-Encoding: 7bit",
+    );
+    let malformed = create.replace("=3A", "=ZA").replace("event-1", "event-5");
+    let locked = update.replace("base64", "quoted-printable");
+    for (index, msg) in [
+        create,
+        encoded(1, &body),
+        forged,
+        mixed,
+        duplicate,
+        malformed,
+        locked,
+        update,
+    ]
+    .iter()
+    .enumerate()
+    {
+        lab.deliver(&format!("q{index}"), msg, false);
+    }
+    let (server, _) = lab.consume(true);
+    lab.idle();
+    lab.expect(&[OWNER_NFY, OWNER_NFY]);
+    drop(server);
+    assert_eq!(lab.serial(), 4);
+    assert!(
+        String::from_utf8(export(&lab.config))
+            .unwrap()
+            .contains("Latest Street")
+    );
 }

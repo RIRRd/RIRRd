@@ -221,34 +221,34 @@ pub(super) fn message(raw: &[u8], settings: &Settings) -> Result<(Envelope, Payl
                 (time as i64 - 86_400..=time as i64 + 300).contains(&stamp),
                 "mail outside time window"
             );
-            if let Some(charset) = parts.next() {
+            let ascii = if let Some(charset) = parts.next() {
                 let (name, value) = charset.split_once('=').context("invalid mail charset")?;
                 ensure!(
-                    name.trim().eq_ignore_ascii_case("charset")
-                        && matches!(
-                            value.trim().trim_matches('"').to_ascii_lowercase().as_str(),
-                            "utf-8" | "us-ascii"
-                        )
-                        && parts.next().is_none(),
+                    name.trim().eq_ignore_ascii_case("charset") && parts.next().is_none(),
                     "unsupported mail charset"
                 );
-            }
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "utf-8" | "\"utf-8\"" => false,
+                    "us-ascii" | "\"us-ascii\"" => true,
+                    _ => anyhow::bail!("unsupported mail charset"),
+                }
+            } else {
+                false
+            };
             if let Some(version) = fields.get("mime-version") {
                 ensure!(version == "1.0", "unsupported MIME version");
             }
-            if let Some(encoding) = fields.get("content-transfer-encoding") {
-                ensure!(
-                    encoding.eq_ignore_ascii_case("8bit")
-                        || (encoding.eq_ignore_ascii_case("7bit") && body.is_ascii()),
-                    "unsupported mail encoding"
-                );
-            }
+            let decoded = super::transfer::decode(
+                body,
+                fields.get("content-transfer-encoding").map(String::as_str),
+                ascii,
+            )?;
             let envelope = Envelope {
                 id: format!("p{}", digest(id.as_bytes())),
                 signed_sender: None,
                 deadline,
             };
-            Ok((envelope, plaintext(body, settings)?))
+            Ok((envelope, plaintext(&decoded, settings)?))
         }
         _ => anyhow::bail!("unsupported mail media type"),
     }

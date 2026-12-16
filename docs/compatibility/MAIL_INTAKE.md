@@ -79,8 +79,9 @@ path. Passwords travel in cleartext in the message body and may remain in MTA
 queues or backups. Possession of the password proves maintainer access. It
 does not verify the sender's email identity.
 
-- Use UTF-8 or US-ASCII text, unencoded or with 7bit or 8bit transfer encoding.
-  Use a Date no older than 24 hours and no more than five minutes ahead.
+- Use UTF-8 or US-ASCII text. Supported transfer encodings are 7bit, 8bit,
+  quoted-printable and Base64. Use a Date no older than 24 hours and no more
+  than five minutes ahead.
 - Place a password line at column one, with one password per line. Passwords
   apply across the whole message. Supply at most 20, each at most 72 UTF-8 bytes.
 - Separate objects with a blank line. Create or modify by supplying the new
@@ -88,7 +89,18 @@ does not verify the sender's email identity.
   in that object's block.
 - Supply up to 32 objects from one configured source. One invalid object rejects
   the entire message. Maintainer and key-cert changes, overrides, API keys,
-  suspensions, encoded bodies, inline signatures and mixed sources are excluded.
+  suspensions, inline signatures and mixed sources are excluded.
+
+For [MIME transfer encoding](https://www.rfc-editor.org/rfc/rfc2045#section-6),
+the consumer decodes only the single text/plain entity and only once. Use at
+most 76 ASCII characters per encoded line. Base64 uses the standard padded
+alphabet with breaks between four-character groups. Quoted-printable supports
+uppercase hexadecimal escapes and soft line breaks. Encode trailing spaces
+and tabs, and keep hard line breaks literal. Invalid padding, hidden control
+bytes, duplicate transfer headers and incomplete escapes reject the message.
+The same size, character, source and authorization checks apply after decoding.
+These encodings provide no confidentiality. The signed MIME profile retains
+its exact signed entity and receives no transfer decoding.
 
 Example body with two independent changes in one atomic submission. Replace
 the placeholder through a protected sender and use existing authorized records.
@@ -180,5 +192,6 @@ It runs the official email handler against migrated PostgreSQL tables, intercept
 its delivery calls, and submits the same synthetic messages through RIRRd's
 Maildir. A non-forwarding SMTP capture checks the real mail-deliver handoff,
 the maintainer recipients and duplicate suppression. The shared cases include
-create, failed authentication on modification, modify and delete. The Rust
+create, failed authentication on modification, quoted-printable and Base64
+modifications, and delete. The Rust
 suite also covers PGP/MIME, restart, rebase, repack and scoped HTTP tokens.

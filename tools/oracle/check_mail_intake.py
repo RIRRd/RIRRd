@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Compare local Maildir changes with the official IRRd mail handler in a network-none lab."""
 import argparse
+import base64
 from collections import Counter
 from email.utils import formatdate
 import json
 import os
+import quopri
 from pathlib import Path
 import socket
 import subprocess
@@ -73,22 +75,29 @@ def exercise(root, lab):
         path.mkdir(mode=0o700)
     updated = person.replace("BOOT-TEST", "MAIL-TEST")
     revised = updated.replace("Documentation Road", "Revised Road")
+    final = revised.replace("Revised Road", "Final Road")
     cases = [
-        ("successful_create", updated, credential, notify),
-        ("failed_modify", revised, "wrong test password", alert),
-        ("successful_modify", revised, credential, notify),
-        ("successful_delete", revised + "delete: fixture completed\n", credential, notify),
+        ("successful_create", updated, credential, notify, "7bit"),
+        ("failed_modify", revised, "wrong test password", alert, "7bit"),
+        ("successful_modify", revised, credential, notify, "quoted-printable"),
+        ("successful_modify", final, credential, notify, "base64"),
+        ("successful_delete", final + "delete: fixture completed\n", credential, notify, "7bit"),
     ]
     expected = []
     server = [*cli, "server", "--mail-inbox", mailbox, "--mail-recipient", "updates@example.invalid",
               "--mail-source", "TEST", "--mail-allow-passwords", "--mail-outbox", outbox]
     with subprocess.Popen(server, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
         try:
-            for number, (action, body, password, contact) in enumerate(cases):
+            for number, (action, body, password, contact, encoding) in enumerate(cases):
+                entity = f"{body}password: {password}\n"
+                if encoding == "base64":
+                    entity = base64.encodebytes(entity.encode()).decode()
+                elif encoding == "quoted-printable":
+                    entity = quopri.encodestring(entity.encode(), quotetabs=True).decode()
                 text = (f"From: {sender}\nTo: updates@example.invalid\nDate: {formatdate(usegmt=True)}\n"
                         f"Subject: Update\nMessage-ID: <case-{number}@example.invalid>\n"
-                        "MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n\n"
-                        f"{body}password: {password}\n")
+                        "MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n"
+                        f"Content-Transfer-Encoding: {encoding}\n\n{entity}")
                 # Only intercept final delivery. IRRd itself parses and authenticates
                 # each message, performs SQL updates, and resolves all recipients.
                 reference = []
@@ -111,18 +120,18 @@ def exercise(root, lab):
                     tmp.rename(mailbox / "new" / "duplicate")
                     wait(lambda: not any((mailbox / "new").iterdir())
                          and not any((mailbox / "cur").iterdir()), process)
-                print("PASS", action, "and maintainer notification")
+                print("PASS", encoding, action, "and maintainer notification")
         finally:
             process.terminate()
             _, logs = process.communicate(timeout=12)
     if credential.encode() in logs or sender.encode() in logs:
         raise RuntimeError("private message data in daemon logs")
     status = json.loads(subprocess.check_output([*cli, "source", "status", "--source", "TEST"], timeout=12))
-    lab.same(status["local_serial"], 3, "committed changes excluding denial and replay")
+    lab.same(status["local_serial"], 4, "committed changes excluding denial and replay")
     messages = deliver(Path(lab.BINARY), outbox)
     lab.same(Counter(str(m["To"]) for m in messages), Counter(expected), "SMTP recipients")
     for m in messages:
-        if any(value in str(m) for value in [credential, sender, "Documentation Road", "Revised Road"]):
+        if any(value in str(m) for value in [credential, sender, "Documentation Road", "Revised Road", "Final Road"]):
             raise RuntimeError("private message data in notification")
     lab.same(deliver(Path(lab.BINARY), outbox), [], "no SMTP redelivery after acknowledgement")
     print("PASS Maildir replay and loopback SMTP handoff with unverified submitter suppressed")

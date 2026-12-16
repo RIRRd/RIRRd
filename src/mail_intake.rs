@@ -28,6 +28,7 @@ use crate::{
 
 mod files;
 mod parse;
+mod transfer;
 
 #[derive(Clone, clap::Args)]
 #[group(id = "mail_intake", multiple = true)]
