@@ -66,10 +66,13 @@ identifier. Use a new unique ID for each independent submission. Common MTA
 trace headers are ignored. Duplicate control headers, reply routing, bulk
 automation, attachments and ambiguous MIME structures are refused.
 
-**Signed mail** follows the [PGP/MIME profile](OFFLINE_SIGNED_MAIL.md)
-including the exact signed envelope, delegated sender and recipient, action,
-source, serial, key fingerprint, creation time and one RPSL object. The server
-derives delete or upsert from the signed request and verifies all fields.
+**Signed mail** supports [PGP/MIME](OFFLINE_SIGNED_MAIL.md#pgpmime) and
+[inline OpenPGP cleartext](OFFLINE_SIGNED_MAIL.md#inline-cleartext-signatures).
+Each message binds the sender and recipient, date, message ID, subject,
+action, source, serial, maintainer, deployment context, key fingerprint and
+one RPSL object. Wait for each successful write before signing the next
+request. A signature must be at least as recent as the latest source change.
+The server verifies the signed action and signature creation time.
 A bad signature cannot fall back to password authentication. The original
 mail-update CLI continues to enforce its explicit action and offline spool.
 
@@ -89,7 +92,7 @@ does not verify the sender's email identity.
   in that object's block.
 - Supply up to 32 objects from one configured source. One invalid object rejects
   the entire message. Maintainer and key-cert changes, overrides, API keys,
-  suspensions, inline signatures and mixed sources are excluded.
+  suspensions, mixed authentication and mixed sources are excluded.
 
 For [MIME transfer encoding](https://www.rfc-editor.org/rfc/rfc2045#section-6),
 the consumer decodes only the single text/plain entity and only once. Use at
@@ -99,8 +102,10 @@ uppercase hexadecimal escapes and soft line breaks. Encode trailing spaces
 and tabs, and keep hard line breaks literal. Invalid padding, hidden control
 bytes, duplicate transfer headers and incomplete escapes reject the message.
 The same size, character, source and authorization checks apply after decoding.
-These encodings provide no confidentiality. The signed MIME profile retains
-its exact signed entity and receives no transfer decoding.
+These encodings provide no confidentiality. Neither signed profile accepts
+encoded outer bodies. The multipart profile retains its exact signed entity.
+Inline signatures use the OpenPGP canonical text and reject trailing whitespace.
+Both are available without enabling password mail.
 
 Example body with two independent changes in one atomic submission. Replace
 the placeholder through a protected sender and use existing authorized records.
@@ -126,7 +131,7 @@ delete: Contact retired
 
 | Outcome | Eligible contacts |
 | --- | --- |
-| Accepted | Previously stored mnt-nfy mailboxes of maintainers actually authenticated in the transaction. A verified PGP/MIME sender can receive an acknowledgement too. |
+| Accepted | Previously stored mnt-nfy mailboxes of maintainers actually authenticated in the transaction. A verified signed sender can receive an acknowledgement too. |
 | Modify or delete | A previous notify mailbox is also eligible if it matches the proved maintainer's old upd-to address or a locally confirmed --mail-verified-contact. Repeat the option for up to 64 addresses. |
 | Failed maintainer proof | Prior owners' or a required parent's stored upd-to addresses. A new object's proposed owners cannot select recipients. |
 | Invalid envelope, missing or invalid key, malformed request, unrecognized token, duplicate or other policy failure | No automated reply. |
@@ -193,5 +198,5 @@ its delivery calls, and submits the same synthetic messages through RIRRd's
 Maildir. A non-forwarding SMTP capture checks the real mail-deliver handoff,
 the maintainer recipients and duplicate suppression. The shared cases include
 create, failed authentication on modification, quoted-printable and Base64
-modifications, and delete. The Rust
-suite also covers PGP/MIME, restart, rebase, repack and scoped HTTP tokens.
+modifications, and delete. The Rust suite also covers PGP/MIME, inline cleartext
+signatures, restart, rebase, repack and scoped HTTP tokens.

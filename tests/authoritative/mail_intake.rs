@@ -502,3 +502,76 @@ fn intake_decodes_plain_transfer_encodings_before_auth_and_source_checks() {
             .contains("Latest Street")
     );
 }
+
+#[test]
+fn intake_inline_signed_mail_honors_delegation_crlf_and_replay_without_password_fallback() {
+    let lab = MailLab::new();
+    lab.prepare();
+    let create = lab.inline(2, "upsert", CONTACT);
+    lab.deliver("a", &create, false);
+    lab.deliver("b", &create.replace("\r\n", "\n"), false);
+    let (server, _) = lab.consume(false);
+    lab.idle();
+    lab.expect(&[SIGNER, OWNER_NFY]);
+    // The next signature must be made after the preceding serial commits.
+    // Pre-signing consecutive serials races the audit timestamp check.
+    let changed = lab.inline(
+        3,
+        "upsert",
+        &CONTACT.replace("Documentation Road", "Updated Road"),
+    );
+    lab.deliver(
+        "c",
+        &format!(
+            "Received: by mail.example.invalid\n{}",
+            changed.replace("\r\n", "\n")
+        ),
+        false,
+    );
+    lab.idle();
+    lab.expect(&[SIGNER, OWNER_NFY, SIGNER, OWNER_NFY]);
+    drop(server);
+    assert_eq!(lab.serial(), 4);
+    assert!(
+        String::from_utf8(export(&lab.config))
+            .unwrap()
+            .contains("Updated Road")
+    );
+    let deletion = lab.inline(4, "delete", DELETE);
+    let signed = deletion.split_once("\r\n\r\n").unwrap().1;
+    let mixed = format!("password: {OWNER}\n\n{DELETE}delete: test\n\n{signed}");
+    for (i, msg) in [
+        plain(5, &mixed),
+        plain(
+            6,
+            &format!("password: {OWNER}\n\n{DELETE}delete: =2D----BEGIN PGP SIGNED MESSAGE-----"),
+        )
+        .replace("8bit", "quoted-printable"),
+        deletion.replace("Signed Contact", "Forged Contact"),
+        deletion.replace("7bit", "quoted-printable"),
+        deletion.replacen("signer@", "wrong@", 1),
+        deletion.replace("action: delete", "action: upsert"),
+        deletion.replace("source: TEST", "source: OTHER"),
+        format!("{deletion}password: {OWNER}\r\n"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        lab.deliver(&format!("bad{i}"), msg, false);
+    }
+    let (server, _) = lab.consume(true);
+    lab.idle();
+    drop(server);
+    assert_eq!(lab.serial(), 4);
+    lab.deliver("retry", &deletion.replace("\r\n", "\n"), true);
+    let (server, _) = lab.consume(true);
+    lab.idle();
+    lab.expect(&[SIGNER, OWNER_NFY, SIGNER, OWNER_NFY, SIGNER, OWNER_NFY]);
+    drop(server);
+    assert_eq!(lab.serial(), 5);
+    assert!(
+        !String::from_utf8(export(&lab.config))
+            .unwrap()
+            .contains("SIGNED-TEST")
+    );
+}

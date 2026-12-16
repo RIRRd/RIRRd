@@ -103,8 +103,9 @@ compact change summary. Do not assume upstream response text or error codes.
 
 Configure [Maildir intake](../compatibility/MAIL_INTAKE.md) separately from
 outbound delivery. The daemon accepts complete messages in new after local
-MTA routing. Use signed submissions for untrusted transport. General inline
-cleartext PGP and unsigned From-based authorization are unsupported.
+MTA routing. Use [PGP/MIME or inline cleartext signatures](../compatibility/OFFLINE_SIGNED_MAIL.md#signed-message-formats)
+for untrusted transport. Both require explicit delegation and a signed
+envelope. An unsigned From header grants no authority.
 Protect unprocessed messages and account codes as secrets.
 
 Run one supervised delivery worker per queue, as its owner, only after

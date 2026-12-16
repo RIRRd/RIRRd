@@ -1,4 +1,4 @@
-//! Narrow offline RFC 5322 / PGP-MIME input. An unverified envelope cannot
+//! Narrow offline RFC 5322 / OpenPGP input. An unverified envelope cannot
 //! authorize a change or choose a notification address.
 use std::{collections::HashMap, io::Read};
 
@@ -8,12 +8,20 @@ use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 
 use crate::authoritative_validation::valid_email;
 
+mod inline;
 mod spool;
 pub(crate) use spool::Notice;
 
 pub(crate) const MAX_BYTES: usize = 96 * 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Format {
+    PgpMime,
+    Cleartext,
+}
+
 pub(crate) struct Message {
+    pub(crate) format: Format,
     pub(crate) from: String,
     pub(crate) to: String,
     pub(crate) request: String,
@@ -52,13 +60,17 @@ fn headers(raw: &str) -> Result<HashMap<String, String>> {
                         | "message-id"
                         | "mime-version"
                         | "content-type"
+                        | "content-transfer-encoding"
                 ) && values.insert(name.clone(), value.to_string()).is_none(),
                 "duplicate or unsupported mail header"
             );
             last = name;
         }
     }
-    ensure!(values.len() == 7, "incomplete mail headers");
+    ensure!(
+        values.len() == 7 + usize::from(values.contains_key("content-transfer-encoding")),
+        "incomplete mail headers"
+    );
     Ok(values)
 }
 
@@ -159,6 +171,16 @@ pub(crate) fn parse(raw: &[u8]) -> Result<Message> {
             && headers["mime-version"] == "1.0",
         "unsupported mail envelope"
     );
+    let envelope = format!(
+        "RIRRd-Signed-Mail-v1\r\nfrom: {from}\r\nto: {to}\r\ndate: {date}\r\nmessage-id: {id}\r\nsubject: RIRRd update\r\n\r\n"
+    );
+    if inline::is_cleartext(body) {
+        return inline::parse(&headers, body, &envelope);
+    }
+    ensure!(
+        !headers.contains_key("content-transfer-encoding"),
+        "invalid signed MIME transfer encoding"
+    );
     let boundary = boundary(&headers["content-type"])?;
     let marker = format!("--{boundary}");
     let inner = body
@@ -177,13 +199,14 @@ pub(crate) fn parse(raw: &[u8]) -> Result<Message> {
     // The CRLF immediately introducing the MIME boundary does not belong to
     // the signed entity. Preserve the original bytes including all part headers.
     let prefix = format!(
-        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nRIRRd-Signed-Mail-v1\r\nfrom: {from}\r\nto: {to}\r\ndate: {date}\r\nmessage-id: {id}\r\nsubject: RIRRd update\r\n\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n{envelope}"
     );
     let request = signed
         .strip_prefix(&prefix)
         .context("signed mail envelope mismatch")?
         .replace("\r\n", "\n");
     Ok(Message {
+        format: Format::PgpMime,
         from: from.clone(),
         to: to.clone(),
         request,

@@ -198,7 +198,7 @@ enum Command {
         #[command(subcommand)]
         command: SourceCommand,
     },
-    /// Verify one offline PGP/MIME update and spool local notification metadata.
+    /// Verify one offline PGP/MIME or inline signed update and spool local notification metadata.
     MailUpdate {
         #[arg(long)]
         source: String,

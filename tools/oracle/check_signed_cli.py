@@ -13,7 +13,7 @@ import tempfile
 # The registry never receives the signer's home directory. The worker exits
 # when stdin closes or its one-minute lifetime is exceeded.
 SIGNER = r"""
-import base64, bcrypt, json, os, signal, subprocess, sys
+import base64, bcrypt, json, logging, os, signal, subprocess, sys
 signal.alarm(60)
 os.environ["GNUPGHOME"] = "/tmp/gnupg"
 os.mkdir("/tmp/gnupg", 0o700)
@@ -38,33 +38,48 @@ public = gpg("--armor", "--export", fp).decode()
 fixture_hash = bcrypt.hashpw(b"synthetic owner", bcrypt.gensalt(rounds=4)).decode()
 print(json.dumps([fp, public, fixture_hash, gpg("--version").splitlines()[0].decode()]), flush=True)
 for line in sys.stdin:
+    if line.startswith("SIGN-INLINE "):
+        signed = gpg("--local-user", fp + "!", "--digest-algo", "SHA256", "--output", "-",
+                     "--clearsign", data=base64.b64decode(line.split()[1]))
+        print(base64.b64encode(signed).decode(), flush=True)
+        continue
     if line.startswith("SIGN-MAIL "):
         signed = gpg("--local-user", fp + "!", "--digest-algo", "SHA256", "--output", "-",
                      "--armor", "--textmode", "--detach-sign", data=base64.b64decode(line.split()[1]))
         print(base64.b64encode(signed).decode(), flush=True)
         continue
-    if line.startswith("READ-MAIL "):
+    if line.startswith(("READ-MAIL ", "READ-INLINE ")):
         import contextlib
         from pathlib import Path
         from importlib.metadata import version
         from irrd.conf import config_init
         from irrd.utils.email import EmailParser
         from irrd.utils.pgp import get_gpg_instance
+        inline = line.startswith("READ-INLINE ")
         with contextlib.redirect_stdout(sys.stderr):
-            # Import only the public key to a separate, temporary IRRd keyring.
-            Path("/tmp/reader/gnupg").mkdir(parents=True, mode=0o700)
+            # Import only the public key to a separate, ephemeral IRRd keyring.
             config = Path("/tmp/reader/config.yaml")
-            config.write_text(Path("/etc/irrd.yaml").read_text().replace("/var/lib/irrd", "/tmp/reader"))
-            config_init(str(config))
-            imported = get_gpg_instance().import_keys(public)
-            assert imported.fingerprints == [fp], "public key import failed"
-            parsed = EmailParser(base64.b64decode(line.split()[1]).decode("ascii"))
+            if not config.is_file():
+                Path("/tmp/reader/gnupg").mkdir(parents=True, mode=0o700)
+                config.write_text(Path("/etc/irrd.yaml").read_text().replace("/var/lib/irrd", "/tmp/reader"))
+                config_init(str(config))
+                # Keep the synthetic key identifier and GnuPG diagnostics out of CI logs.
+                logging.getLogger("irrd.utils.pgp").setLevel(logging.ERROR)
+                logging.getLogger("gnupg").setLevel(logging.ERROR)
+                imported = get_gpg_instance().import_keys(public)
+                assert imported.fingerprints == [fp], "public key import failed"
+            raw = base64.b64decode(line.split()[1]).decode("ascii")
+            parsed = EmailParser(raw)
             assert parsed.pgp_fingerprint == fp, "IRRd verification failed"
             assert parsed.message_from == "signer@example.invalid"
             assert parsed.message_subject == "RIRRd update"
-            assert parsed.message_id == "<test-3@example.invalid>"
+            assert parsed.message_id == ("<test-4@example.invalid>" if inline else "<test-3@example.invalid>")
             assert "route: 198.18.18.0/24" in parsed.body
-        print("IRRd " + version("irrd") + " verified signed MIME body and sender metadata", flush=True)
+            assert ("action: delete" if inline else "action: upsert") in parsed.body
+            assert "BEGIN PGP SIGNATURE" not in parsed.body
+            assert not EmailParser(raw.replace("AS64496", "AS64497")).pgp_fingerprint
+        kind = "cleartext" if inline else "MIME"
+        print(f"IRRd {version('irrd')} verified {kind} body and sender metadata, rejected tampering", flush=True)
         continue
     if line.strip() == "REVOKE":
         # GnuPG guards its generated public revocation certificate with a colon.
@@ -185,6 +200,36 @@ def exercise(binary, signer, root):
     if report["notifications"] != ["notices@example.invalid"] or report["status"] != "accepted":
         raise RuntimeError("wrong notification routing")
     print("RIRRd accepted matching signed mail, rejected tampering and replay, spooled one report")
+    # Sign the same explicit request profile without the inner MIME headers.
+    # GnuPG handles the cleartext separator. Convert LF output to SMTP CRLF.
+    clear = (signed.split(b"\r\n\r\n", 1)[1]
+             .replace(b"test-3@", b"test-4@")
+             .replace(b"serial: 3", b"serial: 4")
+             .replace(b"action: upsert", b"action: delete")
+             .replace(b"\r\n", b"\n"))
+    signer.stdin.write("SIGN-INLINE " + base64.b64encode(clear).decode() + "\n")
+    signer.stdin.flush()
+    armor = base64.b64decode(signer.stdout.readline()).replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    headers = message.split(b"Content-Type:", 1)[0].replace(b"test-3@", b"test-4@")
+    inline = headers + b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n" + armor
+    signer.stdin.write("READ-INLINE " + base64.b64encode(inline).decode() + "\n")
+    signer.stdin.flush()
+    comparison = signer.stdout.readline().strip()
+    if not comparison.startswith("IRRd "):
+        raise RuntimeError("upstream inline comparison failed")
+    print(comparison)
+    request.write_bytes(inline.replace(b"AS64496", b"AS64497"))
+    run(*command, "--delete", reject=b"invalid or stale signed CLI update")
+    request.write_bytes(inline)
+    run(*command, reject=b"does not match an active delegation or action")
+    run(*command, "--delete")
+    run(*command, "--delete", reject=b"current authoritative serial")
+    reports = [json.loads(path.read_text()) for path in spool.glob("*.json")]
+    if (len(reports) != 2 or sorted(r["action"] for r in reports) != ["create", "delete"]
+            or any(r["notifications"] != ["notices@example.invalid"] or r["status"] != "accepted"
+                   for r in reports)):
+        raise RuntimeError("unexpected inline notification routing")
+    print("RIRRd accepted matching inline deletion, rejected tampering, action mismatch and replay")
     signer.stdin.write("REVOKE\n")
     signer.stdin.flush()
     revocation = base64.b64decode(signer.stdout.readline())

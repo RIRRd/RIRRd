@@ -189,31 +189,44 @@ pub(super) fn message(raw: &[u8], settings: &Settings) -> Result<(Envelope, Payl
         .map(String::as_str)
         .unwrap_or("text/plain");
     let mut parts = content.split(';').map(str::trim);
-    match parts.next().unwrap_or("").to_ascii_lowercase().as_str() {
-        "multipart/signed" => {
+    let kind = parts.next().unwrap_or("").to_ascii_lowercase();
+    // Route armored submissions before password processing. A malformed or
+    // untrusted signature must never be retried via another credential.
+    if kind == "multipart/signed"
+        || body.contains("-----BEGIN PGP")
+        || body.contains("-----END PGP")
+    {
+        if kind == "multipart/signed" {
             ensure!(
                 !fields.contains_key("content-transfer-encoding"),
                 "invalid outer encoding"
             );
-            // Reconstruct only the unsigned transport header block. The complete
-            // signed entity is preserved, including inner headers and boundaries.
-            let mut cleaned = String::new();
-            for (k, v) in &fields {
-                cleaned.push_str(k);
-                cleaned.push_str(": ");
-                cleaned.push_str(v);
+        }
+        // Reconstruct only the unsigned transport header block. The complete
+        // signed entity is preserved, including inner headers and boundaries.
+        let mut cleaned = Zeroizing::new(String::new());
+        for (k, v) in &fields {
+            cleaned.push_str(k);
+            cleaned.push_str(": ");
+            cleaned.push_str(v);
+            cleaned.push_str("\r\n");
+        }
+        cleaned.push_str("\r\n");
+        for (i, line) in body.split('\n').enumerate() {
+            if i != 0 {
                 cleaned.push_str("\r\n");
             }
-            cleaned.push_str("\r\n");
-            cleaned.push_str(&body.replace('\n', "\r\n"));
-            let message = crate::offline_mail::parse(cleaned.as_bytes())?;
-            let envelope = Envelope {
-                id: format!("s{}", digest(&message.document)),
-                signed_sender: Some(message.from.clone()),
-                deadline,
-            };
-            Ok((envelope, Payload::Signed(Box::new(message))))
+            cleaned.push_str(line);
         }
+        let message = crate::offline_mail::parse(cleaned.as_bytes())?;
+        let envelope = Envelope {
+            id: format!("s{}", digest(&message.document)),
+            signed_sender: Some(message.from.clone()),
+            deadline,
+        };
+        return Ok((envelope, Payload::Signed(Box::new(message))));
+    }
+    match kind.as_str() {
         "text/plain" => {
             ensure!(settings.allow_passwords, "mail passwords disabled");
             let stamp = OffsetDateTime::parse(&fields["date"], &Rfc2822)?.unix_timestamp();
@@ -243,6 +256,10 @@ pub(super) fn message(raw: &[u8], settings: &Settings) -> Result<(Envelope, Payl
                 fields.get("content-transfer-encoding").map(String::as_str),
                 ascii,
             )?;
+            ensure!(
+                !decoded.contains("-----BEGIN PGP") && !decoded.contains("-----END PGP"),
+                "encoded OpenPGP mail must not use password authentication"
+            );
             let envelope = Envelope {
                 id: format!("p{}", digest(id.as_bytes())),
                 signed_sender: None,

@@ -294,3 +294,6 @@ fn signed_mail_routes_rejections_to_the_correct_existing_or_parent_maintainers()
 
 #[path = "mail_intake.rs"]
 mod intake;
+
+#[path = "inline_mail.rs"]
+mod inline;

@@ -1,6 +1,6 @@
 # Offline signed mail and notification reports
 
-Development builds can process a single PGP/MIME file on an authoritative node.
+An authoritative node can process one PGP/MIME or inline OpenPGP message.
 `mail-update` is a local operator command with no listening socket, SMTP client,
 mailbox polling, automatic replies or delivery. It writes a private JSON batch
 for operator review. No notification is sent. The feature is disabled by default.
@@ -36,18 +36,22 @@ For deletion the signed action must be `delete` and the operator must also
 supply `--delete`. No password is read. Any mismatch rejects the file. Signed
 requests cannot manage keys or maintainers.
 
-## Accepted wire format
+## Signed message formats
 
 The parser implements a bounded subset of [RFC 5322](https://www.rfc-editor.org/rfc/rfc5322)
-and [PGP/MIME](https://www.rfc-editor.org/rfc/rfc3156.html#section-5).
+with [PGP/MIME](https://www.rfc-editor.org/rfc/rfc3156.html#section-5)
+or [OpenPGP cleartext signatures](https://www.rfc-editor.org/rfc/rfc9580.html#section-7).
 Use a maximum of 96 KiB for the complete message and 4 KiB for the outer
 headers. Lines use printable 7-bit ASCII, CRLF separators, up to 998 characters
 and no trailing whitespace. The first six envelope fields below are mandatory
-along with a single multipart content type. Only that content type can be
-folded, using a space. The boundary is 1–70 characters from ASCII letters,
-digits and `._+-`. Extra headers, extra parts, preambles and epilogues are
-rejected. The signed body contains an exact copy of the sender, destination,
+along with a single content type. Only that content type can be folded,
+using a space. Extra headers, extra parts, preambles and epilogues are rejected.
+The signed body contains an exact copy of the sender, destination,
 date, message ID and fixed subject before the ordinary signed CLI request.
+
+### PGP/MIME
+
+The multipart boundary uses 1 to 70 ASCII letters, digits or `._+-`.
 
 ```text
 From: signer@example.invalid
@@ -109,12 +113,69 @@ gpg --local-user "$FINGERPRINT"'!' --digest-algo SHA256 --armor --textmode --det
 
 Use the resulting armored signature as the second part with CRLF line endings,
 no additional armor headers and a final CRLF after the closing MIME marker.
-Both canonical-text and binary SHA-256 v4 signatures are accepted for mail.
+This multipart profile accepts canonical-text and binary SHA-256 v4 signatures.
 The 1024-byte binary signature limit and 300-second signature age limit apply.
-The cryptographically verified creation time controls freshness. The date
-header alone cannot extend the acceptance window. All normal update rules,
+Sign after the latest local source change. The verified signature creation
+time controls freshness. The date header alone cannot extend the acceptance
+window. All normal update rules,
 including serial replay protection, owner and parent approval, strong
 references, scope and required RPKI validation, still apply.
+
+### Inline cleartext signatures
+
+Use the same delegated signing key, fixed subject and single signed request.
+No extra option is needed. On the signing workstation, save the block from
+`RIRRd-Signed-Mail-v1` through the final `source` line above as `request.txt`.
+Include the two blank lines separating the signed envelope, request fields
+and object. End the last line with one newline. Omit the MIME part headers
+and boundaries from this file. Fill in the actual addresses, current date,
+new message ID, deployment context, key fingerprint and serials before signing.
+
+```sh
+gpg --local-user "$FINGERPRINT"'!' --digest-algo SHA256 --clearsign --output request.asc request.txt
+```
+
+Use these outer headers with the exact values from the signed envelope.
+Append the entire `request.asc` immediately after one empty separator line.
+Use CRLF throughout `request.eml` for the offline command. A local Maildir
+can also deliver LF lines. Keep the final newline after the signature.
+
+```text
+From: signer@example.invalid
+To: updates@example.invalid
+Date: Wed, 16 Dec 2026 09:00:00 +0000
+Message-ID: <change-48@example.invalid>
+Subject: RIRRd update
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+RIRRd-Signed-Mail-v1
+<remainder of the signed envelope and request from request.asc>
+-----BEGIN PGP SIGNATURE-----
+
+<signature armor from request.asc>
+-----END PGP SIGNATURE-----
+```
+
+Use a single printable ASCII body. The optional charset can be UTF-8 or
+US-ASCII. Omit the transfer encoding or use `7bit`. Only one canonical-text
+v4 signature with SHA-256 is accepted. The optional legacy `Hash: SHA256`
+line confers no authority. RIRRd checks the digest algorithm, issuer fingerprint
+and creation time inside the signature packet against the registered primary
+key. The same size, 300-second freshness, serial and admission limits apply.
+
+The verifier removes OpenPGP dash escaping, uses CRLF between cleartext lines
+and excludes the line break introducing the signature. The resulting text
+supplies both the verification input and the update. Trailing spaces, tabs,
+unexpected armor headers, alternate encodings, nested blocks, unsigned text
+and mixed password or administrative directives cause rejection. A signature
+error cannot trigger a password retry. The signed `action` decides whether
+Maildir intake submits a deletion. The offline command requires `--delete`
+as well. No private key is needed on the registry.
 
 ## Notification selection and recovery
 
@@ -155,13 +216,13 @@ retention and cleanup.
 Run `cargo test --locked --test authoritative_allocations signed_mail` and
 `python3 tools/oracle/check_signed_cli.py` with a local release binary and
 [oracle image](../../tools/oracle/README.md). The latter uses an isolated GnuPG
-signer and a separate ephemeral public-only verification keyring. Both official
-IRRd 4.5.4 and 4.5.6 parsers verified the same signed MIME body and metadata.
+signer and a separate ephemeral public-only verification keyring. The official
+IRRd 4.5.4 and 4.5.6 parsers verified the PGP/MIME and cleartext examples
+with GnuPG and rejected a modified route in each format.
 The Rust tests cover rejection, authorization, recipient selection, rollback
 on spool failure, redaction and replay. This comparison covers the MIME and
 signature layer. The signed request body uses RIRRd's explicit serial and
 delegation format. The separate [Maildir worker](MAIL_INTAKE.md) supports
 unattended submission and a [local SMTP worker](../operations/AUTHORITY.md).
-For this offline command, inline signatures, mixed authentication,
-arbitrary MIME encodings, upstream e-mail report formatting and outbound delivery
-remain outside this implementation.
+The offline command excludes mixed authentication, arbitrary MIME encodings,
+upstream e-mail report formatting and outbound delivery.

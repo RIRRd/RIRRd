@@ -99,7 +99,7 @@ pub(crate) struct Request<'a> {
     document: Zeroizing<Vec<u8>>,
     signature: Zeroizing<Vec<u8>>,
     change: Change,
-    mail: bool,
+    mail: Option<crate::offline_mail::Format>,
     notice: Option<crate::offline_mail::Notice>,
 }
 
@@ -162,7 +162,7 @@ impl<'a> Request<'a> {
             document,
             signature,
             change,
-            mail: false,
+            mail: None,
             notice: None,
         })
     }
@@ -215,7 +215,7 @@ impl<'a> Request<'a> {
             document: Zeroizing::new(message.document),
             signature: Zeroizing::new(message.signature),
             change,
-            mail: true,
+            mail: Some(message.format),
             notice,
         })
     }
@@ -307,11 +307,19 @@ impl<'a> Request<'a> {
         );
         let signature = &detached.signature;
         let cfg = signature.config().context("missing signature metadata")?;
+        // Cleartext signatures cover the canonical text only. Binary signatures
+        // remain valid solely for the existing file and exact MIME profiles.
+        let allowed_type = match self.mail {
+            None => cfg.typ == SignatureType::Binary,
+            Some(crate::offline_mail::Format::PgpMime) => {
+                matches!(cfg.typ, SignatureType::Binary | SignatureType::Text)
+            }
+            Some(crate::offline_mail::Format::Cleartext) => cfg.typ == SignatureType::Text,
+        };
         ensure!(
             signature.version() == SignatureVersion::V4
-                && (cfg.typ == SignatureType::Binary
-                    || self.mail && cfg.typ == SignatureType::Text)
-                && (!self.mail || cfg.hash_alg == HashAlgorithm::Sha256)
+                && allowed_type
+                && (self.mail.is_none() || cfg.hash_alg == HashAlgorithm::Sha256)
                 && cfg.pub_alg == cert.algorithm()
                 && matches!(
                     cfg.hash_alg,
