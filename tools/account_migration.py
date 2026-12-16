@@ -5,13 +5,16 @@ No RIRRd account, privilege, password, token or notification is created.
 Use a dedicated libpq service, a trusted offline source and a protected directory.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
+import time
 
 SUPPORTED = ('4.5.4', '4.5.6')
 MAX_ROWS = 50_000
@@ -171,15 +174,19 @@ def review(version, captured, counts, rows, contacts):
             'grants_issued': 0, 'source_counts': counts, 'review_counts': total, **rows}
 
 
-def private_parent(target):
+def private_directory(directory):
     require(os.name == 'posix', 'A private POSIX directory is required')
-    directory = target.parent
     meta = directory.lstat()
     require(stat.S_ISDIR(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o700
             and meta.st_uid == os.geteuid(), 'Use a dedicated owned mode 0700 directory')
-    require(not target.exists() and not target.is_symlink(), 'Destination must be new')
     require(not any((p / '.git').exists() for p in directory.resolve().parents)
             and not (directory / '.git').exists(), 'Use a private directory outside the checkout')
+    return directory
+
+
+def private_parent(target):
+    directory = private_directory(target.parent)
+    require(not target.exists() and not target.is_symlink(), 'Destination must be new')
     return directory
 
 
@@ -201,7 +208,7 @@ def save(target, report):
     return hashlib.sha256(content).hexdigest()
 
 
-def main():
+def export_main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--service', required=True, help='Dedicated libpq service for the offline snapshot')
     parser.add_argument('--release', required=True, choices=SUPPORTED)
@@ -231,6 +238,309 @@ def main():
         # Driver diagnostics can contain addresses, schema values or local paths.
         raise SystemExit('Export failed. Check the offline service, permissions and IRRd schema.') from None
 
+# Offline comparison is deliberately independent of psycopg2, the server, the
+# ACL file and the signing key. Only the administrator's redacted list is input.
+CLASSES = set('as-block as-set aut-num domain filter-set inet-rtr inet6num inetnum irt '
+              'organisation peering-set person role route route-set route6 rtr-set'.split())
+ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+OPERATOR = re.compile(r'[a-z0-9_-]{1,48}')
+LIST = re.compile(rb'RIRRd-Account-v1\ninstance: ([\w-]{22})\nuser: ([a-z0-9_-]{1,48})\n'
+                  rb'revision: (0|[1-9]\d{0,19})\nissued: ([1-9]\d{0,19})\n'
+                  rb'nonce: ([\w-]{43})\n\n\{"action":"list"\}\n')
+
+
+def read_private(path, limit):
+    directory = private_directory(path.parent)
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(descriptor, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and stat.S_IMODE(before.st_mode) == 0o600
+                and before.st_uid == os.geteuid() and before.st_nlink == 1
+                and 0 < before.st_size <= limit, 'Expected one bounded private input')
+        data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        require(len(data) == before.st_size and before.st_ctime_ns == after.st_ctime_ns,
+                'Input changed during review')
+    return data
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result), 'Duplicate JSON field')
+    return result
+
+
+def document(data):
+    def invalid(_):
+        raise ExportError('Unexpected numeric value')
+    return json.loads(data.decode('utf-8'), object_pairs_hook=unique,
+                      parse_float=invalid, parse_constant=invalid)
+
+
+def fields(row, names):
+    require(type(row) is dict and row.keys() == set(names.split()), 'Unrecognized record fields')
+
+
+def rows(value, limit):
+    require(type(value) is list and len(value) <= limit, 'Invalid collection or count')
+    return value
+
+
+def uint(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def reference(value, length=22):
+    require(type(value) is str and len(value) == length
+            and re.fullmatch(r'[A-Za-z0-9_-]+', value)
+            and base64.urlsafe_b64encode(base64.urlsafe_b64decode(value + '==')).rstrip(b'=')
+            == value.encode('ascii'), 'Invalid operator reference')
+
+
+def index(group, key):
+    result = {}
+    for row in group:
+        require(row[key] not in result, 'Duplicate row identity')
+        result[row[key]] = row
+    return result
+
+
+def inventory(manifest):
+    """Recompute rather than trust eligibility labels in the official export."""
+    counts = manifest['source_counts']
+    keys = ('users', 'maintainers', 'permissions', 'tokens')
+    fields(counts, 'users maintainers permissions tokens webauthn unlinked_webauthn')
+    require(all(uint(n) for n in counts.values()) and
+            sum(counts[k] for k in (*keys, 'webauthn')) <= MAX_ROWS, 'Invalid inventory size')
+    attributes = {
+        'users': 'id active historical_override had_totp email_present webauthn_keys',
+        'maintainers': 'id source maintainer pending identity_matches',
+        'permissions': 'id user_id maintainer_id user_management',
+        'tokens': 'record_id creator_id maintainer_id enabled_webapi enabled_email had_ip_restriction',
+    }
+    original = {}
+    for key in keys:
+        original[key] = []
+        for row in rows(manifest[key], counts[key]):
+            item = {name: row[name] for name in attributes[key].split()}
+            for name, value in item.items():
+                if name in ('id', 'record_id'):
+                    require(ID.fullmatch(value), 'Invalid legacy row identity')
+                elif name.endswith('_id'):
+                    require(value is None or ID.fullmatch(value), 'Invalid legacy relation')
+                elif name in ('source', 'maintainer'):
+                    require(value is None or type(value) is str, 'Invalid maintainer record')
+                elif name == 'webauthn_keys':
+                    require(uint(value), 'Invalid factor count')
+                else:
+                    require(type(value) is bool, 'Invalid inventory flag')
+            if key == 'users':
+                item.update(contact_email=None, display_name=None)
+            original[key].append(item)
+        require(len(original[key]) == counts[key], 'Missing inventory records')
+    require(sum(user['webauthn_keys'] for user in original['users']) + counts['unlinked_webauthn']
+            == counts['webauthn'], 'Invalid factor inventory')
+    rebuilt = review(manifest['source_release'], manifest['snapshot_time'], counts, original, False)
+    require(json.dumps(rebuilt, sort_keys=True) == json.dumps(manifest, sort_keys=True),
+            'Use the unmodified contact-free review')
+    return {key: index(original[key], 'record_id' if key == 'tokens' else 'id') for key in keys}
+
+
+def check_scope(scope, now, parent=None, days=365):
+    fields(scope, 'classes operations expires')
+    require(uint(scope['expires']) and now < scope['expires'] <= now + days * 86400,
+            'Expired or excessive approved duration')
+    for name, allowed in [('classes', CLASSES), ('operations', {'create', 'modify', 'delete'})]:
+        values = rows(scope[name], len(allowed))
+        require(values and len(set(values)) == len(values) and set(values) <= allowed,
+                'Invalid approved scope')
+        if parent is not None:
+            require(set(values) <= set(parent[name]) and scope['expires'] <= parent['expires'],
+                    'Approved scope exceeds parent')
+        scope[name] = sorted(values)
+
+
+def decisions(legacy, plan, now):
+    """Materialize only the reviewed *expectations*, never an importable ACL."""
+    fields(plan, 'format review_sha256 instance administrator operators grants held_permissions '
+                 'tokens retired_tokens')
+    require(plan['format'] == 'rirrd-permission-map-v1', 'Unknown permission map')
+    reference(plan['instance'])
+    admin = plan['administrator']
+    fields(admin, 'user key_digest')
+    operators = index(rows(plan['operators'], 63), 'user_id')
+    for operator in operators.values():
+        fields(operator, 'user_id user key_digest')
+        require(legacy['users'][operator['user_id']]['disposition'] == 'review_identity',
+                'Ineligible legacy operator')
+    people = [admin, *operators.values()]
+    users = {}
+    for person in people:
+        name = person['user']
+        reference(person['key_digest'], 43)
+        require(OPERATOR.fullmatch(name) and name not in users, 'Duplicate or invalid operator')
+        users[name] = dict(user=name, key_digest=person['key_digest'], disabled=False,
+                           admin=person is admin)
+    require(len({u['key_digest'] for u in people}) == len(users), 'Reused operator key')
+    grants = index(rows(plan['grants'], 256), 'grant')
+    linked = set()
+    roots = set()
+    fields_needed = 'grant user source maintainer parent serial scope'
+    for identifier, grant in grants.items():
+        fields(grant, fields_needed + ' permission_id')
+        reference(identifier)
+        require(uint(grant['serial']) and re.fullmatch('[A-Z0-9_-]{1,64}', grant['source'])
+                and re.fullmatch('[A-Z][A-Z0-9_-]{0,126}[A-Z0-9]', grant['maintainer']),
+                'Invalid source, maintainer or serial')
+        pair = grant['source'], grant['maintainer']
+        pid = grant['permission_id']
+        parent = grant['parent']
+        if pid is None:
+            # Explicitly reviewed local administrator custody for delegated-only migrations.
+            require(parent is None and grant['user'] == admin['user'], 'Invalid custodian')
+        else:
+            permission = legacy['permissions'][pid]
+            require(permission['disposition'] == 'review_after_reenrollment_and_maintainer_proof'
+                    and pid not in linked, 'Held or duplicated permission')
+            link = legacy['maintainers'][permission['maintainer_id']]
+            require(pair == (link['source'], link['maintainer'])
+                    and grant['user'] == operators[permission['user_id']]['user'],
+                    'Permission identity does not match the reviewed source and operator')
+            require(parent is not None or permission['user_management'],
+                    'An updates-only permission cannot confer delegation rights')
+            linked.add(pid)
+        if parent is None:
+            require(pair not in roots, 'Duplicate direct link')
+            roots.add(pair)
+            check_scope(grant['scope'], now)
+        else:
+            owner = grants[parent]
+            require(owner['parent'] is None and owner['user'] != grant['user']
+                    and all(owner[k] == grant[k] for k in ('source', 'maintainer', 'serial')),
+                    'Incorrect grant parent or binding')
+            check_scope(grant['scope'], now, owner['scope'])
+    children = {g['parent'] for g in grants.values()}
+    require(all(g['permission_id'] is not None or key in children for key, g in grants.items()),
+            'Unnecessary administrator custody')
+    tokens = index(rows(plan['tokens'], 256), 'token_id')
+    replaced = set()
+    for identifier, token in tokens.items():
+        fields(token, 'record_id grant token_id scope')
+        reference(identifier)
+        old = legacy['tokens'][token['record_id']]
+        require(old['record_id'] not in replaced and old['enabled_webapi'] and not old['enabled_email']
+                and not old['missing_relation'] and not old['had_ip_restriction'],
+                'Ineligible legacy credential or repeated replacement')
+        grant = grants[token['grant']]
+        permission = legacy['permissions'][grant['permission_id']]
+        require((old['creator_id'], old['maintainer_id']) ==
+                (permission['user_id'], permission['maintainer_id']),
+                'Credential creator or maintainer changed')
+        check_scope(token['scope'], now, grant['scope'], 90)
+        replaced.add(old['record_id'])
+    for name, selected, rest in [('permissions', linked, 'held_permissions'),
+                                 ('tokens', replaced, 'retired_tokens')]:
+        skipped = rows(plan[rest], MAX_ROWS)
+        require(len(skipped) == len(set(skipped)) and set(skipped) == legacy[name].keys() - selected,
+                'Incomplete or overlapping legacy decisions')
+    return dict(users=users,
+                grants={k: {f: g[f] for f in fields_needed.split()} for k, g in grants.items()},
+                tokens={k: {f: t[f] for f in ('token_id', 'grant', 'scope')} for k, t in tokens.items()})
+
+
+def compare_list(plan, expected, challenge, listing, now):
+    match = LIST.fullmatch(challenge)
+    require(match, 'Expected a CLI list challenge')
+    instance, actor, revision, issued, nonce = match.groups()
+    revision = int(revision)
+    reference(nonce.decode('ascii'), 43)
+    require(instance.decode('ascii') == plan['instance']
+            and actor.decode('ascii') == plan['administrator']['user'] and uint(revision)
+            and 0 <= now - int(issued) <= 300, 'Wrong instance, administrator or capture time')
+    fields(listing, 'users grants tokens audit')
+    audit = rows(listing['audit'], 128)
+    for event in audit:
+        fields(event, 'time revision actor enrollment action target')
+        require(uint(event['revision']), 'Invalid audit revision')
+    require([event['revision'] for event in audit] == list(range(max(1, revision - 127), revision + 1)),
+            'List does not cover the administrator challenge revision')
+    changes = {}
+    for group, key, limit, schema in [
+        ('users', 'user', 64, 'user admin disabled key_digest'),
+        ('grants', 'grant', 256, 'grant user parent source maintainer scope serial'),
+        ('tokens', 'token_id', 256, 'token_id grant scope'),
+    ]:
+        actual = index(rows(listing[group], limit), key)
+        for row in actual.values():
+            fields(row, schema)
+            if group == 'users':
+                require(OPERATOR.fullmatch(row['user']) and type(row['admin']) is bool
+                        and type(row['disabled']) is bool, 'Invalid listed user')
+                reference(row['key_digest'], 43)
+            else:
+                reference(row[key])
+                fields(row['scope'], 'classes operations expires')
+                if group == 'grants':
+                    require(uint(row['serial']), 'Invalid listed serial')
+        wanted = expected[group]
+        diff = {k: sorted(f for f in wanted[k] if actual[k][f] != wanted[k][f])
+                for k in wanted.keys() & actual.keys() if actual[k] != wanted[k]}
+        # Never reflect unexpected identifiers, audit contents or untrusted field values.
+        if wanted != actual:
+            changes[group] = {'missing': sorted(wanted.keys() - actual.keys()),
+                              'unexpected_count': len(actual.keys() - wanted.keys()),
+                              'changed_fields': diff}
+    return {'format': 'rirrd-permission-comparison-v1', 'revision': revision,
+            'captured': int(issued), 'compared': now,
+            'status': 'differences' if changes else 'matched_snapshot', 'differences': changes,
+            'expected': {key: len(value) for key, value in expected.items()},
+            'held_permissions': len(plan['held_permissions']),
+            'retired_tokens': len(plan['retired_tokens']),
+            'registry_bindings_checked': False, 'legacy_revocations_checked': False,
+            'credentials_transferred': 0, 'grants_issued': 0}
+
+
+def reconcile(args):
+    private_parent(args.output)
+    files = {'review': read_private(args.review, MAX_BYTES),
+             'mapping': read_private(args.mapping, MAX_BYTES),
+             'listing': read_private(args.listing, 1 << 20),
+             'challenge': read_private(args.challenge, 1024)}
+    hashes = {key: hashlib.sha256(data).hexdigest() for key, data in files.items()}
+    require(hashes['mapping'] == args.mapping_sha256, 'Reviewed mapping checksum mismatch')
+    plan = document(files['mapping'])
+    require(hashes['review'] == plan['review_sha256'], 'Offline review checksum mismatch')
+    manifest = document(files['review'])
+    legacy = inventory(manifest)
+    now = int(time.time())
+    expected = decisions(legacy, plan, now)
+    report = compare_list(plan, expected, files['challenge'], document(files['listing']), now)
+    report.update(inputs_sha256=hashes, source_release=manifest['source_release'])
+    checksum = save(args.output, report)
+    print(json.dumps({'status': report['status'], 'sha256': checksum,
+                      'groups_with_differences': sorted(report['differences'])}, sort_keys=True))
+    return 0 if report['status'] == 'matched_snapshot' else 2
+
+
+def main():
+    if sys.argv[1:2] != ['reconcile']:
+        return export_main()
+    parser = argparse.ArgumentParser(description='Compare reviewed permissions to a fresh admin list.')
+    for option in ('review', 'mapping', 'listing', 'challenge', 'output'):
+        parser.add_argument('--' + option, required=True, type=Path)
+    parser.add_argument('--mapping-sha256', required=True)
+    args = parser.parse_args(sys.argv[2:])
+    try:
+        return reconcile(args)
+    except ExportError as exc:
+        raise SystemExit('Comparison refused. ' + str(exc)) from None
+    except Exception:
+        raise SystemExit('Comparison refused. Check input files and record formats.') from None
+
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

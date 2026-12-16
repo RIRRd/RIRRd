@@ -10,6 +10,79 @@ HERE = Path(__file__).resolve()
 REFERENCE = {'4.5.4':'irrd-454-oracle-reference:latest', '4.5.6':'rirrd-456-check-reference:latest'}
 
 
+def compare_inventory(root, exporter, record):
+    """Official legacy rows against a synthetic redacted destination, no account writes."""
+    import hashlib
+    import sys
+    import time
+
+    def private(name, content):
+        path = root/name
+        path.write_bytes(content)
+        path.chmod(0o600)
+        return path
+
+    def save(name, obj):
+        return private(name, json.dumps(obj).encode())
+
+    reviewed = root/'review.json'
+    candidates = {p['legacy_role']: p for p in record['permissions']
+                  if p['disposition'].startswith('review_after_')}
+    admin = dict(user='admin', key_digest=secrets.token_urlsafe(32))
+    operators, grants = [], []
+    scope = dict(classes=['route'], operations=['create'], expires=int(time.time())+900)
+    for name, role in [('holder','user_management'), ('delegate','updates')]:
+        permission = candidates[role]
+        operators.append(dict(user_id=permission['user_id'], user=name, key_digest=secrets.token_urlsafe(32)))
+        grants.append(dict(permission_id=permission['id'], grant=secrets.token_urlsafe(16), user=name,
+                           source='TEST', maintainer='OWNER0-MNT', parent=grants[0]['grant'] if grants else None,
+                           scope=scope, serial=1))
+    plan = dict(format='rirrd-permission-map-v1', instance=secrets.token_urlsafe(16),
+                review_sha256=hashlib.sha256(reviewed.read_bytes()).hexdigest(),
+                administrator=admin, operators=operators, grants=grants, tokens=[],
+                held_permissions=[p['id'] for p in record['permissions'] if p['disposition'].startswith('hold_')],
+                retired_tokens=[t['record_id'] for t in record['tokens']])
+    now = int(time.time())
+    challenge = private('list.challenge', (
+        "RIRRd-Account-v1\ninstance: "+plan['instance']+"\nuser: admin\nrevision: 4\nissued: "+
+        str(now)+"\nnonce: "+secrets.token_urlsafe(32)+'\n\n{"action":"list"}\n').encode())
+    destination = dict(users=[dict(user=u['user'], key_digest=u['key_digest'], disabled=False, admin=u is admin)
+                              for u in [admin, *operators]],
+                       grants=[{k:v for k,v in g.items() if k!='permission_id'} for g in grants], tokens=[],
+                       audit=[dict(time=now, revision=n, actor='admin', enrollment='synthetic',
+                                   action=action, target='synthetic')
+                              for n,action in enumerate(['create_user','create_user','migrate','delegate'],1)])
+
+    def compare(expected):
+        mapping = save('map.json', plan)
+        listing = save('list.json', destination)
+        output = root/('comparison-'+str(expected)+'.json')
+        result = subprocess.run([sys.executable, '-I', '-B', exporter, 'reconcile',
+            '--mapping', mapping, '--mapping-sha256', hashlib.sha256(mapping.read_bytes()).hexdigest(),
+            '--review', reviewed, '--listing', listing, '--challenge', challenge, '--output', output],
+            capture_output=True, timeout=10)
+        assert result.returncode == expected
+        if expected == 1:
+            assert not output.exists()
+        else:
+            report = json.loads(output.read_text())
+            assert report['credentials_transferred'] == report['grants_issued'] == 0
+            assert report['status'] == ('matched_snapshot' if expected == 0 else 'differences')
+            assert report['held_permissions'] == len(plan['held_permissions'])
+            assert report['retired_tokens'] == len(record['tokens'])
+            if expected == 2:
+                assert report['differences']['grants']['changed_fields'][grants[1]['grant']] == ['source']
+    compare(0)
+    destination['grants'][1]['source'] = 'OTHER'
+    compare(2)
+    destination['grants'][1]['source'] = 'TEST'
+    restricted = next(t for t in record['tokens'] if t['had_ip_restriction'])
+    plan['retired_tokens'].remove(restricted['record_id'])
+    plan['tokens'].append(dict(record_id=restricted['record_id'], token_id=secrets.token_urlsafe(16),
+                               grant=grants[0]['grant'], scope=scope))
+    compare(1)
+
+
 def worker(version, cluster):
     """Called only in the temporary worker sharing a network-none database namespace."""
     import hashlib
@@ -146,6 +219,7 @@ def worker(version, cluster):
         assert sum(t['missing_relation'] for t in record['tokens'])==1
         assert all(t['disposition']=='revoke_and_rotate_after_review' for t in record['tokens'])
         assert all(m['email_verification']=='verify_again' for m in record['users'])
+        compare_inventory(root, '/export.py', record)
         detail=run(root/'contacts.json','--include-contacts')
         assert len({u['contact_email'] for u in detail['users']})==4
         assert all(u['display_name'].startswith('Fixture user') for u in detail['users'])
@@ -161,7 +235,7 @@ def worker(version, cluster):
     assert before==inventory()
     print(json.dumps(dict(release=version, read_only=True, source_counts=record['source_counts'],
                           review_counts=record['review_counts'], private_output=True,
-                          credential_values_exported=0, grants_issued=0),sort_keys=True))
+                          credential_values_exported=0, grants_issued=0, reconciliation=True),sort_keys=True))
 
 
 def main():
