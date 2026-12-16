@@ -276,7 +276,7 @@ impl Publisher<'_> {
             OffsetDateTime::from_unix_timestamp_nanos(nanos.into())?.format(&Rfc3339)?;
         let anchor = view.anchor(view.serial)?;
         ensure!(
-            self.local || anchor.is_some(),
+            self.local || view.empty_projection || anchor.is_some(),
             "unfiltered mirror lacks the final journal entry"
         );
         let mut reset = opts.new_session || prior.is_none();

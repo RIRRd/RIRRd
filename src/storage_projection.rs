@@ -294,6 +294,7 @@ mod tests {
         let repack = dir.path().join("repacked");
         public.repack(&repack, 64 * 1024 * 1024)?;
         assert_eq!(public.publication("LOW", false)?.serial, 4);
+        assert!(!public.publication("LOW", false)?.empty_projection);
         assert!(public.publication("LOW", true).is_err());
         drop(public);
         drop(raw);
@@ -355,6 +356,33 @@ mod tests {
         std::fs::write(&vrps, "{}")?;
         assert!(project(&cfg, &file, true).is_err());
         assert_eq!(Store::open_existing(&file)?.verify()?, 3);
+        Ok(())
+    }
+    #[test]
+    fn publication_distinguishes_initially_empty_from_retracted_sources() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = setup(dir.path())?;
+        cfg.sources = vec!["RIPE".into(), "OTHER".into()];
+        cfg.route_object_preference.clear();
+        let raw = format!(
+            "as-set: AS-LARGE\nremarks: {}\nsource: RIPE\n",
+            "R".repeat(130000)
+        );
+        Store::open(&cfg.database)?
+            .replace_source("RIPE", [Ok(crate::rpsl::parse_snapshot(&raw).unwrap())])?;
+        let path = dir.path().join("public");
+        project(&cfg, &path, false)?;
+        let public = Store::open_existing(&path)?;
+        assert!(public.publication("OTHER", false)?.empty_projection);
+        let view = public.publication("RIPE", false)?;
+        assert!(!view.empty_projection);
+        let mut seen = 0;
+        view.snapshot(|text| {
+            assert_eq!(text, raw);
+            seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(seen, 1);
         Ok(())
     }
 }

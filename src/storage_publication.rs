@@ -7,6 +7,7 @@ pub(crate) struct Publication<'a> {
     read: Arc<ReadTransaction>,
     source: &'a str,
     pub(crate) serial: u64,
+    pub(crate) empty_projection: bool,
 }
 
 impl Store {
@@ -39,7 +40,21 @@ impl Store {
             Err(redb::TableError::TableDoesNotExist(_)) => {}
             Err(error) => return Err(error.into()),
         }
+        let empty_projection = projection && serial == 0;
+        if empty_projection {
+            let upper = format!("{source}\0");
+            let objects = read.open_table(OBJECTS)?;
+            ensure!(
+                objects
+                    .range((source, "", "")..(upper.as_str(), "", ""))?
+                    .next()
+                    .transpose()?
+                    .is_none(),
+                "nonempty projection without serial"
+            );
+        }
         Ok(Publication {
+            empty_projection,
             read,
             source,
             serial,
@@ -111,7 +126,7 @@ impl Publication<'_> {
         visit: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
         let public = crate::rpsl::public_text(text);
-        let parsed = crate::rpsl::parse(&public)
+        let parsed = crate::nrtm4_records::parse_object(&public, self.source)
             .map_err(|_| anyhow::anyhow!("public object is outside the NRTMv4 profile"))?;
         ensure!(
             parsed.class == class && parsed.key == key && parsed.source == self.source,

@@ -86,6 +86,7 @@ struct Object<'a> {
 struct Sequence<W> {
     output: W,
     remaining: u64,
+    payload_limit: usize,
     buffer: Vec<u8>,
 }
 
@@ -95,6 +96,10 @@ impl<W: Write> Sequence<W> {
         self.buffer.push(0x1e);
         serde_json::to_writer(&mut self.buffer, record)?;
         self.buffer.push(b'\n');
+        ensure!(
+            self.buffer.len() - 1 <= self.payload_limit,
+            "encoded NRTMv4 record exceeds reader profile"
+        );
         self.remaining = self
             .remaining
             .checked_sub(self.buffer.len() as u64)
@@ -129,6 +134,7 @@ impl Writer<'_> {
             let mut seq = Sequence {
                 output: GzEncoder::new(BufWriter::new(temp.as_file_mut()), Compression::fast()),
                 remaining: self.limit,
+                payload_limit: crate::nrtm4_records::payload_limit(self.source),
                 buffer: Vec::new(),
             };
             seq.record(&json!({

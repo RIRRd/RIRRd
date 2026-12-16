@@ -18,6 +18,13 @@ const MAX_RECORD_BYTES: usize = 6 * MAX_OBJECT_BYTES + 4096;
 const MAX_RIPE_RECORD_BYTES: usize = crate::rpsl::MAX_SNAPSHOT_OBJECT_BYTES + 4096;
 // Headers stay allocated while all the verified readers are staged.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub(crate) fn payload_limit(source: &str) -> usize {
+    if source == "RIPE" {
+        MAX_RIPE_RECORD_BYTES
+    } else {
+        MAX_RECORD_BYTES
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -111,11 +118,7 @@ impl<R: BufRead> Reader<R> {
     }
 
     fn read(&mut self) -> Result<Option<Record>> {
-        let limit = if self.source == "RIPE" {
-            MAX_RIPE_RECORD_BYTES
-        } else {
-            MAX_RECORD_BYTES
-        };
+        let limit = payload_limit(&self.source);
         let Some(data) = self.sequence.read(limit)? else {
             ensure!(
                 self.kind != FileKind::Delta || self.records != 0,
@@ -280,7 +283,7 @@ fn decode<T: DeserializeOwned>(data: &str) -> Result<T> {
     })
 }
 
-fn parse_object(text: &str, source: &str) -> Result<Object> {
+pub(crate) fn parse_object(text: &str, source: &str) -> Result<Object> {
     let object = if source == "RIPE" {
         crate::rpsl::parse_filtered_mirror(text)
     } else {
