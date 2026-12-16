@@ -87,7 +87,7 @@ impl MailLab {
             "--mail-outbox",
             self.spool.to_str().unwrap(),
             "--mail-verified-contact",
-            "verified@example.invalid",
+            "verified@EXAMPLE.invalid",
         ];
         if password {
             args.push("--mail-allow-passwords");
@@ -178,7 +178,7 @@ fn intake_password_changes_are_atomic_replayed_once_and_alert_only_prior_contact
     lab.prepare();
     let contact = CONTACT.replace(
         "source: TEST",
-        "notify: verified@example.invalid\nnotify: arbitrary@example.invalid\nsource: TEST",
+        "notify: Verified@example.invalid\nnotify: verified@example.invalid\nnotify: arbitrary@example.invalid\nsource: TEST",
     );
     let create = plain(1, &format!("{contact}password: {OWNER}\n"));
     let second = CONTACT.replace("SIGNED-TEST", "SECOND-TEST");

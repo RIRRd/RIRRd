@@ -101,6 +101,15 @@ pub(crate) fn check(config: &Config, options: &Options) -> Result<()> {
     Ok(())
 }
 
+// RFC 5321 section 2.4. Only the destination domain is case-insensitive.
+// An operator's confirmation of one mailbox must never authorize another.
+pub(crate) fn mailbox_key(address: &str) -> String {
+    match address.rsplit_once('@') {
+        Some((local, domain)) => format!("{local}@{}", domain.to_ascii_lowercase()),
+        None => address.to_owned(),
+    }
+}
+
 pub(crate) struct Settings {
     pub(crate) source: String,
     pub(crate) grants: Vec<Delegation>,
@@ -137,7 +146,7 @@ impl Settings {
             verified: options
                 .mail_verified_contact
                 .iter()
-                .map(|a| a.to_ascii_lowercase())
+                .map(|a| mailbox_key(a))
                 .collect(),
             inbox: options.mail_inbox.map(fs::canonicalize).transpose()?,
             recipient: options.mail_recipient,
@@ -251,7 +260,7 @@ pub(crate) fn denied(settings: &Settings, address: &str) -> Result<()> {
     let hour = now()? / 3600;
     let key = digest(format!(
         "rirrd-denial-v1\n{source}\n{hour}\n{}",
-        address.to_ascii_lowercase()
+        mailbox_key(address)
     ));
     let body = format!(
         "A registry update failed maintainer authentication.\nSource {source}\nAdditional failures this hour are suppressed.\n"

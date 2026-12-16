@@ -15,7 +15,7 @@ use super::{
 use crate::{
     authoritative_validation::notice_addresses,
     delivery::mailbox,
-    mail_intake::{Batch, Envelope, Outcome, Payload, Settings, now},
+    mail_intake::{Batch, Envelope, Outcome, Payload, Settings, mailbox_key, now},
     signed_update::Request,
 };
 
@@ -79,9 +79,7 @@ pub(super) fn recipients(
     let mut verified = settings.verified.clone();
     let mut add = |address: String| -> Result<()> {
         ensure!(mailbox(&address), "unsupported stored mail address");
-        addresses
-            .entry(address.to_ascii_lowercase())
-            .or_insert(address);
+        addresses.entry(mailbox_key(&address)).or_insert(address);
         ensure!(addresses.len() <= 64, "too many mail recipients");
         Ok(())
     };
@@ -98,7 +96,7 @@ pub(super) fn recipients(
                 add(address)?;
             }
             for address in notice_addresses(&owner, "upd-to")? {
-                verified.insert(address.to_ascii_lowercase());
+                verified.insert(mailbox_key(&address));
             }
         }
     }
@@ -108,7 +106,7 @@ pub(super) fn recipients(
         let o = change.object();
         if let Some(prior) = read_object(records, source, &o.class, &o.key)? {
             for address in notice_addresses(&prior, "notify")? {
-                if verified.contains(&address.to_ascii_lowercase()) {
+                if verified.contains(&mailbox_key(&address)) {
                     add(address)?;
                 }
             }
@@ -132,9 +130,7 @@ pub(super) fn failed(
     for name in &denial.maintainers {
         if let Some(mnt) = read_object(records, &settings.source, "mntner", name)? {
             for address in notice_addresses(&mnt, "upd-to")? {
-                addresses
-                    .entry(address.to_ascii_lowercase())
-                    .or_insert(address);
+                addresses.entry(mailbox_key(&address)).or_insert(address);
                 ensure!(addresses.len() <= 8, "too many failed-auth recipients");
             }
         }
