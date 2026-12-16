@@ -2,6 +2,7 @@
 """Run the 4.5.6 comparison with a fresh internal Docker network and disposable candidate."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import http.client
 import ipaddress
 import json
@@ -15,7 +16,7 @@ import subprocess
 import tempfile
 import time
 
-from compare_graphql_parity import Endpoint, compare
+from compare_graphql_parity import Endpoint, checked_time, compare
 from oracle_release import RELEASES
 
 HERE = Path(__file__).resolve().parent
@@ -103,6 +104,7 @@ networks:
             data = data.replace(f'    {name}:\n', f'    {name}:\n      route_object_preference: {priority}\n')
         config.write_text(data)
         config.chmod(0o644)
+        started = datetime.now(timezone.utc)
         call(*up, 'reference')
         container = call(*dc, 'ps', '-q', 'reference')
         [details] = json.loads(call('docker', 'inspect', container))
@@ -111,6 +113,7 @@ networks:
             raise RuntimeError('unexpected reference port publication')
         server = Endpoint('http://' + address + ':8000', reference=True)
         wait_ready(server)
+        server.import_windows['DIFFERENTIAL'] = (started, datetime.now(timezone.utc))
         if server.version != 'IRRd 4.5.6':
             raise ValueError('unexpected reference response')
         run = [*dc, 'exec', '-T', 'reference']
@@ -119,8 +122,10 @@ networks:
         for source, path in fixtures(work).items():
             if source != 'DIFFERENTIAL':
                 call('docker', 'cp', path, container + ':/tmp/fixture.rpsl')
+                started = datetime.now(timezone.utc)
                 call(*run, 'irrd_load_database', '--config', '/etc/irrd.yaml',
                      '--source', source, '/tmp/fixture.rpsl')
+                server.import_windows[source] = (started, datetime.now(timezone.utc))
         yield server
     finally:
         call(*dc, 'down', '--volumes')
@@ -165,7 +170,9 @@ io_timeout_seconds = 15
         shutil.copyfile(path, scratch / 'input.rpsl')
         (scratch / 'input.rpsl').chmod(0o644)
         flags = ['--authoritative-restore'] if source == 'AUTH-TEST' else []
+        started = datetime.now(timezone.utc)
         call(*cmd, 'import', 'snapshot', '--source', source, '--file', 'input.rpsl', *flags, **options)
+        server.import_windows[source] = (started, datetime.now(timezone.utc))
     proc = subprocess.Popen([*cmd, 'server'], stdout=subprocess.DEVNULL, **options)
     try:
         wait_ready(server)
@@ -186,11 +193,22 @@ def seed_history(endpoint):
     query = '{rpslObjects(sources:"AUTH-TEST",rpslPk:"CT1-AUTH"){rpslPk journal{serialNrtm}}}'
     if endpoint.execute(query)['rpslObjects'] != [{'rpslPk': 'CT1-AUTH', 'journal': []}]:
         raise ValueError('missing fresh synthetic fixture')
+
+    def current():
+        result = endpoint.execute('{rpslObjects(sources:"AUTH-TEST",rpslPk:["CT1-AUTH","OWNER-MNT"]){rpslPk updated}}')
+        values = {row['rpslPk']: row['updated'] for row in result['rpslObjects']}
+        return values['CT1-AUTH'], values['OWNER-MNT']
+
+    previous, maintainer = current()
+    checked_time(maintainer, *endpoint.import_windows['AUTH-TEST'])
+    checked_time(previous, *endpoint.import_windows['AUTH-TEST'])
+    modifications = 0
     for address in ['First Road', 'Second Road']:
         text = (f'person: Oracle Contact\naddress: {address}\nphone: +1 202 555 0100\n'
                 'e-mail: oracle@example.invalid\nnic-hdl: CT1-AUTH\nmnt-by: PARENT-MNT\nsource: AUTH-TEST\n')
         payload = {'objects': [{'object_text': text}], 'passwords': ['oracle parent proof']}
         conn = http.client.HTTPConnection(endpoint.address, endpoint.port, timeout=20)
+        start = datetime.now(timezone.utc)
         try:
             conn.request('POST', '/v1/submit/', json.dumps(payload), {
                 'Content-Type': 'application/json', 'Host': f'127.0.0.1:{endpoint.port}'})
@@ -199,6 +217,15 @@ def seed_history(endpoint):
                 raise AssertionError('could not create synthetic history')
         finally:
             conn.close()
+        end = datetime.now(timezone.utc)
+        changed, unchanged = current()
+        if checked_time(changed, start, end) <= checked_time(previous) or unchanged != maintainer:
+            raise AssertionError("the contact must advance without changing its maintainer")
+        if current() != (changed, unchanged):
+            raise AssertionError("authorized write timestamp not stable")
+        previous = changed
+        modifications += 1
+    return modifications
 
 
 def main():
@@ -210,9 +237,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='rirrd-graphql-') as directory:
         work = Path(directory)
         with oracle(work, args.reference_image) as reference, candidate(work, args.binary) as native:
-            for endpoint in [reference, native]:
-                seed_history(endpoint)
-            compare(reference, native, args.report)
+            modifications = {"reference": seed_history(reference), "candidate": seed_history(native)}
+            compare(reference, native, args.report, modifications=modifications)
 
 
 if __name__ == '__main__':

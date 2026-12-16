@@ -1,6 +1,6 @@
 # GraphQL comparison with IRRd 4.5.6
 
-On 16 December 2026 the development server exposed every introspected type,
+On 16 December 2026 the isolated candidate exposed every introspected type,
 field and argument in the pinned [IRRd 4.5.6 schema][schema]. The
 [JSON report](GRAPHQL_456.json) records both extra fields and known value
 differences. These checks exercise a synthetic database. They do not measure
@@ -10,7 +10,7 @@ production capacity or cover every possible stored object.
 | --- | --- |
 | Schema before these changes, `3d0081f` | 4 types, 216 fields and 10 arguments absent |
 | Schema after the changes | 36 upstream types, 513 fields and 40 arguments, zero missing or changed |
-| 19 concrete RPSL classes | 407 matching field results, 19 unavailable `updated` timestamps |
+| 19 concrete RPSL classes | 426 matching field results, including 19 normalized `updated` timestamps |
 | Paired queries | 71 matched, including ten scope or preference cases and eight expected errors |
 | Journal access | 19 denied classes, one empty authorized history and two authorized changes |
 | Page traversal | Three collections, including a suppressed-only result and an extra empty page at the end |
@@ -58,7 +58,7 @@ query Contacts($key: [String!]) {
     ... on RPSLAutNum {
       adminCObjs {
         __typename
-        ... on RPSLContact { nicHdl }
+        ... on RPSLContact { nicHdl updated }
       }
       mntByObjs { rpslPk }
     }
@@ -134,12 +134,65 @@ cannot request [journal history](../operations/GRAPHQL_JOURNAL.md).
   The existing 16 KiB request, depth eight and complexity 24 limits also
   apply.
 
+## Object write times
+
+`updated` is the local UTC time when this registry wrote the object. The
+[IRRd writer][writer] samples the clock per object. The candidate records
+Unix microseconds in the same transaction as the object and its indexes.
+The wire value looks like `2026-12-16 11:02:03.040500+00:00`. Exact
+seconds omit the fractional part. All queries in an operation read the
+same pinned revision, including nested contacts. Selecting a different
+set of fields or an alias has no effect on a row's time.
+
+The comparison checks each server's own clock. Each of the 19 fixture
+timestamps must fall within that source's import window, use IRRd's UTC
+format and match a repeated exact lookup. On each server a nested contact
+must have the same timestamp as its primary-key lookup. Each
+authenticated modification must advance the contact time within the
+measured submission interval and leave the maintainer unchanged. The
+comparison ignores differences in absolute time between the two databases.
+
+### Upgrading an existing registry
+
+- Keep a verified, offline pre-upgrade backup. The optional redb table
+  `object_updated_us_v1` uses the physical source, class and primary key.
+  Opening or verifying a legacy database never creates or populates it.
+  Older rows return null until a real write. An RPSL `last-modified`
+  attribute, a journal serial and a file modification time cannot recover
+  the original local write instant.
+- Snapshot replacements stamp every inserted row. Reconciliation retains
+  times for unchanged objects. Authenticated writes, NRTMv3 and NRTMv4
+  apply changes transactionally. A delete removes the timestamp. Failed
+  batches leave prior times intact. Cursor-only changes and validation
+  reloads leave row times alone. A derived public registry timestamps
+  changes to its own public rows.
+- No bulk migration is needed. For a fully timestamped snapshot-only
+  mirror, import the trusted full snapshot in a fresh offline generation
+  with `import snapshot` and verify it before promotion. Those values
+  reflect the reimport. Preserve the original database. Do not reset
+  authoritative history or signed mirror state to fill nulls. Use the
+  [source recovery guide](../operations/SOURCE_RECOVERY.md) for feeds
+  that need a matching cursor or trusted bootstrap.
+- `database verify` rejects malformed or orphaned timestamps.
+  [Repacking](../operations/STORAGE_MAINTENANCE.md) copies and verifies
+  existing values, including partially populated tables. Older writers
+  cannot maintain this table and older repackers reject unknown tables.
+  To roll back, restore the original backup and account for any subsequent
+  writes before resuming updates.
+
+A Linux test imported 100,000 alternating `TEST` route and route6 objects
+for AS64496 into an empty database. The 50,000 IPv4 /24s started at
+`10.0.0.0/24` and the 50,000 IPv6 /48s at `2001:db8::/48`, each in
+ascending network order. `database stats` reported 2,315 leaf and 74
+branch pages of 4,096 bytes for timestamps, or 9.33 MiB including free
+space in those pages. Key lengths and insertion order affect this cost.
+Measure the staged database before promotion.
+
 ## Remaining differences
 
-The local mirror format has no trustworthy per-record write time. `updated`
-returns null on the imported fixture. A validator that was never configured
-reports ordinary route status `not_found`. A configured validator with no
-current publication reports null for routes in report-only mode. See
+A validator that was never configured reports ordinary route status
+`not_found`. A configured validator with no current publication reports
+null for routes in report-only mode. See
 [RPKI query behavior](RPKI_QUERY_STATUS.md) for stale filtered requests.
 The paired fixture has no validator publication, so non-empty valid and
 invalid sets, expiry and reload use separate Rust tests.
@@ -169,6 +222,7 @@ python3 tools/oracle/run_graphql_parity.py \
   --reference-image graphql-build-reference:latest \
   --binary target/debug/rust-irrd --report /tmp/graphql-456.json
 cargo test --locked -j2 graphql -- --test-threads=2
+cargo test --locked -j2 object_times -- --test-threads=2
 ```
 
 The [runner](../../tools/oracle/run_graphql_parity.py) checks reference
@@ -180,6 +234,7 @@ makes two fixture-only authenticated contact changes on each disposable
 service, compares HTTP results and removes its own project and volumes.
 It requires no production credentials, live registry data or public peers.
 
+[writer]: https://github.com/irrdnet/irrd/blob/9ed2efcd952c34b60cacd4b24c0df06f60774e32/irrd/storage/database_handler.py#L297-L315
 [schema]: https://github.com/irrdnet/irrd/blob/9ed2efcd952c34b60cacd4b24c0df06f60774e32/irrd/server/graphql/schema_generator.py
 [resolvers]: https://github.com/irrdnet/irrd/blob/9ed2efcd952c34b60cacd4b24c0df06f60774e32/irrd/server/graphql/schema_builder.py
 [manual]: https://irrd.readthedocs.io/en/stable/users/queries/graphql/

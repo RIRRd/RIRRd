@@ -43,6 +43,8 @@ table types and uncompressed RPSL representation. It copies **every key/value**
 of every supported application table, including:
 
 - Original object text and every lookup index/class count.
+- Local [object write times](../compatibility/GRAPHQL_456.md#upgrading-an-existing-registry)
+  where available. Repacking preserves missing times on legacy rows.
 - Mirror cursors and class filters, NRTMv3 journals and authoritative serials.
 - Signed NRTMv4 client state, authoritative audit history and protected names.
 

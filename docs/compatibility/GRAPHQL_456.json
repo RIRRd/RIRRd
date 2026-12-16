@@ -24,29 +24,19 @@
   ],
   "objects": {
     "checked": 426,
-    "matching": 407,
-    "unavailable_timestamp_count": 19,
-    "intentional": [
-      "RPSLAsBlock.updated",
-      "RPSLAsSet.updated",
-      "RPSLAutNum.updated",
-      "RPSLDomain.updated",
-      "RPSLFilterSet.updated",
-      "RPSLInet6Num.updated",
-      "RPSLInetRtr.updated",
-      "RPSLInetnum.updated",
-      "RPSLIrt.updated",
-      "RPSLKeyCert.updated",
-      "RPSLMntner.updated",
-      "RPSLOrganisation.updated",
-      "RPSLPeeringSet.updated",
-      "RPSLPerson.updated",
-      "RPSLRole.updated",
-      "RPSLRoute.updated",
-      "RPSLRoute6.updated",
-      "RPSLRouteSet.updated",
-      "RPSLRtrSet.updated"
-    ],
+    "matching": 426,
+    "unavailable_timestamp_count": 0,
+    "updated": {
+      "stable_utc_timestamps_per_server": 19,
+      "nested_contact_matches_exact": true,
+      "inside_source_import_window": true,
+      "normalized": "independent local write instants",
+      "verified_modifications": {
+        "reference": 2,
+        "candidate": 2
+      }
+    },
+    "intentional": [],
     "differences": []
   },
   "queries": {

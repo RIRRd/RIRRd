@@ -4,7 +4,7 @@ import argparse
 import http.client
 import ipaddress
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -48,6 +48,7 @@ class Endpoint:
         self.port = parts.port
         self.reference = reference
         self.version = None
+        self.import_windows = {}
 
     def request(self, query, variables=None):
         connection = http.client.HTTPConnection(self.address, self.port, timeout=15)
@@ -137,10 +138,23 @@ def text_attributes(text):
     return pairs
 
 
+def checked_time(value, earliest=None, latest=None):
+    if not isinstance(value, str):
+        raise AssertionError("expected an updated time on a freshly imported object")
+    stamp = datetime.fromisoformat(value)
+    if str(stamp) != value or stamp.utcoffset() != timedelta(0):
+        raise AssertionError(("unexpected IRRd UTC timestamp", value))
+    if earliest is not None and stamp < earliest:
+        raise AssertionError("object predates the measured write")
+    if stamp > (latest or datetime.now(timezone.utc)):
+        raise AssertionError("object timestamp is later than the measured write")
+    return stamp
+
+
 def compare_objects(reference, candidate, upstream):
     fields = 0
     differences = []
-    intentional = []
+    timestamps = [{}, {}]
     for typename, (source, pk) in sorted(OBJECTS.items()):
         names = upstream[typename]["fields"]
         simple = [field for field in names if field != "journal" and not field.endswith("Objs")]
@@ -166,8 +180,16 @@ def compare_objects(reference, candidate, upstream):
                 fields += 1
                 identity = typename + "." + field
                 left, right = [row[field] for row in data]
-                if field == "updated" and left and right is None:
-                    intentional.append(identity)
+                if field == "updated":
+                    # Independent databases write at different instants. Validate
+                    # both clocks against the actual fixture import interval.
+                    for index, (endpoint, value) in enumerate(zip([reference, candidate], [left, right])):
+                        checked_time(value, *endpoint.import_windows.get(source, ()))
+                        repeat = endpoint.execute(objects("sources:" + json.dumps(source),
+                                                          "rpslPk:" + json.dumps(pk), "at:updated"))
+                        if repeat["rpslObjects"] != [{"at": value}]:
+                            raise AssertionError((identity, "row time changed on read"))
+                        timestamps[index][typename] = value
                     continue
                 if field == "objectText":
                     if any(line.lower().startswith("auth:") for line in right.splitlines()):
@@ -175,11 +197,28 @@ def compare_objects(reference, candidate, upstream):
                     left, right = text_attributes(left), text_attributes(right)
                 if left != right:
                     differences.append({"field": identity, "reference": left, "candidate": right})
+    for endpoint, times in zip([reference, candidate], timestamps):
+        if set(times) != set(OBJECTS):
+            raise AssertionError("missing updated field for a class")
+        query = ('{rpslObjects(sources:"QUERY-LOOKUP",rpslPk:"AS64496"){...on RPSLAutNum'
+                 '{adminCObjs{...on RPSLContact{nicHdl updated}}}}}')
+        rows = endpoint.execute(query)['rpslObjects']
+        if rows != [{"adminCObjs": [{"nicHdl": "OP1-EXAMPLE", "updated": times["RPSLPerson"]}]}]:
+            raise AssertionError("nested contact timestamp differs from its exact lookup")
     return {
         "checked": fields,
-        "matching": fields - len(intentional) - len(differences),
-        "unavailable_timestamp_count": len(intentional),
-        "intentional": intentional,
+        "matching": fields - len(differences),
+        "unavailable_timestamp_count": len(OBJECTS) - len(timestamps[1]),
+        "updated": {
+            "stable_utc_timestamps_per_server": len(timestamps[0]),
+            "nested_contact_matches_exact": True,
+            "inside_source_import_window": all(
+                source in endpoint.import_windows
+                for endpoint in (reference, candidate) for source, _ in OBJECTS.values()
+            ),
+            "normalized": "independent local write instants",
+        },
+        "intentional": [],
         "differences": differences,
     }
 
@@ -396,7 +435,7 @@ def main():
     compare(reference, candidate, args.report, args.schema_only)
 
 
-def compare(reference, candidate, report_file, schema_only=False):
+def compare(reference, candidate, report_file, schema_only=False, modifications=None):
     upstream, native = schema(reference), schema(candidate)
     if reference.version != "IRRd 4.5.6" or set(upstream["RPSLObject"]["possibleTypes"]) != set(OBJECTS):
         raise AssertionError("requires the pinned IRRd 4.5.6 oracle and complete fixture coverage")
@@ -413,6 +452,8 @@ def compare(reference, candidate, report_file, schema_only=False):
     }
     if not schema_only:
         report["objects"] = compare_objects(reference, candidate, upstream)
+        if modifications is not None:
+            report["objects"]["updated"]["verified_modifications"] = modifications
         report["queries"] = comparisons(reference, candidate)
         report["journal"] = journal(reference, candidate)
         report["pagination"] = pagination(reference, candidate)
