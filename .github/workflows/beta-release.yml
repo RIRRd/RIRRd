@@ -44,6 +44,9 @@ jobs:
           with open('Cargo.toml','rb') as f: version=tomllib.load(f)['package']['version']
           assert os.environ['GITHUB_REF_NAME']=='v'+version
           assert '-beta.' in version
+          from pathlib import Path
+          assert (Path('docs/releases')/f'v{version}.md').stat().st_size > 0
+          assert f'version={version}' in Path('tools/install.sh').read_text().splitlines()
           PY
   packages:
     needs: verify
@@ -54,6 +57,9 @@ jobs:
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Download verified native artifacts
@@ -73,18 +79,35 @@ jobs:
           cp tools/install.sh release-assets/install.sh
           cd release-assets
           sha256sum ./*.deb ./*.rpm ./install.sh > SHA256SUMS
+      - name: Sign verified assets and the manifest with GitHub Actions
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'release-assets/*'
+      - name: Check the attested tag, workflow, revision and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          bash tools/release/verify-provenance.sh release-assets "$BUNDLE"
+          cp "$BUNDLE" release-assets/provenance.sigstore.json
       - name: Publish an explicit prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          sed "s|](\\.\\./|](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/|g" \
+            "docs/releases/$TAG.md" > "$RUNNER_TEMP/release-notes.md"
           gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --prerelease --title "RIRRd $TAG — beta" \
-            --notes-file "docs/releases/$TAG.md"
+            --notes-file "$RUNNER_TEMP/release-notes.md"
       - name: Verify published names and server-side SHA-256 digests
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/published-assets.json"
-          python3 tools/release/check-assets.py release-assets/SHA256SUMS "$RUNNER_TEMP/published-assets.json"
+          python3 tools/release/check-assets.py release-assets/SHA256SUMS "$RUNNER_TEMP/published-assets.json" --bundle release-assets/provenance.sigstore.json
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/public"
+          diff -qr release-assets "$RUNNER_TEMP/public"
+          bash tools/release/verify-provenance.sh "$RUNNER_TEMP/public" "$RUNNER_TEMP/public/provenance.sigstore.json"

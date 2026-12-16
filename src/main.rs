@@ -1,30 +1,44 @@
 #![forbid(unsafe_code)]
 
+mod accounts;
 mod authoritative;
 mod authoritative_validation;
 mod backup;
+mod bgp;
 mod config;
 mod dashboard;
+mod delivery;
 mod graphql;
 mod import;
 mod irr_api;
 mod legacy_md5;
+mod mail_intake;
 mod maintainer_auth;
 mod mirror_worker;
 mod nrtm3;
 mod nrtm4;
 mod nrtm4_apply;
 mod nrtm4_local;
+mod nrtm4_publish;
 mod nrtm4_records;
 mod nrtm4_remote;
 mod nrtm4_state;
 mod nrtm_client;
+mod offline_mail;
+mod operations;
+mod prefix_lists;
 mod public_http;
 mod query_sources;
+mod ris_history;
 mod route_policy;
+mod rov_filter;
+mod rpki;
 mod rpsl;
 mod scope;
 mod sets;
+mod signed_update;
+mod snapshot_control;
+mod source_fetch;
 mod storage;
 mod submission_http;
 mod whois;
@@ -56,6 +70,9 @@ use crate::{config::Config, route_policy::RoutePolicy, storage::Store};
 struct Cli {
     #[arg(long, global = true, default_value = "irrd.toml")]
     config: PathBuf,
+    /// Optional independent RPKI settings for a managed IRR generation.
+    #[arg(long, global = true)]
+    rpki_config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -76,9 +93,84 @@ fn database_file_usage(path: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"apparent_bytes":metadata.len(),"allocated_bytes":allocated_bytes}))
 }
 
+#[derive(clap::Args)]
+struct AuthorityServices {
+    /// Private loopback account UI, on its own listener.
+    #[arg(long, requires = "account_outbox")]
+    account_listen: Option<SocketAddr>,
+    /// Existing private directory for account verification messages.
+    #[arg(long, requires = "account_listen")]
+    account_outbox: Option<PathBuf>,
+    #[command(flatten)]
+    mail: Option<mail_intake::Options>,
+}
+
+impl AuthorityServices {
+    fn check(&self, config: &Config) -> Result<()> {
+        if let Some(options) = &self.mail {
+            mail_intake::check(config, options)?;
+        }
+        if let Some(address) = self.account_listen {
+            ensure!(
+                address.ip().is_loopback()
+                    && address.port() != 0
+                    && config.accounts.is_some()
+                    && config.http_authoritative_updates
+                    && config
+                        .http_listen
+                        .is_some_and(|a| a.ip().is_loopback() && a != address)
+                    && !config.http_public_queries,
+                "account portal requires a dedicated loopback port, accounts and private updates"
+            );
+            let outbox = self
+                .account_outbox
+                .as_ref()
+                .context("missing account outbox")?;
+            delivery::check_directory(outbox)?;
+            if let Some(inbox) = self.mail.as_ref().and_then(|m| m.mail_inbox.as_ref()) {
+                let inbox = inbox.canonicalize()?;
+                let outbox = outbox.canonicalize()?;
+                ensure!(
+                    !inbox.starts_with(&outbox) && !outbox.starts_with(inbox),
+                    "separate incoming and outgoing mail directories required"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect a local, digest-pinned RIPE RIS Live history against raw BGP UPDATEs.
+    InspectRis(ris_history::Args),
+    /// Manage optional private operator accounts and scoped HTTP credentials.
+    Account {
+        #[command(subcommand)]
+        command: accounts::Command,
+    },
+    /// Maintain and query validated route origin data independently of IRR writes.
+    Rpki {
+        #[command(subcommand)]
+        command: rpki::Command,
+    },
+    /// Transfer a private notification queue to a trusted local SMTP server.
+    MailDeliver(delivery::Options),
     Server {
+        #[command(flatten)]
+        authority: Box<AuthorityServices>,
+        /// Separate bcrypt file enabling private operator submissions.
+        #[arg(long)]
+        authoritative_override_hash_file: Option<PathBuf>,
+        /// Private bcrypt override file for /v1/suspension/ only.
+        #[arg(long)]
+        suspension_hash_file: Option<PathBuf>,
+        /// Enable native read-only HTTP prefix-list and AS-path generation.
+        #[arg(long)]
+        prefix_lists: bool,
+        /// Suppress RPKI-invalid registrations in public read queries.
+        #[arg(long)]
+        rpki_rov_filter: bool,
         /// Build a separate verified candidate from a stable read snapshot while serving.
         #[arg(long)]
         repack_to: Option<PathBuf>,
@@ -106,6 +198,32 @@ enum Command {
         #[command(subcommand)]
         command: SourceCommand,
     },
+    /// Verify one offline PGP/MIME or inline signed update and spool local notification metadata.
+    MailUpdate {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        file: PathBuf,
+        /// Existing private directory. No messages are transmitted.
+        #[arg(long)]
+        spool: PathBuf,
+        #[arg(long)]
+        delete: bool,
+    },
+    /// Apply one offline update using an explicitly delegated OpenPGP signing key.
+    SignedUpdate {
+        #[arg(long)]
+        source: String,
+        /// Exact signed request including headers and one RPSL record.
+        #[arg(long)]
+        file: PathBuf,
+        /// One binary detached v4 signature.
+        #[arg(long)]
+        signature: PathBuf,
+        /// Require the signed action to be deletion.
+        #[arg(long)]
+        delete: bool,
+    },
     /// Apply an offline, maintainer-authenticated RPSL submission.
     Update {
         #[arg(long)]
@@ -115,11 +233,41 @@ enum Command {
         /// Treat every record in the file as a deletion.
         #[arg(long)]
         delete: bool,
+        /// Permanently revoke a single active key-cert using one binary OpenPGP revocation signature.
+        #[arg(long, requires = "delete")]
+        revocation: Option<PathBuf>,
     },
 }
 
 #[derive(Subcommand)]
 enum SourceCommand {
+    /// Publish signed redacted NRTMv4 files locally from an offline registry.
+    PublishNrtm4(nrtm4_publish::Options),
+    /// Fetch ordered public HTTPS snapshot pieces without opening a registry.
+    FetchSnapshots {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long = "url", required = true)]
+        urls: Vec<String>,
+        #[arg(long, default_value_t = 268_435_456, value_parser = clap::value_parser!(u64).range(1..=1_073_741_824))]
+        max_file_bytes: u64,
+        #[arg(long, default_value_t = 1_073_741_824, value_parser = clap::value_parser!(u64).range(1..=17_179_869_184))]
+        max_total_bytes: u64,
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
+        parallel: u8,
+    },
+
+    /// Reconcile a trusted snapshot through the running daemon's private Unix socket.
+    ReconcileSnapshot {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..=7200))]
+        timeout_seconds: u64,
+    },
     /// Apply a signed NRTMv4 snapshot or delta chain from local files.
     ApplyNrtm4 {
         #[arg(long)]
@@ -227,6 +375,14 @@ enum ExportCommand {
 #[derive(Subcommand)]
 enum DatabaseCommand {
     Verify,
+    /// Materialize a public, locally journalled view into a separate offline database.
+    Project {
+        #[arg(long)]
+        file: PathBuf,
+        /// Also derive the RPKI pseudo-source from the current validated export.
+        #[arg(long)]
+        include_rpki: bool,
+    },
     /// Report offline storage use by table; does not replace integrity checks.
     Stats,
     /// Repack an offline registry into a new, verified file without replacing it.
@@ -272,6 +428,18 @@ enum ImportCommand {
         /// Acknowledge replacement of an authoritative source by a trusted operator.
         #[arg(long)]
         authoritative_restore: bool,
+        /// Reconcile a snapshot-only source offline, retaining unchanged records.
+        #[arg(long, conflicts_with = "authoritative_restore")]
+        reconcile: bool,
+        /// Keep this exact filtered NRTMv3 cursor during a bounded offline correction.
+        #[arg(long, requires_all = ["reconcile", "repair_max_changes", "acknowledge_same_serial_repair"], value_parser = clap::value_parser!(u64).range(1..))]
+        repair_nrtm3_serial: Option<u64>,
+        /// Maximum inserted, modified and deleted objects in a same-serial correction.
+        #[arg(long, requires = "repair_nrtm3_serial", value_parser = clap::value_parser!(u64).range(1..=4096))]
+        repair_max_changes: Option<u64>,
+        /// Acknowledge independently proven snapshot drift at an unchanged upstream cursor.
+        #[arg(long, requires_all = ["reconcile", "repair_nrtm3_serial", "repair_max_changes"])]
+        acknowledge_same_serial_repair: bool,
         /// Last serial published elsewhere, for rebuilding an older authoritative copy.
         #[arg(long, requires = "authoritative_restore")]
         serial_floor: Option<u64>,
@@ -287,8 +455,110 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    let config = Config::load(&cli.config)?;
+    if let Command::MailDeliver(options) = cli.command {
+        return delivery::run(options);
+    }
+    if let Command::Source {
+        command:
+            SourceCommand::FetchSnapshots {
+                output,
+                urls,
+                max_file_bytes,
+                max_total_bytes,
+                timeout_seconds,
+                parallel,
+            },
+    } = &cli.command
+    {
+        let report = source_fetch::fetch(
+            urls,
+            output,
+            source_fetch::Limits {
+                max_file_bytes: *max_file_bytes,
+                max_total_bytes: *max_total_bytes,
+                timeout: Duration::from_secs(*timeout_seconds),
+                parallel: usize::from(*parallel),
+            },
+        );
+        return match report {
+            Ok(report) => {
+                println!("{}", serde_json::to_string(&report)?);
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("{}", serde_json::to_string(&error)?);
+                Err(error.into())
+            }
+        };
+    }
+    let mut config = Config::load(&cli.config)?;
+    if let Some(path) = cli.rpki_config {
+        ensure!(
+            config.rpki.is_none(),
+            "specify either [rpki] or --rpki-config"
+        );
+        let settings: rpki::Config =
+            toml::from_str(&fs::read_to_string(&path)?).context("invalid RPKI settings")?;
+        settings.check(&config.database)?;
+        config.rpki = Some(settings);
+    }
+    ensure!(
+        config.authoritative_rpki_sources.is_empty() || config.rpki.is_some(),
+        "authoritative_rpki_sources requires [rpki] or --rpki-config"
+    );
+    if matches!(cli.command, Command::Config { .. }) {
+        ensure!(
+            !config.rpki_rov_filter || config.rpki.is_some(),
+            "rpki_rov_filter requires [rpki] or --rpki-config"
+        );
+    }
     match cli.command {
+        Command::MailDeliver(_) => unreachable!(),
+        Command::Account { command } => accounts::run(&config, command)?,
+        Command::Source {
+            command: SourceCommand::FetchSnapshots { .. },
+        } => {
+            anyhow::bail!("snapshot fetch dispatch was not completed")
+        }
+
+        Command::InspectRis(args) => {
+            println!("{}", ris_history::inspect(args, config.rpki.as_ref())?)
+        }
+        Command::Rpki { command } => rpki::execute(
+            config.rpki.as_ref().context("configure [rpki] first")?,
+            command,
+        )?,
+
+        Command::Source {
+            command:
+                SourceCommand::ReconcileSnapshot {
+                    source,
+                    file,
+                    timeout_seconds,
+                },
+        } => {
+            ensure!(
+                config.snapshot_only(&source),
+                "online snapshots require a configured snapshot-only mirror source"
+            );
+            let socket = config
+                .snapshot_control_socket
+                .as_deref()
+                .context("snapshot_control_socket is not configured")?;
+            let report = snapshot_control::request(
+                socket,
+                &source,
+                &file,
+                config.max_snapshot_bytes,
+                Duration::from_secs(timeout_seconds),
+            )?;
+            println!("{report}");
+        }
+        Command::Source {
+            command: SourceCommand::PublishNrtm4(options),
+        } => {
+            println!("{}", nrtm4_publish::run(&config, options)?);
+        }
         Command::Source {
             command:
                 SourceCommand::ApplyNrtm4 {
@@ -376,6 +646,14 @@ fn main() -> Result<()> {
             println!("configuration valid");
         }
         Command::Database {
+            command: DatabaseCommand::Project { file, include_rpki },
+        } => {
+            println!(
+                "{}",
+                storage::projection::project(&config, &file, include_rpki)?
+            );
+        }
+        Command::Database {
             command: DatabaseCommand::Verify,
         } => {
             let objects =
@@ -455,33 +733,130 @@ fn main() -> Result<()> {
                     source,
                     file,
                     authoritative_restore,
+                    reconcile,
+                    repair_nrtm3_serial,
+                    repair_max_changes,
+                    acknowledge_same_serial_repair,
                     serial_floor,
                 },
         } => {
             ensure!(config.sources.contains(&source), "source is not configured");
             ensure!(
+                !config.nrtm4_sync.contains_key(&source),
+                "scheduled NRTMv4 sources cannot import generic snapshots"
+            );
+            ensure!(
                 config.authoritative_sources.contains(&source) == authoritative_restore,
                 "authoritative sources require --authoritative-restore for snapshot replacement"
             );
+            let repair_classes = if repair_nrtm3_serial.is_some() {
+                ensure!(
+                    acknowledge_same_serial_repair && reconcile,
+                    "same-serial repair requires explicit acknowledgement and reconciliation"
+                );
+                ensure!(
+                    !config.nrtm3_serve.contains_key(&source),
+                    "same-serial repair cannot alter a source serving downstream NRTM"
+                );
+                let mirror = config
+                    .nrtm3_sync
+                    .get(&source)
+                    .context("same-serial repair requires a configured filtered mirror")?;
+                ensure!(
+                    !mirror.object_class_filter.is_empty(),
+                    "same-serial repair requires explicit configured retained classes"
+                );
+                Some(mirror.object_class_filter.clone())
+            } else {
+                None
+            };
             let start = Instant::now();
             let records = import::snapshot(&file, config.max_snapshot_bytes)?;
-            let store = Store::open_with_cache(&config.database, config.database_cache_bytes())?;
-            let objects = if authoritative_restore {
+            let store = if repair_nrtm3_serial.is_some() {
+                Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?
+            } else {
+                Store::open_with_cache(&config.database, config.database_cache_bytes())?
+            };
+            let mut changes = None;
+            let objects = if let Some(serial) = repair_nrtm3_serial {
+                let report = store.repair_nrtm3_snapshot(
+                    &source,
+                    serial,
+                    repair_classes
+                        .as_ref()
+                        .context("missing repair source policy")?,
+                    repair_max_changes.context("missing repair change budget")?,
+                    records,
+                )?;
+                let objects = report.objects;
+                changes = Some(report);
+                objects
+            } else if authoritative_restore {
                 store.replace_authoritative_source(&source, records, serial_floor)?
+            } else if reconcile {
+                let report = store.reconcile_snapshot(&source, records)?;
+                let objects = report.objects;
+                changes = Some(report);
+                objects
             } else {
                 store.replace_source(&source, records)?
             };
-            println!(
-                "{}",
-                serde_json::json!({
-                    "source": source, "objects": objects, "elapsed_seconds": start.elapsed().as_secs_f64()
-                })
-            );
+            let mut result = serde_json::json!({
+                "source": source, "objects": objects, "elapsed_seconds": start.elapsed().as_secs_f64()
+            });
+            if let Some(report) = changes {
+                let values = serde_json::to_value(report)?;
+                result
+                    .as_object_mut()
+                    .context("invalid reconciliation result")?
+                    .extend(
+                        values
+                            .as_object()
+                            .context("invalid reconciliation report")?
+                            .clone(),
+                    );
+            }
+            if let Some(serial) = repair_nrtm3_serial {
+                result["repaired_serial"] = serial.into();
+            }
+            println!("{result}");
         }
+
         Command::Server {
+            authority,
+            authoritative_override_hash_file,
+            suspension_hash_file,
+            prefix_lists,
+            rpki_rov_filter,
             repack_to,
             repack_cache_mib,
         } => {
+            authority.check(&config)?;
+            let suspension = if let Some(file) = suspension_hash_file {
+                ensure!(
+                    config.http_authoritative_updates
+                        && !config.http_public_queries
+                        && config.http_listen.is_some_and(|a| a.ip().is_loopback()),
+                    "suspension requires private authoritative HTTP"
+                );
+                Some(submission_http::load_hash(&file)?)
+            } else {
+                None
+            };
+            let operator = submission_http::load_operator(
+                &config,
+                authoritative_override_hash_file.as_deref(),
+                suspension.as_deref(),
+            )?;
+            config.rpki_rov_filter |= rpki_rov_filter;
+            ensure!(
+                !config.rpki_rov_filter || config.rpki.is_some(),
+                "rpki_rov_filter requires [rpki] or --rpki-config"
+            );
+            if prefix_lists {
+                config.prefix_lists.enabled = true;
+                config.check_prefix_lists()?;
+            }
             let maintenance = repack_to
                 .map(|path| -> Result<_> {
                     backup::require_absent(&path)?;
@@ -499,8 +874,15 @@ fn main() -> Result<()> {
                     &config.database,
                     config.database_cache_bytes(),
                 )?
+                .with_suspension(suspension)
+                .with_authoritative_override(operator)
+                .with_accounts(config.accounts.clone(), &config.database)
+                .with_key_lifecycle(config.key_lifecycle_sources.clone())
                 .with_legacy_md5_sources(config.legacy_md5_sources.clone())
-                .with_route_policy(route_policy),
+                .with_query_policy(crate::storage::policy::Policy::load(&config)?)
+                .with_route_policy(route_policy)
+                .with_rpki(config.rpki.is_some())
+                .with_rpki_filter(config.rpki_rov_filter),
             );
             let mut runtime = tokio::runtime::Builder::new_multi_thread();
             if let Some(threads) = config.worker_threads {
@@ -509,10 +891,12 @@ fn main() -> Result<()> {
             if let Some(threads) = config.max_blocking_threads {
                 runtime.max_blocking_threads(threads);
             }
-            runtime
-                .enable_all()
-                .build()?
-                .block_on(serve(config, store, maintenance))?;
+            runtime.enable_all().build()?.block_on(serve(
+                config,
+                store,
+                maintenance,
+                *authority,
+            ))?;
         }
         Command::Export {
             command:
@@ -586,6 +970,10 @@ fn main() -> Result<()> {
                 !config.authoritative_sources.contains(&source),
                 "source is authoritative"
             );
+            ensure!(
+                !config.nrtm4_sync.contains_key(&source),
+                "scheduled NRTMv4 sources cannot receive NRTMv3 updates"
+            );
             let store = open_source(&config, &source)?;
             let input = BufReader::new(File::open(file).context("opening NRTMv3 transcript")?);
             let serial = apply_nrtm3(
@@ -610,6 +998,10 @@ fn main() -> Result<()> {
             ensure!(
                 !config.authoritative_sources.contains(&source),
                 "source is authoritative"
+            );
+            ensure!(
+                !config.nrtm4_sync.contains_key(&source),
+                "scheduled NRTMv4 sources cannot receive NRTMv3 updates"
             );
             let store = open_source(&config, &source)?;
             let committed = store.source_serial(&source)?;
@@ -688,10 +1080,40 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::MailUpdate {
+            source,
+            file,
+            spool,
+            delete,
+        } => {
+            let request =
+                signed_update::Request::read_mail(&config, &source, &file, &spool, delete)?;
+            let store =
+                open_update_store(&config, &source, std::slice::from_ref(request.change()))?;
+            store.apply_signed_update(request)?;
+            println!(
+                "{}",
+                serde_json::json!({"source":source,"changed":1,"spooled":true})
+            );
+        }
+        Command::SignedUpdate {
+            source,
+            file,
+            signature,
+            delete,
+        } => {
+            let request =
+                signed_update::Request::read(&config, &source, &file, &signature, delete)?;
+            let store =
+                open_update_store(&config, &source, std::slice::from_ref(request.change()))?;
+            store.apply_signed_update(request)?;
+            println!("{}", serde_json::json!({ "source": source, "changed": 1 }));
+        }
         Command::Update {
             source,
             file,
             delete,
+            revocation,
         } => {
             ensure!(
                 config.authoritative_sources.contains(&source),
@@ -711,9 +1133,14 @@ fn main() -> Result<()> {
                 });
             }
             let passwords = read_update_passwords()?;
-            let route_policy = RoutePolicy::load(&config)?;
-            let store = open_source(&config, &source)?.with_route_policy(route_policy);
-            let changed = store.apply_authoritative(&source, changes, &passwords)?;
+            let store = open_update_store(&config, &source, &changes)?;
+            let changed = if let Some(path) = revocation {
+                let signature = signed_update::read_bounded(&path, 2048)?;
+                store.apply_key_revocation(&source, changes, &passwords, &signature)?;
+                1
+            } else {
+                store.apply_authoritative(&source, changes, &passwords)?
+            };
             println!(
                 "{}",
                 serde_json::json!({ "source": source, "changed": changed })
@@ -721,6 +1148,28 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn open_update_store(
+    config: &Config,
+    source: &str,
+    changes: &[authoritative::Change],
+) -> Result<Store> {
+    let route_policy = RoutePolicy::load(config)?;
+    let store = open_source(config, source)?.with_route_policy(route_policy);
+    if config.authoritative_rpki_sources.contains(source)
+        && changes.iter().any(|change| {
+            matches!(change, authoritative::Change::Upsert(object)
+            if matches!(object.class.as_str(),"route"|"route6"))
+        })
+    {
+        let cfg = config
+            .rpki
+            .as_ref()
+            .context("missing authoritative RPKI configuration")?;
+        store.publish_rpki(Some(Arc::new(rpki::read_snapshot(cfg)?)));
+    }
+    Ok(store)
 }
 
 fn read_update_passwords() -> Result<Zeroizing<Vec<String>>> {
@@ -771,6 +1220,7 @@ fn open_source(config: &Config, source: &str) -> Result<Store> {
     );
     Ok(
         Store::open_for_service_with_cache(&config.database, config.database_cache_bytes())?
+            .with_key_lifecycle(config.key_lifecycle_sources.clone())
             .with_legacy_md5_sources(config.legacy_md5_sources.clone()),
     )
 }
@@ -797,7 +1247,11 @@ async fn serve(
     config: Config,
     store: Arc<Store>,
     maintenance: Option<(PathBuf, usize)>,
+    authority: AuthorityServices,
 ) -> Result<()> {
+    for (source, mirror) in &config.nrtm4_sync {
+        mirror_worker::v4::validate_start(&store, source, mirror)?;
+    }
     let whois = TcpListener::bind(config.listen)
         .await
         .context("binding WHOIS")?;
@@ -809,8 +1263,57 @@ async fn serve(
         ),
         None => None,
     };
+    #[cfg(unix)]
+    let snapshot_listener = config
+        .snapshot_control_socket
+        .as_deref()
+        .map(snapshot_control::bind)
+        .transpose()?;
+    let bgp_cancel = tokio_util::sync::CancellationToken::new();
+    let _bgp_guard = bgp_cancel.clone().drop_guard();
+    if let Some(collector) = &config.bgp {
+        collector.start(&store, bgp_cancel.clone())?;
+    }
     let (stop, stopped) = watch::channel(false);
     let mut services = JoinSet::new();
+    if let Some((address, outbox)) = authority.account_listen.zip(authority.account_outbox) {
+        services.spawn(accounts::serve_portal(
+            &config,
+            store.clone(),
+            address,
+            outbox,
+            stopped.clone(),
+        ));
+    }
+    if let Some(options) = authority.mail {
+        services.spawn(mail_intake::serve(
+            &config,
+            store.clone(),
+            options,
+            stopped.clone(),
+        ));
+    }
+    if let Some(rpki) = config.rpki.clone() {
+        services.spawn(crate::rpki::serve(rpki, store.clone(), stopped.clone()));
+    }
+    #[cfg(unix)]
+    if let Some(listener) = snapshot_listener {
+        let sources = config
+            .sources
+            .iter()
+            .filter(|source| config.snapshot_only(source))
+            .cloned()
+            .collect();
+        services.spawn(snapshot_control::serve(
+            listener,
+            store.clone(),
+            sources,
+            config.database.clone(),
+            config.max_snapshot_bytes,
+            config.snapshot_control_reserve_bytes,
+            stopped.clone(),
+        ));
+    }
     let mut peer_slots = HashMap::new();
     for (source, mirror) in &config.nrtm3_sync {
         let slots = peer_slots
@@ -826,6 +1329,22 @@ async fn serve(
             slots,
             stopped.clone(),
         ));
+    }
+    if !config.nrtm4_sync.is_empty() {
+        // A snapshot may be large. Admit one v4 download/verification/apply
+        // sequence globally, separately from the lighter v3 peer limits.
+        let admission = Arc::new(Semaphore::new(1));
+        for (source, mirror) in &config.nrtm4_sync {
+            services.spawn(mirror_worker::v4::run(
+                store.clone(),
+                source.clone(),
+                mirror.clone(),
+                config.max_snapshot_bytes,
+                Duration::from_secs(config.io_timeout_seconds.min(30)),
+                admission.clone(),
+                stopped.clone(),
+            ));
+        }
     }
     if let Some(http) = http {
         let store = store.clone();
@@ -849,7 +1368,9 @@ async fn serve(
                 timeout,
                 whois_sources: config.http_whois_sources.clone(),
                 public_queries: config.http_public_queries,
+                journal_sources: config.graphql_journal_sources.clone(),
                 public_policy: config.http_public_policy,
+                prefix_lists: config.prefix_lists.clone(),
                 dashboard: dashboard::Metadata {
                     mode: "live",
                     version: env!("CARGO_PKG_VERSION"),
@@ -896,6 +1417,7 @@ async fn serve(
         },
     };
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    bgp_cancel.cancel();
     let _ = stop.send(true);
     while let Some(service) = services.join_next().await {
         result = result.and_then(|()| service?);

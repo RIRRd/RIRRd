@@ -1,0 +1,9 @@
+database = "/tmp/registry.redb"
+sources = ["DECOY", "EXAMPLE"]
+listen = "127.0.0.1:4343"
+database_cache_mib = 8
+worker_threads = 1
+max_blocking_threads = 2
+max_connections = 8
+io_timeout_seconds = 3
+max_snapshot_bytes = 65536

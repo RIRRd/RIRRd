@@ -60,3 +60,27 @@ condition = "AND"
 paths = ['''(^|/)tools/oracle/query_scope_fixture\.py$''']
 regexTarget = "match"
 regexes = ['''^key-cert: PGPKEY-A1B2C3D4\\n$''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Synthetic RPSL public key ID from tests/fixtures/key-cert-public.json"
+condition = "AND"
+paths = ['''(^|/)tests/authoritative_allocations\.rs$''', '''(^|/)src/authoritative_validation/key_cert\.rs$''', '''(^|/)src/storage_key_lifecycle\.rs$''']
+regexTarget = "match"
+regexes = ['''^key-cert: PGPKEY-0783A18D(?:\\n|")$''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Two identical synthetic public PGP IDs used for the suspension comparison"
+condition = "AND"
+paths = ['''(^|/)src/storage_suspension\.rs$''', '''(^|/)tools/oracle/suspension_case\.py$''']
+regexTarget = "line"
+regexes = ['''^\s*"mntner: [AB]-MNT\\nmnt-by: [AB]-MNT\\nauth: PGPKEY-12345678(?:\\n)?",\s*$''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Exact rejected key-cert object in operator policy tests"
+condition = "AND"
+paths = ['''(^|/)src/submission_operator_tests\.rs$''']
+regexTarget = "line"
+regexes = ['''^\s*"key-cert: PGPKEY-ABCDEF12\\nmnt-by: EXAMPLE-MNT\\nsource: TEST\\n",\s*$''']

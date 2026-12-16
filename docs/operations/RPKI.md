@@ -1,0 +1,290 @@
+# Optional origin validation and RTR
+
+This is a development feature. Check that your build has the `rpki` subcommand.
+The tagged beta.5 release predates this interface. Without configuration the server
+does no validation, opens no RTR socket and exposes no RPKI HTTP routes.
+
+A separate process validates repositories or downloads a trusted JSON export.
+The IRR server reads that local publication. Mirror transactions, persisted
+objects and advertised serials remain independent. Authoritative updates use
+RPKI only on sources explicitly selected for admission checks.
+Query status is report-only by default. To hide invalid registrations from
+public query results, set `rpki_rov_filter = true` before any TOML section or
+use `server --rpki-rov-filter`. Supply `[rpki]` or `--rpki-config` in either
+case. Ensure a current publication is available first. Filtered route queries
+fail when the validator is unavailable. Review the
+[WHOIS and GraphQL diagnostic overrides](../compatibility/RPKI_QUERY_STATUS.md)
+before enabling this option. Suppression is a result-selection policy, so
+authorised diagnostics can still see invalid records.
+
+## Choose an input
+
+For native validation on Linux, provision the trusted RIR
+TALs and matching constraints under a root-managed directory. Verify the trust
+material and terms with the issuers. Use a dedicated empty cache. **The validator
+prunes files in this cache.** Never point it at your IRR store or a shared folder.
+Keep the writable publication directory private to the refresh account and grant
+the reader access to the export. New exports are private files by default.
+
+Add to the registry configuration, after all top-level keys,
+
+```toml
+[rpki]
+export = "/var/lib/rirrd-rpki/export.json"
+tal_dir = "/etc/rirrd-rpki/tals"
+cache_dir = "/var/lib/rirrd-rpki/cache"
+max_age_seconds = 10800
+reload_seconds = 30
+validator_parallel = 4
+validator_timeout_seconds = 1800
+# max_unsynced_repositories = 0
+# slurm = "/etc/rirrd-rpki/slurm.json"
+# rtr_listen = "127.0.0.1:19323"
+```
+
+Alternatively put the same keys **without** the `[rpki]` header in an independent
+file and pass `--rpki-config /etc/rirrd-rpki/rpki.toml` to the server and validation
+commands. This preserves the configuration and digest of a managed IRR generation.
+Use one configuration method at a time.
+
+For an operator-supplied JSON file, omit `tal_dir` and `cache_dir`. Publish it
+by atomic replacement on the same filesystem. For HTTPS downloads, set `roa_url`
+instead of the two directories and run `rpki refresh`. Use the final HTTPS URL.
+Proxy discovery, redirects and user information are disabled. Remote JSON must
+come from a validator you trust. Downloading JSON does not verify certificates.
+
+## Operate and monitor
+
+```sh
+rust-irrd --config /etc/rirrd/irrd.toml config check
+rust-irrd --config /etc/rirrd/irrd.toml rpki refresh
+rust-irrd --config /etc/rirrd/irrd.toml rpki status
+rust-irrd --config /etc/rirrd/irrd.toml rpki validate 1.0.0.0/24 13335
+rust-irrd --config /etc/rirrd/irrd.toml server
+```
+
+Run the refresh command under a timer, for example every 30 minutes, with separate
+CPU, memory and wall-time limits. It never opens the IRR database. The server
+monitors the local export and optional SLURM v1 file. File-only deployments use
+their own publisher instead of the refresh command. Reload intervals are 1 to
+3,600 seconds and the maximum age is 60 to 86,400 seconds. Default values are
+60 and 86,400 seconds respectively. Refresh is serialized per export and cache.
+
+Native refresh on Linux locks the cache directory itself. Use a local
+filesystem that supports exclusive directory locks. Stop older validators
+before upgrading. Existing marked caches still work. Some older builds left
+`.rirrd-validation.lock` in an otherwise empty directory after a failed first
+run. If the cache has no `.irrd-rpki-cache` marker, point `cache_dir` at a new
+empty directory. Never add a marker to bypass the validator's safety check.
+
+- Native RRDP/rsync validation requires every configured trust anchor to produce
+  VRPs. An unsynced repository can still leave incomplete coverage. Inspect
+  `unsynced_repositories` and `degraded`. Null means the information is absent.
+  Use `max_unsynced_repositories` for a hard ceiling on native runs. Zero
+  requires complete synchronization. A strict deployment must start with a
+  publication containing native health evidence.
+- JSON exports require `metadata.generated` (Unix seconds) or UTC
+  `metadata.buildtime`, and a nonempty usable `roas` array with `prefix`,
+  `asn`, `ta` and `maxLength`. Expired payloads are removed. Future timestamps
+  beyond five minutes are rejected. Input limits are 384 MiB for the export
+  and 1 MiB for local SLURM.
+- While there is a current snapshot, refresh rejects older data, a loss of
+  more than 20% of total VRPs or more than half of a named trust anchor's
+  VRPs. Investigate the publisher and local filters before intentionally
+  replacing a trust set. Check error logs and the export timestamp after a
+  failed refresh. An unchanged successful timestamp can conceal repeated failures.
+- The server retains the last usable snapshot on reload failure. `valid_until`
+  is the next expiry boundary. Shortly before an individual record expires
+  the daemon prepares a second view containing the surviving records. Allow
+  memory for both indexes. Readers switch at the deadline, even if the export
+  on disk is damaged. A replacement publication cancels the old prepared view.
+  Preparation never extends the export age limit. If preparation cannot finish
+  in time (for example after a clock jump), validation can be unavailable
+  during recomputation. Expired records are never used as a fallback.
+  Without a fresh snapshot it withdraws RTR payloads, omits generated WHOIS
+  states and returns unavailable validation. IRR queries continue. Avoid
+  interpreting stale, unavailable or partial coverage as a routing decision.
+
+## Diagnose repository failures
+
+Native refreshes record the final outcome for each repository, including trust
+anchors. A failed RRDP transfer followed by successful rsync counts as synced.
+The refresh command also reports failed transport attempts in
+`transport_failures`. Those counters include recovered transfers and can
+differ from the final unsynced count.
+
+Check `rpki status`, `/v1/rpki/status` or the expandable list in **Registry
+explorer**. For a current native snapshot, `repository_health` contains
+`total`, `synced`, up to 32 `failures` and the number `omitted`. Each failure
+includes the repository hostname when available, the final method and a
+best-effort category. The repository name can differ from the RRDP server.
+The list omits full URLs, IP addresses and raw transport errors. The dashboard
+shows the list only for incomplete runs. Older exports can lack these details.
+
+Refresh publishes `rirrd_repository_health` and
+`rirrd_unsynced_repositories` atomically with the payloads. A rejected refresh
+leaves the published status unchanged. Inspect the validator journal for the
+latest attempted synchronization and its warning summary.
+
+- For `dns`, check the validator's resolver and the publisher's DNS records.
+- For `network_unreachable`, `connection_refused` or `timeout`, check IPv4 and
+  IPv6 routes, egress restrictions and publisher availability from the
+  validator account. Publication points can resolve to private addresses.
+  Restrict the validator's network access to public destinations and explicitly
+  allow any required local resolver. Test DNS after applying these restrictions.
+- For `tls`, check the publisher certificate, hostname and local clock.
+  Keep TLS verification enabled.
+- For `not_fetched`, check the run deadline and per-anchor repository limit.
+  For `other`, inspect the validator journal for the specific transfer error.
+
+A failed sync can leave only previously cached material for validation. A cold
+cache may have none. Keep expiry and validation checks enabled and investigate
+recurring failures before relying on coverage.
+
+### Isolate resolver changes to the validator
+
+A final rsync DNS failure can follow a failed HTTPS lookup. Check the
+validator journal for both publisher names. Compare their A and AAAA
+answers from the validator network using two approved DNSSEC-validating
+resolvers. Use the names in the published repository URIs. Keep private
+destinations blocked, even when public DNS returns a private address.
+
+For each approved resolver, set `RESOLVER` to its IP address and `PUBLISHER`
+to the repository hostname. These requests query DNS only.
+
+```sh
+dig @"$RESOLVER" +dnssec +noall +comments +answer . SOA
+dig @"$RESOLVER" +dnssec +noall +comments +answer dnssec-failed.org. A
+dig @"$RESOLVER" +dnssec +noall +comments +answer "$PUBLISHER" A
+dig @"$RESOLVER" +dnssec +noall +comments +answer "$PUBLISHER" AAAA
+```
+
+Look for an authenticated answer (`ad`) for the signed root and `SERVFAIL`
+for the [deliberately invalid test zone](https://developers.google.com/speed/public-dns/docs/troubleshooting/domains).
+Review any extended DNS errors. Failure across independent resolvers can
+indicate an unreachable delegation or broken DNSSEC chain. Keep validation
+enabled and report the failure to the publisher. A DNS change cannot repair
+a refused connection, an unreachable route or a failed TLS handshake.
+
+On Linux with systemd and glibc using `hosts: files dns`, a separate
+one-shot refresh service can have its own [resolver file](https://man7.org/linux/man-pages/man5/resolv.conf.5.html).
+Check the host's name-service configuration first. A local resolver daemon
+or NSS module may handle lookups independently of this file. Use resolvers
+available under the service's existing egress policy. Public resolvers can
+observe the queried hostnames.
+
+For example, if both public resolvers are approved locally, create a
+root-owned file at `/etc/rirrd-rpki/resolv.conf` readable by the validator
+and writable only by root.
+
+```text
+nameserver 9.9.9.9
+nameserver 8.8.8.8
+options timeout:3 attempts:2
+```
+
+Add this [read-only bind mount](https://man7.org/linux/man-pages/man5/systemd.exec.5.html)
+in a drop-in for the dedicated refresh service. Leave the host resolver file,
+registry service, outbound address restrictions, TLS checks and trust
+anchors unchanged.
+
+```ini
+[Service]
+BindReadOnlyPaths=/etc/rirrd-rpki/resolv.conf:/etc/resolv.conf
+```
+
+Before rollout, test a separate refresh with the same service account,
+resource limits and network policy. Use an empty private cache and a separate
+export path. Verify the affected repository is synchronized, all trust anchors
+still contribute records and the expected authorizations pass `rpki validate`.
+Check `repository_health` for remaining or new failures. A successful
+notification download alone does not establish valid coverage.
+
+After installing the drop-in, use `systemctl daemon-reload` and check the
+next scheduled run. The registry consumes the new export on its normal
+reload interval. To revert, remove only this drop-in, reload systemd and
+verify the next run. Keep the service-specific resolver file until no
+running refresh depends on it.
+
+## Query
+
+Use **Registry explorer** on the dashboard. Enter a prefix and origin for
+covering authorizations, or leave the prefix blank to page through authorized prefixes and see the ASPA providers.
+
+```sh
+curl --fail http://127.0.0.1:8080/v1/rpki/status
+curl --fail 'http://127.0.0.1:8080/v1/rpki/validate?prefix=1.0.0.0%2F24&asn=13335'
+curl --fail 'http://127.0.0.1:8080/v1/rpki/roas?asn=13335'
+curl --fail 'http://127.0.0.1:8080/v1/rpki/aspa?asn=13335'
+```
+
+The ROA browser returns up to 100 rows per page. Send the same ASN with the
+returned `revision` and `offset` set to the prior `next_offset`. Stop on a null
+next offset. HTTP 409 means the snapshot changed, so restart at page one.
+
+Substitute your HTTP listener. Status includes totals and trust-anchor counts.
+Validation returns `valid`, `invalid` or `not_found`, the reason, and up to
+100 covering records. Invalid origin and excessive prefix length are distinct.
+ASN zero cannot authorize an announcement. A missing ASPA returns null providers.
+A sole provider of zero means the customer declares no providers. This is a
+customer lookup, not AS-path verification. A configured but unavailable
+publication yields `available: false` and HTTP 503 for validation and ASPA.
+
+RTR is optional. Bind only on an explicit trusted address, restrict access and
+keep the unencrypted transport off the public Internet. The server supplies
+IPv4 and IPv6 VRPs in protocol versions 0, 1 and 2, and ASPAs in version 2.
+Router keys and BGP session management are outside this interface.
+
+The validator, export parsing and RTR protocol crates are pinned to
+[paradoxnetworks/rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
+Review versions and license notices when packaging or updating dependencies.
+
+### Optional retry on a regression
+
+For native validation only, set `retry_on_sync_regression = true` to allow
+one extra validation pass when the new unsynced count exceeds the previous
+current publication's count. It defaults to false. A new cache, an expired
+snapshot and a persistent outage at the same count cannot trigger a retry.
+The retry uses the lesser of 300 seconds and the remaining validation time
+budget. It needs at least 90 seconds and a further 120 seconds of validity
+on the prior publication.
+
+This is a full network pass and increases upstream traffic. Use it only on
+a schedule with adequate headroom. The second result must have all configured
+trust anchors, no worker panic, no major per-anchor drop, at least as many
+repositories and fewer unsynced outcomes. The publisher still applies normal
+age, count, rollback, SLURM and strict coverage checks to one complete
+snapshot. If the retry fails those checks, the publisher reports
+`retry = "rejected"` and checks the complete first pass against the same
+rules. If both fail, the previous file stays in place. The CLI reports `first_pass_unsynced`, `retry`, the selected
+publication and total elapsed time. A better count alone cannot establish
+that a specific publisher recovered. Compare the failed host list as well.
+
+## Optional authoritative route checks
+
+For a source you operate, set both lists before any TOML sections.
+
+```toml
+authoritative_sources = ["EXAMPLE"]
+authoritative_rpki_sources = ["EXAMPLE"]
+```
+
+Configure a validator publication with `[rpki]` or `--rpki-config`. The
+second list defaults to empty and must be a subset of the first. This
+policy applies to authenticated CLI and HTTP submissions. It does not
+enable writers, change credentials or apply to restoration or mirroring.
+
+On a selected source each new or modified route or route6 must be valid or
+have no covering ROA. Invalid origin, excessive length, an unavailable or
+expired publication, or a change of the pinned view during staging rejects
+the entire submission before commit. HTTP rejection stays generic. The
+daemon uses its current in-memory view and rechecks it before handing the
+transaction to storage. The CLI reads the local export once per submission.
+A degraded but fresh publication remains usable within the configured
+`max_unsynced_repositories` threshold. Set that threshold to zero when
+complete repository coverage is required.
+
+Authorized withdrawals and updates without route upserts remain possible
+during a validation outage. Later ROA changes do not delete existing routes,
+alter journal history or send notifications. Validate a copy of the database
+and provision a working refresh timer before enabling this on a writer.

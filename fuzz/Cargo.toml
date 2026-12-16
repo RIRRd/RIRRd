@@ -31,8 +31,8 @@ bench = false
 version = "=1.0.104"
 
 [dependencies.serde]
-version = "=1.0.229"
+version = "=1.0.230"
 features = ["derive"]
 
 [dependencies.serde_json]
-version = "=1.0.154"
+version = "=1.0.157"

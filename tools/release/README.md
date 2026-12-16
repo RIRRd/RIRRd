@@ -1,7 +1,8 @@
 # Beta publication
 
-Canonical repository: **RIRRd/RIRRd**. Current candidate version:
-`0.1.0-beta.5`; notes: `docs/releases/v0.1.0-beta.5.md`.
+The canonical repository is **RIRRd/RIRRd**.
+The [candidate release notes](../../docs/releases/v0.1.0-beta.6.md)
+cover version 0.1.0-beta.6.
 Use a reviewed PR into protected main. Never force-push main or bypass required
 reviews/checks. The first organization repository is initialized from the
 verified project history; subsequent changes use the normal protected PR path.
@@ -44,14 +45,14 @@ Keep runtime data, caches, private queues and credentials outside Git and assets
 
 ## Tagged beta
 
-Create a new matching `v0.1.0-beta.5` tag only at the verified release commit.
+Create a new matching `v0.1.0-beta.6` tag only at the verified release commit.
 Preserve historical tags rather than moving them. Beta publication calls the
 shared CI matrix, web, coverage, audit and workflow gates, plus pinned upstream
 oracle, BIRD/FRR integration, Docker deployment and fuzz checks. The tag must be
 contained in protected main. It then performs source
 hygiene/tag checks and native x86-64/ARM64 DEB/RPM installation/systemd checks.
 Only passing packages become a GitHub prerelease with four archives, the
-installer and SHA256SUMS. DEB asset basenames replace `~` with `.` before hashing
+installer, SHA256SUMS and provenance.sigstore.json. DEB asset basenames replace `~` with `.` before hashing
 because GitHub normalizes unsupported upload-name characters. The final upload
 check compares every actual server asset name and SHA-256 digest with the manifest. A source version alone is not a published download or stable release.
 
@@ -59,3 +60,25 @@ After publication, verify the real release/artifact URLs and update the site
 release-published flag. The public node's runtime build is tracked separately
 from the latest software release. Static website publication must not restart
 or reimport the running routing registry.
+
+## Signing and redownload
+
+The [pinned GitHub attestation action](https://github.com/actions/attest/tree/1e69f48acb82d1966a394da916b4c1698aa569d6)
+uses a short-lived workflow identity. The tagged publication job signs all
+four packages, the installer and the checksum file in a single bundle.
+The job verifies the workflow, source revision, tag, hosted runner and
+artifact digests before publication. It downloads the published bytes
+again and repeats the checks. A failure after upload requires investigation.
+Never replace a published file under a different digest.
+
+Use a current [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)
+with source reference and digest verification. The public bundle itself
+needs no account credential. For isolated verification, provision a
+[trusted root](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline)
+independently. Use the signed-command sequence in the release notes before
+running an installer. Legacy beta.1 through beta.5 support checksums only.
+
+The [native upgrade lab](../../deploy/packages/rehearsal/README.md)
+uses disposable signing keys in isolated containers to check package
+manager behavior. Those keys never sign public assets. Development
+branches run the lab without uploading packages.

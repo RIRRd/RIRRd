@@ -48,6 +48,17 @@ impl Scope {
 
     /// A route is excluded by either its origin or any overlapping network
     /// in the same address family.
+    pub(crate) fn excludes_prefix(&self, prefix: &str) -> Result<bool> {
+        let (ipv6, network) = prefix_interval(prefix, false)?;
+        Ok(overlaps(
+            if ipv6 { &self.ipv6 } else { &self.ipv4 },
+            network,
+        ))
+    }
+    pub(crate) fn excludes_asn(&self, origin: u32) -> bool {
+        let n = u128::from(origin);
+        overlaps(&self.asns, Interval::new(n, n))
+    }
     pub fn rejects_route(&self, prefix: &str, origin: u32) -> Result<bool> {
         let (is_ipv6, route) = prefix_interval(prefix, false)?;
         let prefixes = if is_ipv6 { &self.ipv6 } else { &self.ipv4 };

@@ -1,9 +1,12 @@
-//! Bounded scheduled pulls for configured NRTMv3 peers.
+//! Bounded scheduled pulls for configured NRTMv3 and NRTMv4 peers.
+
+#[path = "mirror_v4.rs"]
+pub(crate) mod v4;
 
 use std::{
     io::{BufReader, Read, Seek, SeekFrom, Write},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -13,6 +16,8 @@ use crate::{config::MirrorConfig, nrtm_client, nrtm3::Reader, storage::Store};
 
 const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CATCHUP_SERIALS: u64 = 1024;
+const MAX_CATCHUP_RETRIES: usize = 11;
 
 #[derive(Clone, serde::Serialize)]
 pub struct Status {
@@ -23,6 +28,56 @@ pub struct Status {
     pub interval_seconds: u64,
     pub object_class_filter: Vec<String>,
     pub transport_authenticated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nrtm4_session_id: Option<String>,
+    pub consecutive_failures: u32,
+    pub next_retry_unix_seconds: Option<u64>,
+}
+
+/// Failure delays are independent of peer admission and writer ownership.
+struct RetryBackoff {
+    failures: u32,
+    entropy: u64,
+}
+
+impl RetryBackoff {
+    fn for_peer(source: &str, endpoint: impl std::hash::Hash) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut seed = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut seed);
+        endpoint.hash(&mut seed);
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .hash(&mut seed);
+        Self::new(seed.finish())
+    }
+
+    fn new(entropy: u64) -> Self {
+        Self {
+            failures: 0,
+            entropy: entropy | 1,
+        }
+    }
+
+    fn delay(&mut self, failed: bool, interval: Duration) -> Duration {
+        if !failed {
+            self.failures = 0;
+            return interval;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let ceiling = interval.max(Duration::from_secs(3600));
+        let factor = 1u32 << self.failures.saturating_sub(1).min(16);
+        let base = interval.saturating_mul(factor).min(ceiling);
+        // A private non-cryptographic sequence spreads failed source polls.
+        self.entropy ^= self.entropy << 13;
+        self.entropy ^= self.entropy >> 7;
+        self.entropy ^= self.entropy << 17;
+        let extra_ms = base.as_millis() * u128::from(self.entropy % 101) / 1000;
+        base.saturating_add(Duration::from_millis(extra_ms as u64))
+            .min(ceiling)
+    }
 }
 
 fn timestamp() -> u64 {
@@ -53,6 +108,7 @@ pub async fn run(
         "invalid NRTMv3 mirror limits"
     );
 
+    let mut backoff = RetryBackoff::for_peer(&source, config.endpoint);
     let mut status = Status {
         state: "starting",
         checked_at_unix_seconds: timestamp(),
@@ -61,6 +117,9 @@ pub async fn run(
         interval_seconds: config.interval_seconds,
         object_class_filter: config.object_class_filter.iter().cloned().collect(),
         transport_authenticated: false,
+        nrtm4_session_id: None,
+        consecutive_failures: 0,
+        next_retry_unix_seconds: None,
     };
     status.object_class_filter.sort_unstable();
     store.set_mirror_status(source.clone(), status.clone());
@@ -143,7 +202,7 @@ pub async fn run(
         if stopped(&shutdown) {
             break;
         }
-        match result {
+        let failed = match result {
             Ok(serial) => {
                 status.state = "following";
                 status.last_success_unix_seconds = Some(timestamp());
@@ -153,18 +212,30 @@ pub async fn run(
                 if let Some(serial) = serial {
                     tracing::info!(%source, serial, "scheduled NRTMv3 mirror advanced");
                 }
+                false
             }
             Err(_) => {
                 status.state = "error";
-                tracing::warn!(%source, "scheduled NRTMv3 mirror failed; will retry");
+                true
             }
-        }
+        };
+        let wait = backoff.delay(failed, interval);
+        status.consecutive_failures = backoff.failures;
         status.checked_at_unix_seconds = timestamp();
+        status.next_retry_unix_seconds = Some(
+            status
+                .checked_at_unix_seconds
+                .saturating_add(wait.as_secs()),
+        );
+        if failed {
+            tracing::warn!(%source, failures=backoff.failures, retry_seconds=wait.as_secs_f64(),
+                "scheduled NRTMv3 mirror failed; backing off");
+        }
         store.set_mirror_status(source.clone(), status.clone());
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopped| *stopped) => break,
-            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
     Ok(())
@@ -204,67 +275,98 @@ fn fetch_once(
         }
     };
     let start = base.checked_add(1).context("NRTMv3 serial exhausted")?;
-    let Some(mut response) =
-        nrtm_client::fetch(config.endpoint, source, start, timeout, max_bytes)?
-    else {
-        return Ok(
-            if !config.object_class_filter.is_empty() && !stopped(shutdown) {
-                Prepared::ConfirmBase(base)
-            } else {
-                Prepared::Idle
-            },
-        );
-    };
-    let mut stage = tempfile::tempfile().context("creating private NRTMv3 staging file")?;
-    let mut remaining = max_bytes;
-    let mut buffer = [0; 16 * 1024];
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .context("NRTMv3 fetch deadline overflow")?;
+    let mut requested_end = None;
+    let mut retries = 0;
     loop {
+        let remaining_time = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining_time.is_zero(), "NRTMv3 fetch deadline exceeded");
+        let Some(mut response) = nrtm_client::fetch_until(
+            config.endpoint,
+            source,
+            start,
+            requested_end,
+            remaining_time,
+            max_bytes,
+        )?
+        else {
+            ensure!(
+                requested_end.is_none(),
+                "NRTMv3 catch-up range became unavailable"
+            );
+            return Ok(
+                if !config.object_class_filter.is_empty() && !stopped(shutdown) {
+                    Prepared::ConfirmBase(base)
+                } else {
+                    Prepared::Idle
+                },
+            );
+        };
+        let mut stage = tempfile::tempfile().context("creating private NRTMv3 staging file")?;
+        let mut remaining = max_bytes;
+        let mut buffer = [0; 16 * 1024];
+        let oversized = loop {
+            if stopped(shutdown) {
+                return Ok(Prepared::Idle);
+            }
+            if remaining == 0 {
+                break response.read(&mut buffer[..1])? != 0;
+            }
+            let capacity = buffer
+                .len()
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            let bytes = response
+                .read(&mut buffer[..capacity])
+                .context("reading NRTMv3 mirror response")?;
+            if bytes == 0 {
+                break false;
+            }
+            stage
+                .write_all(&buffer[..bytes])
+                .context("staging NRTMv3 mirror response")?;
+            remaining -= bytes as u64;
+        };
         if stopped(shutdown) {
             return Ok(Prepared::Idle);
         }
-        if remaining == 0 {
-            ensure!(
-                response.read(&mut buffer[..1])? == 0,
-                "NRTMv3 mirror response exceeds staging byte limit"
-            );
-            break;
+        stage.seek(SeekFrom::Start(0))?;
+        let transcript = Reader::with_encoding(
+            BufReader::new(stage),
+            source,
+            max_bytes,
+            config.encoding,
+            !config.object_class_filter.is_empty(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let range = transcript.range();
+        ensure!(
+            range.0 == start,
+            "NRTMv3 mirror response starts at an unexpected serial"
+        );
+        ensure!(
+            requested_end.is_none_or(|end| range.1 <= end),
+            "NRTMv3 mirror response exceeds the requested serial range"
+        );
+        if !oversized {
+            return Ok(Prepared::Updates {
+                transcript,
+                initial_base,
+            });
         }
-        let capacity = buffer
-            .len()
-            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        let bytes = response
-            .read(&mut buffer[..capacity])
-            .context("reading NRTMv3 mirror response")?;
-        if bytes == 0 {
-            break;
-        }
-        stage
-            .write_all(&buffer[..bytes])
-            .context("staging NRTMv3 mirror response")?;
-        remaining -= bytes as u64;
+        // The oversized body is never applied. Its validated header supplies an
+        // available upper bound, then each retry reduces the same starting range.
+        // Every attempt shares one network deadline and one staged-file byte cap.
+        ensure!(
+            retries < MAX_CATCHUP_RETRIES && range.1 > start,
+            "NRTMv3 mirror response exceeds staging byte limit"
+        );
+        let serials = (range.1 - start).div_ceil(2);
+        let serials = serials.min(MAX_CATCHUP_SERIALS);
+        requested_end = Some(start + serials - 1);
+        retries += 1;
     }
-
-    if stopped(shutdown) {
-        return Ok(Prepared::Idle);
-    }
-    stage.seek(SeekFrom::Start(0))?;
-    let transcript = Reader::with_encoding(
-        BufReader::new(stage),
-        source,
-        max_bytes,
-        config.encoding,
-        !config.object_class_filter.is_empty(),
-    )
-    .map_err(anyhow::Error::msg)?;
-    let range = transcript.range();
-    ensure!(
-        range.0 == start,
-        "NRTMv3 mirror response starts at an unexpected serial"
-    );
-    Ok(Prepared::Updates {
-        transcript,
-        initial_base,
-    })
 }
 
 #[cfg(test)]
@@ -300,7 +402,7 @@ fn sync_once(
     }
 }
 
-fn stopped(shutdown: &watch::Receiver<bool>) -> bool {
+pub(crate) fn stopped(shutdown: &watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
 }
 
@@ -357,6 +459,229 @@ mod tests {
         stream.read_line(&mut line)?;
         assert_eq!(line, expected);
         Ok(stream.into_inner())
+    }
+
+    fn catchup_transcript(first: u64, last: u64, padding: usize) -> Vec<u8> {
+        let mut text = format!("%START Version: 3 TEST {first}-{last}\n\n");
+        for serial in first..=last {
+            text.push_str(&format!(
+                "ADD {serial}\n\naut-num: AS{}\nremarks: {}\nsource: TEST\n\n",
+                64487 + serial,
+                "x".repeat(padding)
+            ));
+        }
+        text.push_str("%END TEST\n");
+        text.into_bytes()
+    }
+
+    #[test]
+    fn failure_backoff_is_bounded_jittered_and_resets_on_success() {
+        let interval = Duration::from_secs(60);
+        let mut retry = RetryBackoff::new(47);
+        assert_eq!(retry.delay(false, interval), interval);
+        for failure in 1u32..=100 {
+            let delay = retry.delay(true, interval);
+            let base = interval
+                .saturating_mul(1 << (failure - 1).min(16))
+                .min(Duration::from_secs(3600));
+            assert!(delay >= base);
+            assert!(delay <= base.mul_f64(1.1));
+            assert!(delay <= Duration::from_secs(3600));
+        }
+        assert_eq!(retry.failures, 100);
+        assert_eq!(retry.delay(false, interval), interval);
+        assert_eq!(retry.failures, 0);
+        assert!(retry.delay(true, interval) < Duration::from_secs(67));
+        let samples: std::collections::HashSet<_> = (1..32)
+            .map(|seed| RetryBackoff::new(seed).delay(true, interval))
+            .collect();
+        assert!(samples.len() > 1);
+    }
+
+    #[test]
+    fn backoff_preserves_long_configured_intervals_and_saturates_counters() {
+        let interval = Duration::from_secs(86400);
+        let mut retry = RetryBackoff::new(0);
+        retry.failures = u32::MAX;
+        assert_eq!(retry.delay(true, interval), interval);
+        assert_eq!(retry.failures, u32::MAX);
+        assert_eq!(retry.delay(false, interval), interval);
+        assert_eq!(retry.failures, 0);
+    }
+
+    #[test]
+    fn oversized_last_recovers_in_finite_ranges_without_skipping_serials() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            request(&listener, "-g TEST:3:10-LAST\n")?
+                .write_all(&catchup_transcript(10, 13, 40))?;
+            request(&listener, "-g TEST:3:10-11\n")?.write_all(&catchup_transcript(10, 11, 40))?;
+            request(&listener, "-g TEST:3:12-LAST\n")?
+                .write_all(&catchup_transcript(12, 13, 40))?;
+            Ok(())
+        });
+        let config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: Default::default(),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        assert_eq!(
+            sync_once(
+                &store,
+                "TEST",
+                &config,
+                320,
+                Duration::from_secs(3),
+                &shutdown
+            )?,
+            Some(11)
+        );
+        assert_eq!(store.source_serial("TEST")?, Some(11));
+        assert!(
+            store
+                .first("aut-num", "AS64499", &["TEST".into()])?
+                .is_none()
+        );
+        assert_eq!(
+            sync_once(
+                &store,
+                "TEST",
+                &config,
+                320,
+                Duration::from_secs(3),
+                &shutdown
+            )?,
+            Some(13)
+        );
+        assert_eq!(store.source_serial("TEST")?, Some(13));
+        assert_eq!(store.verify()?, 5);
+        peer.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_retry_rejects_a_peer_that_exceeds_the_finite_range() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            request(&listener, "-g TEST:3:10-LAST\n")?
+                .write_all(&catchup_transcript(10, 13, 40))?;
+            request(&listener, "-g TEST:3:10-11\n")?.write_all(&catchup_transcript(10, 12, 0))?;
+            Ok(())
+        });
+        let config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: Default::default(),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let error = sync_once(
+            &store,
+            "TEST",
+            &config,
+            320,
+            Duration::from_secs(3),
+            &shutdown,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("requested serial range"));
+        assert_eq!(store.source_serial("TEST")?, None);
+        assert_eq!(store.verify()?, 1);
+        peer.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finite_catchup_preserves_filtered_serial_gaps() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            let oversized = format!(
+                "%START Version: 3 TEST 10-30\n\nADD 11\n\naut-num: AS64497\nremarks: {}\nsource: TEST\n\n%END TEST\n",
+                "x".repeat(400)
+            );
+            request(&listener, "-g TEST:3:10-LAST\n")?.write_all(oversized.as_bytes())?;
+            request(&listener, "-g TEST:3:10-19\n")?.write_all(
+                b"%START Version: 3 TEST 10-19\n\nADD 11\n\naut-num: AS64497\nsource: TEST\n\n%END TEST\n"
+            )?;
+            Ok(())
+        });
+        let config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: ["aut-num".into()].into(),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        assert_eq!(
+            sync_once(
+                &store,
+                "TEST",
+                &config,
+                320,
+                Duration::from_secs(3),
+                &shutdown
+            )?,
+            Some(19)
+        );
+        assert_eq!(store.source_serial("TEST")?, Some(19));
+        assert_eq!(store.verify()?, 2);
+        peer.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finite_catchup_uses_the_original_total_network_deadline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            let mut first = request(&listener, "-g TEST:3:10-LAST\n")?;
+            thread::sleep(Duration::from_millis(100));
+            first.write_all(&catchup_transcript(10, 13, 40))?;
+            drop(first);
+            let mut second = request(&listener, "-g TEST:3:10-11\n")?;
+            thread::sleep(Duration::from_millis(100));
+            let _ = second.write_all(&catchup_transcript(10, 11, 40));
+            Ok(())
+        });
+        let config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: Default::default(),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        assert!(
+            sync_once(
+                &store,
+                "TEST",
+                &config,
+                320,
+                Duration::from_millis(150),
+                &shutdown
+            )
+            .is_err()
+        );
+        assert_eq!(store.source_serial("TEST")?, None);
+        assert_eq!(store.verify()?, 1);
+        peer.join().unwrap()?;
+        Ok(())
     }
 
     #[test]
@@ -471,6 +796,60 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert_eq!(store.source_serial("TEST")?, None);
+        assert_eq!(store.verify()?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_backoff_after_releasing_peer_and_query_admission() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            request(&listener, "-g TEST:3:10-LAST\n")?.write_all(b"%ERROR denied\n")?;
+            Ok(())
+        });
+        let slots = Arc::new(Semaphore::new(1));
+        let (stop, shutdown) = watch::channel(false);
+        let worker = tokio::spawn(run(
+            store.clone(),
+            "TEST".into(),
+            MirrorConfig {
+                endpoint,
+                interval_seconds: 86400,
+                base_serial: Some(9),
+                encoding: Default::default(),
+                object_class_filter: Default::default(),
+            },
+            4096,
+            Duration::from_secs(3),
+            slots.clone(),
+            shutdown,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store
+                    .mirror_status()
+                    .get("TEST")
+                    .is_some_and(|s| s.consecutive_failures == 1)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let status = store.mirror_status();
+        assert_eq!(status["TEST"].state, "error");
+        assert!(status["TEST"].next_retry_unix_seconds.is_some());
+        assert_eq!(slots.available_permits(), 1);
+        let gate = store.query_gate().clone().try_write_owned()?;
+        drop(gate);
+        assert_eq!(store.source_serial("TEST")?, None);
+        stop.send(true)?;
+        tokio::time::timeout(Duration::from_secs(2), worker).await???;
+        peer.join().unwrap()?;
         assert_eq!(store.verify()?, 1);
         Ok(())
     }

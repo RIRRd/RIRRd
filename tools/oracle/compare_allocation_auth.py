@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare allocation/IRT submissions against isolated pinned IRRd; synthetic data only."""
 import argparse
+import oracle_release as pin
 import json
 import re
 import uuid
@@ -123,7 +124,7 @@ for cls, key, template in objects:
     change(cls+' contact cleanup', contact, [OWNER], 'successful_delete', True)
     query(cls+' deletion persists', [key,handle], 0)
 
-report={'status':'passed','oracle_commit':'8e8080dab744a348b7d0e6efcb53f403301dd075',
+report={'status':'passed','oracle_commit':pin.REVISION,
         'case_id':args.case_id,
         'checks':len(results),'results':results,
         'scope':'Synthetic schema/auth/reference/route-parent cases. CLI/HTTP atomic rollback is tested separately because upstream submissions may partially succeed.'}

@@ -11,3 +11,5 @@
 !THIRD_PARTY_NOTICES.md
 !licenses/
 !licenses/**
+**/accounts-v1.json
+**/accounts.lock

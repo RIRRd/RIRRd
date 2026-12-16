@@ -11,6 +11,7 @@ args = parser.parse_args()
 # The reference image is pinned by compose.yaml; only its parser runs here.
 program = '''
 import json,sys
+from importlib.metadata import version
 from irrd.conf import config_init
 from irrd.rpsl.rpsl_objects import rpsl_object_from_text
 config_init('/etc/irrd.yaml')
@@ -24,7 +25,7 @@ for case in cases:
         accepted=False
         errors=[str(error)]
     assert accepted == case['valid'], (case['name'],case['valid'],errors)
-print(f'{len(cases)} shared allocation/IRT schema cases matched pinned IRRd 4.5.4')
+print(f'{len(cases)} shared allocation/IRT schema cases matched pinned IRRd {version("irrd")}')
 '''
 subprocess.run(['docker', 'compose', '-p', args.project, '-f', 'tools/oracle/compose.yaml',
                 'exec', '-T', 'reference', 'python', '-c', program],

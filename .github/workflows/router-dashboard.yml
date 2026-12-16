@@ -11,7 +11,14 @@ on:
       - 'src/**'
       - 'web/**'
       - 'tools/router-integration/**'
+      - 'tools/rtr-integration/**'
       - 'tools/check_dashboard.py'
+      - 'tools/check_account_portal.py'
+      - 'tools/operator_signer.py'
+      - 'tools/check_operator_signer.py'
+      - 'examples/operator-pilot/**'
+      - 'tools/authority-integration/**'
+      - 'tools/loopback_mail_fixture.py'
       - 'examples/routers/**'
 permissions:
   contents: read
@@ -27,7 +34,7 @@ jobs:
       - name: Install real client and isolated router parsers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bgpq4
+          sudo apt-get install -y --no-install-recommends bgpq4 python3-cryptography
           docker build -t rirrd-router-tools:local tools/router-integration
       - name: Check client profiles, failed generations and browser workflows
         shell: bash
@@ -54,3 +61,15 @@ jobs:
           python3 tools/router-integration/check.py --candidate 127.0.0.1:9143
           browser=$(command -v google-chrome || command -v chromium)
           python3 tools/check_dashboard.py --url http://127.0.0.1:9180/ui/ --mode live --browser "$browser"
+      - name: Check private account lifecycle, signed RPSL changes and loopback delivery
+        run: |
+          browser=$(command -v google-chrome || command -v chromium)
+          python3 -B tools/check_account_portal.py --browser "$browser" --binary target/release/rust-irrd
+      - name: Rehearse independent operator enrollment, proof, publication and key rotation
+        run: /usr/bin/python3 -B tools/check_operator_signer.py --binary target/release/rust-irrd
+      - name: Deliver a local SMTP update and notification through Exim
+        run: sh tools/authority-integration/run.sh target/release/rust-irrd
+      - name: Receive an isolated BIRD session and validate both address families
+        run: sh tools/router-integration/collector.sh
+      - name: Check RTR updates, reset and expiry with BIRD
+        run: tools/rtr-integration/run.sh target/release/rust-irrd

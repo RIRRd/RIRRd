@@ -51,6 +51,85 @@ class Console(unittest.TestCase):
             if event.get('method')=='Network.requestWillBeSent':
                 url=urlsplit(event['params']['request']['url'])
                 if url.scheme in ['http','https']:self.assertIn(url.hostname,['127.0.0.1','localhost'])
+    def test_blocked_browser_storage_still_allows_switching(self):
+        b=self.browser
+        script=b.call('Page.addScriptToEvaluateOnNewDocument',{'source':'''
+            Object.defineProperty(window, 'localStorage', {
+                get(){throw new DOMException('Storage disabled','SecurityError')}
+            });'''},True)
+        try:
+            b.call('Page.reload',{'ignoreCache':True},True)
+            b.wait('document.getElementById("query-submit") && !document.getElementById("query-submit").disabled')
+            b.js('document.getElementById("theme-switch").click()')
+            self.assertEqual(b.js('document.documentElement.dataset.theme'),'light')
+            b.js('document.querySelector("[data-page=query]").click()')
+            b.wait('document.getElementById("page-query").offsetHeight>0')
+        finally:
+            b.call('Page.removeScriptToEvaluateOnNewDocument',script,True)
+
+    def test_collector_without_validator_and_invalid_search_recovery(self):
+        import socket
+        registry=Registry(ARGS.binary)
+        self.addCleanup(registry.close)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0))
+            port=sock.getsockname()[1]
+        with registry.config.open('a') as output:
+            output.write(f'''
+[bgp]
+listen = ["127.0.0.1:{port}"]
+router_id = "192.0.2.1"
+local_as = 64498
+max_prefixes = 32
+max_rib_mib = 16
+[[bgp.neighbors]]
+name = "bird"
+address = "127.0.0.2"
+remote_as = 64496
+''')
+        registry.start()
+        b=self.browser
+        url=f'http://{registry.http[0]}:{registry.http[1]}/ui/#validation'
+        b.call('Page.navigate',{'url':url},True)
+        b.wait('document.getElementById("bgp-sessions")?.textContent.includes("idle")')
+        self.assertTrue(b.js('document.getElementById("bgp-observations").offsetHeight>0'))
+        self.assertTrue(b.js('document.getElementById("rpki-panel").hidden'))
+        for value,valid in (('not-a-prefix',False),('AS64496',True)):
+            b.js(f'''document.getElementById("bgp-key").value="{value}";
+                document.getElementById("bgp-form").requestSubmit()''')
+            b.wait('!document.getElementById("bgp-note").textContent.includes("Looking up")')
+            result=b.js('document.getElementById("bgp-note").textContent')
+            self.assertTrue(result)
+            self.assertEqual('0 of 0 paths' in result,valid,result)
+
+    def test_overview_lookup_and_source_health(self):
+        self.browser.wait('document.querySelectorAll("#health-strip span").length===2')
+        self.browser.js('document.getElementById("lookup").value="64496";document.getElementById("quick-search").requestSubmit()')
+        self.browser.wait('location.hash==="#query" && !document.getElementById("query-submit").disabled')
+        self.assertIn('AS64496',self.browser.js('document.getElementById("query-result").textContent'))
+        self.assertNotIn('64496',self.browser.js('location.href.split("/ui/")[1]'))
+
+    def test_narrow_menu_and_theme_persistence(self):
+        b=self.browser
+        b.call('Emulation.setDeviceMetricsOverride',{'width':360,'height':820,'deviceScaleFactor':1,'mobile':True},True)
+        self.assertTrue(b.js('document.getElementById("console-nav").offsetHeight===0'))
+        b.js('document.getElementById("toggle-menu").click()')
+        self.assertTrue(b.js('document.getElementById("console-nav").offsetHeight>0'))
+        b.js('document.querySelector("[data-page=sources]").click()')
+        b.wait('location.hash==="#sources" && !document.getElementById("console-nav").offsetHeight')
+        self.assertTrue(b.js('document.documentElement.scrollWidth<=innerWidth'))
+        b.js('document.getElementById("theme-switch").click()')
+        self.assertEqual(b.js('localStorage.getItem("rirrd-theme")'),'light')
+        # Page.reload can return before Chromium has replaced the old
+        # document, or during the interval before the new root exists.
+        b.js('window.rirrdBeforeThemeReload=true')
+        b.call('Page.reload',{},True)
+        b.wait('!window.rirrdBeforeThemeReload && document.readyState==="complete" && '
+               'document.documentElement?.dataset.theme==="light" && document.getElementById("theme-switch")')
+        b.js('document.getElementById("theme-switch").click()')
+        self.assertEqual(b.js('document.documentElement.dataset.theme'),'dark')
+        b.js('localStorage.removeItem("rirrd-theme")')
+
     def test_real_counts_and_private_instance_identity(self):
         self.browser.wait('document.getElementById("live-objects").textContent==="6,017"')
         self.assertEqual(self.browser.js('document.getElementById("source-count").textContent'),'2')
@@ -192,6 +271,116 @@ class Console(unittest.TestCase):
                     for metric in metrics:
                         self.assertEqual(metric['lines'],1,(width,metric))
                         self.assertTrue(metric['fits'],(width,metric))
+    def test_native_filter_preview_download_and_edited_target(self):
+        self.assertTrue(self.browser.js('document.getElementById("filters-link").hidden'))
+        registry = Registry(ARGS.binary)
+        self.addCleanup(registry.close)
+        # bgpq4 deliberately elides documentation ASNs from direct targets.
+        fixture=registry.root/'preview.rpsl'
+        fixture.write_text('route: 192.0.2.0/24\norigin: AS13335\nsource: EXAMPLE\n')
+        registry.cli('import','snapshot','--source','EXAMPLE','--file',str(fixture))
+        registry.start('--prefix-lists')
+        url='http://'+registry.http[0]+':'+str(registry.http[1])+'/ui/#filters'
+        b=self.browser
+        b.call('Page.navigate',{'url':url},True)
+        b.wait('document.getElementById("filter-vendor")?.options.length===19')
+        self.assertTrue(b.js('document.querySelector("#page-filters").offsetHeight>0'))
+        b.js('''document.getElementById("filter-target").value="AS13335";
+            document.getElementById("filter-source").value="EXAMPLE";
+            document.getElementById("filter-source").dispatchEvent(new Event("input",{bubbles:true}));
+            document.getElementById("filter-form").requestSubmit()''')
+        b.wait('!document.getElementById("filter-download").disabled')
+        self.assertIn('192.0.2.0/24',b.js('document.getElementById("filter-result").textContent'))
+        rendered=urlsplit(b.js('document.getElementById("filter-url").textContent'))
+        self.assertEqual(rendered.path,'/bird/v4/AS13335')
+        status,body,_=registry.request(rendered.path+'?'+rendered.query)
+        self.assertEqual(status,200)
+        b.js('document.getElementById("filter-download").click()')
+        deadline=time.monotonic()+10
+        path=self.downloads/'rirrd-filter.txt'
+        while not path.exists() and time.monotonic()<deadline:
+            time.sleep(.025)
+        self.assertEqual(path.read_bytes(),body)
+        b.js('''document.getElementById("filter-mode").value="as-path-out";
+            document.getElementById("filter-mode").dispatchEvent(new Event("input",{bubbles:true}))''')
+        self.assertTrue(b.js('document.getElementById("filter-download").disabled'))
+        self.assertEqual(b.js('document.getElementById("filter-vendor").value'),'cisco')
+        self.assertNotIn('192.0.2.0/24',b.js('document.getElementById("filter-result").textContent'))
+        for width in (320,390,900,1440):
+            b.call('Emulation.setDeviceMetricsOverride',{'width':width,'height':860,'deviceScaleFactor':1,'mobile':width<650},True)
+            self.assertTrue(b.js('document.documentElement.scrollWidth<=innerWidth'),width)
+
+    def test_validation_form_and_degraded_feed(self):
+        self.assertTrue(self.browser.js('document.getElementById("rpki-panel").hidden'))
+        registry = Registry(ARGS.binary)
+        try:
+            feed = registry.root/'roas.json'
+            feed.write_text(json.dumps({
+                'metadata':{'generated':int(time.time())}, 'rirrd_unsynced_repositories':2,
+                'rirrd_repository_health':{'total':20,'synced':18,'omitted':0,'failures':[
+                    {'host':'rpki.example.org','method':'rsync','category':'dns'},
+                    {'host':None,'method':'rrdp','category':'timeout'}]},
+                'roas':[{'prefix':'192.0.2.0/24','maxLength':25,'asn':64496,'ta':'<test>'}]+[
+                    {'prefix':f'10.0.{n}.0/24','maxLength':24,'asn':64496,'ta':'test'} for n in range(101)],
+                'aspas':[{'customer_asid':64496,'providers':[0]},
+                         {'customer_asid':64497,'providers':[64500,64501]}]}))
+            registry.config.write_text(registry.config.read_text()+'\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed))+'\n')
+            registry.start()
+            url='http://'+registry.http[0]+':'+str(registry.http[1])+'/ui/#query'
+            self.browser.call('Page.navigate',{'url':url},True)
+            self.browser.wait('document.getElementById("rpki-summary")?.textContent.includes("2 repositories")')
+            self.assertFalse(self.browser.js('document.getElementById("rpki-sync").hidden'))
+            self.assertIn('18 of 20',self.browser.js('document.getElementById("rpki-sync-label").textContent'))
+            self.browser.js('document.getElementById("rpki-sync-label").click()')
+            self.assertEqual(self.browser.js('Array.from(document.querySelectorAll("#rpki-sync-rows td"),cell=>cell.innerText)'),
+                             ['rpki.example.org','rsync','DNS lookup failed','Unavailable','RRDP','Timed out'])
+            self.assertEqual(self.browser.js('document.querySelectorAll("#rpki-sync-rows a").length'),0)
+            self.assertTrue(self.browser.js('document.getElementById("rpki-panel").getBoundingClientRect().height>0'))
+            self.browser.js('location.hash="validation"')
+            self.browser.wait('document.querySelector("#page-validation #rpki-panel") && document.querySelector("#anchor-counts strong")')
+            self.assertTrue(self.browser.js('document.querySelector("#page-validation #rpki-panel").offsetHeight>0'))
+            self.browser.js('location.hash="query"')
+            self.browser.wait('document.querySelector("#page-query #rpki-panel")!==null')
+            for prefix, asn, message in [('192.0.2.0/25','AS64496','Valid.'),
+                                         ('192.0.2.0/26','64496','Invalid length.'),
+                                         ('192.0.2.0/24','64497','Invalid origin.'),
+                                         ('203.0.113.0/24','64496','Not found.'),
+                                         ('','64497','AS64500, AS64501'),
+                                         ('','64496','declares no providers'),
+                                         ('','64498','No provider authorization')]:
+                self.browser.js('document.getElementById("rpki-prefix").value='+json.dumps(prefix)+
+                                ';document.getElementById("rpki-asn").value='+json.dumps(asn)+
+                                ';document.getElementById("rpki-form").requestSubmit()')
+                self.browser.wait('document.getElementById("rpki-result").textContent.includes('+json.dumps(message)+')')
+                if message=='Valid.':
+                    self.assertEqual(self.browser.js('document.querySelector("#rpki-rows td:last-child").textContent'),'<test>')
+                if not prefix and asn=='64496':
+                    self.assertEqual(self.browser.js('document.querySelectorAll("#rpki-rows tr").length'),100)
+                    self.browser.js('document.getElementById("rpki-next").click()')
+                    self.browser.wait('document.querySelectorAll("#rpki-rows tr").length === 2')
+                    self.assertTrue(self.browser.js('document.getElementById("rpki-next").disabled'))
+                    self.browser.js('document.getElementById("rpki-prev").click()')
+                    self.browser.wait('document.querySelectorAll("#rpki-rows tr").length === 100')
+                elif not prefix:
+                    self.assertTrue(self.browser.js('document.getElementById("rpki-cover").hidden'))
+            recovered = json.loads(feed.read_text())
+            recovered['rirrd_unsynced_repositories'] = 0
+            recovered['rirrd_repository_health'] = {'total':20,'synced':20,'omitted':0,'failures':[]}
+            replacement = feed.with_suffix('.tmp')
+            replacement.write_text(json.dumps(recovered))
+            replacement.replace(feed)
+            end = time.monotonic() + 8
+            while json.loads(registry.request('/v1/rpki/status')[1]).get('degraded') is not False:
+                if time.monotonic() >= end:
+                    self.fail('Recovered publication failed to load')
+                time.sleep(0.1)
+            self.browser.js('document.getElementById("refresh").click()')
+            self.browser.wait('document.getElementById("rpki-sync").hidden')
+            self.assertFalse(self.browser.js('document.getElementById("rpki-sync").open'))
+            self.assertFalse(self.browser.js('document.getElementById("rpki-sync-rows").children.length'))
+            self.assertNotIn('Partial coverage',self.browser.js('document.getElementById("rpki-summary").textContent'))
+        finally:
+            registry.close()
     def test_retired_and_unknown_sections_show_registry(self):
         for page in ['rpki','nonexistent']:
             self.browser.js('location.hash='+json.dumps(page));self.browser.wait('!document.getElementById("page-overview").hidden')

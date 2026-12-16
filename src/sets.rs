@@ -1,5 +1,10 @@
 //! Bounded expansion of AS-SET and ROUTE-SET data for IRRd WHOIS queries.
 
+#[path = "set_cache.rs"]
+pub(crate) mod cache;
+
+use cache::{Mode, Request};
+
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
     fmt,
@@ -13,7 +18,7 @@ use anyhow::{Result, ensure};
 
 use crate::{
     rpsl::lookup::{LookupAttributes, SetMember},
-    storage::Store,
+    storage::{SetReader, Store},
 };
 
 pub(crate) const MAX_DEPTH: usize = 64;
@@ -152,16 +157,31 @@ pub fn members(
     excluded: &[String],
 ) -> Result<Vec<String>> {
     let name = name.to_uppercase();
-    let mut expansion = Expansion::new(store, sources, excluded);
-    let Some(root) = find_set(store, sources, &name, false, &mut expansion.set_text_bytes)? else {
+    let request = Request::new(store, sources, &name, excluded, Mode::Members(recursive));
+    if let Some(request) = &request
+        && let Some(hit) = request.lookup(None)?
+    {
+        return Ok(hit);
+    }
+    let reader = store.set_reader()?;
+    let mut expansion = Expansion::new(&reader, sources, excluded);
+    let Some(root) = find_set(
+        &reader,
+        sources,
+        &name,
+        false,
+        &mut expansion.set_text_bytes,
+    )?
+    else {
         return Ok(Vec::new());
     };
+    let uses_routes = root.class == "route-set";
     if recursive {
         let mode = RecursiveMode::for_members(&root);
         expansion.expand(root, mode, None)?;
     } else {
         let mut remaining_lookups = expansion.indirect_lookups;
-        visit_direct_members(store, root, &mut remaining_lookups, |member| {
+        visit_direct_members(&reader, root, &mut remaining_lookups, |member| {
             let member = member.to_string();
             expansion.charge(member.len())?;
             if member != name {
@@ -170,7 +190,11 @@ pub fn members(
             Ok(())
         })?;
     }
-    Ok(expansion.output.into_iter().collect())
+    let output: Vec<_> = expansion.output.into_iter().collect();
+    if let Some(request) = request {
+        request.publish(&output, uses_routes);
+    }
+    Ok(output)
 }
 
 /// Resolve a set in one specific registry, following nested references using
@@ -184,10 +208,24 @@ pub(crate) fn recursive_members_at_root(
     excluded: &[String],
     budget: Option<Arc<ResultBudget>>,
 ) -> Result<Option<Vec<String>>> {
-    let mut expansion = Expansion::new(store, sources, excluded);
+    let request = Request::new(
+        store,
+        sources,
+        name,
+        excluded,
+        Mode::Root(root_source.to_owned(), depth),
+    );
+    if let Some(request) = &request
+        && let Some(mut hit) = request.lookup(budget.as_deref())?
+    {
+        hit.retain(|member| member != name);
+        return Ok(Some(hit));
+    }
+    let reader = store.set_reader()?;
+    let mut expansion = Expansion::new(&reader, sources, excluded);
     expansion.result_budget = budget;
     let Some(root) = find_set(
-        store,
+        &reader,
         &[root_source.to_owned()],
         name,
         false,
@@ -196,11 +234,15 @@ pub(crate) fn recursive_members_at_root(
     else {
         return Ok(None);
     };
-    let key = root.key.clone();
     let mode = RecursiveMode::for_members(&root);
     expansion.expand(root, mode, depth)?;
-    expansion.output.remove(&key);
-    Ok(Some(expansion.output.into_iter().collect()))
+    let mut output: Vec<_> = expansion.output.into_iter().collect();
+    // Cache the charged values, including a possible root at the depth cutoff.
+    if let Some(request) = request {
+        request.publish(&output, matches!(mode, RecursiveMode::RouteMembers));
+    }
+    output.retain(|member| member != name);
+    Ok(Some(output))
 }
 
 /// Expand origins of AS-set members. Family is None for both, false for IPv4,
@@ -223,19 +265,31 @@ pub(crate) fn routes_for_as_set_with_budget(
     excluded: &[String],
     budget: Option<Arc<ResultBudget>>,
 ) -> Result<Vec<String>> {
+    store.visibility().require_snapshot()?;
     let name = name.to_uppercase();
-    let mut expansion = Expansion::new(store, sources, excluded);
+    let request = Request::new(store, sources, &name, excluded, Mode::Routes(family));
+    if let Some(request) = &request
+        && let Some(hit) = request.lookup(budget.as_deref())?
+    {
+        return Ok(hit);
+    }
+    let reader = store.set_reader()?;
+    let mut expansion = Expansion::new(&reader, sources, excluded);
     expansion.result_budget = budget;
     expansion.enable_routes();
-    let Some(root) = find_set(store, sources, &name, true, &mut expansion.set_text_bytes)? else {
+    let Some(root) = find_set(&reader, sources, &name, true, &mut expansion.set_text_bytes)? else {
         return Ok(Vec::new());
     };
     expansion.expand(root, RecursiveMode::OriginPrefixes(family), None)?;
-    expansion.finish_routes()
+    let output = expansion.finish_routes()?;
+    if let Some(request) = request {
+        request.publish(&output, true);
+    }
+    Ok(output)
 }
 
 fn find_set(
-    store: &Store,
+    reader: &SetReader,
     sources: &[String],
     key: &str,
     as_only: bool,
@@ -246,7 +300,7 @@ fn find_set(
             break;
         }
         if let Some((source, attributes)) =
-            store.first_set_attributes(class, key, sources, remaining_bytes)?
+            reader.first_set_attributes(class, key, sources, remaining_bytes)?
         {
             return Ok(Some(SetDefinition {
                 source,
@@ -260,7 +314,7 @@ fn find_set(
 }
 
 fn visit_direct_members(
-    store: &Store,
+    reader: &SetReader,
     object: SetDefinition,
     remaining_lookups: &mut usize,
     mut visit: impl FnMut(SetMember) -> Result<()>,
@@ -269,7 +323,7 @@ fn visit_direct_members(
     for member in lookup.members.into_iter().chain(lookup.mp_members) {
         visit(member)?;
     }
-    store.visit_indirect_set_members(
+    reader.visit_indirect_set_members(
         &object.source,
         &object.key,
         object.class == "as-set",
@@ -297,7 +351,7 @@ impl RecursiveMode {
 }
 
 struct Expansion<'a> {
-    store: &'a Store,
+    reader: &'a SetReader,
     sources: &'a [String],
     excluded: HashSet<String>,
     seen_sets: HashSet<String>,
@@ -315,9 +369,9 @@ struct Expansion<'a> {
 }
 
 impl<'a> Expansion<'a> {
-    fn new(store: &'a Store, sources: &'a [String], excluded: &[String]) -> Self {
+    fn new(reader: &'a SetReader, sources: &'a [String], excluded: &[String]) -> Self {
         Self {
-            store,
+            reader,
             sources,
             excluded: excluded.iter().map(|name| name.to_uppercase()).collect(),
             seen_sets: HashSet::new(),
@@ -376,7 +430,7 @@ impl<'a> Expansion<'a> {
             let as_only = !matches!(mode, RecursiveMode::RouteMembers);
             let cutoff = limit == Some(depth + 1);
             if let Some(object) = find_set(
-                self.store,
+                self.reader,
                 self.sources,
                 &key,
                 as_only,
@@ -399,7 +453,7 @@ impl<'a> Expansion<'a> {
         pending: &mut VecDeque<(String, usize)>,
     ) -> Result<()> {
         let mut remaining_lookups = self.indirect_lookups;
-        let result = visit_direct_members(self.store, object, &mut remaining_lookups, |member| {
+        let result = visit_direct_members(self.reader, object, &mut remaining_lookups, |member| {
             let wire = member.to_string();
             self.charge(wire.len())?;
             if cutoff {
@@ -446,7 +500,7 @@ impl<'a> Expansion<'a> {
             if family.is_some_and(|value| value != ipv6) {
                 continue;
             }
-            self.store
+            self.reader
                 .visit_origin_prefixes(class, &origin, self.sources, |prefix| {
                     self.charge(prefix.len())?;
                     self.insert(prefix.to_ascii_lowercase())
@@ -534,7 +588,8 @@ mod tests {
             sources.insert(0, first);
         }
         let started = std::time::Instant::now();
-        let mut expansion = Expansion::new(&store, &sources, &[]);
+        let reader = store.set_reader()?;
+        let mut expansion = Expansion::new(&reader, &sources, &[]);
         expansion.enable_routes();
         if std::env::var("RIRRD_QUERY_REVIEW_PROFILE").as_deref() == Ok("bounded-probe") {
             expansion.limits = ExpansionLimits {
@@ -548,8 +603,14 @@ mod tests {
             expansion.set_text_bytes = 512 * 1024 * 1024;
             expansion.indirect_lookups = 32_000_000;
         }
-        let root = find_set(&store, &sources, &name, true, &mut expansion.set_text_bytes)?
-            .context("set missing")?;
+        let root = find_set(
+            &reader,
+            &sources,
+            &name,
+            true,
+            &mut expansion.set_text_bytes,
+        )?
+        .context("set missing")?;
         let root_source = root.source.clone();
         let result = expansion.expand(root, RecursiveMode::OriginPrefixes(family), None);
         println!(
@@ -580,7 +641,8 @@ mod tests {
     fn route_collector_deduplicates_sorts_and_keeps_explicit_bounds() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::open(&directory.path().join("registry.redb"))?;
-        let mut expansion = Expansion::new(&store, &[], &[]);
+        let reader = store.set_reader()?;
+        let mut expansion = Expansion::new(&reader, &[], &[]);
         expansion.enable_routes();
         expansion.limits.results = 2;
         expansion.insert("2001:db8::/32".into())?;
@@ -590,7 +652,7 @@ mod tests {
             expansion.finish_routes()?,
             ["192.0.2.0/24", "2001:db8::/32"]
         );
-        let mut oversized = Expansion::new(&store, &[], &[]);
+        let mut oversized = Expansion::new(&reader, &[], &[]);
         oversized.enable_routes();
         oversized.limits.result_bytes = 8;
         assert!(oversized.insert("192.0.2.0/24".into()).is_err());
@@ -726,6 +788,7 @@ mod tests {
             ["192.0.2.0/24"]
         );
         let error = store
+            .set_reader()?
             .visit_indirect_set_members(
                 "TEST",
                 "AS-BORROWED",

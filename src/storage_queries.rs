@@ -11,7 +11,7 @@ const MAX_FILTER_CANDIDATES: usize = 4096;
 // selected source/filter. This is shared by the entire intersection.
 const MAX_FILTER_WORK: usize = 131_072;
 
-fn charge_work(remaining: &std::cell::Cell<usize>) -> Result<()> {
+pub(super) fn charge_work(remaining: &std::cell::Cell<usize>) -> Result<()> {
     check_query_deadline()?;
     let next = remaining.get().checked_sub(1).ok_or(QueryScanLimit)?;
     remaining.set(next);
@@ -39,14 +39,57 @@ impl Store {
         filters: &[InverseFilter],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        self.filtered_objects_rpki(keys, sources, classes, filters, &[], limit)
+    }
+
+    pub(crate) fn filtered_objects_rpki(
+        &self,
+        keys: Option<&[String]>,
+        sources: &[String],
+        classes: &[String],
+        filters: &[InverseFilter],
+        statuses: &[String],
+        limit: usize,
+    ) -> Result<Vec<Object>> {
+        ensure!(
+            !filters.is_empty() || (keys.is_some() && !statuses.is_empty()),
+            "missing indexed query filter"
+        );
+        let options = graphql::Filters {
+            rpki: (!statuses.is_empty()).then(|| statuses.to_vec()),
+            ..Default::default()
+        };
+        self.graphql_objects(keys, sources, classes, filters, &options, limit)
+    }
+
+    pub(crate) fn graphql_objects(
+        &self,
+        keys: Option<&[String]>,
+        sources: &[String],
+        classes: &[String],
+        filters: &[InverseFilter],
+        options: &graphql::Filters,
+        limit: usize,
+    ) -> Result<Vec<Object>> {
         if limit == 0
             || sources.is_empty()
             || keys.is_some_and(|k| k.is_empty())
             || filters.iter().any(|filter| filter.values.is_empty())
+            || options.empty()
         {
             return Ok(Vec::new());
         }
-        ensure!(!filters.is_empty(), "missing indexed query filter");
+        let visibility = self.visibility();
+        if options.rpki.is_some()
+            || options.asns.is_some()
+            || !options.ip.is_empty() && classes.is_empty()
+            || classes
+                .iter()
+                .any(|class| matches!(class.as_str(), "route" | "route6"))
+            || filters.iter().any(|filter| filter.field == "origin")
+        {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let inverse = read.open_table(INVERSE)?;
@@ -109,8 +152,37 @@ impl Store {
             }
             Ok(())
         };
-        let mut output = Vec::new();
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        // The driving index already proves its own predicate. In particular,
+        // a single-field inverse lookup needs no per-result B-tree probes.
+        let driver = if keys.is_none() && !filters.is_empty() && !options.indexed_ip() {
+            let mut driver = &filters[0];
+            let mut best = MAX_FILTER_CANDIDATES + 1;
+            if filters.len() > 1 {
+                for filter in filters {
+                    let mut count = 0;
+                    visit(filter, &mut |_, _, _| {
+                        count += 1;
+                        Ok(count >= best)
+                    })?;
+                    if count < best {
+                        best = count;
+                        driver = filter;
+                    }
+                    if count == 0 {
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+            Some(driver)
+        } else {
+            None
+        };
+        let mut winners = Vec::new();
+        let mut remaining_keys = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_text = 2 * MAX_QUERY_OBJECT_BYTES;
+        let nearest = options.nearest();
+        let mut best_size = None;
+        let mut skip = options.offset;
         let mut seen = HashSet::new();
         let mut examined = 0;
         let mut consider = |source: &str, class: &str, key: &str| -> Result<bool> {
@@ -123,6 +195,9 @@ impl Store {
                 return Ok(false);
             }
             for filter in filters {
+                if driver.is_some_and(|active| std::ptr::eq(active, filter)) {
+                    continue;
+                }
                 let mut matched = false;
                 for value in &filter.values {
                     charge_work(&work)?;
@@ -147,18 +222,43 @@ impl Store {
                     return Ok(false);
                 }
             }
-            if seen.insert((source.to_owned(), class.to_owned(), key.to_owned())) {
-                output.push(
-                    read_query_object(&records, source, class, key, &mut remaining_bytes)?
-                        .context("inverse query index points to a missing object")?,
-                );
+            if !options.matches(self, (source, class, key), &records, &mut remaining_text)? {
+                return Ok(false);
             }
-            Ok(output.len() == limit)
+            // One-level queries must inspect every qualifying parent across
+            // all sources. Retain ties and apply pagination to the winners.
+            if nearest {
+                let span = graphql::IpSpan::for_key(class, key).context("missing IP resource")?;
+                let size = span.last - span.first;
+                if best_size.is_some_and(|best| size > best) {
+                    return Ok(false);
+                }
+                if best_size != Some(size) {
+                    best_size = Some(size);
+                    winners.clear();
+                    seen.clear();
+                    skip = options.offset;
+                }
+            }
+            if winners.len() < limit {
+                remaining_keys = remaining_keys
+                    .checked_sub(source.len() + class.len() + key.len())
+                    .ok_or(QueryScanLimit)?;
+                let identity = (source.to_owned(), class.to_owned(), key.to_owned());
+                if seen.insert(identity.clone()) {
+                    if skip != 0 {
+                        skip -= 1;
+                    } else {
+                        winners.push(identity);
+                    }
+                }
+            }
+            Ok(!nearest && winners.len() == limit)
         };
         if let Some(keys) = keys {
             let exact = read.open_multimap_table(EXACT)?;
             let mut unique_keys = HashSet::new();
-            for key in keys {
+            'keys: for key in keys {
                 charge_work(&work)?;
                 let key = key.to_uppercase();
                 if !unique_keys.insert(key.clone()) {
@@ -168,33 +268,24 @@ impl Store {
                     charge_work(&work)?;
                     for class in exact.get((source.as_str(), key.as_str()))? {
                         if consider(source, class?.value(), &key)? {
-                            return Ok(output);
+                            break 'keys;
                         }
                     }
                 }
             }
-        } else {
-            let mut driver = &filters[0];
-            let mut best = MAX_FILTER_CANDIDATES + 1;
-            if filters.len() > 1 {
-                for filter in filters {
-                    let mut count = 0;
-                    visit(filter, &mut |_, _, _| {
-                        count += 1;
-                        Ok(count >= best)
-                    })?;
-                    if count < best {
-                        best = count;
-                        driver = filter;
-                    }
-                    if count == 0 {
-                        return Ok(output);
-                    }
-                }
-            }
+        } else if let Some(driver) = driver {
             visit(driver, &mut consider)?;
+        } else {
+            options.candidates(&read, sources, classes, &work, &mut consider)?;
         }
-        Ok(output)
+        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        winners
+            .into_iter()
+            .map(|(source, class, key)| {
+                read_query_object(&records, &source, &class, &key, &mut remaining_bytes)?
+                    .context("query index points to a missing object")
+            })
+            .collect()
     }
 }
 

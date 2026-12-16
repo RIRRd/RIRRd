@@ -13,3 +13,14 @@ class ReleaseAssets(unittest.TestCase):
             with self.assertRaises(ValueError):module.verify('a'*64+'  ./package.deb\n',{'assets':assets})
     def test_safe_names_and_server_digests_match(self):
         self.assertEqual(module.verify('a'*64+'  ./package.deb\n',{'assets':[{'name':'package.deb','digest':'sha256:'+'a'*64},{'name':'SHA256SUMS','digest':'sha256:'+'c'*64}]}),1)
+    def test_signed_manifest_and_bundle_are_also_compared(self):
+        from hashlib import sha256
+        manifest='a'*64+'  ./package.deb\n'
+        bundle=b'fixture'
+        files=[{'name':'package.deb','digest':'sha256:'+'a'*64},
+               {'name':'SHA256SUMS','digest':'sha256:'+sha256(manifest.encode()).hexdigest()},
+               {'name':'provenance.sigstore.json','digest':'sha256:'+sha256(bundle).hexdigest()}]
+        self.assertEqual(module.verify(manifest,{'assets':files},bundle),1)
+        for changed in [files[:-1],files[1:],files[:1]+files[2:],files+files[:1]]:
+            with self.assertRaises(ValueError):module.verify(manifest,{'assets':changed},bundle)
+        with self.assertRaises(ValueError):module.verify(manifest,{'assets':files},b'tampered')

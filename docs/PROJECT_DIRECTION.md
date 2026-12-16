@@ -10,7 +10,7 @@ source and public issues are at [RIRRd/RIRRd](https://github.com/RIRRd/RIRRd).
 1. One daemon and embedded database, with explicit cache, thread, connection and
    input budgets. Keep the dashboard bundled and buildless, with local assets
    and no separate Node runtime or required external database/cache service.
-2. Observable IRRd behavior within the IRR-only scope: authoritative workflows, mirroring, queries,
+2. Observable IRRd behavior for registry hosting: authoritative workflows, mirroring, queries,
    policy and recovery. Smaller budgets must not silently weaken authentication,
    durability, source isolation or validation.
 3. Straightforward BIRD/FRR integration through existing IRR tools. Document and
@@ -35,8 +35,12 @@ measured development evidence. Public registry deployment is authorized for
 the experimental UK node, hosted by HYEHOST LLC.
 
 IRR-derived routing filters and cryptographic RPKI origin validation are
-complementary. RIRRd is not a replacement routing daemon or an RPKI validator.
-BIRD/FRR consume generated policy; the filter generator queries RIRRd.
+complementary. The tagged beta.5 release is IRR-only. Development builds offer
+optional validation or trusted-export ingestion, report-only query status and
+RTR, with separate refresh work and explicit resource budgets. See
+[RPKI operation](operations/RPKI.md). Validation does not silently suppress IRR
+records or change authoritative policy. BIRD/FRR consume generated policy and
+router validation data; RIRRd does not manage BGP sessions.
 
 See [router integration](operations/ROUTER_INTEGRATION.md),
 [small-host operation](operations/SMALL_HOSTS.md), and

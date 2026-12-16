@@ -23,6 +23,9 @@ services:
   reference:
     build:
       context: .
+      args:
+        IRRD_ORACLE_VERSION: ${IRRD_ORACLE_VERSION:-4.5.4}
+        IRRD_ORACLE_REVISION: ${IRRD_ORACLE_REVISION:-8e8080dab744a348b7d0e6efcb53f403301dd075}
     init: true
     depends_on:
       postgres:

@@ -27,6 +27,12 @@ for package in sorted(metadata['packages'],key=lambda p:(p['name'],p['version'])
         if not file.resolve().is_relative_to(folder.resolve()):raise ValueError('License file outside dependency')
         candidates.append(file)
     found=[]
+    if package['source'].startswith('git+https://github.com/paradoxnetworks/rust-irrd.git?'):
+        for name in ('ParadoxNetworks-BSD-2-Clause.txt', 'ParadoxNetworks-third-party-notices.md'):
+            text=(root/'licenses'/name).read_text(encoding='utf-8')
+            identity=hashlib.sha256(text.encode()).hexdigest()[:16]
+            texts[identity]=text
+            found.append(identity)
     for file in sorted(set(candidates)):
         files=[file] if file.is_file() else sorted(p for p in file.rglob('*') if p.is_file()) if file.is_dir() else []
         for item in files:

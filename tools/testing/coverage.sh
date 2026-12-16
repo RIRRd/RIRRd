@@ -17,6 +17,11 @@ source "$out/coverage-env.sh"
 cargo llvm-cov clean --workspace
 cargo test --locked --all-targets
 python3 tools/testing/protocols.py --binary "$CARGO_TARGET_DIR/debug/rust-irrd" --report "$out/protocol-cases"
+# Exercise the instrumented account server, signed editor, HTTP and Maildir
+# writer and SMTP worker. The portal signs with a disposable external key.
+browser=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
+python3 -B tools/check_authority_recovery.py --binary "$CARGO_TARGET_DIR/debug/rust-irrd"
+python3 -B tools/check_account_portal.py --browser "$browser" --binary "$CARGO_TARGET_DIR/debug/rust-irrd"
 cargo llvm-cov report --json --summary-only --output-path "$out/coverage.json"
 cargo llvm-cov report --lcov --output-path "$out/coverage.lcov"
 cargo llvm-cov report --html --output-dir "$out/html"

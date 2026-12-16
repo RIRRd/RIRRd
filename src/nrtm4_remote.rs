@@ -1,12 +1,13 @@
 //! Bounded HTTPS retrieval from an operator-selected NRTMv4 origin.
 
 use std::{
-    io::{Read, Write},
-    time::{Duration, Instant},
+    io::{self, Read, Write},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
-use tempfile::{NamedTempFile, TempPath};
+use tokio::sync::watch;
 use ureq::{
     Agent, Body,
     http::{Response, StatusCode, Uri, header},
@@ -20,7 +21,11 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 pub struct Fetcher {
     agent: Agent,
+    throttled: AtomicBool,
     notification_uri: Uri,
+    shutdown: Option<watch::Receiver<bool>>,
+    #[cfg(test)]
+    pub(crate) loopback_tls_fixture: bool,
     per_request_timeout: Duration,
     deadline: Instant,
 }
@@ -41,6 +46,7 @@ impl Fetcher {
             .context("NRTMv4 fetch deadline is out of range")?;
         let agent = Agent::config_builder()
             .https_only(true)
+            .http_status_as_error(false)
             .proxy(None)
             .max_redirects(0)
             .max_response_header_size(MAX_HEADER_BYTES)
@@ -54,10 +60,19 @@ impl Fetcher {
             .into();
         Ok(Self {
             agent,
+            throttled: AtomicBool::new(false),
             notification_uri,
+            shutdown: None,
+            #[cfg(test)]
+            loopback_tls_fixture: false,
             per_request_timeout,
             deadline,
         })
+    }
+
+    pub(crate) fn with_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 
     pub fn notification(&self) -> Result<Vec<u8>> {
@@ -69,66 +84,148 @@ impl Fetcher {
             &mut bytes,
             limit,
             self.deadline,
+            self.shutdown.as_ref(),
         )
         .context("reading NRTMv4 notification")?;
         Ok(bytes)
     }
 
-    /// Stage the exact HTTP response bytes for downstream signed-hash verification.
-    pub fn file(&self, reference: &FileReference, remaining: u64) -> Result<TempPath> {
+    /// Stream straight into the same private file the verifier hashes and
+    /// parses. An additional named copy of a large snapshot is unnecessary.
+    pub fn file(&self, reference: &FileReference, remaining: u64) -> Result<Box<dyn Read>> {
         ensure!(remaining > 0, "NRTMv4 compressed byte budget exhausted");
         let uri = reference_uri(&self.notification_uri, &reference.url)?;
-        let mut response = self.get(&uri, remaining)?;
-        let mut stage = NamedTempFile::new().context("creating NRTMv4 download staging file")?;
-        copy_bounded(
-            response.body_mut().as_reader(),
-            stage.as_file_mut(),
+        let response = self.get(&uri, remaining)?;
+        Ok(Box::new(BoundedBody {
+            input: response.into_body().into_reader(),
             remaining,
-            self.deadline,
-        )
-        .context("staging NRTMv4 referenced file")?;
-        stage.as_file_mut().flush()?;
-        require_time(self.deadline)?;
-        Ok(stage.into_temp_path())
+            deadline: self.deadline,
+            shutdown: self.shutdown.clone(),
+        }))
     }
 
     fn get(&self, uri: &Uri, limit: u64) -> Result<Response<Body>> {
+        // One chain can contain hundreds of deltas. A burst limit on the
+        // origin must not restart the complete snapshot download.
+        if self.throttled.load(Ordering::Relaxed) {
+            self.pause(Duration::from_secs(1))?;
+        }
+        for attempt in 0..=3 {
+            let response = self.request(uri)?;
+            if matches!(
+                response.status(),
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            ) && attempt < 3
+            {
+                let delay = retry_delay(
+                    response
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .map(|v| v.to_str())
+                        .transpose()?,
+                    attempt,
+                    SystemTime::now(),
+                )?;
+                drop(response);
+                self.throttled.store(true, Ordering::Relaxed);
+                self.pause(delay)?;
+                continue;
+            }
+            ensure!(
+                response.status() == StatusCode::OK,
+                "unexpected NRTMv4 HTTPS status {}",
+                response.status()
+            );
+            ensure!(
+                response
+                    .headers()
+                    .get_all(header::CONTENT_ENCODING)
+                    .iter()
+                    .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity")),
+                "NRTMv4 response must use identity HTTP content encoding"
+            );
+            ensure!(
+                response
+                    .body()
+                    .content_length()
+                    .is_none_or(|length| length <= limit),
+                "NRTMv4 response exceeds byte limit"
+            );
+            return Ok(response);
+        }
+        anyhow::bail!("NRTMv4 retry budget exhausted")
+    }
+
+    fn pause(&self, delay: Duration) -> Result<()> {
+        ensure!(
+            delay < require_time(self.deadline)?,
+            "NRTMv4 retry exceeds remaining fetch deadline"
+        );
+        let start = Instant::now();
+        loop {
+            check_active(self.shutdown.as_ref())?;
+            let remaining = delay.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+
+    fn request(&self, uri: &Uri) -> Result<Response<Body>> {
+        check_active(self.shutdown.as_ref())?;
         let timeout = require_time(self.deadline)?.min(self.per_request_timeout);
-        let response = self
+        let request = self
             .agent
             .get(uri.clone())
             .header(header::ACCEPT_ENCODING, "identity")
             .config()
             .timeout_global(Some(timeout))
-            .timeout_resolve(Some(timeout))
+            .timeout_resolve(Some(timeout));
+        // Never change the process or machine trust store. Even in tests this
+        // CA is scoped to an explicit request to an IPv4 loopback listener.
+        #[cfg(test)]
+        let request = if self.loopback_tls_fixture {
+            ensure!(
+                uri.host() == Some("127.0.0.1"),
+                "fixture CA requires the 127.0.0.1 test listener"
+            );
+            let ca = ureq::tls::Certificate::from_pem(include_bytes!(
+                "../tests/fixtures/nrtm4-loopback-ca.pem"
+            ))?;
+            request.tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::Rustls)
+                    .root_certs(RootCerts::new_with_certs(&[ca]))
+                    .build(),
+            )
+        } else {
+            request
+        };
+        let response = request
             .build()
             .call()
             .context("NRTMv4 HTTPS request failed")?;
-        ensure!(
-            response.status() == StatusCode::OK,
-            "unexpected NRTMv4 HTTPS status {}",
-            response.status()
-        );
-        ensure!(
-            response
-                .headers()
-                .get_all(header::CONTENT_ENCODING)
-                .iter()
-                .all(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity")),
-            "NRTMv4 response must use identity HTTP content encoding"
-        );
-        ensure!(
-            response
-                .body()
-                .content_length()
-                .is_none_or(|length| length <= limit),
-            "NRTMv4 response exceeds byte limit"
-        );
         Ok(response)
     }
 }
 
-fn parse_notification_uri(url: &str) -> Result<Uri> {
+fn retry_delay(value: Option<&str>, attempt: u32, now: SystemTime) -> Result<Duration> {
+    let fallback = Duration::from_secs(2 << attempt);
+    let delay = match value {
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+            Duration::from_secs(v.parse().context("invalid NRTMv4 retry delay")?)
+        }
+        Some(v) => httpdate::parse_http_date(v)
+            .context("invalid NRTMv4 Retry-After")?
+            .duration_since(now)
+            .unwrap_or_default(),
+        None => Duration::ZERO,
+    };
+    Ok(delay.max(fallback))
+}
+
+pub(crate) fn parse_notification_uri(url: &str) -> Result<Uri> {
     ensure!(
         url.len() <= MAX_ENDPOINT_BYTES
             && !url.bytes().any(|byte| byte.is_ascii_whitespace()
@@ -193,37 +290,86 @@ fn require_time(deadline: Instant) -> Result<Duration> {
     Ok(remaining)
 }
 
+fn check_active(shutdown: Option<&watch::Receiver<bool>>) -> Result<()> {
+    ensure!(
+        !shutdown.is_some_and(crate::mirror_worker::stopped),
+        "NRTMv4 download cancelled"
+    );
+    Ok(())
+}
+
+/// The notification and each referenced file share these wire checks.
+/// Read one extra byte at the limit so a longer response cannot masquerade
+/// as a valid signed prefix. Never pass that byte on to the verifier.
+struct BoundedBody<R> {
+    input: R,
+    remaining: u64,
+    deadline: Instant,
+    shutdown: Option<watch::Receiver<bool>>,
+}
+
+impl<R: Read> Read for BoundedBody<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let check = || {
+            check_active(self.shutdown.as_ref()).map_err(io::Error::other)?;
+            require_time(self.deadline).map_err(io::Error::other)
+        };
+        check()?;
+        let capacity = self.remaining.max(1).min(bytes.len() as u64) as usize;
+        let read = self.input.read(&mut bytes[..capacity])?;
+        check()?;
+        self.remaining = self
+            .remaining
+            .checked_sub(read as u64)
+            .ok_or_else(|| io::Error::other("NRTMv4 response exceeds byte limit"))?;
+        Ok(read)
+    }
+}
+
 fn copy_bounded(
-    mut input: impl Read,
+    input: impl Read,
     mut output: impl Write,
     limit: u64,
     deadline: Instant,
+    shutdown: Option<&watch::Receiver<bool>>,
 ) -> Result<u64> {
-    let mut buffer = [0; 64 * 1024];
-    let mut written = 0;
-    while written < limit {
-        require_time(deadline)?;
-        let capacity = (limit - written).min(buffer.len() as u64) as usize;
-        let read = input.read(&mut buffer[..capacity])?;
-        require_time(deadline)?;
-        if read == 0 {
-            return Ok(written);
-        }
-        output.write_all(&buffer[..read])?;
-        written += read as u64;
-    }
-    require_time(deadline)?;
-    ensure!(
-        input.read(&mut buffer[..1])? == 0,
-        "NRTMv4 response exceeds byte limit"
-    );
-    require_time(deadline)?;
-    Ok(written)
+    let mut body = BoundedBody {
+        input,
+        remaining: limit,
+        deadline,
+        shutdown: shutdown.cloned(),
+    };
+    Ok(io::copy(&mut body, &mut output)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_respects_publisher_deadlines_and_shutdown() -> Result<()> {
+        let now = SystemTime::UNIX_EPOCH;
+        assert_eq!(retry_delay(None, 1, now)?.as_secs(), 4);
+        assert_eq!(retry_delay(Some("0"), 2, now)?.as_secs(), 8);
+        assert_eq!(retry_delay(Some("36"), 0, now)?.as_secs(), 36);
+        assert_eq!(
+            retry_delay(Some("Thu, 01 Jan 1970 00:01:00 GMT"), 0, now)?.as_secs(),
+            60
+        );
+        assert!(retry_delay(Some("-1"), 0, now).is_err());
+        let f = Fetcher::new(
+            "https://example.net/manifest",
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+        )?;
+        assert!(f.pause(Duration::from_secs(u64::MAX)).is_err());
+        let (_tx, rx) = watch::channel(true);
+        assert!(f.with_shutdown(rx).pause(Duration::from_millis(1)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn references_stay_under_the_configured_https_origin_and_directory() -> Result<()> {
@@ -295,18 +441,69 @@ mod tests {
     fn copy_rejects_overflow_and_expired_deadlines_before_more_bytes_are_written() -> Result<()> {
         let future = Instant::now() + Duration::from_secs(10);
         let mut bytes = Vec::new();
-        assert_eq!(copy_bounded(&b"abc"[..], &mut bytes, 3, future)?, 3);
+        assert_eq!(copy_bounded(&b"abc"[..], &mut bytes, 3, future, None)?, 3);
         assert_eq!(bytes, b"abc");
         bytes.clear();
-        let error = copy_bounded(&b"abcd"[..], &mut bytes, 3, future).unwrap_err();
+        let error = copy_bounded(&b"abcd"[..], &mut bytes, 3, future, None).unwrap_err();
         assert!(error.to_string().contains("exceeds byte limit"));
         assert_eq!(bytes, b"abc");
         bytes.clear();
-        assert_eq!(copy_bounded(&b"ab"[..], &mut bytes, 3, future)?, 2);
+        assert_eq!(copy_bounded(&b"ab"[..], &mut bytes, 3, future, None)?, 2);
         assert_eq!(bytes, b"ab");
         bytes.clear();
-        assert!(copy_bounded(&b"a"[..], &mut bytes, 1, Instant::now()).is_err());
+        assert!(copy_bounded(&b"a"[..], &mut bytes, 1, Instant::now(), None).is_err());
         assert!(bytes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_download_discards_in_flight_bytes_and_never_opens_another_request() -> Result<()> {
+        struct StopsAfterRead(watch::Sender<bool>);
+        impl Read for StopsAfterRead {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                bytes[0] = b'x';
+                self.0.send(true).unwrap();
+                Ok(1)
+            }
+        }
+        let (stop, shutdown) = watch::channel(false);
+        let mut bytes = Vec::new();
+        let error = copy_bounded(
+            StopsAfterRead(stop),
+            &mut bytes,
+            64,
+            Instant::now() + Duration::from_secs(10),
+            Some(&shutdown),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(bytes.is_empty());
+        let fetcher = Fetcher::new(
+            "https://peer.example.invalid/update.jose",
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )?
+        .with_shutdown(shutdown);
+        assert!(
+            fetcher
+                .notification()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_ca_cannot_be_used_for_another_address() -> Result<()> {
+        let mut fetcher = Fetcher::new(
+            "https://[::1]/update.jose",
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )?;
+        fetcher.loopback_tls_fixture = true;
+        let error = fetcher.notification().unwrap_err();
+        assert!(error.to_string().contains("fixture CA requires"));
         Ok(())
     }
 

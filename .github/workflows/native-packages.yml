@@ -4,7 +4,7 @@ on:
   workflow_call:
   workflow_dispatch:
   push:
-    branches: [main, 'release/**', 'feature/**', 'fix/**']
+    branches: [dev, main, 'release/**', 'feature/**', 'fix/**']
     paths:
       - '.github/workflows/native-packages.yml'
       - 'deploy/packages/**'
@@ -21,7 +21,6 @@ permissions:
 
 jobs:
   packages:
-    if: github.ref != 'refs/heads/dev' && !startsWith(github.ref, 'refs/heads/dev/')
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +32,7 @@ jobs:
             deb: arm64
             rpm: aarch64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build a native release binary on the Debian 12 baseline
@@ -96,6 +95,38 @@ jobs:
             registry.fedoraproject.org/fedora:43@sha256:d3a43e7fcc63b7098ddcaa3356baabe5fd5f3001b1d84fafef9545d352871970 \
             bash -euc 'dnf -y install /packages/*.rpm util-linux
               bash /source/deploy/packages/test-install.sh /source/examples/example.rpsl'
+      - name: Fetch the pinned release for the upgrade rehearsal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEB_ARCH: ${{ matrix.deb }}
+          RPM_ARCH: ${{ matrix.rpm }}
+        run: |
+          # Use the job's read-only API quota. Keep credentials out of the
+          # signing process and containers. The rehearsal verifies this cache.
+          base=v0.1.0-beta.5
+          prior="$RUNNER_TEMP/native-packages/previous"
+          mkdir -m 700 "$prior"
+          gh api "repos/RIRRd/RIRRd/releases/tags/$base" > "$prior/release.json"
+          gh release download "$base" --repo RIRRd/RIRRd --dir "$prior" \
+            --pattern SHA256SUMS \
+            --pattern "rust-irrd_0.1.0.beta.5-1_${DEB_ARCH}.deb" \
+            --pattern "rust-irrd-0.1.0-0.1.beta.5.${RPM_ARCH}.rpm"
+      - name: Rehearse signed fresh installs, upgrades and rollback
+        run: |
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg
+          docker build -t rirrd-rehearsal-debian:13 - <<'DOCKER'
+          FROM debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
+          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates systemd util-linux sqv
+          DOCKER
+          docker build -t rirrd-rehearsal-fedora:43 - <<'DOCKER'
+          FROM registry.fedoraproject.org/fedora:43@sha256:d3a43e7fcc63b7098ddcaa3356baabe5fd5f3001b1d84fafef9545d352871970
+          RUN dnf -y --setopt=install_weak_deps=False install systemd util-linux gnupg2 && dnf clean all
+          DOCKER
+          python3 -B deploy/packages/rehearsal/run.py \
+            --packages "$RUNNER_TEMP/native-packages/dist" \
+            --previous-dir "$RUNNER_TEMP/native-packages/previous" \
+            --debian-image rirrd-rehearsal-debian:13 \
+            --fedora-image rirrd-rehearsal-fedora:43
       - name: Exercise the packaged unit under systemd
         run: |
           packages=( "$RUNNER_TEMP"/native-packages/dist/*.deb )
@@ -106,6 +137,7 @@ jobs:
             exit 1
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.ref != 'refs/heads/dev' && !startsWith(github.ref, 'refs/heads/dev/')
         with:
           name: native-linux-${{ matrix.rpm }}
           path: ${{ runner.temp }}/native-packages/dist/

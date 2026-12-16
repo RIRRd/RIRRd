@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import time
 import unittest
 from urllib.parse import urlencode
@@ -38,6 +39,247 @@ class Protocols(unittest.TestCase):
         status, raw, _ = self.registry.request('/graphql/', 'POST', json.dumps({'query':query}), {'Content-Type':'application/json'})
         self.assertEqual(status, 200)
         return json.loads(raw)
+
+    def test_passive_bgp_peer_origin_validation_and_withdrawal(self):
+        self.assertEqual(self.registry.request('/v1/bgp/status')[0],404)
+        registry=Registry()
+        self.addCleanup(registry.close)
+        with socket.socket() as reserve:
+            reserve.bind(('127.0.0.1',0))
+            port=reserve.getsockname()[1]
+        feed=registry.root/'roas.json'
+        feed.write_text(json.dumps({'metadata':{'generated':int(time.time())},
+            'roas':[{'prefix':'192.0.2.0/24','maxLength':24,'asn':64496,'ta':'test'}],
+            'aspas':[{'customer_asid':64496,'providers':[64497]}]}))
+        registry.config.write_text(registry.config.read_text()+f'''
+[rpki]
+export={json.dumps(str(feed))}
+[bgp]
+listen=["127.0.0.1:{port}"]
+local_as=64498
+router_id="192.0.2.1"
+max_prefixes=10
+max_rib_mib=8
+[[bgp.neighbors]]
+name="lab"
+address="127.0.0.1"
+remote_as=64497
+''')
+        registry.start()
+        self.assertTrue(json.loads(registry.request('/ui/meta.json')[1])['bgp'])
+        self.assertEqual(registry.request('/v1/bgp/status',headers={'X-RIRRd-Client':'192.0.2.1'})[0],404)
+        for bad in ('','asn=64496&prefix=192.0.2.0/24','asn=0','asn=10&limit=101','prefix=wrong'):
+            self.assertEqual(registry.request('/v1/bgp/routes?'+bad)[0],400)
+        def wait(query,expected):
+            until=time.monotonic()+5
+            while True:
+                status,body,_=registry.request('/v1/bgp/'+query)
+                if status==200 and expected(json.loads(body)):
+                    return json.loads(body)
+                if time.monotonic()>until:self.fail((query,status,body))
+                time.sleep(.04)
+        def pack(kind,data=b''):
+            return b'\xff'*16+struct.pack('!HB',19+len(data),kind)+data
+        def read(stream):
+            header=stream.read(19)
+            self.assertEqual(header[:16],b'\xff'*16)
+            size,kind=struct.unpack('!HB',header[16:])
+            self.assertTrue(19<=size<=4096)
+            return kind,stream.read(size-19)
+        def announce(origin):
+            # ORIGIN, two-octet AS_SEQUENCE and NEXT_HOP for an IPv4 documentation prefix.
+            attrs=bytes.fromhex('40010100 400206 0202')+struct.pack('!HH',64497,origin)+bytes.fromhex('400304 c0000202')
+            return pack(2,struct.pack('!HH',0,len(attrs))+attrs+bytes.fromhex('18c00002'))
+        wait('status',lambda s:s['sessions'][0]['state']=='idle')
+        with socket.create_connection(('127.0.0.1',port),timeout=5) as peer,peer.makefile('rb') as stream:
+            self.assertEqual(read(stream)[0],1)
+            peer.sendall(pack(1,struct.pack('!BHH4sB',4,64497,90,socket.inet_aton('192.0.2.2'),0)))
+            self.assertEqual(read(stream)[0],4)
+            peer.sendall(pack(4)+announce(64496))
+            row=wait('routes?asn=64496',lambda v:v['total']==1 and v['rpki_available'])['routes'][0]
+            self.assertEqual((row['session'],row['origin'],row['prefix'],row['rpki_status']),('lab',64496,'192.0.2.0/24','valid'))
+            self.assertEqual((row['adjacent_as'],row['listed_provider']),(64497,True))
+            self.assertIn(b'rirrd_bgp_paths 1\n',registry.request('/metrics')[1])
+            peer.sendall(announce(64499))
+            changed=wait('routes?prefix=192.0.2.0%2F24',lambda v:v['routes'][0]['origin']==64499)
+            self.assertEqual(changed['routes'][0]['rpki_status'],'invalid')
+            self.assertIsNone(changed['routes'][0]['listed_provider'])
+            peer.sendall(pack(2,bytes.fromhex('0004 18c00002 0000')))
+            wait('routes?asn=64499',lambda v:v['total']==0)
+            peer.sendall(announce(64496))
+            wait('routes?asn=64496',lambda v:v['total']==1)
+        wait('status',lambda s:s['sessions'][0]['state']=='idle')
+        wait('routes?asn=64496',lambda v:v['total']==0)
+
+    def test_rtr_individual_expiry_survives_damaged_publication(self):
+        registry = Registry()
+        try:
+            with socket.socket() as reserved:
+                reserved.bind(('127.0.0.1', 0))
+                port = reserved.getsockname()[1]
+            feed = registry.root/'router.json'
+            registry.config.write_text(registry.config.read_text() +
+                '\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed)) +
+                '\nrtr_listen="127.0.0.1:'+str(port)+'"\n')
+            started = int(time.time())
+            feed.write_text(json.dumps({'metadata':{'generated':started}, 'roas':[
+                {'asn':64496,'prefix':'192.0.2.0/24','ta':'test','maxLength':24,'expires':started+8},
+                {'asn':64496,'prefix':'2001:db8::/32','ta':'test','maxLength':48}],
+                'aspas':[{'customer_asid':64496,'providers':[64497]}]}))
+            registry.start()
+            def status():
+                return json.loads(registry.request('/v1/rpki/status')[1])
+            def transfer(version, prior=None):
+                with socket.create_connection(('127.0.0.1',port),timeout=6) as client:
+                    with client.makefile('rb') as stream:
+                        if prior is None:
+                            client.sendall(struct.pack('!BBHI',version,2,0,8))
+                        else:
+                            client.sendall(struct.pack('!BBHII',version,1,prior[0],12,prior[1]))
+                        updates = []
+                        session = None
+                        while True:
+                            v, kind, field, size = struct.unpack('!BBHI',stream.read(8))
+                            self.assertEqual(v,version)
+                            self.assertTrue(8 <= size <= 65535)
+                            data = stream.read(size-8)
+                            self.assertEqual(len(data),size-8)
+                            if session is None:
+                                self.assertEqual(kind,3)
+                                session = field
+                            elif kind == 7:
+                                self.assertEqual(field,session)
+                                self.assertEqual(len(data),4 if version==0 else 16)
+                                return (session,struct.unpack('!I',data[:4])[0]), sorted(updates)
+                            else:
+                                self.assertIn(kind,(4,6,11))
+                                updates.append((kind,data[0] if kind!=11 else None))
+            deadline = time.monotonic()+6
+            while not status()['available'] and time.monotonic()<deadline:
+                time.sleep(.05)
+            self.assertEqual(status()['vrps'],2)
+            pages = json.loads(registry.request('/v1/rpki/roas?asn=64496')[1])
+            self.assertEqual(pages['total'],2)
+            sessions = {}
+            for version in (0,1,2):
+                sessions[version], updates = transfer(version)
+                self.assertEqual(updates,[(4,1),(6,1)]+([(11,None)] if version==2 else []))
+                self.assertEqual(transfer(version,sessions[version]),(sessions[version],[]))
+            feed.write_text('{bad')
+            deadline = time.monotonic()+12
+            observed = status()
+            while observed.get('vrps') != 1 and time.monotonic()<deadline:
+                self.assertTrue(observed['available'],observed)
+                time.sleep(.03)
+                observed = status()
+            self.assertTrue(observed['available'],observed)
+            self.assertEqual(observed['vrps'],1)
+            # Readers can select the prepared view just before the RTR task wakes.
+            deadline = time.monotonic()+3
+            for version, previous in sessions.items():
+                serial, changes = transfer(version,previous)
+                while (serial,changes) == (previous,[]) and time.monotonic()<deadline:
+                    time.sleep(.03)
+                    serial, changes = transfer(version,previous)
+                self.assertEqual(serial,(previous[0],previous[1]+1))
+                self.assertEqual(changes,[(4,0)])
+            self.assertEqual(registry.request('/v1/rpki/roas?asn=64496&offset=1&revision='+pages['revision'])[0],409)
+            self.assertEqual(json.loads(registry.request('/v1/rpki/roas?asn=64496')[1])['roas'][0]['prefix'],'2001:db8::/32')
+        finally:
+            registry.close()
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Needs a POSIX FIFO to stall the disk reload')
+    def test_consecutive_expiries_during_stalled_rpki_reload(self):
+        registry = Registry()
+        feed = registry.root/'slow.json'
+        stalled = False
+        try:
+            registry.config.write_text(registry.config.read_text() +
+                '\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed))+'\n')
+            start = int(time.time())
+            rows = [dict(asn=64496, prefix=f'192.0.{n}.0/24', ta='test', maxLength=24,
+                         expires=start+t) for n,t in enumerate((6,7,120))]
+            feed.write_text(json.dumps({'metadata':{'generated':start},'roas':rows}))
+            registry.start()
+            def status():
+                code, raw, _ = registry.request('/v1/rpki/status')
+                self.assertEqual(code,200)
+                return json.loads(raw)
+            deadline = time.monotonic()+4
+            while not status()['available'] and time.monotonic()<deadline:
+                time.sleep(.03)
+            self.assertEqual(status()['vrps'],3)
+            # File::open waits for a writer. The loader will reject the FIFO
+            # as soon as it opens, but rotation must progress while it waits.
+            blocked = registry.root/'blocked'
+            os.mkfifo(blocked)
+            blocked.replace(feed)
+            stalled = True
+            seen = set()
+            deadline = time.monotonic()+10
+            while time.monotonic()<deadline:
+                state = status()
+                self.assertTrue(state['available'],state)
+                seen.add(state['vrps'])
+                if state['vrps']==1:
+                    break
+                time.sleep(.04)
+            self.assertEqual(seen,{1,2,3})
+        finally:
+            if stalled:
+                with_writer = os.open(feed, os.O_RDWR | os.O_NONBLOCK)
+                feed.unlink()
+                os.close(with_writer)
+            registry.close()
+
+    def test_rpki_offline_and_atomic_reload(self):
+        registry = Registry()
+        try:
+            feed = registry.root/'validated.json'
+            sidecar = registry.root/'rpki.toml'
+            sidecar.write_text('export = '+json.dumps(str(feed))+'\nreload_seconds = 1\n')
+            def publish(asn, built):
+                candidate = registry.root/'next.json'
+                candidate.write_text(json.dumps({
+                    'metadata':{'generated':built},
+                    'roas':[{'prefix':'192.0.2.0/24','maxLength':24,'asn':asn,'ta':'test'}],
+                    'aspas':[{'customer_asid':64496,'providers':[64497]}]}))
+                os.replace(candidate,feed)
+            def origin():
+                status, body, _ = registry.request('/v1/rpki/validate?prefix=192.0.2.0%2F24&asn=64496')
+                return json.loads(body)['status'] if status==200 else status
+            def wait_for(expected):
+                deadline = time.monotonic()+8
+                while time.monotonic()<deadline:
+                    if origin()==expected:
+                        return
+                    time.sleep(.05)
+                self.fail('Expected '+str(expected)+' but received '+str(origin()))
+            initial=int(time.time())
+            publish(64496, initial)
+            args=['--rpki-config',str(sidecar)]
+            outcome=registry.cli(*args,'rpki','validate','192.0.2.0/24','64496')
+            self.assertEqual(json.loads(outcome.stdout)['status'],'valid')
+            registry.start(*args)
+            wait_for('valid')
+            metrics = registry.request('/metrics')[1]
+            self.assertIn(b'rirrd_rpki_available 1\n', metrics)
+            self.assertIn(b'rirrd_rpki_vrps 1\n', metrics)
+            self.assertIn(b'rirrd_rpki_aspas 1\n', metrics)
+            self.assertNotIn(b'rirrd_rpki_unsynced_repositories', metrics)
+            self.assertEqual(json.loads(registry.request('/v1/rpki/aspa?asn=64496')[1])['providers'],[64497])
+            self.assertEqual(registry.request('/v1/rpki/validate?prefix=bad&asn=64496')[0],400)
+            publish(64497,initial-1)
+            time.sleep(1.3)
+            self.assertEqual(origin(),'valid')
+            feed.write_text('{broken')
+            time.sleep(1.3)
+            self.assertEqual(origin(),'valid')
+            publish(64497,initial+1)
+            wait_for('invalid')
+            self.assertEqual(json.loads(registry.request('/v1/rpki/status')[1])['generated'],initial+1)
+        finally:
+            registry.close()
 
     def test_filtered_ripe_extensions_sync_cli_rollback_and_restart(self):
         registry = Registry()
@@ -274,6 +516,50 @@ class Protocols(unittest.TestCase):
         self.assertEqual(len(second['keys']), 1)
         self.assertIsNone(second['next_cursor'])
         self.assertEqual(set(first['keys']+second['keys']), {'AS64496:AS-DOCS','AS64496:AS-CHILD'})
+
+    def test_local_probes_and_prometheus(self):
+        status, raw, headers = self.registry.request('/healthz')
+        self.assertEqual((status, raw), (200, b'ok\n'))
+        self.assertEqual(headers.get('cache-control'), 'no-store')
+        status, raw, _ = self.registry.request('/readyz')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {'ready': True, 'waiting_for': []})
+        status, raw, headers = self.registry.request('/metrics')
+        self.assertEqual(status, 200)
+        self.assertIn('version=0.0.4', headers['content-type'])
+        self.assertIn(b'rirrd_source_objects{source="SECOND"} 2\n', raw)
+        self.assertIn(b'rirrd_rpki_configured 0\n', raw)
+        self.assertIn(b'rirrd_ready 1\n', raw)
+        self.assertNotIn(b'rirrd_http_requests_total', raw)
+        samples = [line for line in raw.splitlines() if not line.startswith(b'#')]
+        self.assertEqual(len({line.split()[0] for line in samples}), len(samples))
+        for sample in samples:
+            self.assertGreaterEqual(float(sample.split()[1]), 0)
+        for path in ('/healthz', '/metrics', '/readyz'):
+            self.assertEqual(self.registry.request(path, headers={'X-RIRRd-Client': '192.0.2.1'})[0], 404)
+            self.assertEqual(self.registry.request(path, headers={'Host': 'example.invalid'})[0], 400)
+
+    def test_readiness_tracks_committed_visible_sources(self):
+        registry = Registry()
+        self.addCleanup(registry.close)
+        cfg = registry.config.read_text().replace('["EXAMPLE", "SECOND"]', '["EXAMPLE", "SECOND", "EMPTY"]')
+        registry.config.write_text(cfg)
+        registry.start()
+        self.assertEqual(registry.request('/healthz')[0], 200)
+        status, raw, _ = registry.request('/readyz')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(raw), {'ready': False, 'waiting_for': ['EMPTY']})
+        metrics = registry.request('/metrics')[1]
+        self.assertIn(b'rirrd_ready 0\n', metrics)
+        self.assertIn(b'rirrd_source_objects{source="EMPTY"} 0\n', metrics)
+        registry.stop()
+        registry.config.write_text(cfg + 'http_sources = ["SECOND"]\n')
+        registry.start()
+        self.assertEqual(registry.request('/readyz')[0], 200)
+        metrics = registry.request('/metrics')[1]
+        self.assertIn(b'rirrd_objects 2\n', metrics)
+        self.assertNotIn(b'EXAMPLE', metrics)
+        self.assertNotIn(b'EMPTY', metrics)
 
     def test_retired_validator_endpoints_are_absent(self):
         for path in ['/v1/rpki/status', '/v1/rpki/validate?prefix=192.0.2.0/24&origin=AS64496']:

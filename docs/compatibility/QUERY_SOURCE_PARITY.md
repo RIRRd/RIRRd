@@ -27,8 +27,10 @@ successful complete comparison. RIRRd has explicit traversal, record and respons
 budgets; large legitimate upstream queries can currently exceed those budgets.
 The synthetic corpus below fits within them and does not close that gap.
 
-The current RIRRd beta is IRR-only. An IRRd reference that suppresses records using
-RPKI, scope filtering or route preference can intentionally return different data.
+The tagged beta.5 release is IRR-only. Development adds
+[optional RPKI reporting and filtering](RPKI_QUERY_STATUS.md), with no default
+suppression. An IRRd reference that suppresses records using RPKI, scope filtering
+or route preference can intentionally return different data.
 Disable those policies for the unfiltered mirror/query comparison, or test each
 policy separately with a documented expected difference. Router configuration
 generation must retain its own validation and failure checks.

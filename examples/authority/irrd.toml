@@ -1,0 +1,17 @@
+# Disposable TEST source, separate from every production or mirror directory.
+database = "/var/lib/rirrd-authority-dev/registry.redb"
+sources = ["TEST"]
+authoritative_sources = ["TEST"]
+listen = "127.0.0.1:19843"
+http_listen = "127.0.0.1:19880"
+http_authoritative_updates = true
+http_public_queries = false
+worker_threads = 2
+max_blocking_threads = 8
+max_connections = 16
+io_timeout_seconds = 10
+database_cache_mib = 32
+max_snapshot_bytes = 1048576
+
+[accounts]
+directory = "/var/lib/rirrd-authority-dev/acl"

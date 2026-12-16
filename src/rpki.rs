@@ -1,0 +1,1512 @@
+//! Optional origin validation. One immutable payload set per logical request.
+//! The validator and file reader never acquire the registry writer gate.
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::StatusCode,
+    routing::get,
+};
+use irrd_core::{
+    Prefix,
+    rpki::{RoaExport, load_export},
+};
+use irrd_rtr::{Aspas, Cache, Intervals, Vrp};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::storage::Store;
+
+mod health;
+
+const MAX_EXPORT: u64 = 384 * 1024 * 1024;
+const MAX_SLURM: u64 = 1024 * 1024;
+pub(crate) const STATUS_PATH: &str = "/v1/rpki/status";
+pub(crate) const VALIDATE_PATH: &str = "/v1/rpki/validate";
+pub(crate) const ORIGIN_PATH: &str = "/v1/rpki/roas";
+pub(crate) const ASPA_PATH: &str = "/v1/rpki/aspa";
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Config {
+    pub export: PathBuf,
+    pub slurm: Option<PathBuf>,
+    pub roa_url: Option<String>,
+    pub tal_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub rtr_listen: Option<SocketAddr>,
+    #[serde(default = "default_age")]
+    pub max_age_seconds: u32,
+    #[serde(default = "default_reload")]
+    pub reload_seconds: u32,
+    #[serde(default = "default_parallel")]
+    pub validator_parallel: usize,
+    pub max_unsynced_repositories: Option<u64>,
+    #[serde(default)]
+    pub retry_on_sync_regression: bool,
+    #[serde(default = "default_timeout")]
+    pub validator_timeout_seconds: u32,
+}
+fn default_age() -> u32 {
+    86400
+}
+fn default_reload() -> u32 {
+    60
+}
+fn default_parallel() -> usize {
+    4
+}
+fn default_timeout() -> u32 {
+    1800
+}
+
+impl Config {
+    pub(crate) fn check(&self, database: &Path) -> Result<()> {
+        ensure!(
+            self.export.extension().is_some_and(|v| v == "json")
+                && self.export != database
+                && self.slurm.as_ref() != Some(&self.export),
+            "rpki.export must be a separate JSON file"
+        );
+        ensure!(
+            (1..=3600).contains(&self.reload_seconds)
+                && (60..=86400).contains(&self.max_age_seconds)
+                && self.reload_seconds <= self.max_age_seconds,
+            "invalid RPKI reload or validity interval"
+        );
+        ensure!(
+            (1..=32).contains(&self.validator_parallel)
+                && (60..=7200).contains(&self.validator_timeout_seconds),
+            "invalid validator resource limits"
+        );
+        ensure!(
+            self.tal_dir.is_some() == self.cache_dir.is_some()
+                && !(self.tal_dir.is_some() && self.roa_url.is_some()),
+            "choose one RPKI source, tal_dir with cache_dir, or roa_url"
+        );
+        ensure!(
+            (self.max_unsynced_repositories.is_none() && !self.retry_on_sync_regression)
+                || self.tal_dir.is_some(),
+            "repository thresholds and retry_on_sync_regression require native validation"
+        );
+        if let Some(url) = &self.roa_url {
+            let uri: ureq::http::Uri = url.parse().context("invalid RPKI URL")?;
+            ensure!(
+                uri.scheme_str() == Some("https")
+                    && uri.host().is_some()
+                    && !uri.authority().is_some_and(|a| a.as_str().contains('@')),
+                "RPKI URL requires HTTPS without user information"
+            );
+        }
+        if let Some(addr) = self.rtr_listen {
+            ensure!(
+                addr.port() != 0 && !addr.ip().is_unspecified(),
+                "RTR requires an explicit local interface and port"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= max,
+        "RPKI input is not a bounded regular file"
+    );
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() as u64 <= max, "RPKI file exceeded byte budget");
+    Ok(buf)
+}
+
+fn parse(config: &Config, bytes: &[u8], instant: i64) -> Result<RoaExport> {
+    let slurm = config
+        .slurm
+        .as_deref()
+        .map(|path| read_bounded(path, MAX_SLURM))
+        .transpose()?;
+    let data = load_export(bytes, slurm.as_deref(), instant + 1).map_err(anyhow::Error::msg)?;
+    let built = data
+        .built_unix
+        .context("RPKI metadata.generated or metadata.buildtime required")?;
+    ensure!(
+        built > instant - i64::from(config.max_age_seconds) && built <= instant + 300,
+        "expired or future-dated RPKI publication"
+    );
+    ensure!(!data.roas.is_empty(), "refusing empty RPKI publication");
+    Ok(data)
+}
+
+// Each prefix length has a sorted dense array. A covering lookup probes only
+// occupied lengths and never builds a list of all covering entries.
+#[derive(Clone)]
+struct Bucket {
+    len: u8,
+    rows: Vec<(u128, u32, u8, u16, i64)>,
+}
+/// Only the active publication and one survivor view are retained. Readers
+/// pin individual snapshots and never retain a linked history of old views.
+#[derive(Default)]
+pub(crate) struct LiveViews {
+    pub(crate) active: Option<Arc<Snapshot>>,
+    pub(crate) successor: Option<Arc<Snapshot>>,
+}
+
+impl LiveViews {
+    fn at(&self, instant: i64) -> Option<Arc<Snapshot>> {
+        let active = self.active.as_ref()?;
+        if instant < active.expires {
+            return Some(active.clone());
+        }
+        self.successor
+            .as_ref()
+            .filter(|s| instant < s.expires)
+            .cloned()
+    }
+
+    pub(crate) fn current(&self) -> Option<Arc<Snapshot>> {
+        self.at(now())
+    }
+}
+
+fn expiry_delay(end: i64) -> Duration {
+    let instant = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Duration::from_secs(end.max(0) as u64).saturating_sub(instant)
+}
+
+pub(crate) struct Snapshot {
+    built: i64,
+    expires: i64,
+    by_family: [Vec<Bucket>; 2],
+    anchors: Vec<String>,
+    counts: BTreeMap<String, usize>,
+    aspas: Aspas,
+    aspa_expires: BTreeMap<u32, i64>,
+    // Fixed-width locators into the same immutable prefix buckets.
+    origins: Vec<(u32, u8, u8, u32)>,
+    revision: String,
+    vrps: usize,
+    unsynced_repositories: Option<u64>,
+    repositories: Option<health::Repositories>,
+}
+impl Snapshot {
+    fn build(export: RoaExport, age: u32) -> Result<Self> {
+        let built = export.built_unix.context("missing RPKI generation time")?;
+        let mut expires = built + i64::from(age);
+        let mut anchors = BTreeMap::new();
+        let mut counts = BTreeMap::new();
+        let mut names = Vec::new();
+        let mut buckets = BTreeMap::new();
+        let vrps = export.roas.len();
+        for row in export.roas {
+            if let Some(end) = row.expires {
+                expires = expires.min(end);
+            }
+            ensure!(
+                row.trust_anchor.len() <= 255 && !row.trust_anchor.chars().any(char::is_control),
+                "invalid RPKI trust anchor"
+            );
+            let id = if let Some(id) = anchors.get(&row.trust_anchor) {
+                *id
+            } else {
+                let id = u16::try_from(names.len()).context("too many trust anchors")?;
+                names.push(row.trust_anchor.clone());
+                anchors.insert(row.trust_anchor.clone(), id);
+                id
+            };
+            *counts.entry(row.trust_anchor).or_default() += 1;
+            buckets
+                .entry((row.prefix.v6, row.prefix.len))
+                .or_insert_with(Vec::new)
+                .push((
+                    row.prefix.net,
+                    row.asn,
+                    row.max_length,
+                    id,
+                    row.expires.unwrap_or(i64::MAX),
+                ));
+        }
+        if let Some(end) = export.aspa_expires.values().min() {
+            expires = expires.min(*end);
+        }
+        let mut by_family = [Vec::new(), Vec::new()];
+        for ((v6, len), mut rows) in buckets {
+            rows.sort_unstable();
+            by_family[v6 as usize].push(Bucket { len, rows });
+        }
+        Ok(Self {
+            built,
+            expires,
+            by_family,
+            anchors: names,
+            counts,
+            aspas: export.aspas,
+            aspa_expires: export.aspa_expires,
+            origins: Vec::new(),
+            revision: String::new(),
+            vrps,
+            unsynced_repositories: None,
+            repositories: None,
+        }
+        .index_origins())
+    }
+
+    fn index_origins(mut self) -> Self {
+        self.revision = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string();
+        self.origins.reserve(self.vrps);
+        for (family, buckets) in self.by_family.iter().enumerate() {
+            for (i, bucket) in buckets.iter().enumerate() {
+                // At most 129 lengths and fewer than 2^32 records in a bounded export.
+                self.origins.extend(
+                    bucket
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(j, row)| (row.1, family as u8, i as u8, j as u32)),
+                );
+            }
+        }
+        self.origins.sort_unstable();
+        self
+    }
+
+    // Expiring one signing chain must not withdraw the entire RTR table.
+    // Work from the last good view even if the on-disk feed has since failed.
+    fn surviving(&self, instant: i64, max_age: u32) -> Option<Self> {
+        let mut expires = self.built + i64::from(max_age);
+        if expires <= instant {
+            return None;
+        }
+        let mut by_family = self.by_family.clone();
+        let mut totals = vec![0usize; self.anchors.len()];
+        for buckets in &mut by_family {
+            for bucket in buckets.iter_mut() {
+                bucket.rows.retain(|row| {
+                    if row.4 <= instant {
+                        return false;
+                    }
+                    totals[row.3 as usize] += 1;
+                    expires = expires.min(row.4);
+                    true
+                });
+            }
+            buckets.retain(|bucket| !bucket.rows.is_empty());
+        }
+        let vrps = totals.iter().sum();
+        if vrps == 0 {
+            return None;
+        }
+        let counts = self
+            .anchors
+            .iter()
+            .cloned()
+            .zip(totals)
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        let mut aspas = self.aspas.clone();
+        let mut aspa_expires = self.aspa_expires.clone();
+        aspa_expires.retain(|customer, end| {
+            if *end <= instant {
+                aspas.remove(customer);
+                return false;
+            }
+            expires = expires.min(*end);
+            true
+        });
+        Some(
+            Self {
+                built: self.built,
+                expires,
+                by_family,
+                anchors: self.anchors.clone(),
+                counts,
+                aspas,
+                aspa_expires,
+                origins: Vec::new(),
+                revision: String::new(),
+                vrps,
+                unsynced_repositories: self.unsynced_repositories,
+                repositories: self.repositories.clone(),
+            }
+            .index_origins(),
+        )
+    }
+
+    // The registry's route index has one row per (prefix, origin). Emit
+    // the union with a reversible list of individual signed payloads. The
+    // origin API below also serves one canonical /ML object per payload.
+    pub(crate) fn pseudo_routes(
+        &self,
+        mut emit: impl FnMut(crate::rpsl::Object) -> Result<()>,
+    ) -> Result<()> {
+        use std::fmt::Write as _;
+        for (v6, buckets) in self.by_family.iter().enumerate() {
+            for bucket in buckets {
+                for group in bucket.rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+                    let (net, asn, max_length, _, _) = *group.last().context("empty VRP group")?;
+                    let prefix = Prefix {
+                        net,
+                        len: bucket.len,
+                        v6: v6 == 1,
+                    };
+                    let class = if prefix.v6 { "route6" } else { "route" };
+                    let mut text = format!(
+                        "{class}: {prefix}\ndescr: RPKI ROA for {prefix} / AS{asn}\nmax-length: {max_length}\norigin: AS{asn}\n"
+                    );
+                    for &(_, _, length, ta, _) in group {
+                        writeln!(
+                            &mut text,
+                            "remarks: {prefix}AS{asn}/ML{length} # Trust Anchor: {}",
+                            self.safe_anchor(ta)?
+                        )?;
+                        ensure!(
+                            text.len() < crate::rpsl::MAX_OBJECT_BYTES - 16,
+                            "too many VRPs for one route"
+                        );
+                    }
+                    text.push_str("source: RPKI\n");
+                    emit(crate::rpsl::parse(&text).map_err(anyhow::Error::msg)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn safe_anchor(&self, ta: u16) -> Result<&str> {
+        let anchor = &self.anchors[ta as usize];
+        ensure!(
+            anchor.len() <= 255 && !anchor.chars().any(char::is_control),
+            "invalid trust anchor label"
+        );
+        Ok(anchor)
+    }
+    pub(crate) fn has_pseudo(&self, key: &str) -> Result<bool> {
+        let (prefix, asn) = key.rsplit_once("AS").context("bad pseudo route key")?;
+        let prefix = Prefix::parse(prefix).context("bad pseudo route prefix")?;
+        let target = (prefix.net, asn.parse::<u32>()?);
+        Ok(self.by_family[prefix.v6 as usize]
+            .iter()
+            .find(|b| b.len == prefix.len)
+            .is_some_and(|bucket| {
+                bucket
+                    .rows
+                    .binary_search_by_key(&target, |x| (x.0, x.1))
+                    .is_ok()
+            }))
+    }
+    fn origin_page(&self, q: OriginInput) -> Result<Value, StatusCode> {
+        if (q.offset > 0 || q.revision.is_some()) && q.revision.as_deref() != Some(&self.revision) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let first = self.origins.partition_point(|row| row.0 < q.asn);
+        let last = self.origins.partition_point(|row| row.0 <= q.asn);
+        let count = last - first;
+        if q.offset > count {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let end = (q.offset + 100).min(count);
+        let mut rows = Vec::with_capacity(end - q.offset);
+        for &(_, family, i, j) in &self.origins[first + q.offset..first + end] {
+            let bucket = &self.by_family[family as usize][i as usize];
+            let (net, asn, max_len, ta, expiry) = bucket.rows[j as usize];
+            let prefix = Prefix {
+                net,
+                v6: family == 1,
+                len: bucket.len,
+            };
+            let class = if prefix.v6 { "route6" } else { "route" };
+            let label = self
+                .safe_anchor(ta)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let text = format!(
+                "{class}: {prefix}\ndescr: RPKI ROA for {prefix} / AS{asn}\nremarks: Generated from a validated payload\nmax-length: {max_len}\norigin: AS{asn}\nsource: RPKI  # Trust Anchor: {label}\n"
+            );
+            rows.push(
+                json!({"prefix":prefix.to_string(),"asn":asn,"maxLength":max_len,
+                "ta":label, "rpslPk":format!("{prefix}AS{asn}/ML{max_len}"),"objectText":text,"expires":(expiry!=i64::MAX).then_some(expiry)}),
+            );
+        }
+        Ok(
+            json!({"asn":q.asn,"providers":self.aspas.get(&q.asn),"generated":self.built,"revision":self.revision,
+            "offset":q.offset,"next_offset":(end<count).then_some(end),"total":count,"roas":rows}),
+        )
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        now() < self.expires
+    }
+
+    fn evaluate(
+        &self,
+        prefix: Prefix,
+        origin: u32,
+        mut evidence: Option<&mut Vec<Value>>,
+    ) -> (&'static str, &'static str, usize) {
+        let mut matches = 0;
+        let mut authorized = false;
+        let mut origin_seen = false;
+        for bucket in &self.by_family[prefix.v6 as usize] {
+            if bucket.len > prefix.len {
+                break;
+            }
+            let cover = prefix.truncate(bucket.len);
+            let start = bucket.rows.partition_point(|row| row.0 < cover.net);
+            for &(_, asn, max_len, anchor, expiry) in bucket.rows[start..]
+                .iter()
+                .take_while(|row| row.0 == cover.net)
+            {
+                matches += 1;
+                if asn != 0 && asn == origin {
+                    origin_seen = true;
+                    authorized |= prefix.len <= max_len;
+                    if authorized && evidence.is_none() {
+                        return ("valid", "authorized", matches);
+                    }
+                }
+                if let Some(rows) = evidence.as_deref_mut()
+                    && rows.len() < 100
+                {
+                    rows.push(json!({"prefix":cover.to_string(),"asn":asn,"maxLength":max_len,"ta":self.anchors[anchor as usize],"expires":(expiry!=i64::MAX).then_some(expiry)}));
+                }
+            }
+        }
+        if authorized {
+            ("valid", "authorized", matches)
+        } else if matches == 0 {
+            ("not_found", "no_covering_roa", 0)
+        } else if origin_seen {
+            ("invalid", "invalid_length", matches)
+        } else {
+            ("invalid", "invalid_asn", matches)
+        }
+    }
+    pub(crate) fn status(&self, prefix: &str, asn: u32) -> Option<&'static str> {
+        Some(self.evaluate(Prefix::parse(prefix)?, asn, None).0)
+    }
+    pub(crate) fn provider_authorized(&self, customer: u32, provider: u32) -> Option<bool> {
+        self.aspas
+            .get(&customer)
+            .map(|values| values.contains(&provider))
+    }
+    pub(crate) fn report(&self) -> Value {
+        json!({
+            "generated": self.built, "valid_until":self.expires,
+            "vrps":self.vrps,"aspas":self.aspas.len(),"trust_anchors":self.counts,
+            "unsynced_repositories":self.unsynced_repositories,
+            "repository_health": self.repositories,
+            "degraded":self.unsynced_repositories.map(|n|n!=0)
+        })
+    }
+    fn explain(&self, prefix: Prefix, origin: u32) -> Value {
+        let mut evidence = Vec::new();
+        let (state, reason, total) = self.evaluate(prefix, origin, Some(&mut evidence));
+        json!({"prefix":prefix.to_string(),"asn":origin,"status":state,"reason":reason,
+            "covering_count":total,"truncated":total>evidence.len(),"covering":evidence,"generated":self.built})
+    }
+    fn rtr_values(&self) -> Vec<Vrp> {
+        let mut values = Vec::with_capacity(self.vrps);
+        for (index, buckets) in self.by_family.iter().enumerate() {
+            for bucket in buckets {
+                values.extend(bucket.rows.iter().map(|&(net, asn, max_len, _, _)| Vrp {
+                    prefix: Prefix {
+                        net,
+                        len: bucket.len,
+                        v6: index == 1,
+                    },
+                    asn,
+                    max_len,
+                }));
+            }
+        }
+        values
+    }
+}
+
+pub(crate) fn read_snapshot(cfg: &Config) -> Result<Snapshot> {
+    let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
+    let export = parse(cfg, &bytes, now())?;
+    let health = health::read(&bytes, cfg.max_unsynced_repositories)?;
+    drop(bytes);
+    let mut snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
+    snapshot.unsynced_repositories = health.unsynced;
+    snapshot.repositories = health.repositories;
+    ensure!(snapshot.current(), "RPKI payload expired during loading");
+    Ok(snapshot)
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Command {
+    /// Validate repositories or fetch the configured HTTPS feed, then atomically publish.
+    Refresh,
+    /// Inspect a locally validated publication without opening the IRR database.
+    Status,
+    /// Explain route origin validity against the configured publication.
+    Validate { prefix: String, asn: u32 },
+}
+pub(crate) fn execute(cfg: &Config, command: Command) -> Result<()> {
+    let result = match command {
+        Command::Refresh => refresh(cfg)?,
+        Command::Status => read_snapshot(cfg)?.report(),
+        Command::Validate { prefix, asn } => read_snapshot(cfg)?.explain(
+            Prefix::parse(&prefix).context("invalid canonical prefix")?,
+            asn,
+        ),
+    };
+    println!("{result}");
+    Ok(())
+}
+
+fn download(url: &str) -> Result<Vec<u8>> {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .https_only(true)
+        .max_redirects(0)
+        .max_response_header_size(16 * 1024)
+        .timeout_global(Some(Duration::from_secs(180)))
+        .timeout_resolve(Some(Duration::from_secs(15)))
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .root_certs(RootCerts::WebPki)
+                .build(),
+        )
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .call()?;
+    ensure!(
+        response.status() == 200,
+        "RPKI feed did not return HTTP 200"
+    );
+    ensure!(
+        response
+            .body()
+            .content_length()
+            .is_none_or(|len| len <= MAX_EXPORT),
+        "RPKI feed too large"
+    );
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(MAX_EXPORT)
+        .read_to_vec()?)
+}
+
+// The validator insists that an unmarked cache is empty and prunes files it
+// does not own. Locking a file inside the cache breaks both a cold start and
+// mutual exclusion after pruning. Linux flock works on the directory inode,
+// including when two export paths use different aliases for the same cache.
+#[cfg(target_os = "linux")]
+fn lock_cache(path: &Path) -> Result<(File, Option<File>)> {
+    std::fs::create_dir_all(path)?;
+    let directory = File::open(path)?;
+    fs2::FileExt::try_lock_exclusive(&directory).context("RPKI cache is already in use")?;
+
+    // An older process may already be writing this cache. Respect its lock
+    // while it exists. Never create a file or mark an unknown cache as safe.
+    let legacy_path = path.join(".rirrd-validation.lock");
+    let legacy = match legacy_path.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && meta.len() == 0,
+                "unexpected legacy RPKI lock"
+            );
+            let file = File::open(&legacy_path)?;
+            fs2::FileExt::try_lock_exclusive(&file).context("legacy RPKI refresh is running")?;
+            ensure!(
+                path.join(irrd_rpki::fetch::CACHE_MARKER).is_file(),
+                "unmarked RPKI cache contains a legacy lock; use a dedicated empty cache"
+            );
+            Some(file)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok((directory, legacy))
+}
+
+// A newly worse network outcome can be transient. Avoid another full
+// validation for persistent outages or when the current view is near expiry.
+#[cfg(any(test, target_os = "linux"))]
+fn retry_budget(
+    remaining: Duration,
+    previous: Option<(u64, i64)>,
+    failures: u64,
+) -> Option<Duration> {
+    let (baseline, seconds_until_expiry) = previous?;
+    let available = remaining.as_secs().min(300);
+    (failures > baseline && available >= 90 && seconds_until_expiry > available as i64 + 120)
+        .then_some(Duration::from_secs(available))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn coverage_improved(previous: (u64, u64), retry: (u64, u64)) -> bool {
+    let ((total, failed), (next_total, next_failed)) = (previous, retry);
+    next_total >= total && next_failed < failed
+}
+
+#[cfg(target_os = "linux")]
+fn validate_repositories(cfg: &Config) -> Result<Publication> {
+    use std::sync::atomic::AtomicBool;
+    let tal_dir = cfg
+        .tal_dir
+        .as_ref()
+        .context("set rpki.tal_dir and cache_dir or roa_url to refresh")?;
+    let cache_dir = cfg
+        .cache_dir
+        .as_ref()
+        .context("missing RPKI cache directory")?;
+    let _cache_lock = lock_cache(cache_dir)?;
+    let mut options = irrd_rpki::Config::new(tal_dir, cache_dir);
+    options.limits = irrd_rpki::fetch::Limits::with_timeout(Duration::from_secs(u64::from(
+        cfg.validator_timeout_seconds,
+    )));
+    options.max_parallel = cfg.validator_parallel;
+    let started = std::time::Instant::now();
+    let run = irrd_rpki::run(&options, now(), &AtomicBool::new(false))
+        .context("RPKI repository validation")?;
+    ensure!(run.fetch.panics == 0, "RPKI repository worker failed");
+    let tals = std::fs::read_dir(tal_dir)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|f| {
+            f.path().extension().is_some_and(|s| s == "tal")
+                && !f.file_name().to_string_lossy().starts_with('.')
+        })
+        .count();
+    ensure!(
+        tals > 0
+            && run.ta_counts().len() == tals
+            && run.ta_counts().iter().all(|(_, count, _)| *count > 0),
+        "validator did not produce VRPs for every configured trust anchor"
+    );
+    let first_failures = run.fetch.unsynced_repositories();
+    let mut retry = "not_requested";
+    if cfg.retry_on_sync_regression && first_failures != 0 {
+        let previous = read_snapshot(cfg)
+            .ok()
+            .and_then(|snapshot| Some((snapshot.unsynced_repositories?, snapshot.expires - now())));
+        let remaining = Duration::from_secs(u64::from(cfg.validator_timeout_seconds))
+            .saturating_sub(started.elapsed());
+        if let Some(budget) = retry_budget(remaining, previous, first_failures) {
+            options.limits = irrd_rpki::fetch::Limits::with_timeout(budget);
+            retry = "no_improvement";
+            // Independent complete publications only. No blending of payloads
+            // across validation passes. The normal thresholds still apply.
+            match irrd_rpki::run(&options, now(), &AtomicBool::new(false)) {
+                Err(_) => retry = "failed",
+                Ok(second)
+                    if second.fetch.panics == 0
+                        && second.ta_counts().len() == tals
+                        && run.ta_counts().iter().zip(second.ta_counts()).all(
+                            |((name, n, _), (other, m, _))| name == other && *m > 0 && *m * 2 >= *n,
+                        )
+                        && coverage_improved(
+                            (run.fetch.repos.len() as u64, first_failures),
+                            (
+                                second.fetch.repos.len() as u64,
+                                second.fetch.unsynced_repositories(),
+                            ),
+                        ) =>
+                {
+                    let candidate = prepare_run(cfg, second, first_failures, "improved", started);
+                    return prefer_retry(candidate, || {
+                        prepare_run(cfg, run, first_failures, "rejected", started)
+                    });
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+    prepare_run(cfg, run, first_failures, retry, started)
+}
+
+// Never lose a usable first pass just because the second fetched more hosts.
+// The caller holds the publication lock while both candidates are checked.
+#[cfg(any(test, target_os = "linux"))]
+fn prefer_retry(
+    candidate: Result<Publication>,
+    first: impl FnOnce() -> Result<Publication>,
+) -> Result<Publication> {
+    candidate.or_else(|error| {
+        tracing::warn!(%error, "RPKI retry rejected, checking original validation pass");
+        first()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_run(
+    cfg: &Config,
+    run: irrd_rpki::Run,
+    first_failures: u64,
+    retry: &str,
+    started: std::time::Instant,
+) -> Result<Publication> {
+    let repositories = health::Repositories::from_fetch(&run.fetch)?;
+    let unsynced = run.fetch.unsynced_repositories();
+    if unsynced != 0 {
+        tracing::warn!(health = %serde_json::to_string(&repositories)?, "RPKI repository synchronization incomplete");
+    }
+    let summary = json!({
+        "mode": "validator",
+        "unsynced_repositories": unsynced,
+        "transport_failures": {
+            "rrdp": run.fetch.rrdp_fails,
+            "rsync": run.fetch.rsync_fails,
+            "https": run.fetch.http_fails
+        },
+        "cache_bytes": run.cache_bytes,
+        "anchors": run.ta_counts(),
+        "first_pass_unsynced": first_failures,
+        "retry": retry,
+        "elapsed_seconds": started.elapsed().as_secs()
+    });
+    let mut data = run.json;
+    ensure!(data.first() == Some(&b'{'), "unexpected validator output");
+    // Publish health with the validated payloads in one atomic replacement.
+    let header = format!(
+        r#""rirrd_unsynced_repositories":{unsynced},"rirrd_repository_health":{},"#,
+        serde_json::to_string(&repositories)?
+    );
+    data.splice(1..1, header.bytes());
+    prepare_publication(cfg, data, summary)
+}
+#[cfg(not(target_os = "linux"))]
+fn validate_repositories(_: &Config) -> Result<Publication> {
+    anyhow::bail!(
+        "native repository validation requires Linux; configure a validated JSON file or HTTPS feed"
+    )
+}
+
+fn lock(path: &Path) -> Result<File> {
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    fs2::FileExt::try_lock_exclusive(&file).context("another RPKI refresh is running")?;
+    Ok(file)
+}
+
+fn check_replacement(old: &Snapshot, new: &Snapshot) -> Result<()> {
+    ensure!(new.built >= old.built, "refusing older RPKI publication");
+    ensure!(
+        new.vrps * 100 >= old.vrps * 80,
+        "RPKI publication lost more than 20% of VRPs"
+    );
+    for (name, count) in &old.counts {
+        if !name.is_empty() && name != irrd_core::rpki::SLURM_TRUST_ANCHOR {
+            ensure!(
+                new.counts.get(name).copied().unwrap_or_default() * 2 >= *count,
+                "RPKI trust anchor lost more than half of its VRPs"
+            );
+        }
+    }
+    Ok(())
+}
+
+struct Publication {
+    data: Vec<u8>,
+    summary: Value,
+    snapshot: Snapshot,
+}
+
+fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Publication> {
+    ensure!(
+        data.len() as u64 <= MAX_EXPORT,
+        "validator result too large"
+    );
+    let mut new = Snapshot::build(parse(cfg, &data, now())?, cfg.max_age_seconds)?;
+    let health = health::read(&data, cfg.max_unsynced_repositories)?;
+    new.unsynced_repositories = health.unsynced;
+    new.repositories = health.repositories;
+    if cfg.export.try_exists()? {
+        let previous = read_bounded(&cfg.export, MAX_EXPORT)?;
+        // Check the destination is an actual validator export, even after expiry.
+        let prior = load_export(&previous, None, now() + 1).map_err(anyhow::Error::msg)?;
+        let prior_time = prior
+            .built_unix
+            .context("existing file is not a timestamped RPKI publication")?;
+        ensure!(new.built >= prior_time, "refusing older RPKI publication");
+        if prior_time > now() - i64::from(cfg.max_age_seconds) {
+            let comparable = if cfg.slurm.is_some() {
+                drop(prior);
+                parse(cfg, &previous, now())?
+            } else {
+                prior
+            };
+            let old = Snapshot::build(comparable, cfg.max_age_seconds)?;
+            check_replacement(&old, &new)?;
+        }
+    }
+    ensure!(new.current(), "RPKI publication already expired");
+    Ok(Publication {
+        data,
+        summary,
+        snapshot: new,
+    })
+}
+
+fn refresh(cfg: &Config) -> Result<Value> {
+    let parent = cfg
+        .export
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let _lock = lock(&cfg.export.with_extension("json.lock"))?;
+    let Publication {
+        data,
+        summary: mut result,
+        snapshot: new,
+    } = if let Some(url) = &cfg.roa_url {
+        prepare_publication(cfg, download(url)?, json!({"mode":"https"}))?
+    } else {
+        validate_repositories(cfg)?
+    };
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(&data)?;
+    file.as_file().sync_all()?;
+    ensure!(new.current(), "RPKI publication expired before replacement");
+    file.persist(&cfg.export)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    result["publication"] = new.report();
+    Ok(result)
+}
+
+#[derive(PartialEq, Eq)]
+struct Version(Vec<(SystemTime, u64, u64, u64)>);
+fn version(cfg: &Config) -> Result<Version> {
+    let mut files = Vec::new();
+    for path in std::iter::once(&cfg.export).chain(cfg.slurm.iter()) {
+        let meta = path.metadata()?;
+        #[cfg(unix)]
+        let (device, inode) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (device, inode) = (0, 0);
+        files.push((meta.modified()?, meta.len(), device, inode));
+    }
+    Ok(Version(files))
+}
+
+/// Only the reload task writes to the store. Run expiry maintenance even
+/// while waiting for a slow or broken file, without spawning duplicate reads.
+#[derive(Default)]
+struct Rotation {
+    active: Option<Arc<Snapshot>>,
+    prepared: bool,
+}
+
+impl Rotation {
+    fn wake_in(&self, age: u32, lead: i64) -> Option<Duration> {
+        let view = self.active.as_ref()?;
+        let prepare = !self.prepared && view.expires < view.built + i64::from(age);
+        let wake = if prepare {
+            view.expires - lead
+        } else {
+            view.expires
+        };
+        Some(expiry_delay(wake))
+    }
+
+    async fn rotate(
+        &mut self,
+        store: &Arc<Store>,
+        rtr: &Option<Arc<Cache>>,
+        age: u32,
+    ) -> Result<()> {
+        let Some(old) = self.active.clone() else {
+            return Ok(());
+        };
+        if old.current() {
+            if self.prepared || old.expires >= old.built + i64::from(age) {
+                return Ok(());
+            }
+            let parent = old.clone();
+            let next = tokio::task::spawn_blocking(move || {
+                parent.surviving(parent.expires, age).map(Arc::new)
+            })
+            .await?;
+            if let Some(next) = next {
+                store.prepare_expiry(&old, next);
+            }
+            self.prepared = true;
+            return Ok(());
+        }
+
+        let cache = rtr.clone();
+        let registry = store.clone();
+        self.active = tokio::task::spawn_blocking(move || {
+            // A clock jump may have crossed multiple individual deadlines.
+            let mut next = registry.current_rpki().filter(|s| !Arc::ptr_eq(s, &old));
+            loop {
+                let view = next
+                    .take()
+                    .or_else(|| old.surviving(now(), age).map(Arc::new));
+                let values = cache
+                    .as_ref()
+                    .and_then(|_| view.as_ref().map(|s| (s.rtr_values(), s.aspas.clone())));
+                if view.as_ref().is_some_and(|s| !s.current()) {
+                    continue;
+                }
+                registry.publish_rpki(view.clone());
+                if let Some(cache) = &cache {
+                    let (vrps, aspas) = values.unwrap_or_default();
+                    cache.update(vrps, aspas);
+                }
+                return view;
+            }
+        })
+        .await?;
+        self.prepared = false;
+        Ok(())
+    }
+}
+
+pub(crate) async fn serve(
+    cfg: Config,
+    store: Arc<Store>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let _shutdown = cancel.clone().drop_guard();
+    let rtr = if let Some(addr) = cfg.rtr_listen {
+        let cache = Cache::new(Intervals::default());
+        irrd_rtr::serve(cache.clone(), &[addr.to_string()], 64, 4, cancel)
+            .await
+            .context("bind RPKI router feed")?;
+        Some(cache)
+    } else {
+        None
+    };
+    let mut loaded = None;
+    let mut rotation = Rotation::default();
+    let reload_seconds = cfg.reload_seconds;
+    let age = cfg.max_age_seconds;
+    let lead = i64::from(reload_seconds).max(15) + 5;
+    loop {
+        let cfg = cfg.clone();
+        let previous = loaded.take();
+        let reload = tokio::task::spawn_blocking(move || -> Result<_> {
+            let current = version(&cfg)?;
+            if previous.as_ref() == Some(&current) {
+                return Ok((current, None));
+            }
+            let next = read_snapshot(&cfg)?;
+            ensure!(
+                version(&cfg)? == current,
+                "RPKI input changed while loading"
+            );
+            Ok((current, Some(next)))
+        });
+        let mut reload = reload;
+        let loaded_snapshot = loop {
+            let delay = rotation.wake_in(age, lead);
+            if delay.is_some_and(|d| d.is_zero()) {
+                rotation.rotate(&store, &rtr, age).await?;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _=stop.changed()=>return Ok(()),
+                _=tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some()=> {
+                    rotation.rotate(&store,&rtr,age).await?;
+                }
+                outcome=&mut reload=>break outcome.context("RPKI snapshot loader stopped")?,
+            }
+        };
+        let updated = match loaded_snapshot {
+            Ok((identity, Some(snapshot))) => {
+                let cache = rtr.clone();
+                let registry = store.clone();
+                let snapshot = Arc::new(snapshot);
+                let published = snapshot.clone();
+                let previous = rotation.active.clone();
+                let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                    let values = cache
+                        .as_ref()
+                        .map(|_| (snapshot.rtr_values(), snapshot.aspas.clone()));
+                    // A row deadline during reload must not bypass regression
+                    // checks while the old publication still has survivors.
+                    if let Some(old) = registry
+                        .current_rpki()
+                        .or_else(|| previous.and_then(|s| s.surviving(now(), age).map(Arc::new)))
+                    {
+                        check_replacement(&old, &snapshot)?;
+                    }
+                    ensure!(
+                        snapshot.current(),
+                        "RPKI payloads expired before activation"
+                    );
+                    registry.publish_rpki(Some(snapshot));
+                    if let (Some(cache), Some((vrps, aspas))) = (cache, values) {
+                        cache.update(vrps, aspas);
+                    }
+                    Ok(())
+                })
+                .await?;
+                if result.is_ok() {
+                    rotation.active = Some(published);
+                    rotation.prepared = false;
+                    loaded = Some(identity);
+                }
+                result
+            }
+            Ok((identity, None)) => {
+                loaded = Some(identity);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = updated {
+            tracing::warn!(%error,"RPKI reload deferred");
+        }
+        let mut wait = Duration::from_secs(u64::from(reload_seconds));
+        if let Some(delay) = rotation.wake_in(age, lead) {
+            wait = wait.min(delay);
+        }
+        if wait.is_zero() {
+            continue;
+        }
+        tokio::select! {
+            _=stop.changed()=>return Ok(()),
+            _=tokio::time::sleep(wait)=>{}
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteInput {
+    prefix: String,
+    asn: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Customer {
+    asn: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginInput {
+    asn: u32,
+    #[serde(default)]
+    offset: usize,
+    revision: Option<String>,
+}
+async fn origins(
+    State(store): State<Arc<Store>>,
+    Query(q): Query<OriginInput>,
+) -> Result<Json<Value>, StatusCode> {
+    let snapshot = store
+        .current_rpki()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    snapshot.origin_page(q).map(Json)
+}
+async fn status(State(store): State<Arc<Store>>) -> Json<Value> {
+    Json(store.current_rpki().map_or_else(
+        || json!({"available":false}),
+        |s| {
+            let mut v = s.report();
+            v["available"] = true.into();
+            v
+        },
+    ))
+}
+async fn validate(
+    State(store): State<Arc<Store>>,
+    Query(q): Query<RouteInput>,
+) -> Result<Json<Value>, StatusCode> {
+    let prefix = Prefix::parse(&q.prefix).ok_or(StatusCode::BAD_REQUEST)?;
+    let snapshot = store
+        .current_rpki()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(snapshot.explain(prefix, q.asn)))
+}
+async fn aspa(
+    State(store): State<Arc<Store>>,
+    Query(q): Query<Customer>,
+) -> Result<Json<Value>, StatusCode> {
+    let snapshot = store
+        .current_rpki()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let providers = snapshot.aspas.get(&q.asn);
+    Ok(Json(
+        json!({"customer":q.asn,"providers":providers,"generated":snapshot.built}),
+    ))
+}
+pub(crate) fn router(store: Arc<Store>) -> Router {
+    if !store.rpki_configured {
+        return Router::new();
+    }
+    Router::new()
+        .route(STATUS_PATH, get(status))
+        .route(VALIDATE_PATH, get(validate))
+        .route(ORIGIN_PATH, get(origins))
+        .route(ASPA_PATH, get(aspa))
+        .with_state(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpsl::parse_snapshot;
+
+    fn config(dir: &Path) -> Config {
+        let mut cfg: Config = toml::from_str("export = 'validated.json'").unwrap();
+        cfg.export = dir.join("validated.json");
+        cfg
+    }
+    fn publication(asn: u32, built: i64) -> Value {
+        json!({"metadata":{"generated":built},
+            "roas":[
+                {"prefix":"192.0.2.0/24","asn":asn,"maxLength":25,"ta":"test"},
+                {"prefix":"2001:db8::/32","asn":"AS64498","maxLength":48,"ta":"test"},
+                {"prefix":"198.51.100.0/24","asn":0,"maxLength":24,"ta":"test"}
+            ],
+            "aspas":[{"customer_asid":64496,"providers":[64497,64498]}]})
+    }
+    fn install(cfg: &Config, data: Value) -> Result<Snapshot> {
+        std::fs::write(&cfg.export, data.to_string())?;
+        read_snapshot(cfg)
+    }
+
+    #[test]
+    fn retry_checks_publication_before_discarding_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let built = now();
+        let data =
+            |n: u32, unsynced: u32| {
+                let roas: Vec<_> = (0..n).map(|i| json!({
+                "prefix":format!("192.0.2.{i}/32"), "asn":64496, "maxLength":32, "ta":"test"
+            })).collect();
+                json!({"metadata":{"generated":built}, "roas":roas,
+                "rirrd_unsynced_repositories":unsynced})
+                .to_string()
+                .into_bytes()
+            };
+        let old = data(100, 4);
+        std::fs::write(&cfg.export, &old)?;
+        let first = data(99, 6);
+        let retry = data(70, 5);
+        let chosen = prefer_retry(
+            prepare_publication(&cfg, retry.clone(), Value::Null),
+            || prepare_publication(&cfg, first.clone(), Value::Null),
+        )?;
+        assert_eq!(chosen.snapshot.vrps, 99);
+        assert_eq!(chosen.snapshot.unsynced_repositories, Some(6));
+        assert_eq!(chosen.data, first);
+        let better = prefer_retry(prepare_publication(&cfg, data(98, 5), Value::Null), || {
+            panic!("accepted retry should skip the first pass")
+        })?;
+        assert_eq!(better.snapshot.vrps, 98);
+        cfg.max_unsynced_repositories = Some(5);
+        assert!(
+            prefer_retry(prepare_publication(&cfg, retry, Value::Null), || {
+                prepare_publication(&cfg, first, Value::Null)
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&cfg.export)?, old);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_lock_preserves_empty_directory_and_excludes_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let alias = dir.path().join("alias");
+        let held = lock_cache(&cache)?;
+        assert!(std::fs::read_dir(&cache)?.next().is_none());
+        std::os::unix::fs::symlink(&cache, &alias)?;
+        assert!(lock_cache(&cache).is_err());
+        assert!(lock_cache(&alias).is_err());
+        drop(held);
+        let _held = lock_cache(&alias)?;
+        assert!(std::fs::read_dir(&cache)?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_lock_respects_legacy_holder_and_preserves_unmarked_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path();
+        let marker = cache.join(irrd_rpki::fetch::CACHE_MARKER);
+        let legacy = cache.join(".rirrd-validation.lock");
+        let unrelated = cache.join("unrelated");
+        std::fs::write(&unrelated, b"private data")?;
+        let previous = lock(&legacy)?;
+        assert!(lock_cache(cache).is_err());
+        drop(previous);
+        assert!(lock_cache(cache).is_err());
+        assert!(!marker.exists() && legacy.is_file());
+        assert_eq!(std::fs::read(&unrelated)?, b"private data");
+        std::fs::write(&marker, b"")?;
+        let previous = lock(&legacy)?;
+        assert!(lock_cache(cache).is_err());
+        drop(previous);
+        let held = lock_cache(cache)?;
+        assert!(lock(&legacy).is_err());
+        std::fs::remove_file(&legacy)?;
+        assert!(lock_cache(cache).is_err());
+        drop(held);
+        let _next = lock_cache(cache)?;
+        assert!(!legacy.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_is_bounded_and_never_hides_lost_repositories() {
+        let remaining = Duration::from_secs(800);
+        assert_eq!(
+            retry_budget(remaining, Some((5, 601)), 6),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(retry_budget(remaining, None, 6), None);
+        assert_eq!(retry_budget(remaining, Some((6, 601)), 6), None);
+        assert_eq!(retry_budget(remaining, Some((5, 420)), 6), None);
+        assert_eq!(
+            retry_budget(Duration::from_secs(89), Some((5, 601)), 6),
+            None
+        );
+        assert!(!coverage_improved((127, 6), (126, 5)));
+        assert!(!coverage_improved((127, 6), (128, 6)));
+        assert!(coverage_improved((127, 6), (127, 5)));
+    }
+
+    #[test]
+    fn native_health_is_atomic_and_strict_mode_requires_evidence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let mut data = publication(64496, now());
+        assert!(install(&cfg, data.clone())?.report()["degraded"].is_null());
+        cfg.tal_dir = Some(dir.path().into());
+        cfg.cache_dir = Some(dir.path().join("cache"));
+        cfg.max_unsynced_repositories = Some(0);
+        assert!(install(&cfg, data.clone()).is_err());
+        data["rirrd_unsynced_repositories"] = 2.into();
+        assert!(install(&cfg, data.clone()).is_err());
+        cfg.max_unsynced_repositories = Some(2);
+        let report = install(&cfg, data.clone())?.report();
+        assert_eq!(report["degraded"], true);
+        assert_eq!(report["unsynced_repositories"], 2);
+        data["rirrd_unsynced_repositories"] = 0.into();
+        assert_eq!(install(&cfg, data)?.report()["degraded"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn repository_health_survives_expiry_without_changing_coverage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let t = now();
+        let mut data = publication(64496, t);
+        data["roas"][0]["expires"] = (t + 65).into();
+        data["rirrd_unsynced_repositories"] = 1.into();
+        data["rirrd_repository_health"] = json!({"total":4,"synced":3,"omitted":0,
+            "failures":[{"host":"unavailable.example","method":"rsync","category":"dns"}]});
+        let original = install(&cfg, data.clone())?;
+        assert_eq!(
+            original.report()["repository_health"],
+            data["rirrd_repository_health"]
+        );
+        let next = original.surviving(t + 66, cfg.max_age_seconds).unwrap();
+        assert_eq!(
+            next.report()["repository_health"],
+            original.report()["repository_health"]
+        );
+        assert_eq!(next.report()["unsynced_repositories"], 1);
+        assert_eq!(next.report()["degraded"], true);
+        assert_eq!(next.report()["vrps"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn individual_expiry_preserves_other_payloads_and_invalidates_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let t = now();
+        let mut data = publication(64496, t);
+        data["roas"][0]["expires"] = (t + 30).into();
+        data["aspas"][0]["expires"] = (t + 35).into();
+        for i in 0..101 {
+            data["roas"].as_array_mut().unwrap().push(
+                json!({"prefix":format!("10.0.{i}.0/24"),"asn":64496,"ta":"test","maxLength":24}),
+            );
+        }
+        let s = install(&cfg, data)?;
+        let query = |offset, revision| OriginInput {
+            asn: 64496,
+            offset,
+            revision,
+        };
+        let first = s.origin_page(query(0, None)).unwrap();
+        assert_eq!(first["total"], 102);
+        assert_eq!(first["next_offset"], 100);
+        let last = s.origin_page(query(100, Some(s.revision.clone()))).unwrap();
+        assert_eq!(last["roas"].as_array().unwrap().len(), 2);
+        assert!(last["next_offset"].is_null());
+        let kept = s.surviving(t + 30, cfg.max_age_seconds).unwrap();
+        assert_eq!(kept.vrps, s.vrps - 1);
+        assert_eq!(kept.expires, t + 35);
+        assert_eq!(kept.status("192.0.2.0/24", 64496), Some("not_found"));
+        assert_eq!(s.status("192.0.2.0/24", 64496), Some("valid"));
+        assert_eq!(
+            kept.origin_page(query(100, Some(s.revision.clone())))
+                .unwrap_err(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(kept.origin_page(query(0, None)).unwrap()["total"], 101);
+        let next = kept.surviving(t + 36, cfg.max_age_seconds).unwrap();
+        assert!(next.aspas.is_empty());
+        assert_eq!(next.vrps, kept.vrps);
+        assert!(
+            next.surviving(t + i64::from(cfg.max_age_seconds), cfg.max_age_seconds)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_preparation_selects_only_current_payloads_and_drops_obsolete_views() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let t = now();
+        let mut data = publication(64496, t);
+        data["roas"][0]["expires"] = (t + 20).into();
+        data["aspas"][0]["expires"] = (t + 21).into();
+        let parent = Arc::new(install(&cfg, data)?);
+        let next = Arc::new(parent.surviving(t + 20, cfg.max_age_seconds).unwrap());
+        let views = LiveViews {
+            active: Some(parent.clone()),
+            successor: Some(next.clone()),
+        };
+        assert_eq!(views.at(t + 19).unwrap().vrps, 3);
+        let after = views.at(t + 20).unwrap();
+        assert_eq!(after.vrps, 2);
+        assert_eq!(after.aspas.len(), 1);
+        assert!(views.at(t + 21).is_none());
+        assert!(views.at(t + i64::from(cfg.max_age_seconds)).is_none());
+        let newer = Arc::new(install(&cfg, publication(64497, t))?);
+        let store = Store::open(&dir.path().join("db"))?;
+        store.publish_rpki(Some(parent.clone()));
+        store.prepare_expiry(&parent, next.clone());
+        assert!(Arc::ptr_eq(&parent, &store.current_rpki().unwrap()));
+        store.publish_rpki(Some(newer.clone()));
+        let uses = Arc::strong_count(&next);
+        store.prepare_expiry(&parent, next.clone());
+        assert_eq!(Arc::strong_count(&next), uses);
+        assert!(Arc::ptr_eq(&newer, &store.current_rpki().unwrap()));
+        store.publish_rpki(None);
+        assert!(store.current_rpki().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn validation_reasons_expiry_and_source_guards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let t = now();
+        let s = install(&cfg, publication(64496, t))?;
+        for (prefix, origin, status, reason) in [
+            ("192.0.2.0/25", 64496, "valid", "authorized"),
+            ("192.0.2.0/26", 64496, "invalid", "invalid_length"),
+            ("192.0.2.0/24", 64497, "invalid", "invalid_asn"),
+            ("2001:db8:1::/48", 64498, "valid", "authorized"),
+            ("2001:db8:1::/49", 64498, "invalid", "invalid_length"),
+            ("198.51.100.0/24", 0, "invalid", "invalid_asn"),
+            ("203.0.113.0/24", 64496, "not_found", "no_covering_roa"),
+        ] {
+            let detail = s.explain(Prefix::parse(prefix).unwrap(), origin);
+            assert_eq!(detail["status"], status);
+            assert_eq!(detail["reason"], reason);
+            assert_eq!(s.status(prefix, origin), Some(status));
+        }
+        assert_eq!(s.aspas[&64496], [64497, 64498]);
+        assert_eq!(s.rtr_values().len(), 3);
+        assert!(install(&cfg, publication(64496, t - 86401)).is_err());
+        assert!(install(&cfg, publication(64496, t + 600)).is_err());
+        let mut expired = publication(64496, t);
+        expired["roas"][0]["expires"] = (t - 1).into();
+        let reduced = install(&cfg, expired)?;
+        assert_eq!(reduced.vrps, 2);
+        assert!(check_replacement(&s, &reduced).is_err());
+        assert!(install(&cfg, json!({"roas":[],"metadata":{"generated":t}})).is_err());
+        cfg.roa_url = Some("http://invalid.example/vrps.json".into());
+        assert!(cfg.check(Path::new("registry.redb")).is_err());
+        cfg.roa_url = None;
+        cfg.tal_dir = Some(dir.path().into());
+        assert!(cfg.check(Path::new("registry.redb")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn queries_pin_validation_and_filter_before_record_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let store = Store::open(&dir.path().join("test.redb"))?.with_rpki(true);
+        let sources = ["TEST".to_owned()];
+        let keys = [
+            "192.0.2.0/24AS64496".to_owned(),
+            "192.0.2.0/24AS64497".to_owned(),
+        ];
+        store.replace_source(
+            "TEST",
+            [64496, 64497].map(|asn| {
+                parse_snapshot(&format!(
+                    "route: 192.0.2.0/24\norigin: AS{asn}\nsource: TEST\n"
+                ))
+                .map_err(anyhow::Error::msg)
+            }),
+        )?;
+        let empty = store.query_view()?;
+        store.publish_rpki(Some(Arc::new(install(&cfg, publication(64497, now()))?)));
+        let first = store.query_view()?;
+        store.publish_rpki(Some(Arc::new(install(&cfg, publication(64496, now()))?)));
+        let second = store.query_view()?;
+        let valid =
+            || store.filtered_objects_rpki(Some(&keys), &sources, &[], &[], &["valid".into()], 1);
+        assert!(empty.run(valid)?.is_empty());
+        assert_eq!(first.run(valid)?[0].key, keys[1]);
+        assert_eq!(second.run(valid)?[0].key, keys[0]);
+        store.publish_rpki(None);
+        assert_eq!(second.run(valid)?[0].key, keys[0]);
+        assert!(store.query_view()?.run(valid)?.is_empty());
+        Ok(())
+    }
+}

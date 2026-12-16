@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Compare ordered query aliases against pinned IRRd 4.5.4 using QUERY fixtures.
+"""Compare ordered query aliases against the selected IRRd version using QUERY fixtures.
 
 The reference and candidate must define QUERY-GROUP, QUERY-EMPTY, QUERY-SINGLE
 as in irrd.yaml. Lists are compared without removing duplicate answers.
 """
 import argparse
+import oracle_release as pin
 from collections import Counter
 import json
 from pathlib import Path
@@ -83,9 +84,20 @@ def main():
                 differences.append({'query':query,'scope':'Empty alias remains empty in RIRRd; upstream may omit its source predicate.',
                                     'reference_frame':reference[0],'candidate_frame':candidate[0]})
     graph('{databaseStatus(sources:["QUERY-GROUP","QUERY-SINGLE","QUERY-EMPTY","QUERY-FIRST"]){source source_type aliased_sources}}')
-    for field in ['authoritative','scopefilterEnabled','localJournalKept']:
-        # The pinned schema marks these non-null but omits them for alias rows.
-        graph('{databaseStatus(sources:["QUERY-GROUP"]){source '+field+'}}',error=True)
+    # 4.5.4 declared these fields non-null while leaving them unset for
+    # aliases. Check that failure explicitly and enforce 4.5.6 null semantics.
+    for field in ['authoritative','scopefilterEnabled','localJournalKept','synchronisedSerials','rpkiRovFilter']:
+        query='{databaseStatus(sources:["QUERY-GROUP"]){source '+field+'}}'
+        expected={'databaseStatus':[{'source':'QUERY-GROUP',field:None}]}
+        for base in [args.reference_http, args.candidate_http]:
+            status, raw = http(base, '/graphql/', query)
+            data=json.loads(raw)
+            if pin.VERSION == '4.5.4' and base == args.reference_http:
+                assert status in (200,400) and data.get('errors'), (base,query,data)
+                differences.append({'query':query,'scope':'4.5.4 rejects a null alias flag. RIRRd follows 4.5.6.'})
+            else:
+                assert status == 200 and not data.get('errors') and data['data']==expected, (base,query,data)
+        checked['alias_flags']+=1
     for document in ['{asnPrefixes(asns:[64496],sources:["QUERY-UNKNOWN"]){prefixes}}',
                      '{recursiveSetMembers(setNames:["AS-DUPLICATE"],rootSource:"QUERY-GROUP"){members}}']:
         graph(document,error=True)
@@ -176,7 +188,7 @@ def main():
         types.append({arg['name']:arg['type'] for arg in field['args'] if arg['name'] in fields})
     equal('graphql_argument_types','five indexed arguments',types[0],types[1])
     assert set(types[0])==fields
-    report={'reference':'IRRd 4.5.4 / 8e8080dab744a348b7d0e6efcb53f403301dd075',
+    report={'reference':pin.LABEL,
             'checked':dict(checked),'total':sum(checked.values()),
             'deliberate_differences':differences,
             'scope':'Synthetic query aliases, ordered physical-source expansion, source status and rejection; not full production dataset equivalence.'}

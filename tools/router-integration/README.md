@@ -47,3 +47,13 @@ source list, AS-set/ASN and new output directory. It bounds subprocess output
 and time, accepts only nonempty exact-match lists, refuses default routes and
 never reloads a router. `--allow-reserved-asns` is for synthetic tests or an
 explicit operator policy, not a normal production default.
+
+## BGP observations
+
+After building the image above and running `cargo build --release --locked`,
+run `sh tools/router-integration/collector.sh`. The unprivileged container
+has only a loopback interface. It runs a real BIRD peer and a temporary
+RIRRd with one synthetic ROA for each address family. The check requires
+an established session, an IPv4 route with a valid origin, an IPv6 route
+with an invalid origin and removal of both routes on peer disconnect.
+The test exercises neither external route exchange nor persistent history.

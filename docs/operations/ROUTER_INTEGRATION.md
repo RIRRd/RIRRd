@@ -5,6 +5,9 @@ produces routing policy that BIRD or FRR can consume. Changing an IRR endpoint i
 normally a change to the generator's `-h` argument and its explicit `-S` source
 selection, followed by validation of the candidate router configuration.
 
+The optional [native HTTP generator](NATIVE_PREFIX_LISTS.md) can also produce
+prefix lists and AS paths directly on an enabled listener.
+
 This is a development integration guide. The experimental public test service uses
 `irrd.tools:43` for read-only TCP WHOIS and bgpq4, and
 https://irrd.tools/dashboard/ for live queries/status. Check the source list and
@@ -156,7 +159,10 @@ These examples provide exact-prefix IRR filtering, not a complete routing
 security policy. Preserve your bogon/default-route controls, peer/AS-path rules,
 limits and independent RPKI origin-validation policy. An IRR prefix list does
 not cryptographically prove ownership or bind every received path to a valid
-origin. RIRRd is not an RPKI-RTR cache or a BIRD/FRR replacement.
+origin. The tagged beta.5 release is IRR-only. Development builds can provide
+[optional RPKI validation and RTR](RPKI.md), configured separately from these
+IRR filter examples. Router policy and BGP session management remain with
+BIRD/FRR; enabling RPKI does not silently remove invalid IRR routes.
 
 ## Evidence and references
 

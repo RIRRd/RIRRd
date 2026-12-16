@@ -20,10 +20,11 @@ const INVERSE_FIELDS: &[&str] = &[
     "role",
 ];
 
-pub(crate) fn is_inverse_field(field: &str) -> bool {
+pub(crate) fn inverse_field_name(field: &str) -> Option<&'static str> {
     INVERSE_FIELDS
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(field))
+        .copied()
+        .find(|name| name.eq_ignore_ascii_case(field))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -157,10 +158,7 @@ pub(crate) fn lookup_attributes(class: &str, text: &str) -> Result<LookupAttribu
 }
 
 fn lookup_field(class: &str, name: &str) -> Option<&'static str> {
-    let field = INVERSE_FIELDS
-        .iter()
-        .copied()
-        .find(|field| name.eq_ignore_ascii_case(field))?;
+    let field = inverse_field_name(name)?;
     let supported = match field {
         "members" | "mbrs-by-ref" => matches!(class, "as-set" | "route-set" | "rtr-set"),
         "mp-members" => matches!(class, "route-set" | "rtr-set"),
@@ -328,7 +326,7 @@ fn parse_prefix_member(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{is_inverse_field, lookup_attributes, parse};
+    use super::super::{lookup_attributes, parse};
     use super::*;
 
     #[test]
@@ -350,8 +348,8 @@ mod tests {
             lookup,
             lookup_attributes(&object.class, &object.text).unwrap()
         );
-        assert!(is_inverse_field("MP-MEMBERS"));
-        assert!(!is_inverse_field("auth"));
+        assert_eq!(inverse_field_name("MP-MEMBERS"), Some("mp-members"));
+        assert_eq!(inverse_field_name("auth"), None);
         assert_eq!(lookup.mnt_by, ["MNT-FOO", "MNT-BAR", "MNT-BAZ"]);
         assert_eq!(lookup.mbrs_by_ref, ["ANY"]);
         assert_eq!(lookup.admin_c, ["NOC@EXAMPLE.NET"]);

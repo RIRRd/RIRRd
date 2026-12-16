@@ -32,6 +32,11 @@ jobs:
           Path(sys.argv[1]).write_text("-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n")
           Path(sys.argv[2]).write_text('const API_KEY = "' + os.urandom(32).hex() + '";\n')
           Path(sys.argv[3]).write_text('API_KEY = "' + os.urandom(32).hex() + '"\n')
+          root = Path(sys.argv[1]).parents[1]
+          for name in ['tests/authoritative_allocations.rs', 'src/authoritative_validation/key_cert.rs']:
+              path = root / name
+              path.parent.mkdir(exist_ok=True)
+              path.write_text('const API_KEY = "' + os.urandom(32).hex() + '";\n')
           PYTHON
           set +e
           docker run --rm --network none --mount "type=bind,source=$RUNNER_TEMP/secret-canary,target=/canary,readonly" \
@@ -47,4 +52,6 @@ jobs:
           assert any(row["RuleID"] == "private-key" and row["File"].endswith("src/rpsl.rs") for row in rows)
           assert any(row["RuleID"] == "generic-api-key" and row["File"].endswith("tests/smoke.rs") for row in rows)
           assert any(row["RuleID"] == "generic-api-key" and row["File"].endswith("tools/oracle/query_scope_fixture.py") for row in rows)
+          for name in ['tests/authoritative_allocations.rs', 'src/authoritative_validation/key_cert.rs']:
+              assert any(row["RuleID"] == "generic-api-key" and row["File"].endswith(name) for row in rows)
           PYTHON

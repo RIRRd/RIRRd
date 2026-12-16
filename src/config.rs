@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DATABASE_CACHE_MIB: usize = 64;
 
+fn default_snapshot_reserve_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
 fn default_database_cache_mib() -> usize {
     DEFAULT_DATABASE_CACHE_MIB
 }
@@ -17,9 +21,23 @@ fn default_database_cache_mib() -> usize {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub accounts: Option<crate::accounts::Config>,
+    pub bgp: Option<crate::bgp::Config>,
+    pub rpki: Option<crate::rpki::Config>,
+    #[serde(default)]
+    pub rpki_rov_filter: bool,
+    pub query_scope: Option<ScopeConfig>,
+    #[serde(default)]
+    pub route_object_preference: HashMap<String, i32>,
+    #[serde(default)]
+    pub prefix_lists: crate::prefix_lists::Config,
     #[serde(default)]
     pub node: NodeConfig,
     pub database: PathBuf,
+    /// Private Unix control socket for trusted online snapshot reconciliation.
+    pub snapshot_control_socket: Option<PathBuf>,
+    #[serde(default = "default_snapshot_reserve_bytes")]
+    pub snapshot_control_reserve_bytes: u64,
     #[serde(default = "default_database_cache_mib")]
     pub database_cache_mib: usize,
     pub worker_threads: Option<usize>,
@@ -34,14 +52,26 @@ pub struct Config {
     pub http_whois_sources: Option<Vec<String>>,
     #[serde(default)]
     pub authoritative_sources: HashSet<String>,
+    /// Opt-in offline detached signatures, independent of all HTTP interfaces.
+    #[serde(default)]
+    pub signed_cli_delegations: Vec<crate::signed_update::Delegation>,
+    /// Require a current RPKI view and reject invalid route upserts for these writers.
+    #[serde(default)]
+    pub authoritative_rpki_sources: HashSet<String>,
     #[serde(default)]
     pub legacy_md5_sources: HashSet<String>,
+    /// Pin authenticated primary key identities and accept verified revocations.
+    #[serde(default)]
+    pub key_lifecycle_sources: HashSet<String>,
     pub authoritative_scope: Option<ScopeConfig>,
     pub listen: SocketAddr,
     pub http_listen: Option<SocketAddr>,
     /// Public reverse-proxy admission; the native listener remains loopback-only.
     #[serde(default)]
     pub http_public_queries: bool,
+    /// Private GraphQL journal ACL. Only local, HTTP-visible authorities.
+    #[serde(default)]
+    pub graphql_journal_sources: Vec<String>,
     /// Finite admission budgets for requests forwarded by the trusted proxy.
     #[serde(default)]
     pub http_public_policy: PublicHttpPolicy,
@@ -55,6 +85,8 @@ pub struct Config {
     pub nrtm3_serve: HashMap<String, HashSet<IpAddr>>,
     #[serde(default)]
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
+    #[serde(default)]
+    pub nrtm4_sync: HashMap<String, Mirror4Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
 }
@@ -144,6 +176,27 @@ pub struct MirrorConfig {
     pub object_class_filter: HashSet<String>,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror4Config {
+    pub notification_url: String,
+    pub interval_seconds: u64,
+    #[serde(default = "default_v4_timeout_seconds")]
+    pub timeout_seconds: u64,
+    /// Path relative to the configuration file. Only used on first trust.
+    pub public_key: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) bootstrap: Option<Vec<u8>>,
+    /// Only the loopback interoperability test can select its isolated CA.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) loopback_tls_fixture: bool,
+}
+
+fn default_v4_timeout_seconds() -> u64 {
+    600
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeConfig {
@@ -160,11 +213,39 @@ impl Config {
         self.database_cache_mib * 1024 * 1024
     }
 
+    pub fn check_prefix_lists(&self) -> Result<()> {
+        ensure!(
+            !self.prefix_lists.enabled || self.http_listen.is_some(),
+            "prefix lists require an HTTP listener"
+        );
+        self.prefix_lists
+            .validate(self.http_sources.as_deref().unwrap_or(&self.sources))
+    }
+
+    pub fn snapshot_only(&self, source: &str) -> bool {
+        self.sources.iter().any(|name| name == source)
+            && !self.authoritative_sources.contains(source)
+            && !self.nrtm3_sync.contains_key(source)
+            && !self.nrtm4_sync.contains_key(source)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
         let mut config: Self = toml::from_str(&contents).context("invalid configuration")?;
         config.http_public_policy.validate()?;
+        crate::storage::policy::Policy::load(&config)?;
+        if let Some(bgp) = &config.bgp {
+            bgp.checked()?;
+            ensure!(
+                config.http_listen.is_some(),
+                "BGP observations require the local HTTP listener"
+            );
+        }
+        config.check_prefix_lists()?;
+        if let Some(rpki) = &config.rpki {
+            rpki.check(&config.database)?;
+        }
         if let Some(sources) = &config.http_whois_sources {
             ensure!(
                 !sources.is_empty() && sources.iter().all(|s| config.sources.contains(s)),
@@ -244,6 +325,19 @@ impl Config {
             "authoritative_sources must be configured in sources"
         );
         ensure!(
+            config
+                .authoritative_rpki_sources
+                .is_subset(&config.authoritative_sources),
+            "authoritative_rpki_sources must be authoritative sources"
+        );
+        crate::graphql::journal::validate(
+            &config.graphql_journal_sources,
+            config.http_sources.as_deref().unwrap_or(&config.sources),
+            &config.authoritative_sources,
+            config.http_listen,
+            config.http_public_queries,
+        )?;
+        ensure!(
             !config.http_public_queries
                 || (config.http_listen.is_some() && !config.http_authoritative_updates),
             "http_public_queries requires a loopback HTTP listener and disabled HTTP updates"
@@ -259,6 +353,16 @@ impl Config {
                 .is_subset(&config.authoritative_sources),
             "legacy_md5_sources must be authoritative"
         );
+        ensure!(
+            config
+                .key_lifecycle_sources
+                .is_subset(&config.authoritative_sources),
+            "key_lifecycle_sources must be authoritative sources"
+        );
+        crate::signed_update::validate_delegations(
+            &config.signed_cli_delegations,
+            &config.authoritative_sources,
+        )?;
         if let Some(scope) = &config.authoritative_scope {
             ensure!(
                 scope
@@ -282,7 +386,7 @@ impl Config {
                 .collect();
         }
         ensure!(
-            config.nrtm3_sync.len() <= 16,
+            config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
             "at most 16 scheduled mirrors are supported"
         );
         for (source, mirror) in &config.nrtm3_sync {
@@ -338,7 +442,59 @@ impl Config {
             (1..=64 * 1024 * 1024 * 1024).contains(&config.max_snapshot_bytes),
             "max_snapshot_bytes must be between 1 byte and 64 GiB"
         );
+        if let Some(socket) = &config.snapshot_control_socket {
+            ensure!(cfg!(unix), "snapshot control requires Unix sockets");
+            ensure!(
+                socket.is_absolute() && socket.as_os_str().len() <= 100,
+                "snapshot control socket must be an absolute path of at most 100 bytes"
+            );
+        }
+        ensure!(
+            (1024 * 1024..=16 * 1024 * 1024 * 1024)
+                .contains(&config.snapshot_control_reserve_bytes),
+            "snapshot control reserve must be between 1 MiB and 16 GiB"
+        );
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        for (source, mirror) in &mut config.nrtm4_sync {
+            ensure!(
+                seen.contains(source) && !config.authoritative_sources.contains(source),
+                "scheduled NRTMv4 source must be configured and non-authoritative"
+            );
+            ensure!(
+                !config.nrtm3_sync.contains_key(source) && !config.nrtm3_serve.contains_key(source),
+                "scheduled NRTMv4 source cannot sync or serve NRTMv3"
+            );
+            ensure!(
+                (1..=86_400).contains(&mirror.interval_seconds),
+                "NRTMv4 mirror interval must be between 1 and 86400 seconds"
+            );
+            ensure!(
+                (1..=3600).contains(&mirror.timeout_seconds),
+                "NRTMv4 download timeout must be between 1 and 3600 seconds"
+            );
+            crate::nrtm4_remote::parse_notification_uri(&mirror.notification_url)?;
+            if let Some(path) = &mirror.public_key {
+                let path = directory.join(path);
+                ensure!(
+                    path.is_file(),
+                    "NRTMv4 bootstrap key must be a regular file"
+                );
+                let key =
+                    crate::nrtm4_local::read_small(&path, crate::nrtm4::MAX_PUBLIC_KEY_BYTES)?;
+                crate::nrtm4::parse_public_key(std::str::from_utf8(&key)?)?;
+                mirror.bootstrap = Some(key);
+            }
+        }
+        if let Some(accounts) = &mut config.accounts {
+            ensure!(
+                !config.authoritative_sources.is_empty()
+                    && !accounts.directory.as_os_str().is_empty(),
+                "accounts require authoritative sources and a private directory"
+            );
+            if accounts.directory.is_relative() {
+                accounts.directory = directory.join(&accounts.directory);
+            }
+        }
         if config.database.is_relative() {
             config.database = directory.join(&config.database);
         }

@@ -1,4 +1,7 @@
-# RIRRd 0.1.0-beta.5
+# RIRRd public beta status
+
+The latest published package is beta.5. See [beta.6](releases/v0.1.0-beta.6.md)
+for the development build and [release gates](PUBLIC_BETA_CHECKLIST.md) for evidence.
 
 RIRRd is beta software. It aims to reduce the resources needed for a self-hosted
 Internet Routing Registry. This beta
@@ -12,8 +15,10 @@ of full IRRd parity, security qualification or production readiness.
   AS-set traversal and policy object browsing.
 - NRTMv3 mirroring with atomic updates and source serial tracking.
 - Snapshot import/export, verified backup/restore and bounded authoritative updates.
-- Authenticated updates for 18 standard classes, including IPv4/IPv6 allocations
-  and IRT contacts; `key-cert`/OpenPGP authoring remains unsupported.
+- Beta.5 has authenticated updates for 18 standard classes, including IPv4/IPv6
+  allocations and IRT contacts. Development builds also support a bounded
+  [public key-cert profile](compatibility/AUTHORITATIVE_KEY_CERT.md) and opt-in
+  [detached CLI signatures](compatibility/SIGNED_CLI_UPDATES.md).
 - Coherent query snapshots during mirror commits, finite large-result budgets and
   explicit failures instead of successful partial routing lists.
 - Independent self-hosted console and separate community website at irrd.tools.
@@ -37,27 +42,47 @@ operator safeguards and the distinction between a successful poll and fresh data
 
 ## Known gaps
 
-Accounts, scoped API tokens, override/suspension controls, maintainer provisioning,
-`key-cert`/OpenPGP, remaining attribute/reference behavior, mail submission and
-notification workflows need further parity work. Support for a class does not
-mean every upstream attribute or lifecycle is implemented. NRTMv4
-publication, scheduling, rollover, retention, recovery and bidirectional upstream
-interoperability are incomplete. Broader WHOIS/GraphQL behavior, live scope/route-preference suppression and journal transitions remain open.
+The [private authority](operations/AUTHORITY.md) supports signed browser
+edits, scoped tokens, invitations, verified recovery, suspension, operator
+bootstrap and bounded Maildir processing with a local SMTP worker. Legacy
+accounts require separate enrollment. The signed mail profile uses explicit
+delegations and supports both PGP/MIME and [inline cleartext
+signatures](compatibility/OFFLINE_SIGNED_MAIL.md). Notifications use a
+compact report with limited personal information. The [GraphQL comparison](compatibility/GRAPHQL_456.md)
+covers local update times. Older rows remain null until a real write or
+fresh import. Signed
+[NRTMv4 publication](operations/NRTMV4_PUBLISHER.md) and
+[distribution journal generation](operations/PUBLIC_VIEWS.md) run offline.
+Schedule and serve those files separately. Check per-source age and RPKI
+coverage when deciding whether to use a node.
 
 The recorded 100,000-object benchmark uses historical tested commits, IRR-only
 profiles and synthetic data. It does not establish current release capacity. Linux x86-64 and ARM64 checks must be assessed
 at the commits and environments documented in the source repository.
 
-## Deliberate IRR-only scope
+## Release scope and development RPKI
 
-RIRRd does not bundle an RPKI validator, ROA-file checker, origin-validation API
-or RTR service. These experimental components were removed in beta.2 to focus
-on lightweight IRR hosting. Operators can use a separate established validator.
-Old `[rpki]`, `authoritative_roa_file` and `authoritative_roa_exempt_sources`
-settings are rejected; remove them before upgrading. Stored IRR objects and
-mirror serials are preserved. The compatibility field `rpkiRovFilter` is always
-false. Mirrored `rpki-ov-state` attributes are stripped from public object output
-and rejected in authoritative updates rather than trusted as validation results.
+The tagged beta.5 release is IRR-only. Earlier experimental RPKI components were
+removed in beta.2; beta.5 rejects their configuration. That release history does
+not describe the current `dev` interface.
+
+Development builds add optional repository validation, trusted JSON export
+ingestion, configurable WHOIS/GraphQL status and filtering, origin-validation HTTP queries and
+RTR. They are disabled without explicit configuration and are not in beta.5
+packages. Follow the [current RPKI guide](operations/RPKI.md), rather than old
+validator commands or authoritative ROA-file admission settings. Those admission
+settings remain unsupported.
+
+Stored IRR objects, mirror serials and default route visibility remain independent
+of validation. An operator can require a current publication for authoritative
+route writes on selected sources using `authoritative_rpki_sources`. For queries,
+`rpkiRovFilter` reports the configured policy on physical sources. Alias
+flags are nullable as in IRRd 4.5.6.
+Supplied `rpki-ov-state` attributes are stripped from public output and rejected
+in authoritative updates. A configured development build generates WHOIS route
+status from a fresh validator view, and supports explicit GraphQL status filters;
+unavailable validation is distinct from `not_found`. See the
+[query contract](compatibility/RPKI_QUERY_STATUS.md).
 
 ## Report a problem
 

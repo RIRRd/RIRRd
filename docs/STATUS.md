@@ -2,11 +2,13 @@
 
 RIRRd is beta software. The compatibility baseline is official IRRd 4.5.4 at
 8e8080dab744a348b7d0e6efcb53f403301dd075. Full parity and release qualification
-remain incomplete. RPKI validation and RTR are deliberately outside this project.
+remain incomplete. The tagged beta.5 release remains IRR-only; optional RPKI
+support described below is currently available only on `dev`.
 
 The implemented profile includes transactional embedded storage, bounded WHOIS,
 HTTP and GraphQL, AS-set traversal, authoritative maintainer checks, NRTMv3
-journaling/mirroring, signed one-shot NRTMv4 sync and verified backup/restore.
+journaling and mirroring, signed one-shot and scheduled NRTMv4 sync, and
+verified backup and restore.
 See the feature matrix for class, authentication, query and mirroring gaps.
 
 Active changes go to `dev`. Main and release tags are kept stable. No packages
@@ -14,12 +16,37 @@ or releases are published from development. The self-hosted console remains
 public and MIT licensed. Community/project websites and sponsored-node operations
 are maintained in a separate private repository.
 
+## Private authoritative development
+
+An [isolated Linux authority](operations/AUTHORITY.md) can run signed
+account operations, grant-scoped edits, API writes, Maildir processing,
+administrative overrides and suspension on one registry. Public mirrors
+have none of these features enabled. Existing IRRd identities require
+review and re-enrollment. Operators must provide the actual MTA, relay,
+trusted account proofs and a matched recovery set.
+
+## Optional RPKI on development builds
+
+Development adds repository validation or trusted JSON export ingestion, optional
+SLURM, route status and optional invalid-route suppression, origin/ASPA lookup APIs and an explicitly bound
+RTR listener. Without configuration these features are disabled. A request pins
+one validator generation with its registry view. Invalid routes remain visible
+by default. Expired or unavailable validation does not become a `not_found`
+result. An independent, opt-in `authoritative_rpki_sources` policy checks
+new or changed routes against a current publication. Generate [synthetic routes and a separate public journal](operations/PUBLIC_VIEWS.md)
+to distribute visibility changes. Retired raw file settings remain unsupported.
+See [RPKI operation](operations/RPKI.md) and
+[WHOIS/GraphQL semantics](compatibility/RPKI_QUERY_STATUS.md).
+
 ## Native public HTTP admission
 
 Set `http_public_queries = true` on a loopback HTTP listener behind a trusted
 reverse proxy. Disable HTTP authoritative updates. The proxy must overwrite
 `X-RIRRd-Client` with its immediate client address and expose only GET
-`/v1/whois/`, GET `/v1/irr/objects` and POST `/graphql/`. Never expose `/ui/*`.
+`/v1/whois/`, GET `/v1/irr/objects` and POST `/graphql/`. A development build
+with RPKI configured also permits the exact GET paths `/v1/rpki/status`,
+`/v1/rpki/validate`, `/v1/rpki/roas` and `/v1/rpki/aspa`; proxy only the capabilities you enable.
+Never expose `/ui/*`.
 Local monitoring without the forwarded header is excluded from the public budget.
 
 The default policy remains two requests/second with a 20-request burst, grouped by IPv4
@@ -98,6 +125,7 @@ state, saturated-worker rejection, response-size/deadline handling and normal
 CLI/HTTP query checks. Read actual per-commit CI results rather than treating a
 green subset as full parity.
 
-Remaining work includes account/OpenPGP/token/mail flows, broader class/reference
-and query behavior, NRTMv4 scheduling/publication/recovery, live scope and route
-preference semantics, and sustained release qualification.
+See the [beta.6 notes](releases/v0.1.0-beta.6.md) for the private authority,
+GraphQL, policy, signing and collector profiles. The [checklist](PUBLIC_BETA_CHECKLIST.md)
+records evidence and outstanding promotion steps. Browser account workflows
+and automatic message delivery are outside the private update profile.

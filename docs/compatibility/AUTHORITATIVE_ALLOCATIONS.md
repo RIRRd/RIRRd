@@ -2,9 +2,9 @@
 
 The beta.4 development changes add authenticated create, modify and delete
 operations for `inetnum`, `inet6num` and `irt`. Eighteen of the nineteen mirrored
-RPSL classes now have an authoritative submission profile. `key-cert` remains
-unsupported for authoritative updates pending certificate and OpenPGP work.
-This is not complete IRRd authorization or schema parity.
+RPSL classes had an authoritative submission profile in that release. Development
+builds also support [public key-cert registration](AUTHORITATIVE_KEY_CERT.md).
+IRRd authorization and schema parity remain incomplete.
 
 The reference is official IRRd **4.5.4**, commit
 `8e8080dab744a348b7d0e6efcb53f403301dd075`:

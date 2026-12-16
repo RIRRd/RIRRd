@@ -6,6 +6,9 @@ refreshed snapshot or a continuously followed mirror: check the
 [live source status](https://irrd.tools/dashboard/#sources) before using results.
 IRR routing policy and cryptographic RPKI origin validation are complementary.
 
+Operators can probe [local health, readiness and Prometheus metrics](MONITORING.md)
+on the native HTTP listener.
+
 ## IPv4 and IPv6 prefixes originated by an ASN
 
 ```sh
@@ -62,6 +65,25 @@ All loaded sources, including ARIN, use the public WHOIS, GraphQL and bounded
 browsing interfaces. Queries are for Internet routing operations; results come
 from this local RIRRd database.
 
+## Find routes and address allocations
+
+A bare IPv4 or IPv6 address or network returns exact and covering routes
+and allocations. An IPv4 range must contain the entire requested network.
+Use `-T` before a RIPE query to select one or more comma-separated classes.
+The filter applies to the next search only, including on a persistent TCP
+connection. Explicit `-x`, `-l`, `-L` and `-M` searches return routes only.
+
+```sh
+whois -h irrd.tools 193.0.0.1
+whois -h irrd.tools -- '-s RIPE -T route,route6 2001:67c:2e8::/48'
+whois -h irrd.tools -- '-T inetnum 193.0.0.0/21'
+curl --fail --get --data-urlencode 'q=-s RIPE -T route6 -i origin AS3333' https://irrd.tools/v1/whois/
+```
+
+Source and class filters apply before the 16-object and 2 MiB limits.
+If a query exceeds either limit, narrow it by source or class. For lists
+of prefixes by origin, use `!g` or `!6`.
+
 ## Structured GraphQL
 
 ```sh
@@ -86,16 +108,18 @@ curl --fail https://dev.rirrd.net/graphql/ -H 'Content-Type: application/json' \
   --data '{"query":"{ rpslObjects(mntBy:[\"EXAMPLE-MNT\"],sources:[\"RIPE\"],objectClass:[\"as-set\"],recordLimit:8) { rpslPk source objectText } }"}'
 ```
 
-Supported inverse filters in the beta.4 candidate are `mntBy`, `memberOf`,
-`mbrsByRef`, `adminC`, `techC`, `zoneC`, `members`, `mpMembers`, `person`, `role`
-and `origin`. Values within a filter are alternatives; different filters must
-all match. They can be combined with `rpslPk`, source and class filters. Reads
-use one database snapshot and existing indexes, and return at most eight objects.
-Bounded index-cardinality probes choose a selective filter first. Intersections
-that inspect over 4,096 candidates or exhaust their shared work budget fail as a whole;
-narrow the keys, sources or classes instead of treating that error as no match.
-An explicitly empty filter matches nothing; null means no filter. This bounded
-profile does not provide the complete upstream GraphQL filter schema.
+Development builds accept `mntBy`, `memberOf`, `mbrsByRef`, `adminC`,
+`techC`, `zoneC`, `members`, `mpMembers`, `person`, `role` and `origin`.
+Values within a filter are alternatives. Different filters must all match.
+Combine them with `rpslPk`, source, class, ASN, IP, text and status filters.
+Reads share a single database snapshot. The default page has at most eight
+objects. Request 1 through 128 with `recordLimit` and skip up to 2,048
+visible results using `recordOffset`.
+
+Intersections exceeding 4,096 candidates or the shared work budget fail as
+a whole. Narrow the keys, sources or classes on a limit error. Empty filter
+lists select nothing. A null value omits that filter. See the
+[GraphQL query examples and compatibility report](../compatibility/GRAPHQL_456.md).
 
 Development object queries check a 2 MiB raw text/identity budget before copying
 records. An oversized query returns a limit error, never a partial routing list.
@@ -138,8 +162,13 @@ curl --fail https://irrd.tools/dashboard/history.json
 
 These endpoints expose aggregate source health, object counts and observed node
 resource usage, not query contents or client identities. Historical samples have
-explicit gaps when no measurement is available. RIRRd provides IRR queries only;
-there are no RPKI validation endpoints or RTR listener.
+explicit gaps when no measurement is available. The tagged beta.5 release
+provides IRR queries only. Development builds optionally expose GET
+`/v1/rpki/status`, `/v1/rpki/validate`, `/v1/rpki/roas` and `/v1/rpki/aspa`, report-only
+WHOIS/GraphQL status and an explicitly configured RTR listener. These require
+configuration and a usable validator publication; availability must be checked
+separately from IRR source freshness. See [RPKI operation](RPKI.md) and
+[the query contract](../compatibility/RPKI_QUERY_STATUS.md).
 
 Requests and results have bounded sizes, deadlines and shared rate limits.
 Do not treat an HTTP error, timeout or rate limit as an empty routing policy.

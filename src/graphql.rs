@@ -2,7 +2,8 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    cell::Cell,
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     net::IpAddr,
     sync::{
@@ -12,12 +13,21 @@ use std::{
     time::Duration,
 };
 
+#[path = "graphql_journal.rs"]
+pub(crate) mod journal;
+
+#[path = "graphql_filters.rs"]
+mod filters;
+
+#[path = "graphql_references.rs"]
+mod references;
+
 use anyhow::{Context, Result};
 use async_graphql::{
-    Error, ErrorExtensions, Request, Value,
+    Error, ErrorExtensions, Name, Request, Value,
     dynamic::{
-        Field, FieldFuture, FieldValue, InputValue, Interface, InterfaceField,
-        Object as GraphqlObject, ResolverContext, Scalar, Schema, SchemaBuilder, TypeRef,
+        Enum, EnumItem, Field, FieldFuture, FieldValue, InputValue, Interface, InterfaceField,
+        Object as GraphqlObject, ResolverContext, Scalar, Schema, SchemaBuilder, TypeRef, Union,
     },
 };
 use axum::{
@@ -35,8 +45,38 @@ use crate::{
     query_sources::{self, SourceAliases},
     rpsl::Object,
     sets::{self, recursive_members_at_root, routes_for_as_set_with_budget},
-    storage::{InverseFilter, QueryView, Store},
+    storage::{ExactFields, InverseFilter, QueryView, Store},
 };
+
+// HTTP operations already execute on a blocking worker. Reuse that worker for
+// their snapshot, indexed reads and scalar materialization instead of making a
+// round trip through the pool for each stage. Direct Schema users retain the
+// ordinary async-to-blocking handoff, so cold reads never block Tokio workers.
+thread_local! {
+    static GRAPHQL_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct GraphqlWorker(bool);
+impl GraphqlWorker {
+    fn enter() -> Self {
+        Self(GRAPHQL_WORKER.replace(true))
+    }
+}
+impl Drop for GraphqlWorker {
+    fn drop(&mut self) {
+        GRAPHQL_WORKER.set(self.0);
+    }
+}
+
+async fn query_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    if GRAPHQL_WORKER.get() {
+        Ok(work())
+    } else {
+        spawn_blocking(work).await
+    }
+}
 
 const MAX_HTTP_BYTES: usize = 16 * 1024;
 const MAX_HTTP_REQUESTS: usize = 8;
@@ -89,6 +129,159 @@ const OBJECT_TYPES: &[(&str, &str)] = &[
     ("rtr-set", "RPSLRtrSet"),
 ];
 
+// Keep syntax reuse local to one schema: never cache variables, validation,
+// query views or resolved values. Both admission and schema limits run on hits.
+const MAX_PARSED_QUERIES: usize = 64;
+const MAX_PARSED_QUERY_BYTES: usize = 4 * 1024;
+const MAX_PARSED_CACHE_BYTES: usize = 128 * 1024;
+
+type QueryDocument = async_graphql::parser::types::ExecutableDocument;
+
+// Reuse syntax for common argument lists without keeping their literal values.
+// This deliberately handles only ordinary, non-empty printable ASCII strings.
+// Each quoted value keeps its width in the key, so all parser line and column
+// numbers stay exact. Comments, escapes, block strings and Unicode go through
+// the ordinary parser. A miss always parses the unmodified source text first.
+struct QueryShape<'a> {
+    key: Cow<'a, str>,
+    literals: Vec<&'a str>,
+}
+
+impl<'a> QueryShape<'a> {
+    fn new(query: &'a str) -> Option<Self> {
+        if query.len() > MAX_PARSED_QUERY_BYTES || query.contains('#') {
+            return None;
+        }
+        if !query.contains('"') {
+            return Some(Self {
+                key: Cow::Borrowed(query),
+                literals: Vec::new(),
+            });
+        }
+        if !query.is_ascii() || query.contains('\\') {
+            return None;
+        }
+        let mut key = String::with_capacity(query.len());
+        let mut literals = Vec::new();
+        let mut pieces = query.split('"');
+        key.push_str(pieces.next()?);
+        while let Some(literal) = pieces.next() {
+            if literal.is_empty() || literal.bytes().any(|b| b.is_ascii_control()) {
+                return None;
+            }
+            key.push('"');
+            key.extend(std::iter::repeat_n('*', literal.len()));
+            key.push('"');
+            key.push_str(pieces.next()?);
+            literals.push(literal);
+        }
+        Some(Self {
+            key: Cow::Owned(key),
+            literals,
+        })
+    }
+}
+
+struct ParsedTemplate {
+    document: QueryDocument,
+}
+
+impl ParsedTemplate {
+    fn new(document: &QueryDocument, literals: &[&str]) -> Option<Self> {
+        let document = Self::map_strings(document, literals, |value, literal| {
+            if value != literal {
+                return None;
+            }
+            // Drop the allocation containing the original text.
+            *value = String::new();
+            Some(())
+        })?;
+        Some(Self { document })
+    }
+
+    fn bind(&self, literals: &[&str]) -> Option<QueryDocument> {
+        Self::map_strings(&self.document, literals, |value, literal| {
+            *value = literal.to_owned();
+            Some(())
+        })
+    }
+
+    // Only cache a template if every quoted value pairs with a whole
+    // root argument or list of strings, in source order. Any other string
+    // (default, directive, nested input or fragment) prevents a match.
+    fn map_strings(
+        document: &QueryDocument,
+        literals: &[&str],
+        mut map: impl FnMut(&mut String, &str) -> Option<()>,
+    ) -> Option<QueryDocument> {
+        use async_graphql::parser::types::{DocumentOperations, Selection};
+        use async_graphql_value::Value as Input;
+        let mut document = document.clone();
+        if literals.is_empty() {
+            return Some(document);
+        }
+        let operation = match &mut document.operations {
+            DocumentOperations::Single(operation) => operation,
+            DocumentOperations::Multiple(operations) if operations.len() == 1 => {
+                operations.values_mut().next()?
+            }
+            _ => return None,
+        };
+        let mut pending = literals.iter().copied();
+        for selection in &mut operation.node.selection_set.node.items {
+            let Selection::Field(root) = &mut selection.node else {
+                continue;
+            };
+            for (_, argument) in &mut root.node.arguments {
+                match &mut argument.node {
+                    Input::String(value) => map(value, pending.next()?)?,
+                    Input::List(values) if matches!(values.first(), Some(Input::String(_))) => {
+                        for item in values {
+                            let Input::String(value) = item else {
+                                return None;
+                            };
+                            map(value, pending.next()?)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        pending.next().is_none().then_some(document)
+    }
+}
+
+#[derive(Default)]
+struct ParsedDocuments {
+    documents: HashMap<Arc<str>, Arc<ParsedTemplate>>,
+    order: VecDeque<Arc<str>>,
+    bytes: usize,
+}
+
+impl ParsedDocuments {
+    fn insert(&mut self, query: &str, template: ParsedTemplate) {
+        if query.len() > MAX_PARSED_QUERY_BYTES || self.documents.contains_key(query) {
+            return;
+        }
+        while self.documents.len() >= MAX_PARSED_QUERIES
+            || self.bytes + query.len() > MAX_PARSED_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.bytes -= oldest.len();
+            self.documents.remove(&oldest);
+        }
+        let query: Arc<str> = Arc::from(query);
+        self.bytes += query.len();
+        self.order.push_back(query.clone());
+        self.documents.insert(query, Arc::new(template));
+    }
+}
+
+#[derive(Default, Clone)]
+struct ParsedQueries(Arc<Mutex<ParsedDocuments>>);
+
 #[derive(Clone, Copy)]
 enum Output {
     Key,
@@ -97,91 +290,229 @@ enum Output {
     Text,
     RoutePrefix,
     RouteOrigin,
+    RpkiStatus,
+    RpkiMaxLength,
+    RoutePreference,
+    Asn,
+    FirstAsn,
+    LastAsn,
+    FirstIp,
+    LastIp,
+    Prefix,
+    PrefixLength,
+    Updated,
+    Auth,
+    Reference(references::Reference),
+    Unresolved(&'static str),
     First(&'static str),
     AsnText(&'static str),
     Repeated(&'static str),
     CommaList(&'static str),
 }
 
+use references::Reference;
+
 const COMMON_FIELDS: &[(&str, Output)] = &[
     ("rpslPk", Output::Key),
     ("objectClass", Output::Class),
     ("source", Output::Source),
     ("objectText", Output::Text),
+    ("updated", Output::Updated),
     ("changed", Output::Repeated("changed")),
     ("mntBy", Output::CommaList("mnt-by")),
+    (
+        "mntByObjs",
+        Output::Reference(Reference::maintainer("mnt-by")),
+    ),
     ("notify", Output::Repeated("notify")),
     ("remarks", Output::Repeated("remarks")),
 ];
 
-fn class_fields(class: &str) -> &'static [(&'static str, Output)] {
-    match class {
-        "aut-num" => &[
-            ("autNum", Output::Key),
-            ("asName", Output::First("as-name")),
-            ("descr", Output::Repeated("descr")),
-            ("memberOf", Output::CommaList("member-of")),
-        ],
-        "as-set" | "route-set" => &[
-            ("members", Output::CommaList("members")),
-            ("mbrsByRef", Output::CommaList("mbrs-by-ref")),
-            ("descr", Output::Repeated("descr")),
-        ],
-        "filter-set" => &[
-            ("filter", Output::First("filter")),
-            ("mpFilter", Output::First("mp-filter")),
-            ("descr", Output::Repeated("descr")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "peering-set" => &[
-            ("peering", Output::Repeated("peering")),
-            ("mpPeering", Output::Repeated("mp-peering")),
-            ("descr", Output::Repeated("descr")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "rtr-set" => &[
-            ("members", Output::CommaList("members")),
-            ("mpMembers", Output::CommaList("mp-members")),
-            ("mbrsByRef", Output::CommaList("mbrs-by-ref")),
-            ("descr", Output::Repeated("descr")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "inet-rtr" => &[
-            ("localAs", Output::AsnText("local-as")),
-            ("alias", Output::CommaList("alias")),
-            ("ifaddr", Output::Repeated("ifaddr")),
-            ("interface", Output::Repeated("interface")),
-            ("peer", Output::Repeated("peer")),
-            ("mpPeer", Output::Repeated("mp-peer")),
-            ("memberOf", Output::CommaList("member-of")),
-            ("rsIn", Output::First("rs-in")),
-            ("rsOut", Output::First("rs-out")),
-            ("descr", Output::Repeated("descr")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "route" | "route6" => &[
-            ("origin", Output::RouteOrigin),
-            ("descr", Output::Repeated("descr")),
-            ("memberOf", Output::CommaList("member-of")),
-        ],
-        "organisation" => &[
-            ("orgName", Output::First("org-name")),
-            ("country", Output::Repeated("country")),
-            ("address", Output::Repeated("address")),
-            ("phone", Output::Repeated("phone")),
-            ("faxNo", Output::Repeated("fax-no")),
-            ("eMail", Output::Repeated("e-mail")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "mntner" => &[("descr", Output::Repeated("descr"))],
-        "person" | "role" => &[("nicHdl", Output::Key)],
-        _ => &[],
+const CONTACT_FIELDS: &[(&str, Output)] = &[
+    ("nicHdl", Output::Key),
+    ("address", Output::Repeated("address")),
+    ("eMail", Output::Repeated("e-mail")),
+    ("phone", Output::Repeated("phone")),
+    ("faxNo", Output::Repeated("fax-no")),
+];
+
+fn class_fields(class: &str) -> Vec<(&'static str, Output)> {
+    use Output::{CommaList, First, Repeated, Unresolved};
+    let mut fields = Vec::new();
+    if class != "person" {
+        fields.extend([
+            ("adminC", CommaList("admin-c")),
+            ("techC", CommaList("tech-c")),
+            (
+                "adminCObjs",
+                Output::Reference(Reference::contact("admin-c")),
+            ),
+            ("techCObjs", Output::Reference(Reference::contact("tech-c"))),
+        ]);
     }
+    if !matches!(
+        class,
+        "irt" | "key-cert" | "person" | "role" | "organisation"
+    ) {
+        fields.push(("descr", Repeated("descr")));
+    }
+    match class {
+        "person" | "role" => {
+            fields.extend_from_slice(CONTACT_FIELDS);
+            if class == "role" {
+                fields.push(("trouble", Repeated("trouble")));
+            }
+        }
+        "as-block" => fields.extend([("asnFirst", Output::FirstAsn), ("asnLast", Output::LastAsn)]),
+        "aut-num" => fields.extend([
+            ("autNum", Output::Key),
+            ("asn", Output::Asn),
+            ("asName", First("as-name")),
+            ("import", Repeated("import")),
+            ("export", Repeated("export")),
+            ("importVia", Repeated("import-via")),
+            ("exportVia", Repeated("export-via")),
+            ("default", Repeated("default")),
+            ("mpDefault", Repeated("mp-default")),
+            ("mpImport", Repeated("mp-import")),
+            ("mpExport", Repeated("mp-export")),
+        ]),
+        "as-set" | "route-set" | "rtr-set" => {
+            fields.extend([
+                ("members", CommaList("members")),
+                ("mbrsByRef", CommaList("mbrs-by-ref")),
+                (
+                    "mbrsByRefObjs",
+                    Output::Reference(Reference::maintainer("mbrs-by-ref")),
+                ),
+            ]);
+            if class != "as-set" {
+                fields.push(("mpMembers", CommaList("mp-members")));
+            }
+            // Route-set entries are expressions. Only real set references
+            // resolve. Weak ASN and router names stay in the scalar lists.
+            if class != "route-set" {
+                let target = if class == "as-set" {
+                    "as-set"
+                } else {
+                    "rtr-set"
+                };
+                fields.push((
+                    "membersObjs",
+                    Output::Reference(Reference::set("members", target)),
+                ));
+                if class == "rtr-set" {
+                    // IRRd declares mpMembersObjs but registers no resolver.
+                    fields.push(("mpMembersObjs", Unresolved("RPSLRtrSet")));
+                    fields.push((
+                        "resolvedMpMembersObjs",
+                        Output::Reference(Reference::set("mp-members", target)),
+                    ));
+                }
+            }
+        }
+        "domain" => fields.extend([
+            ("domNet", Repeated("dom-net")),
+            ("nserver", Repeated("nserver")),
+            ("refer", First("refer")),
+            ("subDom", Repeated("sub-dom")),
+            ("zoneC", CommaList("zone-c")),
+            // Preserve IRRd's nullable result and offer explicit traversal.
+            ("zoneCObjs", Unresolved("RPSLContactUnion")),
+            (
+                "resolvedZoneCObjs",
+                Output::Reference(Reference::contact("zone-c")),
+            ),
+        ]),
+        "filter-set" => fields.extend([
+            ("filter", First("filter")),
+            ("mpFilter", First("mp-filter")),
+        ]),
+        "peering-set" => fields.extend([
+            ("peering", Repeated("peering")),
+            ("mpPeering", Repeated("mp-peering")),
+        ]),
+        "inet-rtr" => fields.extend([
+            ("localAs", Output::AsnText("local-as")),
+            ("alias", CommaList("alias")),
+            ("ifaddr", Repeated("ifaddr")),
+            ("interface", Repeated("interface")),
+            ("peer", Repeated("peer")),
+            ("mpPeer", Repeated("mp-peer")),
+            ("rsIn", First("rs-in")),
+            ("rsOut", First("rs-out")),
+        ]),
+        "inetnum" | "inet6num" => fields.extend([
+            ("country", Repeated("country")),
+            ("geofeed", First("geofeed")),
+            ("netname", First("netname")),
+            ("revSrv", Repeated("rev-srv")),
+            ("status", First("status")),
+        ]),
+        "route" | "route6" => fields.extend([
+            ("origin", Output::RouteOrigin),
+            ("asn", Output::Asn),
+            ("aggrBndry", First("aggr-bndry")),
+            ("aggrMtd", First("aggr-mtd")),
+            ("components", First("components")),
+            ("exportComps", First("export-comps")),
+            ("geoidx", Repeated("geoidx")),
+            ("holes", Repeated("holes")),
+            ("inject", Repeated("inject")),
+            ("roaUri", First("roa-uri")),
+            ("rpkiStatus", Output::RpkiStatus),
+            ("rpkiMaxLength", Output::RpkiMaxLength),
+            ("routePreferenceStatus", Output::RoutePreference),
+        ]),
+        "organisation" | "irt" => {
+            fields.extend_from_slice(&CONTACT_FIELDS[1..]);
+            if class == "irt" {
+                fields.push(("abuseMailbox", Repeated("abuse-mailbox")));
+            } else {
+                fields.extend([
+                    ("orgName", First("org-name")),
+                    ("country", Repeated("country")),
+                ]);
+            }
+        }
+        "mntner" => fields.extend([
+            ("auth", Output::Auth),
+            ("mntNfy", Repeated("mnt-nfy")),
+            ("updTo", Repeated("upd-to")),
+        ]),
+        "key-cert" => fields.extend([
+            ("certif", Repeated("certif")),
+            ("fingerpr", First("fingerpr")),
+            ("method", First("method")),
+            ("owner", Repeated("owner")),
+        ]),
+        _ => {}
+    }
+    if matches!(class, "route" | "route6" | "inetnum" | "inet6num") {
+        fields.extend([("ipFirst", Output::FirstIp), ("ipLast", Output::LastIp)]);
+        if class != "inetnum" {
+            fields.extend([
+                ("prefix", Output::Prefix),
+                ("prefixLength", Output::PrefixLength),
+            ]);
+        }
+    }
+    let membership = match class {
+        "route" | "route6" => Some("route-set"),
+        "aut-num" => Some("as-set"),
+        "inet-rtr" => Some("rtr-set"),
+        _ => None,
+    };
+    if let Some(target) = membership {
+        fields.extend([
+            ("memberOf", CommaList("member-of")),
+            (
+                "memberOfObjs",
+                Output::Reference(Reference::set("member-of", target)),
+            ),
+        ]);
+    }
+    fields
 }
 
 fn camel_case(attribute: &str) -> String {
@@ -205,6 +536,8 @@ struct Lookup {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueryFailure {
+    Journal,
+    RpkiUnavailable,
     Limit,
     Capacity,
     Deadline,
@@ -212,6 +545,8 @@ enum QueryFailure {
 impl QueryFailure {
     fn code(self) -> &'static str {
         match self {
+            Self::Journal => "RIRRD_JOURNAL_DENIED",
+            Self::RpkiUnavailable => "RIRRD_RPKI_UNAVAILABLE",
             Self::Limit => "RIRRD_RESOURCE_LIMIT",
             Self::Capacity => "RIRRD_CAPACITY",
             Self::Deadline => "RIRRD_QUERY_TIMEOUT",
@@ -230,6 +565,10 @@ fn server_query_error(kind: QueryFailure, message: &str) -> async_graphql::Serve
 }
 fn query_failure(error: &async_graphql::ServerError) -> Option<QueryFailure> {
     match error.extensions.as_ref()?.get("code")? {
+        Value::String(code) if code == QueryFailure::Journal.code() => Some(QueryFailure::Journal),
+        Value::String(code) if code == QueryFailure::RpkiUnavailable.code() => {
+            Some(QueryFailure::RpkiUnavailable)
+        }
         Value::String(code) if code == QueryFailure::Limit.code() => Some(QueryFailure::Limit),
         Value::String(code) if code == QueryFailure::Capacity.code() => {
             Some(QueryFailure::Capacity)
@@ -254,7 +593,7 @@ impl Lookup {
         let store = Arc::clone(&self.store);
         let control =
             control.unwrap_or_else(|| crate::storage::QueryControl::new(Duration::from_secs(30)));
-        spawn_blocking(move || {
+        query_work(move || {
             let _permit = permit;
             // Keep the same MVCC snapshot through nested store reads, including
             // when an HTTP deadline drops the future before its worker exits.
@@ -264,6 +603,9 @@ impl Lookup {
         .context("GraphQL lookup worker failed")
         .and_then(|result| result)
         .map_err(|error| {
+            if error.is::<crate::rov_filter::Unavailable>() {
+                return query_error(QueryFailure::RpkiUnavailable, "RPKI validation unavailable.");
+            }
             if error.is::<crate::storage::HeavyQueryBusy>() {
                 return query_error(QueryFailure::Capacity, "Large query capacity busy; retry later.");
             }
@@ -284,18 +626,51 @@ impl Lookup {
 
 #[derive(Clone)]
 struct HttpLimits {
+    journal_sources: Arc<HashSet<String>>,
     slots: Arc<Semaphore>,
     timeout: Duration,
 }
 
 struct VisibleObject {
+    updated: Option<String>,
+    journal: Option<Box<[crate::storage::graphql_journal::Entry]>>,
     object: Object,
+    rpki_status: Option<&'static str>,
+    route_preference: Option<&'static str>,
+    auth: Vec<&'static str>,
     text: String,
     attributes: OnceLock<HashMap<String, Vec<String>>>,
 }
 
 impl VisibleObject {
     fn new(mut object: Object) -> Self {
+        // Never place an authentication value, comment or continuation in a
+        // resolver. Only emit fixed placeholders for known password schemes.
+        let auth = if object.class == "mntner" {
+            object
+                .text
+                .lines()
+                .filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if !name.eq_ignore_ascii_case("auth") {
+                        return None;
+                    }
+                    match value
+                        .split_whitespace()
+                        .next()?
+                        .to_ascii_uppercase()
+                        .as_str()
+                    {
+                        "BCRYPT-PW" => Some("BCRYPT-PW DummyValue  # Filtered for security"),
+                        "MD5-PW" => Some("MD5-PW DummyValue  # Filtered for security"),
+                        "CRYPT-PW" => Some("CRYPT-PW DummyValue  # Filtered for security"),
+                        _ => None,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let text = match object.public_text() {
             Cow::Borrowed(_) => std::mem::take(&mut object.text),
             Cow::Owned(public) => {
@@ -308,6 +683,11 @@ impl VisibleObject {
         };
         Self {
             object,
+            updated: None,
+            rpki_status: None,
+            route_preference: None,
+            auth,
+            journal: None,
             text,
             attributes: OnceLock::new(),
         }
@@ -347,6 +727,13 @@ impl VisibleObject {
         })
     }
 
+    fn comma_values(&self, attribute: &str) -> impl Iterator<Item = &str> {
+        self.values(attribute)
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
     fn values(&self, attribute: &str) -> impl Iterator<Item = &str> {
         self.attributes()
             .get(attribute)
@@ -360,6 +747,14 @@ impl Output {
     fn graphql_type(self) -> TypeRef {
         match self {
             Self::Repeated(_) | Self::CommaList(_) => TypeRef::named_nn_list(TypeRef::STRING),
+            Self::RpkiStatus => TypeRef::named("RPKIStatus"),
+            Self::RoutePreference => TypeRef::named("RoutePreferenceStatus"),
+            Self::Asn | Self::FirstAsn | Self::LastAsn => TypeRef::named("ASN"),
+            Self::Prefix => TypeRef::named("IP"),
+            Self::PrefixLength | Self::RpkiMaxLength => TypeRef::named(TypeRef::INT),
+            Self::Auth => TypeRef::named_nn_list(TypeRef::STRING),
+            Self::Reference(reference) => TypeRef::named_nn_list(reference.target),
+            Self::Unresolved(target) => TypeRef::named_nn_list(target),
             _ => TypeRef::named(TypeRef::STRING),
         }
     }
@@ -367,9 +762,72 @@ impl Output {
     fn value(self, parent: &VisibleObject) -> Option<FieldValue<'_>> {
         match self {
             Self::Key => Some(FieldValue::value(parent.object.key.clone())),
+            Self::Updated => parent.updated.clone().map(FieldValue::value),
+            Self::Unresolved(_) => None,
+            Self::Auth => (!parent.auth.is_empty()).then(|| {
+                FieldValue::value(Value::List(
+                    parent.auth.iter().copied().map(Value::from).collect(),
+                ))
+            }),
+            Self::Reference(_) => unreachable!("references have a dedicated resolver"),
+            Self::RoutePreference => parent
+                .route_preference
+                .map(|value| FieldValue::value(Value::Enum(Name::new(value)))),
+            Self::RpkiMaxLength => {
+                let span = crate::storage::graphql::IpSpan::for_key(
+                    &parent.object.class,
+                    &parent.object.key,
+                )?;
+                let length = parent
+                    .values("rpki-max-length")
+                    .next()
+                    .or_else(|| {
+                        // Only synthetic validated routes use the generic attribute.
+                        if parent.object.source == "RPKI" {
+                            parent.values("max-length").next()
+                        } else {
+                            None
+                        }
+                    })?
+                    .parse::<u8>()
+                    .ok()?;
+                let prefix_length = span.length?;
+                (prefix_length..=if span.v6 { 128 } else { 32 })
+                    .contains(&length)
+                    .then(|| FieldValue::value(length))
+            }
+            Self::Asn | Self::FirstAsn | Self::LastAsn => {
+                let (first, last) =
+                    crate::storage::graphql::asn_range(&parent.object.class, &parent.object.key)?;
+                Some(FieldValue::value(if matches!(self, Self::LastAsn) {
+                    last
+                } else {
+                    first
+                }))
+            }
+            Self::FirstIp | Self::LastIp | Self::Prefix | Self::PrefixLength => {
+                let ip = crate::storage::graphql::IpSpan::for_key(
+                    &parent.object.class,
+                    &parent.object.key,
+                )?;
+                match self {
+                    Self::FirstIp => Some(FieldValue::value(ip.address(ip.first))),
+                    Self::LastIp => Some(FieldValue::value(ip.address(ip.last))),
+                    Self::Prefix => Some(FieldValue::value(format!(
+                        "{}/{}",
+                        ip.address(ip.first),
+                        ip.length?
+                    ))),
+                    Self::PrefixLength => Some(FieldValue::value(ip.length?)),
+                    _ => unreachable!(),
+                }
+            }
             Self::Class => Some(FieldValue::value(parent.object.class.clone())),
             Self::Source => Some(FieldValue::value(parent.object.source.clone())),
             Self::Text => Some(FieldValue::value(parent.text.clone())),
+            Self::RpkiStatus => parent
+                .rpki_status
+                .map(|status| FieldValue::value(Value::Enum(Name::new(status)))),
             Self::RoutePrefix => parent
                 .object
                 .key
@@ -394,25 +852,63 @@ impl Output {
                     values.iter().cloned().map(Value::String).collect(),
                 ))
             }),
-            Self::CommaList(attribute) => parent.attributes().get(attribute).map(|values| {
+            Self::CommaList(attribute) => parent.attributes().get(attribute).map(|_| {
                 FieldValue::value(Value::List(
-                    values
-                        .iter()
-                        .flat_map(|value| value.split(',').map(str::trim))
-                        .filter(|value| !value.is_empty())
-                        .map(|value| Value::String(value.to_ascii_uppercase()))
+                    parent
+                        .comma_values(attribute)
+                        .map(|value| {
+                            Value::String(
+                                if parent.object.class == "route-set" && value.contains('/') {
+                                    value.to_ascii_lowercase()
+                                } else {
+                                    value.to_ascii_uppercase()
+                                },
+                            )
+                        })
                         .collect(),
                 ))
             }),
         }
     }
 
+    fn validate_size(
+        self,
+        parent: &VisibleObject,
+        ctx: &ResolverContext<'_>,
+    ) -> async_graphql::Result<()> {
+        let budget = || {
+            ctx.data_unchecked::<Arc<PrefixListCache>>()
+                .2
+                .get_or_init(Default::default)
+        };
+        match self {
+            Self::First(field) | Self::AsnText(field) => {
+                budget().charge_values(parent.values(field).take(1))
+            }
+            Self::Repeated(field) => budget().charge_values(parent.values(field)),
+            Self::CommaList(field) => budget().charge_values(parent.comma_values(field)),
+            Self::Auth => budget().charge_values(parent.auth.iter().copied()),
+            _ => Ok(()),
+        }
+    }
+
     fn field(self, name: impl Into<String>) -> Field {
+        if let Self::Reference(reference) = self {
+            return reference.field(name);
+        }
         Field::new(name, self.graphql_type(), move |ctx| {
-            FieldFuture::new(async move {
-                let parent = ctx.parent_value.try_downcast_ref::<VisibleObject>()?;
-                Ok(self.value(parent))
-            })
+            match ctx
+                .parent_value
+                .try_downcast_ref::<VisibleObject>()
+                .and_then(|parent| {
+                    self.validate_size(parent, &ctx)?;
+                    Ok(parent)
+                }) {
+                Ok(parent) => FieldFuture::Value(self.value(parent)),
+                Err(error) => {
+                    FieldFuture::new(async move { Err::<Option<FieldValue<'_>>, _>(error) })
+                }
+            }
         })
     }
 }
@@ -423,6 +919,15 @@ fn type_name(class: &str) -> Option<&'static str> {
         .find_map(|&(name, type_name)| (class == name).then_some(type_name))
 }
 
+// GraphQL coerces an individual value into a singleton list. Dynamic
+// resolvers also receive unwrapped scalar literals and variables.
+fn input_sequence(value: &Value) -> &[Value] {
+    match value {
+        Value::List(items) => items,
+        one => std::slice::from_ref(one),
+    }
+}
+
 fn list_filter(
     ctx: &ResolverContext<'_>,
     name: &str,
@@ -430,7 +935,7 @@ fn list_filter(
     let Some(value) = ctx.args.get(name).filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let list = value.list()?;
+    let list = input_sequence(value.as_value());
     if list.len() > MAX_FILTER_VALUES {
         return Err(query_error(
             QueryFailure::Limit,
@@ -439,7 +944,10 @@ fn list_filter(
     }
     let mut values = Vec::with_capacity(list.len());
     for entry in list.iter() {
-        let value = entry.string()?.trim();
+        let Value::String(value) = entry else {
+            return Err(Error::new(format!("Invalid value for {name}.")));
+        };
+        let value = value.trim();
         if value.is_empty() || value.len() > MAX_FILTER_BYTES || value.chars().any(char::is_control)
         {
             return Err(Error::new(format!("Invalid value for {name}.")));
@@ -453,7 +961,15 @@ fn source_filter(
     ctx: &ResolverContext<'_>,
     configured: &[String],
 ) -> async_graphql::Result<Vec<String>> {
+    if ctx.args.get("sources").is_none_or(|value| value.is_null()) {
+        return Ok(configured.to_vec());
+    }
     let names = source_names(ctx, configured)?;
+    if let [source] = names.as_slice()
+        && configured.contains(source)
+    {
+        return Ok(names);
+    }
     query_sources::expand(&names, configured, ctx.data_unchecked::<SourceAliases>())
         .ok_or_else(|| Error::new("Unknown source."))
 }
@@ -496,62 +1012,127 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
             filters.push(InverseFilter { field, values });
         }
     }
-    if keys.is_none() && filters.is_empty() {
-        return Err(query_error(
-            QueryFailure::Limit,
-            "Your query must be more specific.",
-        ));
-    }
-
+    let (options, limit) = filters::parse(&ctx, keys.is_some() || !filters.is_empty())?;
+    let extended = options.active() || (keys.is_none() && filters.is_empty());
     let classes = list_filter(&ctx, "objectClass")?;
     let sources = source_filter(&ctx, &lookup.sources)?;
 
-    let limit = ctx
-        .args
-        .get("recordLimit")
-        .filter(|value| !value.is_null())
-        .map(|value| value.i64())
-        .transpose()?
-        .unwrap_or(MAX_RECORDS as i64);
-    let limit = usize::try_from(limit)
-        .ok()
-        .filter(|&limit| limit <= MAX_RECORDS)
-        .ok_or_else(|| {
-            query_error(
-                QueryFailure::Limit,
-                format!("recordLimit must be between 0 and {MAX_RECORDS}."),
-            )
-        })?;
+    // Derive the projection from validated field names, including fragment
+    // selections. Aliases do not change the underlying name. Every other
+    // field keeps the normal materialization and public text redaction.
+    let mut updated = false;
+    let mut identity = filters.is_empty() && !extended;
+    for field in ctx.field().selection_set() {
+        match field.name() {
+            "rpslPk" | "objectClass" | "source" | "__typename" => {}
+            "updated" => updated = true,
+            _ => identity = false,
+        }
+    }
+    let fields = if identity {
+        ExactFields::Identity
+    } else {
+        ExactFields::Complete
+    };
+    let journal = if fields == ExactFields::Identity {
+        None
+    } else {
+        journal::request(&ctx, &sources, options.explicit_status())?
+    };
 
     if keys.as_ref().is_some_and(Vec::is_empty)
         || sources.is_empty()
         || classes.as_ref().is_some_and(Vec::is_empty)
-        || limit == 0
+        || options.empty()
     {
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
 
-    let records = lookup
+    let budget = ctx
+        .data_unchecked::<Arc<PrefixListCache>>()
+        .2
+        .get_or_init(Default::default)
+        .clone();
+    let copies = if fields == ExactFields::Identity {
+        1
+    } else {
+        references::copies(&ctx)
+    };
+    let (records, histories) = lookup
         .run(
             ctx.data::<QueryView>()?.clone(),
             ctx.data_opt::<crate::storage::QueryControl>().cloned(),
             move |store| {
                 let classes = classes.unwrap_or_default();
-                if filters.is_empty() {
-                    store.exact_objects(&keys.unwrap_or_default(), &sources, &classes, limit)
+                let records = if extended {
+                    store.graphql_objects(
+                        keys.as_deref(),
+                        &sources,
+                        &classes,
+                        &filters,
+                        &options,
+                        limit,
+                    )?
+                } else if filters.is_empty() {
+                    store.exact_object_fields(
+                        &keys.unwrap_or_default(),
+                        &sources,
+                        &classes,
+                        limit,
+                        fields,
+                    )?
                 } else {
-                    store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)
-                }
+                    store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)?
+                };
+                budget.charge_roots(&records, copies)?;
+                let times = store.graphql_times(updated)?;
+                let histories = journal
+                    .map(|(budget, copies)| store.graphql_journal(&records, &budget, copies))
+                    .transpose()?
+                    .unwrap_or_default();
+                // Capture status beside each record under the same pinned
+                // database/validator view, never during later field rendering.
+                let records = records
+                    .into_iter()
+                    .map(|record| {
+                        let status = match fields {
+                            ExactFields::Complete => {
+                                store.graphql_rpki_status(&record.class, &record.key)
+                            }
+                            ExactFields::Identity => None,
+                        };
+                        let preference = if fields == ExactFields::Complete
+                            && matches!(record.class.as_str(), "route" | "route6")
+                        {
+                            Some(store.route_preference_status(
+                                &record.source,
+                                &record.class,
+                                &record.key,
+                            )?)
+                        } else {
+                            None
+                        };
+                        let stamp = times.updated(&record)?;
+                        Ok((record, status, preference, stamp))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((records, histories))
             },
         )
         .await?;
 
+    let mut histories = histories.into_iter();
     let objects = records
         .into_iter()
-        .map(|record| {
+        .map(|(record, status, preference, stamp)| {
             let class = type_name(&record.class)
                 .ok_or_else(|| Error::new("Unknown stored object class."))?;
-            Ok(FieldValue::owned_any(VisibleObject::new(record)).with_type(class))
+            let mut object = VisibleObject::new(record);
+            object.updated = stamp;
+            object.rpki_status = status;
+            object.route_preference = preference;
+            object.journal = histories.next();
+            Ok(FieldValue::owned_any(object).with_type(class))
         })
         .collect::<async_graphql::Result<Vec<_>>>()?;
     Ok(Some(FieldValue::list(objects)))
@@ -577,6 +1158,7 @@ struct PrefixListEntry {
 struct PrefixListCache(
     Mutex<HashMap<String, Arc<PrefixListEntry>>>,
     Arc<sets::ResultBudget>,
+    OnceLock<Arc<references::Budget>>,
 );
 struct PrefixListExtension(Arc<PrefixListCache>);
 struct PrefixLists;
@@ -587,6 +1169,35 @@ impl async_graphql::extensions::ExtensionFactory for PrefixLists {
 }
 #[async_graphql::async_trait::async_trait]
 impl async_graphql::extensions::Extension for PrefixListExtension {
+    async fn parse_query(
+        &self,
+        ctx: &async_graphql::extensions::ExtensionContext<'_>,
+        query: &str,
+        variables: &async_graphql::Variables,
+        next: async_graphql::extensions::NextParseQuery<'_>,
+    ) -> async_graphql::ServerResult<QueryDocument> {
+        let Some(shape) = QueryShape::new(query) else {
+            return next.run(ctx, query, variables).await;
+        };
+        // Clone only the Arc under the lock. Parsing and binding never
+        // serialize clients, and contention just skips this optimization.
+        let cache = &ctx.data_unchecked::<ParsedQueries>().0;
+        let cached = cache
+            .try_lock()
+            .ok()
+            .and_then(|cache| cache.documents.get(shape.key.as_ref()).cloned());
+        if let Some(document) = cached.and_then(|template| template.bind(&shape.literals)) {
+            return Ok(document);
+        }
+        let document = next.run(ctx, query, variables).await?;
+        if let Some(template) = ParsedTemplate::new(&document, &shape.literals)
+            && let Ok(mut cache) = cache.try_lock()
+        {
+            cache.insert(&shape.key, template);
+        }
+        Ok(document)
+    }
+
     async fn execute(
         &self,
         ctx: &async_graphql::extensions::ExtensionContext<'_>,
@@ -594,6 +1205,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
         next: async_graphql::extensions::NextExecute<'_>,
     ) -> async_graphql::Response {
         let mut response = next.run(ctx, operation_name).await;
+        journal::bound_response(ctx.data_opt::<journal::Access>(), &mut response);
         // Never expose another alias's completed prefixes alongside a failed
         // bounded routing result. Clients must receive a complete answer or an
         // explicit error, not a plausible partial configuration.
@@ -622,7 +1234,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .and_then(|value| value.downcast_ref::<Lookup>())
             .unwrap_or_else(|| ctx.data_unchecked::<Lookup>());
         let store = lookup.store.clone();
-        let view = spawn_blocking(move || store.query_view())
+        let view = query_work(move || store.public_query_view())
             .await
             .context("GraphQL snapshot worker failed")
             .and_then(|result| result)
@@ -657,7 +1269,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
                     .data_opt::<crate::storage::QueryControl>()
                     .cloned()
                     .unwrap_or_else(|| crate::storage::QueryControl::new(Duration::from_secs(30)));
-                let result = spawn_blocking(move || {
+                let result = query_work(move || {
                     control.run(|| {
                         entry
                             .values
@@ -796,7 +1408,7 @@ fn result_budget(ctx: &ResolverContext<'_>) -> Arc<sets::ResultBudget> {
 
 async fn asn_prefixes(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<FieldValue<'_>>> {
     let lookup = ctx.data::<Lookup>()?;
-    let asns = ctx.args.try_get("asns")?.list()?;
+    let asns = input_sequence(ctx.args.try_get("asns")?.as_value());
     if asns.len() > MAX_FILTER_VALUES {
         return Err(query_error(
             QueryFailure::Limit,
@@ -805,7 +1417,7 @@ async fn asn_prefixes(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<
     }
     let asns = asns
         .iter()
-        .map(|asn| asn_value(asn.as_value()).ok_or_else(|| Error::new("Invalid ASN.")))
+        .map(|asn| asn_value(asn).ok_or_else(|| Error::new("Invalid ASN.")))
         .collect::<async_graphql::Result<Vec<_>>>()?;
     let sources = source_filter(&ctx, &lookup.sources)?;
     let family = ip_family(&ctx)?;
@@ -829,12 +1441,17 @@ async fn asn_prefixes(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<
                                     .checked_sub(1)
                                     .ok_or(crate::storage::QueryScanLimit)?;
                                 let prefix = prefix.to_ascii_lowercase();
-                                if !seen.contains(&prefix) {
+                                // The origin index has unique prefixes per source
+                                // and route/route6 have disjoint address families.
+                                // Charge every scanned row above, even duplicates.
+                                if sources.len() == 1 || !seen.contains(&prefix) {
                                     budget.charge(prefix.len() + 1)?;
                                     remaining = remaining
                                         .checked_sub(1)
                                         .ok_or(crate::storage::QueryMaterializationLimit)?;
-                                    seen.insert(prefix.clone());
+                                    if sources.len() != 1 {
+                                        seen.insert(prefix.clone());
+                                    }
                                     prefixes.push(prefix);
                                 }
                                 Ok(())
@@ -861,16 +1478,7 @@ fn set_names(ctx: &ResolverContext<'_>) -> async_graphql::Result<Vec<String>> {
             "Too many values for setNames.",
         ));
     }
-    if ctx
-        .args
-        .get("sqlTrace")
-        .filter(|value| !value.is_null())
-        .map(|value| value.boolean())
-        .transpose()?
-        .unwrap_or(false)
-    {
-        return Err(Error::new("SQL tracing is unavailable."));
-    }
+    filters::reject_trace(ctx)?;
     let mut seen = HashSet::new();
     names.retain_mut(|name| {
         name.make_ascii_uppercase();
@@ -1058,8 +1666,81 @@ async fn recursive_set_members(
     )))
 }
 
+struct OriginValidation {
+    prefix: String,
+    asn: u32,
+    enabled: bool,
+    status: Option<&'static str>,
+}
+
+fn origin_validation_type() -> GraphqlObject {
+    GraphqlObject::new("OriginValidation")
+        .field(Field::new("prefix", TypeRef::named_nn("IP"), |ctx| {
+            FieldFuture::new(async move {
+                let row = ctx.parent_value.try_downcast_ref::<OriginValidation>()?;
+                Ok(Some(FieldValue::value(row.prefix.clone())))
+            })
+        }))
+        .field(Field::new("asn", TypeRef::named_nn("ASN"), |ctx| {
+            FieldFuture::new(async move {
+                let row = ctx.parent_value.try_downcast_ref::<OriginValidation>()?;
+                Ok(Some(FieldValue::value(row.asn)))
+            })
+        }))
+        .field(Field::new(
+            "enabled",
+            TypeRef::named_nn(TypeRef::BOOLEAN),
+            |ctx| {
+                FieldFuture::new(async move {
+                    let row = ctx.parent_value.try_downcast_ref::<OriginValidation>()?;
+                    Ok(Some(FieldValue::value(row.enabled)))
+                })
+            },
+        ))
+        .field(Field::new("status", TypeRef::named("RPKIStatus"), |ctx| {
+            FieldFuture::new(async move {
+                let row = ctx.parent_value.try_downcast_ref::<OriginValidation>()?;
+                Ok(row
+                    .status
+                    .map(|status| FieldValue::value(Value::Enum(Name::new(status)))))
+            })
+        }))
+}
+
+async fn validate_origin(
+    ctx: ResolverContext<'_>,
+) -> async_graphql::Result<Option<FieldValue<'_>>> {
+    let value = ctx.args.try_get("prefix")?.string()?;
+    if value.len() > MAX_FILTER_BYTES {
+        return Err(Error::new("Invalid origin validation prefix."));
+    }
+    let prefix = crate::rpsl::canonical_prefix(value, value.contains(':'))
+        .map_err(|_| Error::new("Invalid origin validation prefix."))?;
+    let asn = asn_value(ctx.args.try_get("asn")?.as_value())
+        .ok_or_else(|| Error::new("Invalid origin validation ASN."))?;
+    let lookup = ctx.data::<Lookup>()?;
+    let value = lookup
+        .run(
+            ctx.data::<QueryView>()?.clone(),
+            ctx.data_opt::<crate::storage::QueryControl>().cloned(),
+            move |store| {
+                Ok(OriginValidation {
+                    status: store.validate_origin(&prefix, asn),
+                    enabled: store.rpki_enabled(),
+                    prefix,
+                    asn,
+                })
+            },
+        )
+        .await?;
+    Ok(Some(FieldValue::owned_any(value)))
+}
+
 struct DatabaseStatus {
+    scope: bool,
+    preference: Option<i32>,
     source: String,
+    rpki_rov_filter: bool,
     alias: Option<Vec<String>>,
     authoritative: bool,
     serial: Option<u64>,
@@ -1078,10 +1759,12 @@ fn status_int(serial: Option<u64>) -> Option<Value> {
 
 fn database_status_type() -> GraphqlObject {
     let string = TypeRef::named_nn(TypeRef::STRING);
-    let boolean = TypeRef::named_nn(TypeRef::BOOLEAN);
+    // IRRd 4.5.6 permits null flags for aliases. A physical source
+    // still returns a Boolean, including explicit false.
+    let boolean = TypeRef::named(TypeRef::BOOLEAN);
     let int = TypeRef::named(TypeRef::INT);
     type StatusValue = fn(&DatabaseStatus) -> Option<Value>;
-    let fields: [(&str, TypeRef, StatusValue); 12] = [
+    let fields: [(&str, TypeRef, StatusValue); 13] = [
         ("source_type", string.clone(), |status| {
             Some(Value::from(if status.alias.is_some() {
                 "alias"
@@ -1099,10 +1782,16 @@ fn database_status_type() -> GraphqlObject {
                 .then(|| Value::from(status.authoritative))
         }),
         ("rpkiRovFilter", boolean.clone(), |status| {
-            status.alias.is_none().then(|| Value::from(false))
+            status
+                .alias
+                .is_none()
+                .then(|| Value::from(status.rpki_rov_filter))
         }),
         ("scopefilterEnabled", boolean.clone(), |status| {
-            status.alias.is_none().then(|| Value::from(false))
+            status.alias.is_none().then(|| Value::from(status.scope))
+        }),
+        ("routePreference", int.clone(), |status| {
+            status.preference.map(Value::from)
         }),
         ("localJournalKept", boolean.clone(), |status| {
             status
@@ -1151,7 +1840,6 @@ fn database_status_type() -> GraphqlObject {
     }
     for (name, ty) in [
         ("objectClassFilter", TypeRef::named_nn_list(TypeRef::STRING)),
-        ("routePreference", int.clone()),
         ("serialLastExport", int.clone()),
         ("nrtm4ServerSessionId", TypeRef::named(TypeRef::STRING)),
         ("nrtm4ServerVersion", int.clone()),
@@ -1212,6 +1900,9 @@ async fn database_status(
                         if let Some(members) = aliases.get(&source) {
                             return Ok(DatabaseStatus {
                                 source,
+                                scope: false,
+                                preference: None,
+                                rpki_rov_filter: false,
                                 alias: Some(members.clone()),
                                 authoritative: false,
                                 serial: None,
@@ -1228,7 +1919,16 @@ async fn database_status(
                             .nrtm4_state(&source)?
                             .map(|state| (state.session_id, state.version));
                         Ok(DatabaseStatus {
+                            scope: store
+                                .query_policy
+                                .as_ref()
+                                .is_some_and(|p| p.scope_enabled(&source)),
+                            preference: store
+                                .query_policy
+                                .as_ref()
+                                .and_then(|p| p.priority(&source)),
                             source,
+                            rpki_rov_filter: store.rpki_rov_filter,
                             alias: None,
                             authoritative,
                             serial,
@@ -1271,13 +1971,22 @@ fn schema_builder(
     )
     .argument(InputValue::new("rpslPk", list.clone()))
     .argument(InputValue::new("objectClass", list.clone()))
-    .argument(InputValue::new("sources", list.clone()))
-    .argument(InputValue::new("recordLimit", TypeRef::named(TypeRef::INT)));
+    .argument(InputValue::new("sources", list.clone()));
+    object_query = filters::arguments(object_query);
     for &(argument, _) in INVERSE_FILTERS {
         object_query = object_query.argument(InputValue::new(argument, list.clone()));
     }
     let root = GraphqlObject::new("Query")
         .field(object_query)
+        .field(
+            Field::new(
+                "validateOrigin",
+                TypeRef::named("OriginValidation"),
+                |ctx| FieldFuture::new(validate_origin(ctx)),
+            )
+            .argument(InputValue::new("prefix", TypeRef::named_nn("IP")))
+            .argument(InputValue::new("asn", TypeRef::named_nn("ASN"))),
+        )
         .field(
             Field::new(
                 "databaseStatus",
@@ -1336,13 +2045,36 @@ fn schema_builder(
                 TypeRef::named(TypeRef::BOOLEAN),
             )),
         );
-    let mut interface = Interface::new(OBJECT_INTERFACE);
+    let mut interface = Interface::new(OBJECT_INTERFACE)
+        .field(InterfaceField::new("journal", journal::journal_type()));
     for &(name, output) in COMMON_FIELDS {
         interface = interface.field(InterfaceField::new(name, output.graphql_type()));
     }
 
+    let mut contact = Interface::new("RPSLContact");
+    for &(name, output) in COMMON_FIELDS.iter().chain(CONTACT_FIELDS) {
+        contact = contact.field(InterfaceField::new(name, output.graphql_type()));
+    }
     let mut builder = Schema::build("Query", None, None)
+        .register(contact)
+        .register(
+            Union::new("RPSLContactUnion")
+                .possible_type("RPSLPerson")
+                .possible_type("RPSLRole"),
+        )
+        .register(
+            Enum::new("RoutePreferenceStatus")
+                .item(EnumItem::new("visible"))
+                .item(EnumItem::new("suppressed")),
+        )
+        .register(
+            Enum::new("ScopeFilterStatus")
+                .item(EnumItem::new("in_scope"))
+                .item(EnumItem::new("out_scope_as"))
+                .item(EnumItem::new("out_scope_prefix")),
+        )
         .extension(PrefixLists)
+        .data(ParsedQueries::default())
         .data(SourceAliases::new())
         .data(Lookup {
             store,
@@ -1355,7 +2087,15 @@ fn schema_builder(
         .limit_recursive_depth(MAX_DEPTH + 4)
         .limit_directives(4)
         .register(root)
+        .register(journal::entry_type())
         .register(database_status_type())
+        .register(origin_validation_type())
+        .register(
+            Enum::new("RPKIStatus")
+                .item(EnumItem::new("valid"))
+                .item(EnumItem::new("invalid"))
+                .item(EnumItem::new("not_found")),
+        )
         .register(interface)
         .register(Scalar::new("ASN").validator(|value| asn_value(value).is_some()))
         .register(Scalar::new("IP").validator(|value| matches!(value, Value::String(_))))
@@ -1364,8 +2104,13 @@ fn schema_builder(
         .register(set_members_type());
 
     for &(class, name) in OBJECT_TYPES {
-        let mut object = GraphqlObject::new(name).implement(OBJECT_INTERFACE);
-        for &(field, output) in COMMON_FIELDS.iter().chain(class_fields(class)) {
+        let mut object = GraphqlObject::new(name)
+            .implement(OBJECT_INTERFACE)
+            .field(journal::field());
+        if matches!(class, "person" | "role") {
+            object = object.implement("RPSLContact");
+        }
+        for (field, output) in COMMON_FIELDS.iter().copied().chain(class_fields(class)) {
             object = object.field(output.field(field));
         }
         if class != "aut-num" {
@@ -1433,6 +2178,9 @@ async fn bound_http(
     let Ok(_permit) = limits.slots.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if let Some(access) = journal::Access::direct(&req, &limits.journal_sources) {
+        req.extensions_mut().insert(access);
+    }
     let control = crate::storage::QueryControl::new(limits.timeout);
     let _cancel = control.cancel_on_drop();
     req.extensions_mut().insert(control.clone());
@@ -1454,20 +2202,39 @@ async fn bound_http(
 async fn execute(
     State(schema): State<Schema>,
     Extension(control): Extension<crate::storage::QueryControl>,
+    access: Option<Extension<journal::Access>>,
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
-    let response = schema
-        .execute(
+    let runtime = tokio::runtime::Handle::current();
+    match spawn_blocking(move || {
+        let _worker = GraphqlWorker::enter();
+        // The request extension already owns a fresh result budget. Encode on
+        // this same worker so a large JSON response never stalls an I/O task.
+        let request = if let Some(Extension(access)) = access {
+            request.data(access)
+        } else {
             request
-                .data(Arc::new(sets::ResultBudget::default()))
-                .data(control),
-        )
-        .await;
-    let status = if response
-        .errors
-        .iter()
-        .any(|error| query_failure(error) == Some(QueryFailure::Capacity))
+        };
+        let response = runtime.block_on(schema.execute(request.data(control)));
+        graphql_response(response)
+    })
+    .await
     {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, "GraphQL operation worker failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn graphql_response(response: async_graphql::Response) -> Response {
+    let status = if response.errors.iter().any(|error| {
+        matches!(
+            query_failure(error),
+            Some(QueryFailure::Capacity | QueryFailure::RpkiUnavailable)
+        )
+    }) {
         StatusCode::SERVICE_UNAVAILABLE
     } else if response
         .errors
@@ -1497,7 +2264,9 @@ pub struct HttpServiceConfig {
     pub dashboard: crate::dashboard::Metadata,
     pub whois_sources: Option<Vec<String>>,
     pub public_queries: bool,
+    pub journal_sources: Vec<String>,
     pub public_policy: crate::config::PublicHttpPolicy,
+    pub prefix_lists: crate::prefix_lists::Config,
 }
 
 pub async fn serve(
@@ -1515,8 +2284,17 @@ pub async fn serve(
         dashboard,
         whois_sources,
         public_queries,
+        journal_sources,
         public_policy,
+        prefix_lists,
     } = config;
+    journal::validate(
+        &journal_sources,
+        &sources,
+        &authoritative_sources,
+        Some(listener.local_addr()?),
+        public_queries,
+    )?;
     let schema = schema_builder(store.clone(), sources.clone(), authoritative_sources)
         .data(query_sources::visible(&sources, &source_aliases))
         .finish()
@@ -1527,6 +2305,7 @@ pub async fn serve(
         .layer(DefaultBodyLimit::max(MAX_HTTP_BYTES))
         .layer(middleware::from_fn_with_state(
             HttpLimits {
+                journal_sources: Arc::new(journal_sources.into_iter().collect()),
                 slots: Arc::new(Semaphore::new(MAX_HTTP_REQUESTS)),
                 timeout,
             },
@@ -1547,20 +2326,41 @@ pub async fn serve(
             timeout,
         ));
     }
-    app = app.merge(crate::dashboard::router(dashboard, store.clone())?);
+    app = app.merge(crate::dashboard::router(
+        dashboard,
+        store.clone(),
+        prefix_lists.enabled,
+    )?);
+    app = app.merge(crate::prefix_lists::router(
+        store.clone(),
+        &sources,
+        prefix_lists,
+        timeout,
+    ));
+    app = app.merge(crate::rpki::router(store.clone()));
+    let public =
+        public_queries.then(|| crate::public_http::PublicHttp::new(timeout, public_policy));
+    app = app.merge(crate::operations::router(
+        store.clone(),
+        sources.clone(),
+        public.clone(),
+    ));
     app = app.merge(crate::irr_api::router(store.clone(), sources, timeout));
-    if public_queries {
-        app = crate::public_http::PublicHttp::new(timeout, public_policy).wrap(app);
+    if let Some(public) = public {
+        app = public.wrap(app);
     }
     app = app.layer(middleware::from_fn_with_state(
         listener.local_addr()?.ip(),
         bound_host,
     ));
     tracing::info!(address = %listener.local_addr()?, "GraphQL listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serving GraphQL")
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .context("serving GraphQL")
 }
 
 #[cfg(test)]
@@ -1574,7 +2374,64 @@ mod tests {
 
     use super::*;
 
-    fn test_http_config(
+    #[test]
+    fn graphql_worker_scope_restores_nested_and_unwound_state() {
+        assert!(!GRAPHQL_WORKER.get());
+        {
+            let _outer = GraphqlWorker::enter();
+            assert!(GRAPHQL_WORKER.get());
+            {
+                let _inner = GraphqlWorker::enter();
+                assert!(GRAPHQL_WORKER.get());
+            }
+            assert!(GRAPHQL_WORKER.get());
+        }
+        assert!(!GRAPHQL_WORKER.get());
+        let _ = std::panic::catch_unwind(|| {
+            let _worker = GraphqlWorker::enter();
+            panic!("synthetic worker panic");
+        });
+        assert!(!GRAPHQL_WORKER.get());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_worker_preserves_cold_validation_directives_and_introspection() -> Result<()> {
+        let (_directory, schema) = test_schema()?;
+        for query in [
+            "{ __schema { queryType { name } } }",
+            "query Cold($show:Boolean!){rpslObjects(rpslPk:[\"AS64496\"],sources:[\"TEST\"]){rpslPk source @include(if:$show)}}",
+            "{ asnPrefixes(asns:[64496],sources:[\"TEST\"]){asn prefixes} }",
+            "{ unknownField }",
+            "{ malformed",
+        ] {
+            let request = Request::new(query)
+                .variables(async_graphql::Variables::from_json(json!({"show":true})));
+            let ordinary = schema
+                .execute(
+                    Request::new(query)
+                        .variables(async_graphql::Variables::from_json(json!({"show":true}))),
+                )
+                .await;
+            let response = execute(
+                State(schema.clone()),
+                Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
+                None,
+                Json(request),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
+            assert_eq!(
+                serde_json::from_slice::<JsonValue>(&body)?,
+                serde_json::to_value(ordinary)?
+            );
+        }
+        assert!(!GRAPHQL_WORKER.get());
+        Ok(())
+    }
+
+    pub(super) fn test_http_config(
         address: std::net::SocketAddr,
         update_sources: Option<HashSet<String>>,
     ) -> HttpServiceConfig {
@@ -1586,7 +2443,9 @@ mod tests {
             timeout: Duration::from_secs(2),
             whois_sources: None,
             public_queries: false,
+            journal_sources: Vec::new(),
             public_policy: Default::default(),
+            prefix_lists: crate::prefix_lists::Config::default(),
             dashboard: crate::dashboard::Metadata {
                 mode: "live",
                 version: env!("CARGO_PKG_VERSION"),
@@ -1597,6 +2456,582 @@ mod tests {
                 database_cache_mib: 64,
             },
         }
+    }
+
+    pub(super) fn validator_snapshot(
+        directory: &std::path::Path,
+        asn: u32,
+        generated: u64,
+    ) -> Result<Arc<crate::rpki::Snapshot>> {
+        let file = directory.join("roas.json");
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&json!({
+                "metadata":{"generated":generated},
+                "roas":[{"asn":asn,"prefix":"192.0.2.0/24","maxLength":24,"ta":"test"},
+                        {"asn":asn,"prefix":"2001:db8::/32","maxLength":48,"ta":"test"}]
+            }))?,
+        )?;
+        let cfg: crate::rpki::Config = toml::from_str(&format!(
+            "export = {:?}\nmax_age_seconds=60",
+            file.to_str().unwrap()
+        ))?;
+        Ok(Arc::new(crate::rpki::read_snapshot(&cfg)?))
+    }
+
+    #[tokio::test]
+    async fn updated_resolves_on_exact_aliases_filters_and_nested_contacts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&dir.path().join("times.redb"))?);
+        let parse = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        let root = parse(
+            "aut-num: AS64496\nas-name: TEST\nadmin-c: OP1-EXAMPLE\nlast-modified: 1999-01-01T00:00:00Z\nupdated: untrusted\nsource: TEST\n",
+        )?;
+        let contact = parse("person: Person One\nnic-hdl: OP1-EXAMPLE\nsource: TEST\n")?;
+        store.replace_source("TEST", [Ok(root.clone()), Ok(contact.clone())])?;
+        let times = store.graphql_times(true)?;
+        let parent = times.updated(&root)?.expect("missing local write time");
+        let child = times.updated(&contact)?.expect("missing contact time");
+        assert!(parent.ends_with("+00:00") && !parent.starts_with("1999"));
+        let schema = make_schema(store, vec!["TEST".into()], HashSet::new())?;
+        let query = r#"
+            query {
+                exact:rpslObjects(rpslPk:"AS64496") { ...When }
+                filtered:rpslObjects(asn:64496) {
+                    updated
+                    ...on RPSLAutNum {
+                        adminCObjs { ...on RPSLContact { nicHdl at:updated } }
+                    }
+                }
+                child:rpslObjects(rpslPk:"OP1-EXAMPLE") { updated }
+            }
+            fragment When on RPSLObject { rpslPk at:updated }
+        "#;
+        for _ in 0..2 {
+            let response = schema.execute(query).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            assert_eq!(
+                response.data.into_json()?,
+                json!({
+                    "exact": [{"rpslPk":"AS64496","at":parent}],
+                    "filtered": [{"updated":parent,"adminCObjs":[{"nicHdl":"OP1-EXAMPLE","at":child}]}],
+                    "child": [{"updated":child}]
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn projected_max_length_only_trusts_the_synthetic_source_and_valid_lengths() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&dir.path().join("max-length.redb"))?);
+        for source in ["RPKI", "TEST"] {
+            let routes = [
+                "route: 192.0.2.0/24\nmax-length: 26",
+                "route6: 2001:db8::/32\nmax-length: 48",
+                "route: 198.51.100.0/24\nmax-length: 23",
+                "route6: 2001:db8:100::/48\nmax-length: 129",
+            ];
+            store.replace_source(
+                source,
+                routes.map(|row| {
+                    crate::rpsl::parse(&format!("{row}\norigin: AS64496\nsource: {source}\n"))
+                        .map_err(anyhow::Error::msg)
+                }),
+            )?;
+        }
+        let schema = make_schema(store, vec!["RPKI".into(), "TEST".into()], HashSet::new())?;
+        let response = schema.execute(r#"{
+            rpslObjects(rpslPk:["192.0.2.0/24AS64496","2001:DB8::/32AS64496","198.51.100.0/24AS64496","2001:DB8:100::/48AS64496"]){
+                source ...on RPSLRoute{rpkiMaxLength} ...on RPSLRoute6{rpkiMaxLength}
+            }
+        }"#).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let data = response.data.into_json()?;
+        let rows = data["rpslObjects"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| !row["rpkiMaxLength"].is_null())
+                .collect::<Vec<_>>(),
+            vec![
+                &json!({"source":"RPKI","rpkiMaxLength":26}),
+                &json!({"source":"RPKI","rpkiMaxLength":48})
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rov_filter_defaults_explicit_status_and_unavailable_snapshot_are_consistent()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(
+            Store::open(&directory.path().join("rov.redb"))?
+                .with_rpki(true)
+                .with_rpki_filter(true),
+        );
+        let input = [
+            "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: TEST-MNT\nsource: TEST",
+            "route: 192.0.2.0/24\norigin: AS64497\nmnt-by: TEST-MNT\nsource: TEST",
+            "route: 198.51.100.0/24\norigin: AS64496\nsource: TEST",
+            "as-set: AS-DEMO\nmembers: AS64496\nsource: TEST",
+        ];
+        store.replace_source(
+            "TEST",
+            input.map(|r| crate::rpsl::parse(r).map_err(anyhow::Error::msg)),
+        )?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let schema = make_schema(store.clone(), vec!["TEST".into()], HashSet::new())?;
+        let query = r#"{
+            exact:rpslObjects(objectClass:["route"],rpslPk:["192.0.2.0/24AS64496","192.0.2.0/24AS64497"],recordLimit:1){rpslPk}
+            inverse:rpslObjects(mntBy:["TEST-MNT"],recordLimit:1){rpslPk}
+            invalid:rpslObjects(mntBy:["TEST-MNT"],rpkiStatus:[invalid]) {rpslPk}
+            asnPrefixes(asns:[64496]) {prefixes}
+            asSetPrefixes(setNames:["AS-DEMO"]){prefixes}
+            databaseStatus {rpkiRovFilter}
+        }"#;
+        for expected in [64497, 64496] {
+            store.publish_rpki(Some(validator_snapshot(directory.path(), expected, now)?));
+            let result = schema.execute(query).await;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let data = result.data.into_json()?;
+            let visible = json!([{"rpslPk":format!("192.0.2.0/24AS{expected}")}]);
+            assert_eq!(data["exact"], visible);
+            assert_eq!(data["inverse"], visible);
+            let other = if expected == 64496 { 64497 } else { 64496 };
+            assert_eq!(
+                data["invalid"][0]["rpslPk"],
+                format!("192.0.2.0/24AS{other}")
+            );
+            let prefixes = if expected == 64497 {
+                json!(["198.51.100.0/24"])
+            } else {
+                json!(["192.0.2.0/24", "198.51.100.0/24"])
+            };
+            assert_eq!(data["asnPrefixes"][0]["prefixes"], prefixes);
+            assert_eq!(data["asSetPrefixes"][0]["prefixes"], prefixes);
+            assert_eq!(data["databaseStatus"][0]["rpkiRovFilter"], true);
+        }
+        store.publish_rpki(None);
+        let failed = schema.execute(query).await;
+        assert_eq!(failed.data, Value::Null);
+        assert!(
+            failed
+                .errors
+                .iter()
+                .any(|error| query_failure(error) == Some(QueryFailure::RpkiUnavailable))
+        );
+        assert_eq!(
+            graphql_response(failed).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reports_rpki_without_default_hiding_and_filters_before_record_limit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("rpki.redb"))?.with_rpki(true));
+        let records = [
+            "route: 192.0.2.0/24\norigin: AS64496\nsource: TEST\n",
+            "route: 192.0.2.0/25\norigin: AS64497\nsource: TEST\n",
+            "route: 198.51.100.0/24\norigin: AS64496\nsource: TEST\n",
+            "route6: 2001:db8::/32\norigin: AS64496\nsource: TEST\n",
+            "aut-num: AS64496\nsource: TEST\n",
+        ]
+        .map(|text| crate::rpsl::parse(text).map_err(anyhow::Error::msg));
+        store.replace_source("TEST", records)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        store.publish_rpki(Some(validator_snapshot(directory.path(), 64496, now)?));
+        let schema = make_schema(store.clone(), vec!["TEST".into()], HashSet::new())?;
+        let query = "query Status($keys:[String!],$statuses:[RPKIStatus!],$limit:Int){rpslObjects(rpslPk:$keys,rpkiStatus:$statuses,recordLimit:$limit){rpslPk ... on RPSLRoute{rpkiStatus} ... on RPSLRoute6{rpkiStatus}}}";
+        let keys = json!([
+            "192.0.2.0/24AS64496",
+            "192.0.2.0/25AS64497",
+            "198.51.100.0/24AS64496",
+            "2001:DB8::/32AS64496",
+            "AS64496"
+        ]);
+        let request = |statuses: JsonValue, limit: usize| {
+            Request::new(query).variables(async_graphql::Variables::from_json(
+                json!({"keys":keys,"statuses":statuses,"limit":limit}),
+            ))
+        };
+        let all = schema.execute(request(JsonValue::Null, 8)).await;
+        assert!(all.errors.is_empty(), "{:?}", all.errors);
+        let rows = all.data.into_json()?["rpslObjects"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows.iter()
+                .filter_map(|row| row["rpkiStatus"].as_str())
+                .collect::<Vec<_>>(),
+            ["valid", "invalid", "not_found", "valid"]
+        );
+        let invalid = schema.execute(request(json!(["invalid"]), 1)).await;
+        assert!(invalid.errors.is_empty(), "{:?}", invalid.errors);
+        assert_eq!(
+            invalid.data.into_json()?,
+            json!({"rpslObjects":[{"rpslPk":"192.0.2.0/25AS64497","rpkiStatus":"invalid"}]})
+        );
+        let absent = schema.execute(request(json!(["not_found"]), 8)).await;
+        assert!(absent.errors.is_empty());
+        assert_eq!(
+            absent.data.into_json()?["rpslObjects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for statuses in [
+            json!([]),
+            json!(["unknown"]),
+            json!(vec!["valid"; MAX_FILTER_VALUES + 1]),
+        ] {
+            let response = schema.execute(request(statuses.clone(), 8)).await;
+            if statuses == json!([]) {
+                assert_eq!(response.data.into_json()?, json!({"rpslObjects":[]}));
+            } else {
+                assert!(!response.errors.is_empty());
+            }
+        }
+        let invalid = schema
+            .execute("{rpslObjects(rpkiStatus:[invalid]){rpslPk}}")
+            .await;
+        assert!(invalid.errors.is_empty(), "{:?}", invalid.errors);
+        assert_eq!(
+            invalid.data.into_json()?,
+            json!({"rpslObjects":[{"rpslPk":"192.0.2.0/25AS64497"}]})
+        );
+        assert!(
+            !schema
+                .execute("{rpslObjects(rpkiStatus:[not_found]){rpslPk}}")
+                .await
+                .errors
+                .is_empty()
+        );
+        let check =
+            r#"{validateOrigin(prefix:"192.0.2.0/24",asn:64496){prefix asn enabled status}}"#;
+        let response = schema.execute(check).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json()?,
+            json!({"validateOrigin":{"prefix":"192.0.2.0/24","asn":64496,"enabled":true,"status":"valid"}})
+        );
+        for bad in [
+            check.replace("192.0.2.0", "999.0.2.0").as_str(),
+            r#"{validateOrigin(prefix:"nonsense",asn:64496){status}}"#,
+            r#"{validateOrigin(prefix:"192.0.2.0/24",asn:4294967296){status}}"#,
+        ] {
+            assert!(!schema.execute(bad).await.errors.is_empty());
+        }
+        store.publish_rpki(None);
+        let unavailable = schema.execute(check).await;
+        assert_eq!(
+            unavailable.data.into_json()?["validateOrigin"]["status"],
+            JsonValue::Null
+        );
+        let filtered = schema.execute(request(json!(["not_found"]), 8)).await;
+        assert!(filtered.errors.is_empty());
+        assert_eq!(
+            filtered.data.into_json()?,
+            json!({"rpslObjects":[{"rpslPk":"AS64496"}]})
+        );
+        let all = schema.execute(request(JsonValue::Null, 8)).await;
+        assert!(all.errors.is_empty());
+        let rows = all.data.into_json()?["rpslObjects"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|row| row["rpkiStatus"].is_null()));
+        // A newly captured request cannot continue presenting an expired view.
+        let expiry_generation = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            - 58;
+        store.publish_rpki(Some(validator_snapshot(
+            directory.path(),
+            64496,
+            expiry_generation,
+        )?));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            schema.execute(check).await.data.into_json()?["validateOrigin"]["enabled"],
+            false
+        );
+        Ok(())
+    }
+
+    struct RefreshValidatorDuringRequest {
+        store: Arc<Store>,
+        next: Mutex<Option<Arc<crate::rpki::Snapshot>>>,
+    }
+    struct RefreshValidatorFactory(Arc<RefreshValidatorDuringRequest>);
+    impl async_graphql::extensions::ExtensionFactory for RefreshValidatorFactory {
+        fn create(&self) -> Arc<dyn async_graphql::extensions::Extension> {
+            self.0.clone()
+        }
+    }
+    #[async_graphql::async_trait::async_trait]
+    impl async_graphql::extensions::Extension for RefreshValidatorDuringRequest {
+        async fn prepare_request(
+            &self,
+            ctx: &async_graphql::extensions::ExtensionContext<'_>,
+            request: Request,
+            next: async_graphql::extensions::NextPrepareRequest<'_>,
+        ) -> async_graphql::ServerResult<Request> {
+            // PrefixLists captured the old view before this extension runs.
+            if let Some(snapshot) = self.next.lock().unwrap().take() {
+                self.store.publish_rpki(Some(snapshot));
+            }
+            next.run(ctx, request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn rpki_status_fields_and_origin_checks_share_one_validator_generation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store =
+            Arc::new(Store::open(&directory.path().join("generation.redb"))?.with_rpki(true));
+        store.replace_source(
+            "TEST",
+            [
+                crate::rpsl::parse("route: 192.0.2.0/24\norigin: AS64496\nsource: TEST\n")
+                    .map_err(anyhow::Error::msg),
+            ],
+        )?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        store.publish_rpki(Some(validator_snapshot(directory.path(), 64496, now)?));
+        let refreshed = validator_snapshot(directory.path(), 64497, now)?;
+        let schema = schema_builder(store.clone(), vec!["TEST".into()], HashSet::new())
+            .extension(RefreshValidatorFactory(Arc::new(
+                RefreshValidatorDuringRequest {
+                    store: store.clone(),
+                    next: Mutex::new(Some(refreshed)),
+                },
+            )))
+            .finish()?;
+        let query = r#"{rpslObjects(rpslPk:["192.0.2.0/24AS64496"]){... on RPSLRoute{rpkiStatus}} validateOrigin(prefix:"192.0.2.0/24",asn:64496){status}}"#;
+        for status in ["valid", "invalid"] {
+            let response = schema.execute(query).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            assert_eq!(
+                response.data.into_json()?,
+                json!({
+                    "rpslObjects":[{"rpkiStatus":status}],"validateOrigin":{"status":status}
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parsed_documents_are_bounded_and_do_not_retain_literal_queries() {
+        let document = async_graphql::parser::parse_query("{ __typename }").unwrap();
+        let mut cache = ParsedDocuments::default();
+        for index in 0..100 {
+            let query = format!("query Q{index} {{ __typename }}");
+            cache.insert(&query, ParsedTemplate::new(&document, &[]).unwrap());
+        }
+        assert_eq!(cache.documents.len(), MAX_PARSED_QUERIES);
+        assert!(!cache.documents.contains_key("query Q0 { __typename }"));
+        assert_eq!(cache.order.len(), cache.documents.len());
+        for index in 0..100 {
+            let query = format!("query Long{index} {{ __typename }}{}", " ".repeat(3900));
+            cache.insert(&query, ParsedTemplate::new(&document, &[]).unwrap());
+        }
+        assert!(cache.bytes <= MAX_PARSED_CACHE_BYTES);
+        assert_eq!(
+            cache.bytes,
+            cache.documents.keys().map(|key| key.len()).sum::<usize>()
+        );
+        assert!(QueryShape::new(&" ".repeat(MAX_PARSED_QUERY_BYTES + 1)).is_none());
+    }
+
+    #[test]
+    fn templates_erase_all_strings_and_reproduce_original_ast_positions() -> Result<()> {
+        let original = r#"query Records {
+            first: rpslObjects(rpslPk:["AS64496", "AS64497"], sources:["TEST"], recordLimit:2) { source }
+            second: validateOrigin(asn:64496, prefix:"192.0.2.0/24") { status }
+        }"#;
+        let shape = QueryShape::new(original).unwrap();
+        let parsed = async_graphql::parser::parse_query(original)?;
+        let template = ParsedTemplate::new(&parsed, &shape.literals).unwrap();
+        let retained = serde_json::to_string(&template.document)?;
+        for literal in &shape.literals {
+            assert!(!shape.key.contains(literal));
+            assert!(!retained.contains(literal));
+        }
+        let changed = original
+            .replace("AS64496", "AS64498")
+            .replace("AS64497", "AS64499")
+            .replace("TEST", "ELSE")
+            .replace("192.0.2.0", "192.0.3.0");
+        let other = QueryShape::new(&changed).unwrap();
+        assert_eq!(shape.key, other.key);
+        for (text, input) in [(changed.as_str(), &other), (original, &shape)] {
+            let rebound = template.bind(&input.literals).unwrap();
+            assert_eq!(
+                serde_json::to_value(&rebound)?,
+                serde_json::to_value(async_graphql::parser::parse_query(text)?)?
+            );
+        }
+        assert!(template.bind(&shape.literals[1..]).is_none());
+        assert_ne!(
+            shape.key,
+            QueryShape::new(&original.replace("TEST", "LONGER"))
+                .unwrap()
+                .key
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn complex_or_invalid_literals_use_the_normal_parser() -> Result<()> {
+        for query in [
+            r#"{ field(value:"") }"#,
+            r#"{ field(value:"""example""") }"#,
+            r#"{ field(value:"unclosed) }"#,
+            r#"{ field(value:"\u0041") }"#,
+            r#"{ field(value:"a\"b") }"#,
+            r#"{ field(value:"München") }"#,
+            "{ field(value:\"one\ntwo\") }",
+            "{ __typename } # private comment",
+        ] {
+            assert!(QueryShape::new(query).is_none(), "{query}");
+        }
+        for query in [
+            r#"query Q($x:String="example") { field(value:$x) }"#,
+            r#"{ field(value:"same") @custom(input:"same") }"#,
+            r#"{ field(values:["example", 1]) }"#,
+            r#"{ field(value:{nested:"example"}) }"#,
+            r#"{ field { inner(value:"example") } }"#,
+            r#"{ ...F } fragment F on Query { field(value:"example") }"#,
+            r#"query A { field(value:"a") } query B { field(value:"b") }"#,
+        ] {
+            let shape = QueryShape::new(query).unwrap();
+            let document = async_graphql::parser::parse_query(query)?;
+            assert!(
+                ParsedTemplate::new(&document, &shape.literals).is_none(),
+                "{query}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parsed_templates_revalidate_variables_visibility_and_current_commit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("syntax.redb"))?);
+        let record = |text| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        store.replace_source(
+            "TEST",
+            [
+                record("aut-num: AS64496\nremarks: before\nsource: TEST\n"),
+                record("aut-num: AS64497\nsource: TEST\n"),
+                record("mntner: TEST-MNT\nauth: BCRYPT-PW never-expose\nsource: TEST\n"),
+            ],
+        )?;
+        store.replace_source(
+            "HIDE",
+            [record("aut-num: AS64496\nremarks: hidden\nsource: HIDE\n")],
+        )?;
+        let cache = ParsedQueries::default();
+        let schema = schema_builder(store.clone(), vec!["TEST".into()], HashSet::new())
+            .data(cache.clone())
+            .finish()?;
+        let query = "query Lookup($keys:[String!],$sources:[String!]) { rpslObjects(rpslPk:$keys,sources:$sources) { rpslPk source objectText } }";
+        let request = |keys: JsonValue, sources: JsonValue| {
+            Request::new(query).variables(async_graphql::Variables::from_json(
+                json!({"keys":keys,"sources":sources}),
+            ))
+        };
+        let first = schema
+            .execute(request(json!(["AS64496"]), json!(["TEST"])))
+            .await;
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert!(first.data.to_string().contains("before"));
+        assert!(cache.0.lock().unwrap().documents.contains_key(query));
+        let second = schema
+            .execute(request(json!(["AS64497"]), json!(["TEST"])))
+            .await;
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert!(second.data.to_string().contains("AS64497"));
+        for invalid in [
+            request(json!(["AS64496"]), json!(["HIDE"])),
+            request(
+                json!(["AS64496"]),
+                json!(vec!["TEST"; MAX_FILTER_VALUES + 1]),
+            ),
+            request(json!({"wrong":"type"}), json!(["TEST"])),
+            request(json!(["AS64496"]), json!(["TEST"])).operation_name("Missing"),
+        ] {
+            assert!(!schema.execute(invalid).await.errors.is_empty());
+        }
+        let public = schema
+            .execute(request(json!(["TEST-MNT"]), json!(["TEST"])))
+            .await;
+        assert!(public.errors.is_empty());
+        assert!(!public.data.to_string().contains("never-expose"));
+        // Rebind different values of the same width in a shared syntax entry.
+        // Changing a source or key must not reuse permissions or results.
+        let lookup = r#"{rpslObjects(rpslPk:["AS64496"],sources:["TEST"],objectClass:["aut-num"]){rpslPk objectText}}"#;
+        let result = schema.execute(lookup).await;
+        assert!(result.errors.is_empty());
+        assert!(result.data.to_string().contains("before"));
+        let changed = schema.execute(lookup.replace("AS64496", "AS64497")).await;
+        assert!(changed.errors.is_empty());
+        assert!(changed.data.to_string().contains("AS64497"));
+        assert!(!changed.data.to_string().contains("AS64496"));
+        let denied = schema.execute(lookup.replace("TEST", "HIDE")).await;
+        assert!(!denied.errors.is_empty());
+        assert!(!denied.data.to_string().contains("before"));
+        assert!(!denied.data.to_string().contains("hidden"));
+        assert_eq!(cache.0.lock().unwrap().documents.len(), 2);
+        let writer = store.clone();
+        spawn_blocking(move || {
+            writer.replace_source(
+                "TEST",
+                [
+                    crate::rpsl::parse("aut-num: AS64496\nremarks: after\nsource: TEST\n")
+                        .map_err(anyhow::Error::msg),
+                ],
+            )
+        })
+        .await??;
+        let after = schema
+            .execute(request(json!(["AS64496"]), json!(["TEST"])))
+            .await;
+        assert!(after.errors.is_empty(), "{:?}", after.errors);
+        assert!(after.data.to_string().contains("after"));
+        assert!(!after.data.to_string().contains("before"));
+        let refreshed = schema.execute(lookup).await;
+        assert!(refreshed.errors.is_empty());
+        assert!(refreshed.data.to_string().contains("after"));
+        assert!(!refreshed.data.to_string().contains("before"));
+        for _ in 0..2 {
+            assert!(
+                !schema
+                    .execute("{ fieldNotInSchema }")
+                    .await
+                    .errors
+                    .is_empty()
+            );
+            assert!(!schema.execute("{ malformed").await.errors.is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1829,6 +3264,7 @@ mod tests {
         let response = execute(
             State(schema),
             Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
+            None,
             Json(Request::new(query)),
         )
         .await
@@ -2104,6 +3540,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_projection_uses_field_names_and_keeps_public_text_redacted() -> Result<()> {
+        let (_directory, schema) = test_schema()?;
+        for include in [false, true] {
+            let request: Request = serde_json::from_value(json!({
+                "query": r#"query Project($include: Boolean!) {
+                    m: rpslObjects(rpslPk:["TEST-MNT"]) {
+                        __typename objectText:rpslPk ...PublicDetails
+                    }
+                    a: rpslObjects(rpslPk:["AS64496"], objectClass:["aut-num"]) {
+                        source ... on RPSLAutNum { rpslPk:asName }
+                    }
+                }
+                fragment PublicDetails on RPSLObject {
+                    rpslPk:objectText @include(if:$include)
+                }"#,
+                "variables": {"include":include},
+            }))?;
+            let response = schema.execute(request).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            let mut mntner = json!({"__typename":"RPSLMntner","objectText":"TEST-MNT"});
+            if include {
+                mntner["rpslPk"] = json!("mntner: TEST-MNT\nsource: TEST");
+            }
+            assert_eq!(
+                serde_json::to_value(response.data)?,
+                json!({"m":[mntner],"a":[
+                    {"source":"TEST","rpslPk":"EXAMPLE"},
+                    {"source":"OTHER","rpslPk":"OTHER"}
+                ]})
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn queries_exact_keys_filters_and_typed_fields() -> Result<()> {
         let (_directory, schema) = test_schema()?;
         let request: Request = serde_json::from_value(json!({
@@ -2158,7 +3629,6 @@ mod tests {
             (r#"memberOf:["AS64496:RTRS-DEMO"]"#, vec!["R1.EXAMPLE"]),
             (r#"mbrsByRef:["ANY"]"#, vec!["AS64496:RTRS-DEMO"]),
             (r#"mntBy:[]"#, vec![]),
-            (r#"mntBy:["TEST-MNT"],recordLimit:0"#, vec![]),
         ] {
             let query = format!("{{ rpslObjects({arguments}) {{ rpslPk }} }}");
             let response = schema.execute(query).await;
@@ -2394,7 +3864,8 @@ mod tests {
         let (_directory, schema) = test_schema()?;
         for query in [
             r#"{ rpslObjects { rpslPk } }"#,
-            r#"{ rpslObjects(rpslPk:["AS64496"], recordLimit:9) { rpslPk } }"#,
+            r#"{ rpslObjects(rpslPk:["AS64496"], recordLimit:129) { rpslPk } }"#,
+            r#"{ rpslObjects(mntBy:["TEST-MNT"], recordLimit:0) { rpslPk } }"#,
             r#"{ rpslObjects(rpslPk:["AS64496"], sources:["UNKNOWN"]) { rpslPk } }"#,
             r#"{ asnPrefixes(asns:[4294967296]) { prefixes } }"#,
             r#"{ asnPrefixes(asns:[64496], ipVersion:5) { prefixes } }"#,

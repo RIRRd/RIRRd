@@ -25,7 +25,7 @@ use redb::{
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::{
-    authoritative::{Change, authorize},
+    authoritative::{Change, Credentials, authorize},
     nrtm3::{Kind, Operation},
     nrtm4_records::Record as Nrtm4Record,
     nrtm4_state::CommittedState,
@@ -33,8 +33,62 @@ use crate::{
     rpsl::{Object, lookup_attributes},
 };
 
+#[path = "storage_accounts.rs"]
+mod account_access;
+#[path = "storage_suspension.rs"]
+pub(crate) mod suspension;
+
 #[path = "storage_maintenance.rs"]
 mod maintenance;
+#[path = "storage_policy.rs"]
+pub(crate) mod policy;
+#[path = "storage_projection.rs"]
+pub(crate) mod projection;
+
+#[path = "storage_publication.rs"]
+pub(crate) mod publication;
+
+#[path = "storage_graphql_journal.rs"]
+pub(crate) mod graphql_journal;
+
+#[path = "storage_object_times.rs"]
+mod object_times;
+
+#[path = "storage_graphql.rs"]
+pub(crate) mod graphql;
+
+#[path = "storage_reconcile.rs"]
+mod reconcile;
+
+#[path = "storage_key_lifecycle.rs"]
+mod key_lifecycle;
+
+#[path = "storage_mail.rs"]
+mod mail;
+
+#[path = "storage_signed_update.rs"]
+mod signed_update;
+
+enum Submission<'a> {
+    Operator {
+        changes: Vec<Change>,
+        approval: &'a crate::submission_http::Approval,
+    },
+    Token {
+        changes: Vec<Change>,
+        access: &'a crate::accounts::Access,
+    },
+    Passwords {
+        changes: Vec<Change>,
+        passwords: &'a [String],
+    },
+    Revocation {
+        changes: Vec<Change>,
+        passwords: &'a [String],
+        signature: &'a [u8],
+    },
+    Signed(Box<crate::signed_update::Request<'a>>),
+}
 
 #[path = "storage_queries.rs"]
 mod queries;
@@ -87,12 +141,24 @@ const PROTECTED_NAMES: TableDefinition<Identity<'static>, ()> =
     TableDefinition::new("authoritative_protected_names_v1");
 const NRTM3_RETAINED_OPERATIONS: u64 = 4096;
 
+#[derive(Debug, Default, serde::Serialize, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub objects: u64,
+    pub inserted: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    pub unchanged: u64,
+}
+
 /// One immutable redb snapshot for an entire logical query. It is registry
 /// bound and owned by calculation scopes, never by outgoing response bodies.
 /// redb readers coexist with staged and committing writers, so mirrors need
 /// not hold ordinary queries behind their mutation gate.
 #[derive(Clone)]
 pub(crate) struct QueryView {
+    visibility: crate::rov_filter::Visibility,
+    rpki: Option<Arc<crate::rpki::Snapshot>>,
+    set_revision: Option<crate::sets::cache::Revision>,
     registry: Arc<RwLock<()>>,
     transaction: Arc<ReadTransaction>,
     #[cfg(test)]
@@ -257,12 +323,25 @@ pub struct AuditEntry {
 }
 
 pub struct Store {
+    pub(crate) mail: std::sync::OnceLock<Arc<crate::mail_intake::Settings>>,
+    pub(crate) bgp: std::sync::OnceLock<irrd_bgp::BgpView>,
+    pub(crate) rpki_configured: bool,
+    pub(crate) rpki_rov_filter: bool,
+    pub(crate) query_policy: Option<Arc<policy::Policy>>,
+    rpki: std::sync::RwLock<crate::rpki::LiveViews>,
+    pub(crate) set_cache: crate::sets::cache::Cache,
     db: Database,
     query_gate: Arc<RwLock<()>>,
     legacy_md5_sources: HashSet<String>,
+    accounts: Option<(crate::accounts::Config, std::path::PathBuf)>,
+    suspension_hash: Option<zeroize::Zeroizing<String>>,
+    operator: Option<Arc<crate::submission_http::Operator>>,
+    key_lifecycle_sources: HashSet<String>,
     route_policy: RoutePolicy,
     mirror_status:
         std::sync::Mutex<std::collections::BTreeMap<String, crate::mirror_worker::Status>>,
+    snapshot_comparisons:
+        std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<AtomicBool>>>,
 }
 
 impl Store {
@@ -363,7 +442,7 @@ impl Store {
                     let (identity, metadata) = entry?;
                     let (source, _) = identity.value();
                     let (_, class, key, action) = metadata.value();
-                    if action == "delete"
+                    if matches!(action, "delete" | "override-delete")
                         && let Some(name) = protected_name((source, class, key))
                     {
                         protected.insert(name, ())?;
@@ -434,20 +513,159 @@ impl Store {
         Self {
             db,
             query_gate: Arc::new(RwLock::new(())),
+            set_cache: Default::default(),
+            rpki: Default::default(),
+            bgp: Default::default(),
+            mail: Default::default(),
+            rpki_configured: false,
+            rpki_rov_filter: false,
+            query_policy: None,
             legacy_md5_sources: HashSet::new(),
+            accounts: None,
+            suspension_hash: None,
+            operator: None,
+            key_lifecycle_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            snapshot_comparisons: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
     /// Pin a committed view without taking the writer-ordering gate. Capture
     /// this once per logical TCP/HTTP/GraphQL request and clone it into workers.
     pub(crate) fn query_view(&self) -> Result<QueryView> {
+        let (transaction, set_revision) =
+            self.set_cache.snapshot(|| Ok(self.db.begin_read()?))?;
         Ok(QueryView {
+            visibility: Default::default(),
+            rpki: self.current_rpki(),
             registry: self.query_gate.clone(),
-            transaction: Arc::new(self.db.begin_read()?),
+            transaction: Arc::new(transaction),
+            set_revision,
             #[cfg(test)]
             lifetime: Arc::new(()),
+        })
+    }
+
+    /// Only public query entry points opt into suppression. Normal read
+    /// snapshots, exports, authorisation, journals and imports remain raw.
+    pub(crate) fn public_query_view(&self) -> Result<QueryView> {
+        self.selected_query_view(false, false, false)
+    }
+    pub(crate) fn selected_query_view(
+        &self,
+        include_invalid: bool,
+        include_scope: bool,
+        include_suppressed: bool,
+    ) -> Result<QueryView> {
+        let mut view = self.query_view()?;
+        if self.rpki_rov_filter && !include_invalid {
+            view.visibility = crate::rov_filter::Visibility::filtered(view.rpki.clone());
+            // Set cache revisions track IRR commits but cannot identify
+            // concurrent validator publications or expiry.
+            view.set_revision = None;
+        }
+        if let Some(policy) = &self.query_policy {
+            view.visibility.1 = Some(Arc::new(policy::Pinned::new(
+                policy.clone(),
+                view.transaction.clone(),
+                include_scope,
+                include_suppressed,
+            )));
+            view.set_revision = None;
+        }
+        Ok(view)
+    }
+
+    pub(crate) fn visibility(&self) -> crate::rov_filter::Visibility {
+        if !self.rpki_rov_filter && self.query_policy.is_none() {
+            return Default::default();
+        }
+        QUERY_VIEW.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .filter(|view| Arc::ptr_eq(&view.registry, &self.query_gate))
+                .map(|view| view.visibility.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn with_rpki_filter(mut self, enabled: bool) -> Self {
+        self.rpki_rov_filter = enabled;
+        self
+    }
+
+    pub(crate) fn with_rpki(mut self, configured: bool) -> Self {
+        self.rpki_configured = configured;
+        self
+    }
+
+    pub(crate) fn publish_rpki(&self, snapshot: Option<Arc<crate::rpki::Snapshot>>) {
+        let old = std::mem::replace(
+            &mut *self.rpki.write().unwrap_or_else(|e| e.into_inner()),
+            crate::rpki::LiveViews {
+                active: snapshot,
+                successor: None,
+            },
+        );
+        drop(old);
+    }
+
+    pub(crate) fn prepare_expiry(
+        &self,
+        parent: &Arc<crate::rpki::Snapshot>,
+        next: Arc<crate::rpki::Snapshot>,
+    ) {
+        let mut views = self.rpki.write().unwrap_or_else(|e| e.into_inner());
+        if views
+            .active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, parent))
+        {
+            views.successor = Some(next);
+        }
+    }
+
+    pub(crate) fn current_rpki(&self) -> Option<Arc<crate::rpki::Snapshot>> {
+        self.rpki
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .current()
+    }
+
+    pub(crate) fn query_rpki(&self) -> Option<Arc<crate::rpki::Snapshot>> {
+        QUERY_VIEW.with(|active| match active.borrow().as_ref() {
+            Some(view) if Arc::ptr_eq(&view.registry, &self.query_gate) => view.rpki.clone(),
+            Some(_) => None,
+            None => self.current_rpki(),
+        })
+    }
+
+    pub(crate) fn rpki_enabled(&self) -> bool {
+        self.query_rpki().is_some()
+    }
+
+    pub(crate) fn validate_origin(&self, prefix: &str, asn: u32) -> Option<&'static str> {
+        self.query_rpki()?.status(prefix, asn)
+    }
+
+    pub(crate) fn rpki_status(&self, class: &str, key: &str) -> Option<&'static str> {
+        if !matches!(class, "route" | "route6") {
+            return None;
+        }
+        let snapshot = self.query_rpki()?;
+        let (prefix, asn) = key.rsplit_once("AS")?;
+        snapshot.status(prefix, asn.parse().ok()?)
+    }
+
+    pub(crate) fn set_revision(&self) -> Option<crate::sets::cache::Revision> {
+        QUERY_VIEW.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .filter(|view| Arc::ptr_eq(&view.registry, &self.query_gate))
+                .and_then(|view| view.set_revision)
         })
     }
 
@@ -524,6 +742,10 @@ impl Store {
         limit: usize,
     ) -> Result<(Vec<String>, bool)> {
         ensure!(limit > 0 && limit <= 100, "object page limit must be 1–100");
+        let visibility = self.visibility();
+        if matches!(class, "route" | "route6") {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let upper = format!("{class}\0");
@@ -531,15 +753,18 @@ impl Store {
             std::ops::Bound::Excluded((source, class, key))
         });
         let mut keys = Vec::new();
-        for entry in records
-            .range((
-                lower,
-                std::ops::Bound::Excluded((source, upper.as_str(), "")),
-            ))?
-            .take(limit + 1)
-        {
+        for entry in records.range((
+            lower,
+            std::ops::Bound::Excluded((source, upper.as_str(), "")),
+        ))? {
             let (key, _) = entry?;
-            keys.push(key.value().2.to_owned());
+            let value = key.value().2;
+            if visibility.object_at(source, class, value)? {
+                keys.push(value.to_owned());
+                if keys.len() > limit {
+                    break;
+                }
+            }
         }
         let more = keys.len() > limit;
         keys.truncate(limit);
@@ -626,13 +851,22 @@ impl Store {
             serials.insert(source.as_str(), base)?;
             filters.insert(source.as_str(), policy.as_str())?;
         }
-        write.commit()?;
+        self.commit_source_write(&source, write, Default::default())?;
         Ok(())
+    }
+
+    pub(crate) fn with_key_lifecycle(mut self, sources: HashSet<String>) -> Self {
+        self.key_lifecycle_sources = sources;
+        self
     }
 
     pub fn with_legacy_md5_sources(mut self, sources: HashSet<String>) -> Self {
         self.legacy_md5_sources = sources;
         self
+    }
+
+    pub(crate) fn route_in_scope(&self, source: &str, prefix: &str, origin: u32) -> Result<bool> {
+        self.route_policy.in_scope(source, prefix, origin)
     }
 
     pub fn with_route_policy(mut self, policy: RoutePolicy) -> Self {
@@ -690,6 +924,7 @@ impl Store {
         mode: SourceReplacement,
     ) -> Result<u64> {
         let source = canonical_source(source)?;
+        let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut count = 0;
@@ -703,6 +938,7 @@ impl Store {
                     write.open_table(MIRROR_FILTERS)?.remove(source.as_str())?;
                 }
                 SourceReplacement::Authoritative { serial_floor } => {
+                    mail::rebase(&write, &source)?;
                     ensure!(
                         write.open_table(SERIALS)?.get(source.as_str())?.is_none(),
                         "cannot rebase an authoritative source with a committed mirror serial"
@@ -728,14 +964,22 @@ impl Store {
                 |_, _| false,
             )?;
 
-            clear_source_objects(&mut records, &mut indexes, &source)?;
+            suspension::check_rebase(&write, &source)?;
+            clear_source_objects(&mut records, &mut indexes, &source, || true)?;
             for object in objects {
+                let object = object?;
+                if matches!(mode, SourceReplacement::Authoritative { .. })
+                    && object.class == "key-cert"
+                {
+                    key_lifecycle::check_existing(&write, &object)?;
+                }
                 skipped_lookup_values +=
-                    insert_snapshot_object(&mut records, &mut indexes, &source, &object?)?;
+                    insert_snapshot_object(&mut records, &mut indexes, &source, &object)?;
                 count += 1;
             }
+            set_changes = indexes.changes;
         }
-        write.commit()?;
+        self.commit_source_write(&source, write, set_changes)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(count)
     }
@@ -819,6 +1063,7 @@ impl Store {
         let (start, end) = declared;
         ensure!(start > 0 && end >= start, "invalid NRTMv3 serial range");
         ensure!(should_start(), "NRTMv3 apply cancelled before write");
+        let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let expire_through = end.saturating_sub(NRTM3_RETAINED_OPERATIONS);
@@ -942,8 +1187,9 @@ impl Store {
                 |_, _| false,
             )?;
             serials.insert(source.as_str(), end)?;
+            set_changes = indexes.changes;
         }
-        write.commit()?;
+        self.commit_source_write(&source, write, set_changes)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(end)
     }
@@ -995,6 +1241,36 @@ impl Store {
     ) -> Result<u64> {
         let source = canonical_source(source)?;
         ensure!(next.source == source, "NRTMv4 next state source mismatch");
+        let _guard = self.query_gate.blocking_write();
+        self.apply_nrtm4_inner(expected, next, replace, records, || true)
+    }
+
+    /// Publish all records and trust metadata together. Scheduled updates
+    /// acquire the registry gate after verification and can roll back until
+    /// commit starts. Once started, a durable commit must finish.
+    pub(crate) fn apply_nrtm4_with_guard(
+        &self,
+        expected: Option<&CommittedState>,
+        next: &CommittedState,
+        replace: bool,
+        records: impl IntoIterator<Item = Result<Nrtm4Record>>,
+        guard: &OwnedRwLockWriteGuard<()>,
+        active: impl Fn() -> bool,
+    ) -> Result<u64> {
+        self.require_write_guard(guard)?;
+        self.apply_nrtm4_inner(expected, next, replace, records, active)
+    }
+
+    fn apply_nrtm4_inner(
+        &self,
+        expected: Option<&CommittedState>,
+        next: &CommittedState,
+        replace: bool,
+        records: impl IntoIterator<Item = Result<Nrtm4Record>>,
+        active: impl Fn() -> bool,
+    ) -> Result<u64> {
+        let source = canonical_source(&next.source)?;
+        ensure!(next.source == source, "NRTMv4 next state source mismatch");
         next.validate().context("validating NRTMv4 next state")?;
         let encoded = serde_json::to_string(next).context("encoding NRTMv4 next state")?;
         ensure!(
@@ -1002,7 +1278,8 @@ impl Store {
             "NRTMv4 state exceeds byte limit"
         );
 
-        let _gate = self.query_gate.blocking_write();
+        ensure!(active(), "NRTMv4 apply cancelled before write");
+        let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut count = 0;
@@ -1043,16 +1320,25 @@ impl Store {
             let mut objects = write.open_table(OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             if replace {
-                clear_source_objects(&mut objects, &mut indexes, &source)?;
+                clear_source_objects(&mut objects, &mut indexes, &source, &active)?;
             }
             let mut snapshot_phase = replace;
             for record in records {
+                ensure!(active(), "NRTMv4 apply cancelled");
                 let record = record?;
                 ensure!(
                     !metadata_only,
                     "unchanged NRTMv4 version cannot apply records"
                 );
                 match record {
+                    Nrtm4Record::ExcludedRipeExtension(kind) => {
+                        ensure!(source == "RIPE", "invalid source for RIPE extension");
+                        if kind == crate::nrtm4_records::FileKind::Snapshot {
+                            ensure!(snapshot_phase, "NRTMv4 snapshot extension follows a delta");
+                        } else {
+                            snapshot_phase = false;
+                        }
+                    }
                     Nrtm4Record::Snapshot(object) => {
                         ensure!(
                             snapshot_phase,
@@ -1084,8 +1370,10 @@ impl Store {
                 "NRTMv4 version advance has no delta records"
             );
             state.insert(source.as_str(), encoded.as_str())?;
+            set_changes = indexes.changes;
         }
-        write.commit()?;
+        ensure!(active(), "NRTMv4 apply cancelled before commit");
+        self.commit_source_write(&source, write, set_changes)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
         Ok(count)
     }
@@ -1111,7 +1399,7 @@ impl Store {
         passwords: &[String],
     ) -> Result<Vec<&'static str>> {
         let _gate = self.query_gate.blocking_write();
-        self.apply_authoritative_report_inner(source, changes, passwords)
+        self.apply_authoritative_report_inner(source, Submission::Passwords { changes, passwords })
     }
 
     pub(crate) fn apply_authoritative_report_with_guard(
@@ -1122,19 +1410,105 @@ impl Store {
         guard: &OwnedRwLockWriteGuard<()>,
     ) -> Result<Vec<&'static str>> {
         self.require_write_guard(guard)?;
-        self.apply_authoritative_report_inner(source, changes, passwords)
+        self.apply_http_submission(source, Submission::Passwords { changes, passwords })
+    }
+
+    pub(crate) fn with_authoritative_override(
+        mut self,
+        operator: Option<crate::submission_http::Operator>,
+    ) -> Self {
+        self.operator = operator.map(Arc::new);
+        self
+    }
+
+    pub(crate) fn operator(&self) -> Option<&Arc<crate::submission_http::Operator>> {
+        self.operator.as_ref()
+    }
+
+    pub(crate) fn apply_operator_with_guard(
+        &self,
+        source: &str,
+        changes: Vec<Change>,
+        approval: crate::submission_http::Approval,
+        guard: &OwnedRwLockWriteGuard<()>,
+    ) -> Result<Vec<&'static str>> {
+        self.require_write_guard(guard)?;
+        self.apply_authoritative_report_inner(
+            source,
+            Submission::Operator {
+                changes,
+                approval: &approval,
+            },
+        )
+    }
+
+    pub(crate) fn apply_signed_update(
+        &self,
+        request: crate::signed_update::Request<'_>,
+    ) -> Result<()> {
+        let _gate = self.query_gate.blocking_write();
+        let source = request.grant().source.clone();
+        self.apply_authoritative_report_inner(&source, Submission::Signed(Box::new(request)))?;
+        Ok(())
     }
 
     fn apply_authoritative_report_inner(
         &self,
         source: &str,
-        mut changes: Vec<Change>,
-        passwords: &[String],
+        submission: Submission<'_>,
+    ) -> Result<Vec<&'static str>> {
+        self.apply_authoritative_bundle(source, submission, None)
+    }
+
+    // Both ordinary upserts and restoration from the suspension archive
+    // must satisfy the policy in force at the time of the new publication.
+    fn admit_route(
+        &self,
+        source: &str,
+        object: &Object,
+        admission: &mut Option<Arc<crate::rpki::Snapshot>>,
+    ) -> Result<()> {
+        if let Some((prefix, origin)) = route_index_parts(&object.class, &object.key)? {
+            let origin = origin
+                .strip_prefix("AS")
+                .context("invalid route origin")?
+                .parse()?;
+            if admission.is_none() && self.route_policy.requires_rpki(source) {
+                *admission = self.current_rpki();
+            }
+            self.route_policy
+                .validate(source, prefix, origin, admission.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn check_admission(&self, admission: Option<Arc<crate::rpki::Snapshot>>) -> Result<()> {
+        // A reload or expiry during hashing or staging invalidates admission.
+        // Do not block publication on a filesystem sync.
+        if let Some(view) = admission {
+            ensure!(
+                self.current_rpki().is_some_and(|v| Arc::ptr_eq(&v, &view)),
+                "authoritative RPKI publication changed during update"
+            );
+        }
+        Ok(())
+    }
+
+    fn apply_authoritative_bundle(
+        &self,
+        source: &str,
+        submission: Submission<'_>,
+        intake: Option<&crate::mail_intake::Envelope>,
     ) -> Result<Vec<&'static str>> {
         let source = canonical_source(source)?;
+        let set_changes;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut actions = Vec::new();
+        let mut admission = None;
+        let mut token_access = None;
+        let mut notice = None;
+        let mut staged = None;
         {
             reject_nrtm4_source(&write, &source)?;
             let serials = write.open_table(SERIALS)?;
@@ -1144,6 +1518,40 @@ impl Store {
             );
             let mut records = write.open_table(OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
+            if let Some(envelope) = intake {
+                mail::reserve(&write, &source, envelope)?;
+            }
+            let revocation = match &submission {
+                Submission::Revocation { signature, .. } => Some(*signature),
+                _ => None,
+            };
+            let (mut changes, credentials) = match submission {
+                Submission::Operator { changes, approval } => {
+                    approval.require_grant(self, &source)?;
+                    (changes, Credentials::Operator(approval))
+                }
+                Submission::Token { changes, access } => {
+                    account_access::verify(&write, &records, &source, &changes, access)?;
+                    token_access = Some(access);
+                    (changes, Credentials::Token(access))
+                }
+                Submission::Passwords { changes, passwords }
+                | Submission::Revocation {
+                    changes, passwords, ..
+                } => (
+                    changes,
+                    Credentials::Passwords {
+                        passwords,
+                        legacy_md5: self.legacy_md5_sources.contains(&source),
+                    },
+                ),
+                Submission::Signed(request) => {
+                    let (change, verified, plan) =
+                        signed_update::verify(&write, &records, *request)?;
+                    notice = plan;
+                    (vec![change], Credentials::Signature(verified))
+                }
+            };
             let deleted_identities: HashSet<_> = changes
                 .iter()
                 .filter_map(|change| match change {
@@ -1151,28 +1559,64 @@ impl Store {
                     Change::Upsert(_) => None,
                 })
                 .collect();
-            authorize(
+            let admission_result = authorize(
                 &source,
                 &changes,
-                passwords,
+                credentials,
                 |class, key| read_object(&records, &source, class, key),
                 |class, key| {
                     indexes.has_strong_reference_excluding(&source, class, key, &deleted_identities)
                 },
                 |object| indexes.allocation_parent(&records, object),
-                self.legacy_md5_sources.contains(&source),
-            )?;
-            for change in &changes {
-                if let Change::Upsert(object) = change
-                    && let Some((prefix, origin)) = route_index_parts(&object.class, &object.key)?
-                {
-                    let origin = origin
-                        .strip_prefix("AS")
-                        .context("invalid route origin")?
-                        .parse()?;
-                    self.route_policy.validate(&source, prefix, origin)?;
+            )
+            .and_then(|authenticated| {
+                for change in &changes {
+                    if let Change::Upsert(object) = change {
+                        self.admit_route(&source, object, &mut admission)?;
+                    }
+                }
+
+                Ok(authenticated)
+            });
+            if let Some(notice) = notice {
+                // A plan exists only after cryptographic verification. Resolve
+                // recipients against the pre-change snapshot in this transaction.
+                let batch = notice.stage(
+                    &changes[0],
+                    admission_result.as_ref().err(),
+                    |class, key| read_object(&records, &source, class, key),
+                )?;
+                if admission_result.is_err() {
+                    batch.publish()?;
+                } else {
+                    staged = Some(batch);
                 }
             }
+            if intake.is_some()
+                && let Err(error) = &admission_result
+                && let Some(settings) = self.mail.get()
+                && mail::failed(settings, &records, error).is_err()
+            {
+                tracing::warn!("Could not stage an authorization failure notice");
+            }
+            let authenticated = admission_result?;
+            let recipients = intake
+                .map(|envelope| {
+                    let settings = self.mail.get().context("missing mail settings")?;
+                    mail::recipients(settings, &records, envelope, &authenticated, &changes)
+                })
+                .transpose()?;
+            crate::authoritative_validation::key_cert::prepare(&mut changes, |key| {
+                read_object(&records, &source, "key-cert", key)
+            })?;
+
+            key_lifecycle::apply(
+                &write,
+                &records,
+                &changes,
+                self.key_lifecycle_sources.contains(&source),
+                revocation,
+            )?;
 
             // Authentication and all admission checks precede expensive replacement
             // hashing. No placeholder credential can enter storage or a journal.
@@ -1180,7 +1624,10 @@ impl Store {
                 if let Change::Upsert(object) = change
                     && crate::maintainer_auth::dummy_update(object)?
                 {
-                    let password = passwords.first().context("missing replacement password")?;
+                    let password = credentials
+                        .passwords()?
+                        .first()
+                        .context("missing replacement password")?;
                     *object = crate::maintainer_auth::materialize_dummy_update(object, password)?;
                 }
             }
@@ -1217,6 +1664,7 @@ impl Store {
                 let (identity, audit_action, report_action, journal_text) = match change {
                     Change::Upsert(object) => {
                         let identity = validate_identity(&source, object)?;
+                        suspension::check_name(&write, identity)?;
                         if let Some(name) = protected_name(identity)
                             && (pending_deletions.contains(&name) || protected.get(name)?.is_some())
                         {
@@ -1257,7 +1705,15 @@ impl Store {
                 sequence = sequence
                     .checked_add(1)
                     .context("authoritative audit sequence exhausted")?;
-                audit.insert((source, sequence), (timestamp, class, key, audit_action))?;
+                // The journal still describes the actual ADD/DEL. Keep the
+                // privileged provenance private to the authoritative audit.
+                let audit_label = match (credentials, audit_action) {
+                    (Credentials::Operator(_), "create") => "override-create",
+                    (Credentials::Operator(_), "update") => "override-update",
+                    (Credentials::Operator(_), "delete") => "override-delete",
+                    _ => audit_action,
+                };
+                audit.insert((source, sequence), (timestamp, class, key, audit_label))?;
                 ensure!(
                     journal
                         .insert(
@@ -1277,9 +1733,37 @@ impl Store {
                     ),
                 |_, _| false,
             )?;
+            if let Some(envelope) = intake {
+                mail::record(
+                    &write,
+                    &source,
+                    envelope,
+                    recipients.context("missing notification batch")?,
+                    &actions,
+                    local_serial,
+                )?;
+            }
             local_serials.insert(source.as_str(), local_serial)?;
+            set_changes = indexes.changes;
         }
-        write.commit()?;
+        self.check_admission(admission)?;
+        if let Some(access) = token_access {
+            access.require_current()?;
+        }
+        if let Some(batch) = &mut staged {
+            batch.preserve_for_commit();
+        }
+        self.commit_source_write(&source, write, set_changes)?;
+        if intake.is_some()
+            && let Some(settings) = self.mail.get()
+        {
+            settings.dirty.store(true, AtomicOrdering::Release);
+        }
+        if let Some(batch) = staged {
+            batch.publish().context(
+                "registry write committed but spool publication failed; check pending batch",
+            )?;
+        }
         Ok(actions)
     }
 
@@ -1406,7 +1890,13 @@ impl Store {
 
     /// Find up to `limit` objects by their key in the given source priority order.
     pub fn exact(&self, key: &str, sources: &[String], limit: usize) -> Result<Vec<Object>> {
-        self.exact_keys(std::iter::once(key.to_uppercase()), sources, &[], limit)
+        self.exact_keys(
+            std::iter::once(key.to_uppercase()),
+            sources,
+            &[],
+            limit,
+            ExactFields::Complete,
+        )
     }
 
     /// Find objects for all keys in one read snapshot, optionally restricted by class.
@@ -1417,12 +1907,32 @@ impl Store {
         classes: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        self.exact_object_fields(keys, sources, classes, limit, ExactFields::Complete)
+    }
+
+    pub(crate) fn exact_object_fields(
+        &self,
+        keys: &[String],
+        sources: &[String],
+        classes: &[String],
+        limit: usize,
+        fields: ExactFields,
+    ) -> Result<Vec<Object>> {
+        if let [key] = keys {
+            return self.exact_keys(
+                std::iter::once(key.to_uppercase()),
+                sources,
+                classes,
+                limit,
+                fields,
+            );
+        }
         let mut seen = HashSet::new();
         let keys = keys
             .iter()
             .map(|key| key.to_uppercase())
             .filter(|key| seen.insert(key.clone()));
-        self.exact_keys(keys, sources, classes, limit)
+        self.exact_keys(keys, sources, classes, limit, fields)
     }
 
     fn exact_keys(
@@ -1431,24 +1941,65 @@ impl Store {
         sources: &[String],
         classes: &[String],
         limit: usize,
+        fields: ExactFields,
     ) -> Result<Vec<Object>> {
         if limit == 0 || sources.is_empty() {
             return Ok(Vec::new());
         }
+        let visibility = self.visibility();
+        if classes
+            .iter()
+            .any(|class| matches!(class.as_str(), "route" | "route6"))
+        {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
-        let exact = read.open_multimap_table(EXACT)?;
         let records = read.open_table(OBJECTS)?;
         let mut objects = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        // A single requested class supplies the entire primary key. Preserve
+        // key/source order, duplicate handling and the aggregate byte limit.
+        if let [class] = classes {
+            for key in keys {
+                for source in sources {
+                    check_query_deadline()?;
+                    if let Some(object) = read_visible_object(
+                        &records,
+                        source,
+                        class,
+                        &key,
+                        &mut remaining_bytes,
+                        &visibility,
+                        fields,
+                    )? {
+                        objects.push(object);
+                        if objects.len() == limit {
+                            return Ok(objects);
+                        }
+                    }
+                }
+            }
+            return Ok(objects);
+        }
+        let exact = read.open_multimap_table(EXACT)?;
         for key in keys {
             for source in sources {
                 for entry in exact.get((source.as_str(), key.as_str()))? {
                     let entry = entry?;
                     let class = entry.value();
-                    if classes.is_empty() || classes.iter().any(|filter| filter == class) {
-                        let object =
-                            read_query_object(&records, source, class, &key, &mut remaining_bytes)?
-                                .context("exact lookup index points to a missing object")?;
+                    if (classes.is_empty() || classes.iter().any(|filter| filter == class))
+                        && visibility.object_at(source, class, &key)?
+                    {
+                        let object = read_visible_object(
+                            &records,
+                            source,
+                            class,
+                            &key,
+                            &mut remaining_bytes,
+                            &Default::default(),
+                            fields,
+                        )?
+                        .context("exact lookup index points to a missing object")?;
                         objects.push(object);
                         if objects.len() == limit {
                             return Ok(objects);
@@ -1477,6 +2028,7 @@ impl Store {
             return self.routes_by_origin(&value, sources, limit);
         }
         let next_value = format!("{value}\0");
+        let visibility = self.visibility();
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let inverse = read.open_table(INVERSE)?;
@@ -1486,15 +2038,18 @@ impl Store {
             let source = source.as_str();
             let lower = (source, field.as_str(), value.as_str(), "", "");
             let upper = (source, field.as_str(), next_value.as_str(), "", "");
-            for entry in inverse.range(lower..upper)?.take(limit - objects.len()) {
+            for entry in inverse.range(lower..upper)? {
                 let (identity, _) = entry?;
                 let (source, _, _, class, key) = identity.value();
+                if !visibility.object_at(source, class, key)? {
+                    continue;
+                }
                 let object = read_query_object(&records, source, class, key, &mut remaining_bytes)?
                     .context("inverse lookup index points to a missing object")?;
                 objects.push(object);
-            }
-            if objects.len() == limit {
-                break;
+                if objects.len() == limit {
+                    return Ok(objects);
+                }
             }
         }
         Ok(objects)
@@ -1506,6 +2061,8 @@ impl Store {
         sources: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let origins = read.open_multimap_table(ORIGINS)?;
@@ -1513,19 +2070,19 @@ impl Store {
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
             for class in ["route", "route6"] {
-                for prefix in origins
-                    .get((source.as_str(), class, origin))?
-                    .take(limit - routes.len())
-                {
+                for prefix in origins.get((source.as_str(), class, origin))? {
                     let prefix = prefix?;
+                    if !visibility.route_at(source, class, prefix.value(), origin)? {
+                        continue;
+                    }
                     let key = format!("{}{origin}", prefix.value());
                     let route =
                         read_query_object(&records, source, class, &key, &mut remaining_bytes)?
                             .context("route origin index points to a missing route")?;
                     routes.push(route);
-                }
-                if routes.len() == limit {
-                    return Ok(routes);
+                    if routes.len() == limit {
+                        return Ok(routes);
+                    }
                 }
             }
         }
@@ -1534,114 +2091,38 @@ impl Store {
 
     /// Find the first object of the specified class and canonical key in source order.
     pub fn first(&self, class: &str, key: &str, sources: &[String]) -> Result<Option<Object>> {
+        let visibility = self.visibility();
+        if matches!(class, "route" | "route6") {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
-            if let Some(object) =
-                read_query_object(&records, source, class, key, &mut remaining_bytes)?
-            {
+            if let Some(object) = read_visible_object(
+                &records,
+                source,
+                class,
+                key,
+                &mut remaining_bytes,
+                &visibility,
+                ExactFields::Complete,
+            )? {
                 return Ok(Some(object));
             }
         }
         Ok(None)
     }
 
-    /// Extract a set's lookup fields directly from borrowed storage text. Large
-    /// remarks and other RPSL fields never become owned query result strings.
-    pub(crate) fn first_set_attributes(
-        &self,
-        class: &str,
-        key: &str,
-        sources: &[String],
-        remaining_bytes: &mut usize,
-    ) -> Result<Option<(String, crate::rpsl::lookup::LookupAttributes)>> {
-        ensure!(matches!(class, "as-set" | "route-set"), "invalid set class");
+    pub(crate) fn set_reader(&self) -> Result<SetReader> {
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
-        for source in sources {
-            check_query_deadline()?;
-            if let Some(text) = records.get((source.as_str(), class, key))? {
-                *remaining_bytes = remaining_bytes
-                    .checked_sub(text.value().len())
-                    .ok_or(QueryMaterializationLimit)?;
-                bound_set_lookup_values(text.value())?;
-                let attributes =
-                    lookup_attributes(class, text.value()).map_err(anyhow::Error::msg)?;
-                return Ok(Some((source.clone(), attributes)));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Resolve member-of and mnt-by from indexes. Descriptions, credentials and
-    /// unrelated attributes of member objects are neither read nor cloned.
-    pub(crate) fn visit_indirect_set_members(
-        &self,
-        source: &str,
-        key: &str,
-        as_set: bool,
-        maintainers: &[String],
-        remaining_lookups: &mut usize,
-        mut visit: impl FnMut(crate::rpsl::lookup::SetMember) -> Result<()>,
-    ) -> Result<()> {
-        use crate::rpsl::lookup::SetMember;
-        if maintainers.is_empty() {
-            return Ok(());
-        }
-        let any_maintainer = maintainers.iter().any(|mnt| mnt == "ANY");
-        let read = self.read_transaction()?;
-        let inverse = read.open_table(INVERSE)?;
-        let classes: &[&str] = if as_set {
-            &["aut-num"]
-        } else {
-            &["route", "route6"]
-        };
-        for &class in classes {
-            let next_class = format!("{class}\0");
-            let lower = (source, "member-of", key, class, "");
-            let upper = (source, "member-of", key, next_class.as_str(), "");
-            for entry in inverse.range(lower..upper)? {
-                check_query_deadline()?;
-                *remaining_lookups = remaining_lookups.checked_sub(1).ok_or(QueryScanLimit)?;
-                let (identity, _) = entry?;
-                let (_, _, _, _, member_key) = identity.value();
-                let mut allowed = any_maintainer;
-                if !allowed {
-                    for maintainer in maintainers {
-                        check_query_deadline()?;
-                        *remaining_lookups =
-                            remaining_lookups.checked_sub(1).ok_or(QueryScanLimit)?;
-                        if inverse
-                            .get((source, "mnt-by", maintainer.as_str(), class, member_key))?
-                            .is_some()
-                        {
-                            allowed = true;
-                            break;
-                        }
-                    }
-                }
-                if !allowed {
-                    continue;
-                }
-                let member = if as_set {
-                    SetMember::Asn(
-                        member_key
-                            .strip_prefix("AS")
-                            .context("invalid indexed ASN")?
-                            .parse()?,
-                        None,
-                    )
-                } else {
-                    let (prefix, _) = member_key
-                        .rsplit_once("AS")
-                        .context("invalid indexed route")?;
-                    SetMember::Prefix(prefix.to_ascii_lowercase(), None)
-                };
-                visit(member)?;
-            }
-        }
-        Ok(())
+        Ok(SetReader {
+            visibility: self.visibility(),
+            records: read.open_table(OBJECTS)?,
+            read,
+            inverse: Default::default(),
+            origins: Default::default(),
+        })
     }
 
     /// Find routes at one canonical prefix in source priority order.
@@ -1658,6 +2139,8 @@ impl Store {
         }
         let start = format!("{prefix}AS");
         let end = format!("{prefix}AT");
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let mut routes = Vec::new();
@@ -1665,22 +2148,138 @@ impl Store {
         for source in sources {
             let lower = (source.as_str(), class, start.as_str());
             let upper = (source.as_str(), class, end.as_str());
-            for entry in records.range(lower..upper)?.take(limit - routes.len()) {
+            for entry in records.range(lower..upper)? {
                 let (identity, text) = entry?;
                 let (source, class, key) = identity.value();
+                if !visibility.object_at(source, class, key)? {
+                    continue;
+                }
                 routes.push(materialize_query_object(
                     source,
                     class,
                     key,
                     text.value(),
                     &mut remaining_bytes,
+                    ExactFields::Complete,
                 )?);
-            }
-            if routes.len() == limit {
-                break;
+                if routes.len() == limit {
+                    return Ok(routes);
+                }
             }
         }
         Ok(routes)
+    }
+
+    /// Bare RIPE address searches include both route and allocation objects.
+    /// Probe only covering blocks in source order, sharing one read snapshot
+    /// and one materialization budget across both indexes.
+    pub(crate) fn covering_resources(
+        &self,
+        class: &str,
+        prefix: &str,
+        sources: &[String],
+        classes: &[String],
+        limit: usize,
+    ) -> Result<Vec<Object>> {
+        let prefix = RoutePrefix::parse(class, prefix)?;
+        let allocation = if class == "route" {
+            "inetnum"
+        } else {
+            "inet6num"
+        };
+        let selected = |name: &str| classes.is_empty() || classes.iter().any(|c| c == name);
+        let routes = selected(class);
+        let allocations = selected(allocation);
+        if limit == 0 || sources.is_empty() || !(routes || allocations) {
+            return Ok(Vec::new());
+        }
+
+        let visibility = self.visibility();
+        if routes {
+            visibility.require_snapshot()?;
+        }
+        let read = self.read_transaction()?;
+        let records = read.open_table(OBJECTS)?;
+        let prefixes = routes.then(|| read.open_table(PREFIXES)).transpose()?;
+        let ranges = (allocations && allocation == "inetnum")
+            .then(|| read.open_table(INETNUM_COVER))
+            .transpose()?;
+        // IPv6 allocations are canonical CIDRs and need no separate range
+        // index. Format each possible primary key once across all sources.
+        let v6_keys = (allocations && allocation == "inet6num").then(|| {
+            (0..=prefix.length)
+                .map(|length| {
+                    let network = Ipv6Addr::from(prefix.network_at(length));
+                    format!("{network}/{length}").to_ascii_uppercase()
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut objects = Vec::new();
+        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        for source in sources {
+            let source = source.as_str();
+            for length in (0..=prefix.length).rev() {
+                check_query_deadline()?;
+                let network = prefix.network_at(length);
+                if let Some(prefixes) = &prefixes {
+                    let first = (source, class, network, length, 0);
+                    let last = (source, class, network, length, u32::MAX);
+                    for entry in prefixes.range(first..=last)? {
+                        let (identity, _) = entry?;
+                        let origin = identity.value().4;
+                        let key = route_key(class, network, length, origin)?;
+                        if !visibility.object_at(source, class, &key)? {
+                            continue;
+                        }
+                        objects.push(
+                            read_query_object(&records, source, class, &key, &mut remaining_bytes)?
+                                .context("route prefix index points to a missing route")?,
+                        );
+                        if objects.len() == limit {
+                            return Ok(objects);
+                        }
+                    }
+                }
+                if let Some(ranges) = &ranges {
+                    // Each matching IPv4 range has exactly one maximal
+                    // aligned block containing the entire requested CIDR.
+                    let network = u32::try_from(network)?;
+                    let first = (source, network, length, 0, "");
+                    let last = (source, network, length + 1, 0, "");
+                    for entry in ranges.range(first..last)? {
+                        let (identity, _) = entry?;
+                        let key = identity.value().4;
+                        objects.push(
+                            read_query_object(
+                                &records,
+                                source,
+                                allocation,
+                                key,
+                                &mut remaining_bytes,
+                            )?
+                            .context("inetnum cover index points to a missing allocation")?,
+                        );
+                        if objects.len() == limit {
+                            return Ok(objects);
+                        }
+                    }
+                } else if let Some(keys) = &v6_keys
+                    && let Some(object) = read_query_object(
+                        &records,
+                        source,
+                        allocation,
+                        &keys[usize::from(length)],
+                        &mut remaining_bytes,
+                    )?
+                {
+                    objects.push(object);
+                    if objects.len() == limit {
+                        return Ok(objects);
+                    }
+                }
+            }
+        }
+        Ok(objects)
     }
 
     /// Find routes with the requested prefix relationship in a single read snapshot.
@@ -1698,21 +2297,32 @@ impl Store {
         if mode == PrefixMatch::Exact {
             return self.routes_at_prefix(class, prefix, sources, limit);
         }
+        if mode == PrefixMatch::AllCovering {
+            return self.covering_resources(class, prefix, sources, &[class.to_owned()], limit);
+        }
         let prefix = RoutePrefix::parse(class, prefix)?;
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let records = read.open_table(OBJECTS)?;
         let prefixes = read.open_table(PREFIXES)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         let mut collect = |range: RangeInclusive<PrefixKey<'_>>| -> Result<usize> {
-            for entry in prefixes.range(range)?.take(limit - routes.len()) {
+            for entry in prefixes.range(range)? {
                 let (index_key, _) = entry?;
                 let (source, class, network, length, origin) = index_key.value();
                 let key = route_key(class, network, length, origin)?;
+                if !visibility.object_at(source, class, &key)? {
+                    continue;
+                }
                 let object =
                     read_query_object(&records, source, class, &key, &mut remaining_bytes)?
                         .context("route prefix index points to a missing route")?;
                 routes.push(object);
+                if routes.len() == limit {
+                    break;
+                }
             }
             Ok(routes.len())
         };
@@ -1721,7 +2331,7 @@ impl Store {
             (source, class, network, length, 0)..=(source, class, network, length, u32::MAX)
         };
         match mode {
-            PrefixMatch::Exact => unreachable!(),
+            PrefixMatch::Exact | PrefixMatch::AllCovering => unreachable!(),
             PrefixMatch::ClosestCovering => {
                 for length in (0..prefix.length).rev() {
                     let mut count = 0;
@@ -1733,15 +2343,6 @@ impl Store {
                     }
                     if count > 0 {
                         break;
-                    }
-                }
-            }
-            PrefixMatch::AllCovering => {
-                'sources: for source in sources {
-                    for length in (0..=prefix.length).rev() {
-                        if collect(covering(source.as_str(), length))? == limit {
-                            break 'sources;
-                        }
                     }
                 }
             }
@@ -1776,31 +2377,39 @@ impl Store {
         if limit == 0 || sources.is_empty() {
             return Ok(Vec::new());
         }
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let origins = read.open_multimap_table(ORIGINS)?;
         // Values are already unique and ordered inside one source. A common
         // single-source query needs neither a hash set nor duplicate strings.
         if let [source] = sources {
-            return origins
-                .get((source.as_str(), class, origin))?
-                .take(limit)
-                .map(|prefix| {
-                    check_query_deadline()?;
-                    Ok(prefix?.value().to_ascii_lowercase())
-                })
-                .collect();
+            let mut result = Vec::new();
+            for prefix in origins.get((source.as_str(), class, origin))? {
+                check_query_deadline()?;
+                let prefix = prefix?;
+                if visibility.route_at(source, class, prefix.value(), origin)? {
+                    result.push(prefix.value().to_ascii_lowercase());
+                    if result.len() == limit {
+                        break;
+                    }
+                }
+            }
+            return Ok(result);
         }
         let mut seen = HashSet::new();
         let mut prefixes = Vec::new();
         let mut remaining_scans = 2_000_000usize;
         for source in sources {
-            // Each source has unique prefixes, so at most the current number of
-            // results can repeat. Inspecting `limit` entries suffices to fill the cap.
-            for prefix in origins.get((source.as_str(), class, origin))?.take(limit) {
+            // A source's first visible entry may come after many invalid registrations.
+            for prefix in origins.get((source.as_str(), class, origin))? {
                 check_query_deadline()?;
                 remaining_scans = remaining_scans.checked_sub(1).ok_or(QueryScanLimit)?;
                 let prefix = prefix?;
-                if !seen.contains(prefix.value()) && seen.insert(prefix.value().to_owned()) {
+                if visibility.route_at(source, class, prefix.value(), origin)?
+                    && !seen.contains(prefix.value())
+                    && seen.insert(prefix.value().to_owned())
+                {
                     prefixes.push(prefix.value().to_ascii_lowercase());
                     if prefixes.len() == limit {
                         return Ok(prefixes);
@@ -1819,17 +2428,11 @@ impl Store {
         class: &str,
         origin: &str,
         sources: &[String],
-        mut visit: impl FnMut(&str) -> Result<()>,
+        visit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let read = self.read_transaction()?;
         let origins = read.open_multimap_table(ORIGINS)?;
-        for source in sources {
-            for prefix in origins.get((source.as_str(), class, origin))? {
-                check_query_deadline()?;
-                visit(prefix?.value())?;
-            }
-        }
-        Ok(())
+        visit_prefixes(&origins, class, origin, sources, &self.visibility(), visit)
     }
 
     /// Write raw RPSL from one committed source snapshot, including any sensitive attributes.
@@ -1943,10 +2546,26 @@ impl Store {
         let mut indexed_attributes = 0;
         let mut indexed_inetnum_blocks = 0;
         let mut indexed_as_blocks = 0;
+        // Merge the optional sparse timestamp index in object key order.
+        // Older rows have no local write time. Orphaned timestamps are invalid.
+        let times = object_times::read(&read)?;
+        let mut entries = times
+            .as_ref()
+            .map(|table| table.iter())
+            .transpose()?
+            .into_iter()
+            .flatten();
+        let mut next_time = entries.next().transpose()?;
         for entry in records.iter()? {
             maintenance::check_cancelled(cancel)?;
             let (identity, text) = entry?;
             let (source, class, key) = identity.value();
+            if let Some((id, value)) = &next_time
+                && id.value() == (source, class, key)
+            {
+                object_times::validate(value.value())?;
+                next_time = entries.next().transpose()?;
+            }
             if (source, class) != (count_group.0.as_str(), count_group.1.as_str()) {
                 let next = (source.to_owned(), class.to_owned());
                 let previous = std::mem::replace(&mut count_group, next);
@@ -1989,6 +2608,10 @@ impl Store {
                 indexed_attributes += 1;
             }
         }
+        ensure!(
+            next_time.is_none(),
+            "timestamp points to a missing registry object"
+        );
         if group_count > 0 {
             expected_counts.insert(count_group, group_count);
         }
@@ -2024,11 +2647,168 @@ impl Store {
             Err(redb::TableError::TableDoesNotExist(_)) => {}
             Err(error) => return Err(error.into()),
         }
+        suspension::verify(&read, cancel)?;
+        mail::verify(&read)?;
         verify_journal(&read)?;
         verify_mirror_filters(&read)?;
         verify_nrtm4_state(&read)?;
         Ok(indexed)
     }
+}
+
+/// A recursive traversal opens each index at most once, on one snapshot.
+/// Lazy handles avoid opening route or inverse indexes for simple AS sets.
+pub(crate) struct SetReader {
+    visibility: crate::rov_filter::Visibility,
+    read: Arc<ReadTransaction>,
+    records: redb::ReadOnlyTable<Identity<'static>, &'static str>,
+    inverse: std::cell::OnceCell<redb::ReadOnlyTable<InverseKey, ()>>,
+    origins: std::cell::OnceCell<OriginIndex>,
+}
+
+type OriginIndex = redb::ReadOnlyMultimapTable<Identity<'static>, &'static str>;
+
+impl SetReader {
+    /// Extract a set's lookup fields directly from borrowed storage text. Large
+    /// remarks and other RPSL fields never become owned query result strings.
+    pub(crate) fn first_set_attributes(
+        &self,
+        class: &str,
+        key: &str,
+        sources: &[String],
+        remaining_bytes: &mut usize,
+    ) -> Result<Option<(String, crate::rpsl::lookup::LookupAttributes)>> {
+        ensure!(matches!(class, "as-set" | "route-set"), "invalid set class");
+        let records = &self.records;
+        for source in sources {
+            check_query_deadline()?;
+            if let Some(text) = records.get((source.as_str(), class, key))? {
+                *remaining_bytes = remaining_bytes
+                    .checked_sub(text.value().len())
+                    .ok_or(QueryMaterializationLimit)?;
+                bound_set_lookup_values(text.value())?;
+                let attributes =
+                    lookup_attributes(class, text.value()).map_err(anyhow::Error::msg)?;
+                return Ok(Some((source.clone(), attributes)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve member-of and mnt-by from indexes. Descriptions, credentials and
+    /// unrelated attributes of member objects are neither read nor cloned.
+    pub(crate) fn visit_indirect_set_members(
+        &self,
+        source: &str,
+        key: &str,
+        as_set: bool,
+        maintainers: &[String],
+        remaining_lookups: &mut usize,
+        mut visit: impl FnMut(crate::rpsl::lookup::SetMember) -> Result<()>,
+    ) -> Result<()> {
+        use crate::rpsl::lookup::SetMember;
+        if maintainers.is_empty() {
+            return Ok(());
+        }
+        let any_maintainer = maintainers.iter().any(|mnt| mnt == "ANY");
+        let inverse = if let Some(table) = self.inverse.get() {
+            table
+        } else {
+            let table = self.read.open_table(INVERSE)?;
+            self.inverse.get_or_init(|| table)
+        };
+        let classes: &[&str] = if as_set {
+            &["aut-num"]
+        } else {
+            &["route", "route6"]
+        };
+        for &class in classes {
+            let next_class = format!("{class}\0");
+            let lower = (source, "member-of", key, class, "");
+            let upper = (source, "member-of", key, next_class.as_str(), "");
+            for entry in inverse.range(lower..upper)? {
+                check_query_deadline()?;
+                *remaining_lookups = remaining_lookups.checked_sub(1).ok_or(QueryScanLimit)?;
+                let (identity, _) = entry?;
+                let (_, _, _, _, member_key) = identity.value();
+                let mut allowed = any_maintainer;
+                if !allowed {
+                    for maintainer in maintainers {
+                        check_query_deadline()?;
+                        *remaining_lookups =
+                            remaining_lookups.checked_sub(1).ok_or(QueryScanLimit)?;
+                        if inverse
+                            .get((source, "mnt-by", maintainer.as_str(), class, member_key))?
+                            .is_some()
+                        {
+                            allowed = true;
+                            break;
+                        }
+                    }
+                }
+                if !allowed || !self.visibility.object_at(source, class, member_key)? {
+                    continue;
+                }
+                let member = if as_set {
+                    SetMember::Asn(
+                        member_key
+                            .strip_prefix("AS")
+                            .context("invalid indexed ASN")?
+                            .parse()?,
+                        None,
+                    )
+                } else {
+                    let (prefix, _) = member_key
+                        .rsplit_once("AS")
+                        .context("invalid indexed route")?;
+                    SetMember::Prefix(prefix.to_ascii_lowercase(), None)
+                };
+                visit(member)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit indexed prefixes without materializing route objects or a second
+    /// per-origin result collection. The caller charges every visited row and
+    /// can stop the complete expansion by returning its budget error.
+    pub(crate) fn visit_origin_prefixes(
+        &self,
+        class: &str,
+        origin: &str,
+        sources: &[String],
+        visit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let origins = if let Some(table) = self.origins.get() {
+            table
+        } else {
+            let table = self.read.open_multimap_table(ORIGINS)?;
+            self.origins.get_or_init(|| table)
+        };
+        visit_prefixes(origins, class, origin, sources, &self.visibility, visit)
+    }
+}
+
+fn visit_prefixes(
+    origins: &OriginIndex,
+    class: &str,
+    origin: &str,
+    sources: &[String],
+    visibility: &crate::rov_filter::Visibility,
+    mut visit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    visibility.require_snapshot()?;
+    check_query_deadline()?;
+    for source in sources {
+        for prefix in origins.get((source.as_str(), class, origin))? {
+            check_query_deadline()?;
+            let prefix = prefix?;
+            if visibility.route_at(source, class, prefix.value(), origin)? {
+                visit(prefix.value())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_mirror_filters(read: &ReadTransaction) -> Result<()> {
@@ -2291,6 +3071,8 @@ fn verify_journal(read: &ReadTransaction) -> Result<()> {
 }
 
 struct WriteIndexes<'txn> {
+    updated: object_times::Writer<'txn>,
+    changes: crate::sets::cache::Changes,
     exact: MultimapTable<'txn, ExactKey, &'static str>,
     origins: MultimapTable<'txn, Identity<'static>, &'static str>,
     prefixes: Table<'txn, PrefixKey<'static>, ()>,
@@ -2303,6 +3085,8 @@ struct WriteIndexes<'txn> {
 impl<'txn> WriteIndexes<'txn> {
     fn open(write: &'txn WriteTransaction) -> Result<Self> {
         Ok(Self {
+            updated: object_times::Writer::new(write),
+            changes: Default::default(),
             exact: write.open_multimap_table(EXACT)?,
             origins: write.open_multimap_table(ORIGINS)?,
             prefixes: write.open_table(PREFIXES)?,
@@ -2426,6 +3210,7 @@ impl<'txn> WriteIndexes<'txn> {
         let source = object.source.as_str();
         let class = object.class.as_str();
         let key = object.key.as_str();
+        self.changes.touch(class);
         ensure!(
             !self.exact.insert((source, key), class)?,
             "unexpected duplicate entry in the exact lookup index"
@@ -2471,10 +3256,12 @@ impl<'txn> WriteIndexes<'txn> {
             (source, class),
             count.checked_add(1).context("object count overflow")?,
         )?;
+        self.updated.upsert((source, class, key))?;
         Ok(attributes.skipped_invalid_values)
     }
 
     fn remove(&mut self, (source, class, key): Identity<'_>, text: &str) -> Result<()> {
+        self.changes.touch(class);
         ensure!(
             self.exact.remove((source, key), class)?,
             "object is missing from the exact lookup index"
@@ -2649,6 +3436,7 @@ fn clear_source_objects(
     records: &mut ObjectWriteTable<'_>,
     indexes: &mut WriteIndexes<'_>,
     source: &str,
+    active: impl Fn() -> bool,
 ) -> Result<()> {
     // Appending the smallest character gives the exclusive end of this source's range.
     let next_source = format!("{source}\0");
@@ -2657,8 +3445,10 @@ fn clear_source_objects(
             true
         })?;
     for entry in old_records {
+        ensure!(active(), "source replacement cancelled");
         let (identity, text) = entry?;
         indexes.remove(identity.value(), text.value())?;
+        indexes.updated.remove(identity.value())?;
     }
     Ok(())
 }
@@ -2687,6 +3477,7 @@ fn delete_object(
         return Ok(false);
     };
     indexes.remove(identity, previous.value())?;
+    indexes.updated.remove(identity)?;
     Ok(true)
 }
 
@@ -2807,6 +3598,14 @@ fn route_index_parts<'a>(class: &str, key: &'a str) -> Result<Option<(&'a str, &
 /// Stored snapshot records can be much larger than the public response budget.
 pub(crate) const MAX_QUERY_OBJECT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Exact metadata queries still pay the full stored-record byte budget.
+/// Identity-only projections never copy potentially sensitive RPSL text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExactFields {
+    Complete,
+    Identity,
+}
+
 /// Bound typed lookup extraction before allocating member vectors. Large
 /// irrelevant remarks are cheap, but millions of repeated members are not.
 fn bound_set_lookup_values(text: &str) -> Result<()> {
@@ -2820,7 +3619,7 @@ fn bound_set_lookup_values(text: &str) -> Result<()> {
         let value = if line.starts_with([' ', '\t', '+']) {
             &line[1..]
         } else if let Some((name, value)) = line.split_once(':') {
-            lookup_field = crate::rpsl::lookup::is_inverse_field(name);
+            lookup_field = crate::rpsl::inverse_field_name(name).is_some();
             value
         } else {
             lookup_field = false;
@@ -2853,6 +3652,7 @@ fn materialize_query_object(
     key: &str,
     text: &str,
     remaining_bytes: &mut usize,
+    fields: ExactFields,
 ) -> Result<Object> {
     // Do not clone any record content until every owned string fits. A failure
     // aborts the whole lookup rather than returning a truncated object list.
@@ -2869,8 +3669,29 @@ fn materialize_query_object(
         source: source.to_owned(),
         class: class.to_owned(),
         key: key.to_owned(),
-        text: text.to_owned(),
+        text: match fields {
+            ExactFields::Complete => text.to_owned(),
+            ExactFields::Identity => String::new(),
+        },
     })
+}
+
+fn read_visible_object(
+    records: &impl ReadableTable<Identity<'static>, &'static str>,
+    source: &str,
+    class: &str,
+    key: &str,
+    remaining_bytes: &mut usize,
+    visibility: &crate::rov_filter::Visibility,
+    fields: ExactFields,
+) -> Result<Option<Object>> {
+    let Some(text) = records.get((source, class, key))? else {
+        return Ok(None);
+    };
+    if !visibility.object_at(source, class, key)? {
+        return Ok(None);
+    }
+    materialize_query_object(source, class, key, text.value(), remaining_bytes, fields).map(Some)
 }
 
 pub(crate) fn read_query_object(
@@ -2880,10 +3701,15 @@ pub(crate) fn read_query_object(
     key: &str,
     remaining_bytes: &mut usize,
 ) -> Result<Option<Object>> {
-    let Some(text) = records.get((source, class, key))? else {
-        return Ok(None);
-    };
-    materialize_query_object(source, class, key, text.value(), remaining_bytes).map(Some)
+    read_visible_object(
+        records,
+        source,
+        class,
+        key,
+        remaining_bytes,
+        &Default::default(),
+        ExactFields::Complete,
+    )
 }
 
 fn read_object(
@@ -3266,6 +4092,19 @@ mod tests {
         );
         for result in [
             store.exact("192.0.2.0/24AS64496", &sources, 17),
+            store.exact_objects(
+                &["192.0.2.0/24AS64496".into()],
+                &sources,
+                &["route".into()],
+                17,
+            ),
+            store.exact_object_fields(
+                &["192.0.2.0/24AS64496".into()],
+                &sources,
+                &["route".into()],
+                17,
+                ExactFields::Identity,
+            ),
             store.inverse("mnt-by", "TEST-MNT", &sources, 129),
             store.inverse("origin", "AS64496", &sources, 17),
             store.routes_at_prefix("route", "192.0.2.0/24", &sources, 17),
@@ -4171,6 +5010,15 @@ mod tests {
         let record = object("TEST", "domain", "CAFÉ.EXAMPLE");
         store.replace_source("TEST", [Ok(record.clone())])?;
         assert_eq!(
+            store.exact_objects(
+                &["café.example".into()],
+                &["TEST".into()],
+                &["domain".into()],
+                1
+            )?,
+            std::slice::from_ref(&record)
+        );
+        assert_eq!(
             store.exact("café.example", &[String::from("TEST")], 1)?,
             [record]
         );
@@ -4196,6 +5044,91 @@ mod tests {
             store.exact_objects(&keys, &sources, &classes, 2)?,
             [low, later]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn single_class_lookup_uses_canonical_contact_and_composite_keys() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("keys.redb"))?;
+        let sources = ["TEST".to_owned()];
+        for (body, found, missing) in [
+            (
+                "person: Operator\nnic-hdl: eo1-test",
+                "eo1-test",
+                "Operator",
+            ),
+            ("role: Contact\nnic-hdl: noc-test", "noc-test", "Contact"),
+            (
+                "route: 192.0.2.0/24\norigin: AS64496",
+                "192.0.2.0/24as64496",
+                "192.0.2.0/24",
+            ),
+            (
+                "route6: 2001:db8::/32\norigin: AS64496",
+                "2001:db8::/32as64496",
+                "2001:db8::/32",
+            ),
+            ("as-block: as064496-as64511", "AS64496 - AS64511", "AS64496"),
+        ] {
+            let object = crate::rpsl::parse(&format!("{body}\nsource: TEST\n"))
+                .map_err(anyhow::Error::msg)?;
+            let classes = [object.class.clone()];
+            store.replace_source("TEST", [Ok(object.clone())])?;
+            let fetch = |key: &str| store.exact_objects(&[key.to_owned()], &sources, &classes, 1);
+            assert!(fetch(missing)?.is_empty());
+            assert_eq!(fetch(found)?, store.exact(found, &sources, 1)?);
+            assert_eq!(fetch(found)?, [object]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_class_primary_lookup_matches_filtered_index_priority_and_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let sources = ["FIRST".to_owned(), "SECOND".to_owned()];
+        for source in &sources {
+            store.replace_source(
+                source,
+                [
+                    Ok(object(source, "role", "AA1-TEST")),
+                    Ok(object(source, "role", "AA2-TEST")),
+                    Ok(object(source, "person", "AA1-TEST")),
+                ],
+            )?;
+        }
+        let keys = [
+            "aa2-test".into(),
+            "AA2-TEST".into(),
+            "AA1-test".into(),
+            "miss".into(),
+        ];
+        let classes = ["role".into(), "role".into()];
+        for inputs in [&keys[..1], &keys[..], &keys[3..]] {
+            for limit in 0..=5 {
+                assert_eq!(
+                    store.exact_objects(inputs, &sources, &classes[..1], limit)?,
+                    store.exact_objects(inputs, &sources, &classes, limit)?,
+                );
+                for filters in [&classes[..1], &classes[..], &classes[..0]] {
+                    let mut expected = store.exact_objects(inputs, &sources, filters, limit)?;
+                    for object in &mut expected {
+                        object.text.clear();
+                    }
+                    assert_eq!(
+                        store.exact_object_fields(
+                            inputs,
+                            &sources,
+                            filters,
+                            limit,
+                            ExactFields::Identity,
+                        )?,
+                        expected,
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

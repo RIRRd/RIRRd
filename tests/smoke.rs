@@ -189,20 +189,19 @@ prefixes = ["198.51.100.128/25"]
             command.arg("--delete");
         }
         let mut child = command.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(secrets.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+        let written = child.stdin.take().unwrap().write_all(secrets.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        if let Err(error) = written {
+            // The CLI can reject a mirror before it needs credentials on stdin.
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(!output.status.success());
+        }
+        output
     };
     let contact = person("Test Operator", "OPER-TEST", "ROOT-MNT");
-    assert!(
-        !submit("MIRROR", &contact, "root test secret\n", false)
-            .status
-            .success()
-    );
+    let rejected = submit("MIRROR", &contact, "root test secret\n", false);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("source is not authoritative"));
     let failed = submit("TEST", &contact, "bad test secret\n", false);
     assert!(!failed.status.success());
     assert!(!String::from_utf8_lossy(&failed.stderr).contains("bad test secret"));
@@ -1564,7 +1563,7 @@ base_serial = 41
 }
 
 #[test]
-fn removed_validator_cli_and_configuration_fail_without_creating_a_database() {
+fn unconfigured_validator_and_legacy_settings_fail_without_creating_a_database() {
     let workspace = tempfile::tempdir().unwrap();
     let config = workspace.path().join("irrd.toml");
     let base = r#"database = "test.redb"
@@ -1575,13 +1574,13 @@ io_timeout_seconds = 2
 max_snapshot_bytes = 4096
 "#;
     fs::write(&config, base).unwrap();
-    let output = cli(&config).args(["rpki", "validate"]).output().unwrap();
+    let output = cli(&config).args(["rpki", "status"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("configure [rpki] first"));
     for removed in [
         r#"authoritative_roa_file = "roas.json""#,
         r#"authoritative_roa_exempt_sources = ["TEST"]"#,
-        "[rpki]\ncache_dir = \"/tmp/unused\"\n",
+        "[rpki]\nlegacy_cache = \"/tmp/unused\"\n",
     ] {
         fs::write(&config, format!("{base}{removed}")).unwrap();
         let output = cli(&config).args(["config", "check"]).output().unwrap();
@@ -1833,9 +1832,92 @@ max_snapshot_bytes = 4096
         serde_json::from_slice::<Value>(&restored_status).unwrap()["nrtm4"]["version"],
         8
     );
-    let (_server, address) = Server::start(&restore_config);
+    let (server, address) = Server::start(&restore_config);
     assert_eq!(whois(address, b"!maut-num,AS64496\n"), "D\n");
     assert!(whois(address, b"!maut-num,AS64497\n").contains("aut-num: AS64497"));
+    drop(server);
+
+    // Reuse the restored trust without providing a bootstrap key. Bind only
+    // a loopback test peer, then fail TLS after seeing the ClientHello.
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let endpoint = peer.local_addr().unwrap();
+    let restored = fs::read_to_string(&restore_config).unwrap();
+    fs::write(
+        &restore_config,
+        format!(
+            r#"{restored}
+http_listen = "127.0.0.1:0"
+[nrtm4_sync.TEST]
+notification_url = "https://{endpoint}/private-path/update.jose"
+interval_seconds = 60
+timeout_seconds = 2
+"#
+        ),
+    )
+    .unwrap();
+    successful(
+        cli(&restore_config)
+            .args(["config", "check"])
+            .output()
+            .unwrap(),
+    );
+    for (command, action, message) in [
+        ("import", "snapshot", "scheduled NRTMv4"),
+        ("source", "apply-nrtm3", "scheduled NRTMv4"),
+        ("source", "reconcile-snapshot", "snapshot-only"),
+    ] {
+        let refused = cli(&restore_config)
+            .args([command, action, "--source", "TEST", "--file"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        let err = String::from_utf8_lossy(&refused.stderr);
+        assert!(err.contains(message), "{err}");
+    }
+    let (_server, http) = Server::start_listener(&restore_config, "GraphQL listening");
+    let deadline = Instant::now() + IO_DEADLINE;
+    let mut tls = loop {
+        match peer.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "v4 poll never connected");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accepting v4 poll: {error}"),
+        }
+    };
+    tls.set_nonblocking(false).unwrap();
+    tls.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+    let mut hello = [0; 2];
+    tls.read_exact(&mut hello).unwrap();
+    assert_eq!(hello, [22, 3]);
+    drop(tls);
+    loop {
+        let reply = whois(
+            http,
+            b"GET /ui/mirrors.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let value: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let status = &value["sources"]["TEST"];
+        if status["state"] == "error" {
+            assert_eq!(status["serial"], 8);
+            assert_eq!(status["nrtm4_session_id"], session);
+            assert_eq!(status["transport_authenticated"], true);
+            assert_eq!(status["consecutive_failures"], 1);
+            assert!(status["next_retry_unix_seconds"].is_u64());
+            assert!(!reply.contains("private-path"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "v4 poll status: {value}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let reply = whois(
+        http,
+        b"GET /v1/whois/?q=AS64497 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(reply.contains("aut-num: AS64497"), "{reply}");
 }
 
 #[test]
@@ -3323,5 +3405,410 @@ fn source_aliases_preserve_priority_and_obey_transport_scope() {
                 .success(),
             "{invalid}"
         );
+    }
+}
+
+#[test]
+fn native_prefix_lists_are_opt_in_scoped_and_covered_by_forwarded_admission() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    let base = r#"database = "registry.redb"
+sources = ["RIPE", "HIDDEN"]
+http_sources = ["RIPE"]
+listen = "127.0.0.1:0"
+http_listen = "127.0.0.1:0"
+http_public_queries = true
+max_connections = 4
+io_timeout_seconds = 5
+max_snapshot_bytes = 65536
+[http_public_policy]
+rate_per_second = 1000
+burst = 100
+"#;
+    fs::write(&config, base).unwrap();
+    for (source, prefix) in [("RIPE", "192.0.2.0/24"), ("HIDDEN", "198.51.100.0/24")] {
+        let fixture = workspace.path().join("routes.rpsl");
+        fs::write(&fixture,format!(
+            "as-set: AS13335:AS-CUST\nmembers: AS13335\nsource: {source}\n\nroute: {prefix}\norigin: AS13335\nsource: {source}\n\nroute6: 2001:db8::/32\norigin: AS13335\nsource: {source}\n\n"
+        )).unwrap();
+        successful(
+            cli(&config)
+                .args(["import", "snapshot", "--source", source, "--file"])
+                .arg(&fixture)
+                .output()
+                .unwrap(),
+        );
+    }
+    let get = |address, path: &str, forwarded: bool| {
+        let client = if forwarded {
+            "X-RIRRd-Client: 192.0.2.1\r\n"
+        } else {
+            ""
+        };
+        whois(
+            address,
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{client}Connection: close\r\n\r\n")
+                .as_bytes(),
+        )
+    };
+    let json = |raw: String| {
+        assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+        serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    {
+        let (_server, address) = Server::start_listener(&config, "GraphQL listening");
+        assert_eq!(
+            json(get(address, "/api/prefix-lists", true)),
+            serde_json::json!({"enabled":false})
+        );
+        assert!(get(address, "/cisco/v4/AS13335", true).starts_with("HTTP/1.1 404"));
+    }
+    fs::write(&config, format!("{base}\n[prefix_lists]\nenabled = true\n")).unwrap();
+    {
+        let (_server, address) = Server::start_listener(&config, "GraphQL listening");
+        let metadata = json(get(address, "/api/prefix-lists", true));
+        assert_eq!(metadata["enabled"], true);
+        assert_eq!(metadata["available_sources"], serde_json::json!(["RIPE"]));
+        assert_eq!(metadata["sources"], serde_json::json!(["RIPE"]));
+        assert_eq!(metadata["vendors"].as_array().unwrap().len(), 19);
+        assert_eq!(
+            json(get(address, "/ui/meta.json", false))["prefix_lists"],
+            true
+        );
+        let hit = get(
+            address,
+            "/json/v4/AS13335_AS-CUST?name=example&sources=ripe",
+            true,
+        );
+        assert!(hit.to_ascii_lowercase().contains("x-rirrd-rpki: disabled"));
+        let hit = json(hit);
+        assert_eq!(hit["example"].as_array().unwrap().len(), 1);
+        assert_eq!(hit["example"][0]["prefix"], "192.0.2.0/24");
+        let six = json(get(address, "/json/v6/AS13335", true));
+        assert_eq!(six["NN"][0]["prefix"], "2001:db8::/32");
+        let cisco = get(address, "/cisco/v4/AS13335", true);
+        assert!(
+            cisco.contains("ip prefix-list NN permit 192.0.2.0/24"),
+            "{cisco}"
+        );
+        assert!(
+            get(address, "/cisco/as-path-in/AS13335:AS-CUST?asn=15169", true).contains("13335")
+        );
+        for path in [
+            "/json/v4/AS13335?sources=HIDDEN",
+            "/cisco/v4/AS13335?name=hello%0D%0Afoo",
+            "/cisco/v4/AS13335?name=a&name=b",
+            "/cisco/v4/AS13335?aggregate=maybe",
+            "/json/v4/AS13335?unknown=option",
+            "/json/as-path-out/AS13335",
+            "/json/as-path-in/AS13335_AS-CUST",
+            "/ext-acl/v6/AS13335",
+        ] {
+            let reply = get(address, path, true);
+            assert!(reply.starts_with("HTTP/1.1 400"), "{path} {reply}");
+            assert!(!reply.contains("198.51.100.0"));
+        }
+        for path in [
+            "/ui/meta.json",
+            "/bad/v4/AS13335",
+            "/json/v4/AS13335/suffix",
+            "/json/v4/AS%2F",
+        ] {
+            assert!(
+                get(address, path, true).starts_with("HTTP/1.1 404"),
+                "{path}"
+            );
+        }
+    }
+    fs::write(
+        &config,
+        format!("{base}\n[prefix_lists]\nenabled=true\nsources=[\"HIDDEN\"]\n"),
+    )
+    .unwrap();
+    let denied = cli(&config).args(["config", "check"]).output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP-visible"));
+}
+
+#[test]
+fn authoritative_rpki_rejects_invalid_batches_but_never_blocks_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("irrd.toml");
+    let feed = dir.path().join("validated.json");
+    let file = dir.path().join("fixture.rpsl");
+    let config = r#"database = "registry.redb"
+sources = ["TEST", "SECOND"]
+authoritative_sources = ["TEST"]
+authoritative_rpki_sources = ["TEST"]
+listen = "127.0.0.1:0"
+http_listen = "127.0.0.1:0"
+http_authoritative_updates = true
+database_cache_mib = 8
+max_connections = 4
+io_timeout_seconds = 2
+max_snapshot_bytes = 65536
+"#;
+    let complete = format!(
+        "{config}\n[rpki]\nexport = '{}'\nreload_seconds = 1\n",
+        feed.display()
+    );
+    for bad in [
+        config.to_owned(),
+        complete.replace("rpki_sources = [\"TEST\"]", "rpki_sources = [\"SECOND\"]"),
+    ] {
+        fs::write(&cfg, bad).unwrap();
+        assert!(
+            !cli(&cfg)
+                .args(["config", "check"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(&cfg, complete).unwrap();
+    let hash = bcrypt::hash_with_salt("test credential", 4, [4; 16]).unwrap();
+    fs::write(&file,format!("mntner: ROOT-MNT\nadmin-c: ADMIN-TEST\nupd-to: noc@example.com\nauth: BCRYPT-PW {hash}\nmnt-by: ROOT-MNT\nsource: TEST\n\ninetnum: 192.0.2.0 - 192.0.2.255\nmnt-by: ROOT-MNT\nsource: TEST\n\ninet6num: 2001:db8::/32\nmnt-by: ROOT-MNT\nsource: TEST\n\naut-num: AS64496\nmnt-by: ROOT-MNT\nsource: TEST\n")).unwrap();
+    successful(
+        cli(&cfg)
+            .args([
+                "import",
+                "snapshot",
+                "--source",
+                "TEST",
+                "--authoritative-restore",
+                "--file",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap(),
+    );
+    let history = || {
+        let out = successful(
+            cli(&cfg)
+                .args(["source", "history", "--source", "TEST"])
+                .output()
+                .unwrap(),
+        );
+        serde_json::from_slice::<Vec<Value>>(&out).unwrap().len()
+    };
+    let submit = |body: &str, delete: bool| {
+        fs::write(&file, body).unwrap();
+        let mut command = cli(&cfg);
+        command
+            .args(["update", "--source", "TEST", "--file"])
+            .arg(&file);
+        if delete {
+            command.arg("--delete");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"test credential\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let v4 = "route: 192.0.2.0/25\norigin: AS64496\nmnt-by: ROOT-MNT\nsource: TEST\n";
+    let v6 = "route6: 2001:db8:1::/48\norigin: AS64496\nmnt-by: ROOT-MNT\nsource: TEST\n";
+    let batch = format!("{v4}\n{v6}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let publish = |time: u64, asn: u32, max: u8| {
+        let data = serde_json::json!({"metadata":{"generated":time},"roas":[
+            {"asn":64496,"prefix":"192.0.2.0/24","maxLength":25,"ta":"test"},
+            {"asn":asn,"prefix":"2001:db8::/40","maxLength":max,"ta":"test"}]});
+        fs::write(&feed, data.to_string()).unwrap();
+    };
+    assert!(!submit(&batch, false).status.success());
+    publish(now - 100000, 64496, 48);
+    assert!(!submit(&batch, false).status.success());
+    for (asn, max) in [(64497, 48), (64496, 47), (0, 48)] {
+        publish(now, asn, max);
+        let failed = submit(&batch, false);
+        assert!(!failed.status.success());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr)
+                .contains("conflicts with the authoritative RPKI policy"),
+            "{failed:?}"
+        );
+        assert_eq!(history(), 0);
+    }
+    publish(now, 64496, 48);
+    successful(submit(&batch, false));
+    assert_eq!(history(), 2);
+    publish(now, 64497, 48);
+    assert!(!submit(v6, false).status.success());
+    fs::remove_file(&feed).unwrap();
+    successful(submit(&batch, true));
+    assert_eq!(history(), 4);
+    publish(now, 64497, 48);
+    let (_server, http) = Server::start_listener(&cfg, "GraphQL listening");
+    let deadline = Instant::now() + IO_DEADLINE;
+    while !whois(
+        http,
+        b"GET /v1/rpki/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .contains("\"available\":true")
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let request = |route: &str| {
+        let body =
+            serde_json::json!({"objects":[{"object_text":route}],"passwords":["test credential"]})
+                .to_string();
+        let raw=whois(http,format!("POST /v1/submit/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes());
+        assert!(!raw.contains("test credential"));
+        serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    assert_eq!(request(v6)["summary"]["failed"], 1);
+    assert_eq!(request(v4)["summary"]["successful_create"], 1);
+    // No covering authorization, unlike the more specific invalid route above.
+    let uncovered = v6.replace("db8:1:", "db8:100:");
+    assert_eq!(request(&uncovered)["summary"]["successful_create"], 1);
+}
+
+#[test]
+fn rov_filter_is_connection_scoped_for_diagnostics_and_reloads_without_irr_writes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    let export = workspace.path().join("validator.json");
+    let base = r#"database = "registry.redb"
+sources = ["TEST"]
+listen = "127.0.0.1:0"
+http_listen = "127.0.0.1:0"
+max_connections = 8
+io_timeout_seconds = 5
+max_snapshot_bytes = 65536
+rpki_rov_filter = true
+"#;
+    fs::write(&config, base).unwrap();
+    let missing = cli(&config).args(["config", "check"]).output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("rpki_rov_filter requires"));
+    fs::write(
+        &config,
+        format!(
+            "{base}\n[rpki]\nexport = {:?}\nreload_seconds = 1\n",
+            export.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let fixture = workspace.path().join("snapshot.rpsl");
+    fs::write(
+        &fixture,
+        concat!(
+            "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: TEST-MNT\nsource: TEST\n\n",
+            "route6: 2001:db8::/32\norigin: AS64496\nsource: TEST\n\n",
+            "as-set: AS-ROOT\nmembers: AS64496\nsource: TEST\n\n",
+            "route-set: RS-DEMO\nmembers: AS64496\nsource: TEST\n\n"
+        ),
+    )
+    .unwrap();
+    successful(
+        cli(&config)
+            .args(["import", "snapshot", "--file"])
+            .arg(fixture)
+            .args(["--source", "TEST"])
+            .output()
+            .unwrap(),
+    );
+    let publish = |asn| {
+        let generated = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let data = serde_json::json!({
+            "metadata":{"generated":generated},
+            "roas":[
+                {"prefix":"192.0.2.0/24","asn":asn,"maxLength":24,"ta":"test"},
+                {"prefix":"2001:db8::/32","asn":asn,"maxLength":48,"ta":"test"}
+            ]
+        });
+        fs::write(
+            &export,
+            format!("{data}{}", if asn == 64496 { "\n" } else { "" }),
+        )
+        .unwrap();
+    };
+    let wait = |ready: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(12);
+        while !ready() {
+            assert!(Instant::now() < until, "RPKI result did not change");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    {
+        let (_server, tcp) = Server::start(&config);
+        assert_eq!(
+            whois(tcp, b"!gAS64496\n"),
+            "F RPKI validation unavailable\n"
+        );
+        publish(64497);
+        wait(&|| whois(tcp, b"!gAS64496\n") == "D\n");
+        let exact = b"!mroute,192.0.2.0/24AS64496\n";
+        for disable in ["!fno-rpki-filter", "!fno-rpki-mode-filter"] {
+            assert_eq!(whois(tcp, exact), "D\n");
+            let command = format!("!!\n{disable}\n!mroute,192.0.2.0/24AS64496\n!q\n");
+            let response = whois(tcp, command.as_bytes());
+            assert!(response.starts_with("C\nA"), "{response}");
+            assert!(response.contains("rpki-ov-state:  invalid"), "{response}");
+            assert_eq!(whois(tcp, exact), "D\n");
+            for query in ["!gAS64496", "!6AS64496", "!a4AS-ROOT", "!iRS-DEMO,1"] {
+                let filtered = whois(tcp, format!("!!\n{disable}\n{query}\n!q\n").as_bytes());
+                assert!(
+                    !filtered.contains("192.0.2.") && !filtered.contains("2001:db8"),
+                    "{query} {filtered}"
+                );
+                assert!(
+                    filtered.starts_with("C\n") && !filtered.contains("F "),
+                    "{query} {filtered}"
+                );
+            }
+        }
+        assert!(!whois(tcp, b"-i mnt-by TEST-MNT\n").contains("192.0.2.0/24"));
+        assert!(
+            whois(tcp, b"!!\n!fno-rpki-filter\n-i mnt-by TEST-MNT\n!q\n").contains("192.0.2.0/24")
+        );
+        publish(64496);
+        wait(&|| whois(tcp, b"!a4AS-ROOT\n").contains("192.0.2.0/24"));
+        assert!(whois(tcp, exact).contains("rpki-ov-state:  valid"));
+        publish(64497);
+        wait(&|| whois(tcp, b"!a4AS-ROOT\n") == "D\n");
+    }
+    {
+        fs::remove_file(&export).unwrap();
+        let (_server, http) = Server::start_listener(&config, "GraphQL listening");
+        let get = |path: &str| {
+            whois(
+                http,
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+        };
+        let whois_origin = "/v1/whois/?q=%21gAS64496";
+        let browse = "/v1/irr/objects?source=TEST&class=route";
+        let readiness = get("/readyz");
+        assert!(readiness.starts_with("HTTP/1.1 503"));
+        assert!(readiness.contains("RPKI validation unavailable"));
+        assert!(get("/metrics").contains("rirrd_ready 0\n"));
+        assert!(get(whois_origin).starts_with("HTTP/1.1 503"));
+        assert!(get(browse).starts_with("HTTP/1.1 503"));
+        assert!(get("/v1/whois/?q=%21fno-rpki-filter").starts_with("HTTP/1.1 400"));
+        publish(64497);
+        wait(&|| get(whois_origin).starts_with("HTTP/1.1 204"));
+        assert!(get("/readyz").starts_with("HTTP/1.1 200"));
+        assert!(get("/metrics").contains("rirrd_ready 1\n"));
+        assert!(get(browse).contains("\"keys\":[]"));
+        publish(64496);
+        wait(&|| get(browse).contains("192.0.2.0/24AS64496"));
     }
 }

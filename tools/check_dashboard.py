@@ -59,7 +59,24 @@ class Browser:
         return result['result'].get('value')
 
     def wait(self,condition):
-        self.js('new Promise((resolve,reject)=>{const end=Date.now()+10000;function check(){if('+condition+'){resolve(true)}else if(Date.now()>end){reject(new Error("UI condition timed out"))}else{setTimeout(check,25)}}check()})')
+        # Page.navigate can return while the old page still owns the runtime.
+        # Only retry lost contexts. Keep one deadline across all navigations.
+        handover = {'Inspected target navigated or closed', 'Cannot find context with specified id',
+                    'Execution context was destroyed.'}
+        end = time.monotonic() + 10
+        while (remaining := int((end - time.monotonic()) * 1000)) > 0:
+            try:
+                self.js('new Promise((resolve,reject)=>{const end=Date.now()+' + str(remaining) +
+                        ';function check(){if(' + condition + '){resolve(true)}else if(Date.now()>end){'
+                        'reject(new Error("UI condition timed out"))}else{setTimeout(check,25)}}check()})')
+                return
+            except RuntimeError as error:
+                detail = error.args[0] if error.args else None
+                if (not isinstance(detail, dict) or detail.get('code') != -32000
+                        or detail.get('message') not in handover):
+                    raise
+                time.sleep(.025)
+        raise RuntimeError('UI condition timed out during navigation')
 
     def close(self):
         try:os.killpg(self.child.pid,signal.SIGTERM)

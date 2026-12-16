@@ -183,10 +183,12 @@ TCP, HTTP and GraphQL. The workflow loads these into a separate candidate databa
 after the original corpus so its unscoped default-source tests remain unchanged.
 
 The [source comparison contract](../../docs/compatibility/QUERY_SOURCE_PARITY.md)
-records the 325 assertions, fixture hashes, formatting allowances and known
-differences. Two assertions deliberately check stricter RIRRd input bounds rather
-than matching upstream acceptance. The JSON report is uploaded by CI; this corpus
-does not establish complete IRRd parity or large-query capacity.
+records the original 325 assertions, fixture hashes, formatting allowances and
+known differences. The current corpus adds 40 HTTP checks for bare IPv4 and
+IPv6 addresses, CIDRs and `-T` filters across the four source selections. Two
+of the 365 assertions check RIRRd's stricter input bounds. CI uploads the JSON
+report. This corpus covers source selection and query results. Large queries
+have separate tests.
 
 `large_query_fixture.py` adds a separate 27,562-object `LARGE` source with 1,300
 child sets, 5,200 origins, 15,600 root prefixes and authorized/unauthorized indirect
@@ -197,3 +199,45 @@ this fixture into the same isolated query candidate and preserves the small JSON
 reports even when a comparison fails. Raw generated fixtures remain outside Git.
 Two additional HTTP checks verify an aggregate GraphQL alias budget rejects the
 whole oversized response and that a subsequent valid origin query recovers.
+
+## Two upstream releases
+
+CI runs the same fixtures in separate jobs against 4.5.4 and
+[4.5.6](https://github.com/irrdnet/irrd/releases/tag/v4.5.6). The default is
+4.5.4 for historical comparisons. To select the newer version, export both
+variables before building, running and comparing. Use a clean, independent
+Compose project and database for each version. The historical project name
+in the workflow is a local namespace on a fresh runner. The installed
+package version is checked in the reference container before any requests.
+
+```sh
+export IRRD_ORACLE_VERSION=4.5.6
+export IRRD_ORACLE_REVISION=9ed2efcd952c34b60cacd4b24c0df06f60774e32
+```
+
+The [wheel pin](oracle_release.py) fixes the SHA-256 and rejects a mismatched
+revision at build time. The newer schema permits null alias values for
+`authoritative`, `rpkiRovFilter`, `scopefilterEnabled`, `localJournalKept`
+and `synchronisedSerials`. RIRRd follows this contract. For 4.5.4 the tests
+require the older error on the reference and a null value on the candidate.
+Those five cases are compatibility checks with a known difference.
+
+## GraphQL schema, values and policy
+
+The [4.5.6 GraphQL comparison](../../docs/compatibility/GRAPHQL_456.md)
+uses `run_graphql_parity.py` to start an isolated reference and a fresh
+candidate with scope, preference and restricted history. It covers every
+RPSL class and checks concrete query results, failures and paging. The
+read-only `compare_graphql_parity.py` accepts `--schema-only` for an
+introspection comparison without loading the synthetic fixture.
+
+## Signed NRTMv4 publications
+
+The [IRRd 4.5.6 interoperability check](NRTMV4_INTEROP.md) runs a disposable
+upstream publisher and verifies the Rust client's snapshot import, delta
+catch-up, signing key rotation, failure recovery and session rollover. It
+uses private loopback and runs independently of the WHOIS stack.
+
+The same lab runs the [downstream client against a Rust publisher](NRTMV4_INTEROP.md)
+with `--rust-publisher`. A separate [public RIPE exercise](NRTMV4_INTEROP.md#repeat-the-public-ripe-test)
+checks the external publication and persisted trust over time.

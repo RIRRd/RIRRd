@@ -13,6 +13,8 @@ use crate::rpsl::{
     parse,
 };
 
+pub(crate) mod key_cert;
+
 const MAX_MAINTAINERS: usize = 64;
 const ROUTE_OPTIONAL: &[&str] = &[
     "descr",
@@ -70,6 +72,12 @@ struct Attribute<'a> {
 /// Validate a new or replacement authoritative object.
 pub fn validate(object: &Object) -> Result<()> {
     let (required, optional): (&[&str], &[&str]) = match object.class.as_str() {
+        "key-cert" => (
+            &["key-cert", "certif", "mnt-by", "source"],
+            &[
+                "method", "owner", "fingerpr", "remarks", "admin-c", "tech-c", "notify", "changed",
+            ],
+        ),
         "person" => (
             &[
                 "person", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
@@ -226,6 +234,9 @@ pub fn validate(object: &Object) -> Result<()> {
             && matches!(
                 name,
                 "person"
+                    | "key-cert"
+                    | "method"
+                    | "fingerpr"
                     | "as-block"
                     | "domain"
                     | "refer"
@@ -263,6 +274,9 @@ pub fn validate(object: &Object) -> Result<()> {
         }
         match name {
             "mnt-by" => {} // Validate the full list after collecting all occurrences.
+            // A blank certif line separates armor headers from the payload.
+            // Key material is verified only after maintainer authorization.
+            "certif" => {}
             "inet6num" => {
                 // Allocation prefixes share the pinned IPv6 syntax, but may
                 // include ::/0 or ::/128: route-only prohibitions do not apply.
@@ -465,6 +479,25 @@ pub fn contacts(object: &Object) -> Result<Vec<String>> {
         }
     }
     Ok(contacts)
+}
+
+/// Extract individual notification recipients without ever treating a folded
+/// or otherwise malformed value as a list of additional addresses.
+pub(crate) fn notice_addresses(object: &Object, name: &str) -> Result<Vec<String>> {
+    let mut recipients = Vec::new();
+    for field in attributes(object)?
+        .iter()
+        .filter(|field| field.name == name)
+    {
+        let address =
+            scalar(field).ok_or_else(|| anyhow!("ambiguous stored notification address"))?;
+        ensure!(
+            !field.raw.contains('\n') && valid_email(address) && recipients.len() < 64,
+            "invalid or excessive stored notification addresses"
+        );
+        recipients.push(address.to_string());
+    }
+    Ok(recipients)
 }
 
 fn attributes(object: &Object) -> Result<Vec<Attribute<'_>>> {
@@ -686,7 +719,7 @@ fn generic_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn valid_name(value: &str) -> bool {
+pub(crate) fn valid_name(value: &str) -> bool {
     valid_name_with_prefix(value, None)
 }
 
@@ -779,7 +812,7 @@ fn valid_geofeed(value: &str) -> bool {
     true
 }
 
-fn valid_email(value: &str) -> bool {
+pub(crate) fn valid_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };

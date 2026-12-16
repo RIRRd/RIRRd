@@ -1,4 +1,8 @@
-//! Decode the supported password-authenticated IRRd HTTP submission shape.
+//! Decode private IRRd HTTP submissions with mutually exclusive proofs.
+
+#[path = "submission_operator.rs"]
+mod operator;
+pub(crate) use operator::{Approval, Operator, load_hash, load_operator};
 
 use std::{collections::HashSet, future::poll_fn, pin::Pin, sync::Arc, time::Duration};
 
@@ -31,6 +35,8 @@ pub struct Submission {
     pub source: String,
     pub changes: Vec<Change>,
     pub passwords: Zeroizing<Vec<String>>,
+    api_key: Option<Zeroizing<String>>,
+    operator: Option<Zeroizing<String>>,
 }
 
 struct SecretText(Zeroizing<String>);
@@ -80,7 +86,7 @@ enum AttributeValue {
 /// Decode one HTTP request. POST means upsert and DELETE means delete every
 /// supplied object. The caller owns the raw request bytes and must limit and
 /// protect them before calling this function.
-pub fn decode(body: &[u8], delete: bool) -> Result<Submission> {
+fn decode_http(body: &[u8], delete: bool, accounts: bool, operator: bool) -> Result<Submission> {
     ensure!(
         body.len() <= MAX_BODY_BYTES,
         "HTTP submission exceeds byte limit"
@@ -88,14 +94,29 @@ pub fn decode(body: &[u8], delete: bool) -> Result<Submission> {
     let wire: WireSubmission =
         serde_json::from_slice(body).map_err(|_| anyhow!("invalid HTTP submission JSON"))?;
     ensure!(
-        wire.override_password.is_none() && wire.api_keys.is_empty(),
-        "override and API key authentication are unsupported"
+        (wire.override_password.is_none()
+            || (operator && wire.passwords.is_empty() && wire.api_keys.is_empty()))
+            && wire.api_keys.len() <= usize::from(accounts)
+            && (wire.api_keys.is_empty() || wire.passwords.is_empty()),
+        "invalid or mixed HTTP submission credentials"
     );
     ensure!(
         (1..=MAX_CHANGES).contains(&wire.objects.len()),
         "invalid number of HTTP submission objects"
     );
-    let passwords = collect_passwords(wire.passwords)?;
+    let api_key = wire.api_keys.into_iter().next().map(|secret| secret.0);
+    let operator = wire.override_password.map(|secret| secret.0);
+    let passwords = if operator.is_some() {
+        Zeroizing::new(Vec::new())
+    } else if let Some(token) = &api_key {
+        ensure!(
+            crate::accounts::valid_token(token),
+            "invalid HTTP submission token"
+        );
+        Zeroizing::new(Vec::new())
+    } else {
+        collect_passwords(wire.passwords)?
+    };
     let mut changes = Vec::with_capacity(wire.objects.len());
     let mut source = None;
     for (index, input) in wire.objects.into_iter().enumerate() {
@@ -126,6 +147,8 @@ pub fn decode(body: &[u8], delete: bool) -> Result<Submission> {
         source: source.context("HTTP submission has no source")?,
         changes,
         passwords,
+        api_key,
+        operator,
     })
 }
 
@@ -232,7 +255,7 @@ fn append_value(output: &mut String, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn inline_metadata(line: &str) -> bool {
+pub(crate) fn inline_metadata(line: &str) -> bool {
     let line = line.trim_ascii_start();
     let line = line.strip_prefix('+').map_or(line, str::trim_ascii_start);
     line.split_once(':').is_some_and(|(name, _)| {
@@ -261,9 +284,73 @@ pub fn router(store: Arc<Store>, sources: HashSet<String>, timeout: Duration) ->
         body_slots: Arc::new(Semaphore::new(MAX_BODY_READERS)),
         write_slot: Arc::new(Semaphore::new(1)),
     };
-    Router::new()
-        .route("/v1/submit/", post(submit).delete(submit))
-        .with_state(state)
+    let mut routes = Router::new().route("/v1/submit/", post(submit).delete(submit));
+    if state.store.suspension_enabled() {
+        routes = routes.route("/v1/suspension/", post(suspension).delete(suspension));
+    }
+    routes.with_state(state)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuspensionBatch {
+    #[serde(rename = "override")]
+    password: SecretText,
+    objects: Vec<crate::storage::suspension::Request>,
+}
+
+async fn suspension(State(state): State<HttpState>, request: Request) -> Response {
+    if !operator::direct(&request) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(body_slot) = state.body_slots.try_acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let body = match tokio::time::timeout(state.timeout, read_body(request.into_body())).await {
+        Ok(Ok(data)) => data,
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    let Ok(batch) = serde_json::from_slice::<SuspensionBatch>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    drop(body);
+    drop(body_slot);
+    if !(1..=32).contains(&batch.objects.len())
+        || batch.objects.iter().any(|obj| {
+            obj.mntner.len() > 255 || !state.sources.contains(&obj.source.to_ascii_uppercase())
+        })
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(slot) = state.write_slot.try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let store = state.store.clone();
+    let password = batch.password;
+    let slot = match tokio::task::spawn_blocking(move || {
+        let approved = store.check_suspension_password(&password.0)
+            && store.operator().is_none_or(|op| !op.matches(&password.0));
+        (slot, approved)
+    })
+    .await
+    {
+        Ok((slot, true)) => slot,
+        Ok((_, false)) => return StatusCode::FORBIDDEN.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let count = batch.objects.len();
+    let gate = state.store.query_gate().clone().write_owned().await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        state.store.change_suspension(&batch.objects, &gate)
+    })
+    .await;
+    match result {
+        Ok(Ok(objects))=>Json(json!({"summary":{"objects_found":count,"successful":count,"failed":0},"objects":objects})).into_response(),
+        Ok(Err(_))=>(StatusCode::CONFLICT,Json(json!({"summary":{"objects_found":count,"successful":0,"failed":count},"objects":[],"error":"suspension batch rejected"}))).into_response(),
+        Err(_)=>StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn submit(State(state): State<HttpState>, request: Request) -> Response {
@@ -271,12 +358,13 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let delete = request.method() == Method::DELETE;
+    let operator = state.store.operator().is_some() && operator::direct(&request);
     let body = match tokio::time::timeout(state.timeout, read_body(request.into_body())).await {
         Ok(Ok(body)) => body,
         Ok(Err(status)) => return status.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    let submission = decode(&body, delete);
+    let submission = decode_http(&body, delete, state.store.accounts_enabled(), operator);
     drop(body);
     drop(body_slot);
     let Ok(submission) = submission else {
@@ -296,18 +384,58 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
     let Ok(slot) = state.write_slot.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Validate the high-cost proof on a blocking worker before taking the
+    // registry lock. Keep admission bounded even if the caller disconnects.
+    let (slot, approval) = if let Some(password) = submission.operator {
+        let store = state.store.clone();
+        let source = submission.source.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            (slot, Approval::authenticate(&store, source, password))
+        })
+        .await;
+        match checked {
+            Ok((slot, Some(proof))) => (slot, Some(proof)),
+            Ok((_, None)) => {
+                tracing::warn!(source=%submission.source, "authoritative override authentication rejected");
+                return report(identities, delete, None);
+            }
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        (slot, None)
+    };
     // Never occupy a blocking worker while waiting for a coherent query view.
     // With a one-worker pool, a reader may own that view while its actual lookup
     // is queued for the same worker. Acquire asynchronously before enqueueing.
     let gate = Arc::clone(state.store.query_gate()).write_owned().await;
     let result = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        state.store.apply_authoritative_report_with_guard(
-            &submission.source,
-            submission.changes,
-            &submission.passwords,
-            &gate,
-        )
+        if let Some(proof) = approval {
+            let result = state.store.apply_operator_with_guard(
+                &submission.source,
+                submission.changes,
+                proof,
+                &gate,
+            );
+            if result.is_err() {
+                tracing::warn!(source=%submission.source, "authoritative override write rejected");
+            }
+            result
+        } else if let Some(token) = submission.api_key {
+            state.store.apply_token_report_with_guard(
+                &submission.source,
+                submission.changes,
+                &token,
+                &gate,
+            )
+        } else {
+            state.store.apply_authoritative_report_with_guard(
+                &submission.source,
+                submission.changes,
+                &submission.passwords,
+                &gate,
+            )
+        }
     })
     .await;
     match result {
@@ -409,7 +537,7 @@ mod tests {
     }
 
     fn run(body: &Value, delete: bool) -> Result<Submission> {
-        decode(&serde_json::to_vec(body)?, delete)
+        decode_http(&serde_json::to_vec(body)?, delete, false, false)
     }
 
     fn rejected(body: &Value, delete: bool) -> String {
@@ -551,6 +679,27 @@ mod tests {
     }
 
     #[test]
+    fn scoped_api_token_requires_explicit_enablement_and_no_other_credential() -> Result<()> {
+        let key = format!("{}-0000-4000-8000-{}", "0".repeat(8), "0".repeat(12));
+        let mut input = json!({"objects":[contact("TEST")],"api_keys":[key]});
+        assert!(decode_http(&serde_json::to_vec(&input)?, false, false, false).is_err());
+        let parsed = decode_http(&serde_json::to_vec(&input)?, false, true, false)?;
+        assert!(parsed.passwords.is_empty());
+        assert!(parsed.api_key.is_some());
+        for (field, value) in [
+            ("passwords", json!(["synthetic"])),
+            ("override", json!("synthetic")),
+            ("api_keys", json!([key, key])),
+            ("api_keys", json!(["invalid"])),
+        ] {
+            input[field] = value;
+            assert!(decode_http(&serde_json::to_vec(&input)?, false, true, false).is_err());
+            input.as_object_mut().unwrap().remove(field);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unsupported_credentials_and_size_limits_with_redacted_errors() {
         for (field, value) in [
             ("override", json!("sensitive override")),
@@ -576,12 +725,18 @@ mod tests {
         assert!(rejected(&body(vec![contact("TEST"); MAX_CHANGES + 1]), false).contains("number"));
         let oversized = vec![b' '; MAX_BODY_BYTES + 1];
         assert_eq!(
-            decode(&oversized, false).err().unwrap().to_string(),
+            decode_http(&oversized, false, false, false)
+                .err()
+                .unwrap()
+                .to_string(),
             "HTTP submission exceeds byte limit"
         );
         let malformed = b"{\"passwords\":[\"sensitive-token\"],\"objects\":[";
         assert_eq!(
-            decode(malformed, false).err().unwrap().to_string(),
+            decode_http(malformed, false, false, false)
+                .err()
+                .unwrap()
+                .to_string(),
             "invalid HTTP submission JSON"
         );
     }

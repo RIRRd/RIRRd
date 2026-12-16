@@ -22,13 +22,25 @@ permissions:
 jobs:
   whois:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '4.5.4'
+            revision: 8e8080dab744a348b7d0e6efcb53f403301dd075
+          - version: '4.5.6'
+            revision: 9ed2efcd952c34b60cacd4b24c0df06f60774e32
+    env:
+      IRRD_ORACLE_VERSION: ${{ matrix.version }}
+      IRRD_ORACLE_REVISION: ${{ matrix.revision }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo +stable build --locked --release
       - name: Start pinned upstream
         run: |
           docker compose -p irrd-454-oracle -f tools/oracle/compose.yaml up --build -d --wait --wait-timeout 120
+          docker compose -p irrd-454-oracle -f tools/oracle/compose.yaml exec -T reference python -c 'from importlib.metadata import version; import sys; assert version("irrd")==sys.argv[1]' "$IRRD_ORACLE_VERSION"
           curl --silent --show-error --fail --max-time 3 --retry 10 --retry-max-time 25 --retry-all-errors --retry-delay 1 'http://127.0.0.1:8000/v1/whois/?q=%21maut-num%2CAS64496' >/dev/null
           # The pinned daemon starts HTTP after the preload manager. Reload after both listeners have subscribed.
           docker compose -p irrd-454-oracle -f tools/oracle/compose.yaml exec -T redis redis-cli PUBLISH irrd-preload-reload-channel unknown-classes-changed-preload-all
@@ -61,7 +73,7 @@ jobs:
           "$bin" --config "$config" server 2>"$RUNNER_TEMP/irrd-candidate.log" &
           candidate_pid=$!
           trap 'kill "$candidate_pid" 2>/dev/null || true; wait "$candidate_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..50}; do
+          for _ in {1..50}; do
             if grep -q 'WHOIS listening' "$RUNNER_TEMP/irrd-candidate.log" && grep -q 'GraphQL listening' "$RUNNER_TEMP/irrd-candidate.log"; then
               break
             fi
@@ -114,7 +126,7 @@ jobs:
           "$bin" --config "$config" server 2>"$RUNNER_TEMP/irrd-query-scope.log" &
           candidate_pid=$!
           trap 'kill "$candidate_pid" 2>/dev/null || true; wait "$candidate_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..50}; do
+          for _ in {1..50}; do
             if grep -q 'WHOIS listening' "$RUNNER_TEMP/irrd-query-scope.log" && grep -q 'GraphQL listening' "$RUNNER_TEMP/irrd-query-scope.log"; then
               break
             fi
@@ -124,15 +136,34 @@ jobs:
           python3 tools/oracle/compare_source_aliases.py --report "$RUNNER_TEMP/source-aliases.json"
           python3 tools/oracle/compare_query_scope.py --report "$RUNNER_TEMP/query-scope.json"
           python3 tools/oracle/compare_large_queries.py --report "$RUNNER_TEMP/large-queries.json"
+      - name: Compare public key metadata in an isolated keyring
+        run: python3 tools/oracle/check_key_cert.py
+      - name: Check offline signatures, scoped authorization and public route projections
+        run: |
+          python3 -B tools/oracle/check_account_migration.py --version "$IRRD_ORACLE_VERSION" --image irrd-454-oracle-reference:latest
+          for checker in check_signed_cli check_account_tokens check_mail_intake check_projection; do
+            python3 "tools/oracle/$checker.py" --binary target/release/rust-irrd --image irrd-454-oracle-reference:latest
+          done
+      - name: Verify both NRTMv4 directions and GraphQL wire compatibility
+        if: matrix.version == '4.5.6'
+        run: |
+          image=irrd-454-oracle-reference:latest
+          binary=target/release/rust-irrd
+          python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary"
+          python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary" --rust-publisher
+          python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary" --suspension
+          python3 tools/oracle/run_graphql_parity.py --reference-image "$image" --binary "$binary" --report "$RUNNER_TEMP/graphql-456.json"
+          cmp docs/compatibility/GRAPHQL_456.json "$RUNNER_TEMP/graphql-456.json"
       - name: Upload source comparison report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: source-query-parity
+          name: source-query-parity-${{ matrix.version }}
           path: |
             ${{ runner.temp }}/source-aliases.json
             ${{ runner.temp }}/query-scope.json
             ${{ runner.temp }}/large-queries.json
+            ${{ runner.temp }}/graphql-456.json
           retention-days: 14
           if-no-files-found: ignore
       - name: Print oracle logs on failure

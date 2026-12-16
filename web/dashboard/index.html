@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#f4f8f7">
+  <meta name="theme-color" content="#0b1324">
   <title>RIRRd Console</title>
   <link rel="icon" href="mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
@@ -14,12 +14,15 @@
 <a class="skip" href="#main">Skip to content</a>
 <aside class="sidebar">
   <a class="brand" href="#overview"><img class="logo" src="mark.svg" alt="" width="38" height="38"><span>RIRRd<small id="brand-caption">Instance console</small></span></a>
-  <p class="nav-label">Registry</p>
-  <nav aria-label="Console">
+  <p class="nav-label">Workspace</p>
+  <button id="toggle-menu" class="secondary" aria-expanded="false" aria-controls="console-nav" type="button"><svg class="symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>Menu</button>
+  <nav aria-label="Console" id="console-nav">
     <a href="#overview" data-page="overview"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Overview</a>
     <a href="#query" data-page="query"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>Registry explorer</a>
     <a href="#sources" data-page="sources"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg>Sources</a>
-    <span class="nav-label nav-divider">Tools &amp; operations</span>
+    <a id="validation-link" href="#validation" data-page="validation" hidden><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6zM8 12l3 3 5-6"/></svg>Validation</a>
+    <span class="nav-label nav-divider">Tools</span>
+    <a id="filters-link" href="#filters" data-page="filters" hidden><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg>Filter builder</a>
     <a href="#api" data-page="api"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 3l-4 18"/></svg>API &amp; commands</a>
     <a href="#connect" data-page="connect"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="6" rx="1.5"/><rect x="2" y="16" width="8" height="5" rx="1.5"/><rect x="14" y="16" width="8" height="5" rx="1.5"/><path d="M12 9v4H6v3m6-3h6v3"/></svg>BIRD &amp; FRR</a>
     <a href="#system" data-page="system"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 19h18M5 15v-4m7 4V4m7 11V8"/></svg>Resource usage</a>
@@ -27,27 +30,65 @@
   <div class="sidebar-bottom"><a id="community-link" href="/" hidden>Community network</a><p id="instance-label">Independent RIRRd instance</p><small>MIT licensed · AI-assisted development</small></div>
 </aside>
 <div class="workspace">
-  <header class="topbar"><a class="mobile-brand" href="#overview">RIRRd</a><span id="breadcrumb">Overview</span><div class="top-actions"><span id="mode-badge" class="badge">Connecting</span><button id="refresh" class="secondary" type="button">Refresh</button></div></header>
+  <header class="topbar"><a class="mobile-brand" href="#overview">RIRRd</a><span class="top-location"><span>Console</span><span id="breadcrumb">Overview</span></span><div class="top-actions"><button id="theme-switch" type="button" class="secondary icon-button" aria-label="Use light theme"><svg class="symbol sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg><svg class="symbol moon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg></button><span id="mode-badge" class="badge">Connecting</span><button id="refresh" class="secondary" type="button">Refresh</button></div></header>
   <main id="main" tabindex="-1">
     <p id="mode-notice" class="notice" role="status">Connecting to this instance…</p>
     <section id="page-overview" class="page">
-      <div class="page-heading"><div><p class="eyebrow">Registry overview</p><h1 id="node-name">Routing registry</h1><p id="node-description" class="muted">A lightweight Internet Routing Registry.</p></div><a class="button" href="#query">Explore registry</a></div>
+      <div class="registry-hero">
+        <svg viewBox="0 0 460 244" preserveAspectRatio="xMidYMid slice" class="orbit" aria-hidden="true" focusable="false">
+          <defs>
+            <radialGradient id="sea" fx=".28" fy=".18"><stop stop-color="#153c58"/><stop offset="1" stop-color="#0c1b33"/></radialGradient>
+            <linearGradient id="arc" x1="0" x2="1" y1="0" y2=".5"><stop stop-color="#66f5d9"/><stop offset="1" stop-color="#8c9eff"/></linearGradient>
+            <pattern id="stars" width="19" height="19" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".7" fill="#92b1dd" opacity=".35"/></pattern>
+            <pattern id="land" width="5.2" height="5.2" patternUnits="userSpaceOnUse"><circle cx="1.6" cy="1.6" r="1.22" fill="#639bb9"/></pattern>
+            <clipPath id="earth"><circle cx="261" cy="180" r="151"/></clipPath>
+          </defs>
+          <path fill="url(#stars)" d="M0 0h460v244H0z"/>
+          <g fill="none" stroke="#7aaef5" stroke-opacity=".24"><circle cx="261" cy="180" r="168" stroke-dasharray="2 6"/><circle cx="261" cy="180" r="206"/><ellipse cx="261" cy="170" rx="244" ry="70" transform="rotate(-22 261 170)"/></g>
+          <circle cx="261" cy="180" r="151" stroke="#4779a3" fill="url(#sea)"/>
+          <g clip-path="url(#earth)">
+            <g fill="none" stroke="#75bdcf" stroke-opacity=".14">
+              <ellipse cx="261" cy="180" rx="69" ry="151"/><ellipse cx="261" cy="180" rx="126" ry="151"/>
+              <path d="M261 29v302M110 180h302M120 126q140 27 282 0M120 234q140-27 282 0M151 75q110 27 220 0"/>
+            </g>
+            <path fill="url(#land)" d="M116 139l13-27 15-20 7 5 25-18 17 9-11 19 8 11-8 9-14-5-11 5-6 21-12 8 2 20 11 14-14 1-17-18zM154 194l13-6 18 10 12 2 9 16-15 20-2 25-26-2 1-22-12-10zM188 59l30-16 19 8-2 14-19 20-12-14-13 4zM237 134l-5-8 5-11 12 5 6-8-5-13 17-11 14 5-5 16 12-6 8-21 29-7 6 5 13-8 28 9 22 24 18 29-7 32-17 7-7 24-11-6-8-18-19 12-7 15-12-10-11-24-9 10-12-9-7-17-8-4-7 6-13-16-9-6-7 7-6-6-4 9-14-2z M230 109l2-10 6 6-3 8zM220 160l11-14 12-2 11 5 12-2 9 8 11 21 13 4-13 14-6 28-15 17-13-11 1-20-7-14-2-11-16-1-12-10zM287 229l7-11 4 8-8 12z"/>
+          </g>
+          <g fill="none" stroke="url(#arc)" stroke-width="1.5">
+            <path d="M151 142Q184 54 256 119Q315 60 367 141M256 119Q224 156 262 195Q317 216 367 141M151 142Q192 178 173 215" />
+            <path d="M151 142Q217 13 367 141M256 119Q332 119 340 182M173 215Q208 150 262 195" stroke-dasharray="4 5" opacity=".7"/>
+          </g>
+          <g fill="#64f4d6" stroke="#133d53" stroke-width="2">
+            <circle cx="151" cy="142" r="5"/><circle cx="256" cy="119" r="6"/><circle cx="173" cy="215" r="4"/>
+            <circle cx="367" cy="141" r="5" fill="#b1c3ff"/><circle cx="340" cy="182" r="4" fill="#b1c3ff"/><circle cx="262" cy="195" r="5"/>
+          </g>
+          <g stroke="#7aefdc" fill="none"><circle cx="256" cy="119" r="10"/><circle cx="256" cy="119" r="17" opacity=".38"/><circle cx="151" cy="142" r="9" opacity=".6"/></g>
+        </svg>
+        <div class="hero-text"><p class="eyebrow">Routing registry</p><h1 id="node-name">Routing registry</h1><p id="node-description" class="muted">A lightweight Internet Routing Registry.</p>
+          <form id="quick-search" role="search">
+            <label for="lookup" class="visually-hidden">Search the registry</label><svg class="symbol" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/></svg>
+            <input id="lookup" placeholder="Search ASN, AS-set, IP or prefix" type="search" maxlength="256" autocomplete="off" spellcheck="false" required>
+            <button type="submit" disabled id="lookup-submit" aria-label="Search registry">Search <svg class="symbol" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+          </form>
+          <div class="lookup-examples"><span>Try</span><button type="button" data-example="AS13335">AS13335</button><button type="button" data-example="AS-RIPENCC">AS-RIPENCC</button><button type="button" data-example="1.0.0.0/24">1.0.0.0/24</button></div>
+        </div>
+      </div>
       <div class="metrics" id="overview-metrics">
-        <article class="metric-total"><span>Registry objects</span><strong id="live-objects">—</strong><small>RPSL records in this database</small></article>
-        <article><span>IPv4 routes</span><strong id="count-route">—</strong><small>route objects</small></article>
-        <article><span>IPv6 routes</span><strong id="count-route6">—</strong><small>route6 objects</small></article>
-        <article><span>AS-sets</span><strong id="count-as-set">—</strong><small>Nested membership supported</small></article>
-        <article><span>Sources</span><strong id="source-count">—</strong><small id="source-summary">Checking freshness</small></article>
+        <article class="metric-total"><span><svg class="symbol" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>Registry objects</span><strong id="live-objects">—</strong><small>Stored RPSL records</small></article>
+        <article><span><svg class="symbol" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>IPv4 routes</span><strong id="count-route">—</strong><small>Registered routes</small></article>
+        <article><span><svg class="symbol" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10"/></svg>IPv6 routes</span><strong id="count-route6">—</strong><small>Registered routes</small></article>
+        <article><span><svg class="symbol" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="M12 8v4H5v3m7-3h7v3"/></svg>AS-sets</span><strong id="count-as-set">—</strong><small>Registered sets</small></article>
+        <article><span><svg class="symbol" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></svg>Sources</span><strong id="source-count">—</strong><small id="source-summary">Checking freshness</small></article>
       </div>
       <div class="two-column overview-tools">
-        <article class="panel"><div class="panel-heading"><h2>Start with a query</h2><a href="#query">All queries</a></div><div class="task-list">
-          <button data-task="origin4" type="button"><strong>All IPv4 prefixes for an ASN</strong><span>Get the registered IPv4 routes for an ASN</span></button>
-          <button data-task="origin6" type="button"><strong>All IPv6 prefixes for an ASN</strong><span>Get the registered IPv6 routes for an ASN</span></button>
-          <button data-task="recursive" type="button"><strong>All ASNs in an AS-set</strong><span>Expand nested AS-set membership</span></button>
-          <button data-task="set4" type="button"><strong>Prefixes from an AS-set</strong><span>Resolve members to originated prefixes</span></button>
+        <article class="panel"><div class="panel-heading"><h2>Quick queries</h2><a href="#query">Open explorer &#8599;</a></div><div class="task-list">
+          <button data-task="origin4" type="button"><strong>All IPv4 prefixes for an ASN</strong><span>!g</span></button>
+          <button data-task="origin6" type="button"><strong>All IPv6 prefixes for an ASN</strong><span>!6</span></button>
+          <button data-task="recursive" type="button"><strong>All ASNs in an AS-set</strong><span>!i</span></button>
+          <button data-task="set4" type="button"><strong>Prefixes from an AS-set</strong><span>!a4</span></button>
         </div></article>
-        <article class="panel"><div class="panel-heading"><h2>Source freshness</h2><a href="#sources">View sources</a></div><p id="freshness-summary">Reading source status…</p><div id="overview-sources" class="source-chips"></div><p id="live-observed" class="fine">Current counts are loading.</p></article>
+        <article class="panel"><div class="panel-heading"><h2>Source freshness</h2><a href="#sources">View all &#8599;</a></div><div id="health-strip" aria-hidden="true"></div><p id="freshness-summary">Reading source status…</p><div id="overview-sources" class="source-chips"></div><p id="live-observed" class="fine">Current counts are loading.</p><p id="refresh-observed" class="fine" aria-live="polite" hidden></p></article>
       </div>
+      <a class="panel validation-card" id="overview-validation" href="#validation" hidden><span><strong>RPKI validation</strong><span id="validation-brief">Waiting for validation status</span></span><span>Inspect &#8599;</span></a>
       <section id="overview-history" class="history-section" hidden><div class="panel-heading"><h2>Node activity</h2><div class="history-controls"><label>Show<select id="history-scope" data-history-scope><option value="run" selected>Current daemon run</option><option value="all">All recorded runs</option></select></label><label>Time range<select id="history-range" data-history-range><option value="3600" selected>Last hour</option><option value="21600">Last 6 hours</option><option value="86400">Last 24 hours</option></select></label></div></div><p id="history-note" class="fine"></p><div class="two-column"><article class="panel"><h2>HTTP queries per second</h2><div id="query-chart" class="chart"><p class="chart-empty">Loading measured data…</p></div></article><article class="panel"><h2>Response time · p95</h2><div id="latency-chart" class="chart"><p class="chart-empty">Loading measured data…</p></div></article></div></section>
       <article id="http-admission" class="panel" hidden><h2>Request handling</h2><div id="http-admission-metrics" class="mini-metrics"></div><p id="http-admission-note" class="fine">Counters cover requests forwarded to the Rust service since it started. Requests rejected by the reverse proxy are excluded. Successful handler latency excludes rejections, TLS and network delivery. No query-result cache is used.</p></article>
       <article class="panel"><div class="panel-heading"><h2>Objects by source</h2><span class="fine">Current committed counts</span></div><div id="source-chart" class="chart"><p class="chart-empty">Loading measured data…</p></div></article>
@@ -69,8 +110,54 @@
         <div class="inline-command"><div><span class="eyebrow">Equivalent HTTP request</span><pre id="query-command">Choose a query to see its command.</pre></div><button id="copy-command" class="secondary" type="button">Copy command</button></div>
       </article>
       <article class="panel"><div class="panel-heading"><div><h2>Results <span id="result-count" class="count-tag"></span></h2><p id="query-status" role="status" aria-live="polite">Choose an example above, or enter your own query.</p></div><div class="quick-actions" role="group" aria-label="Complete query result"><button id="copy-result" class="secondary" type="button" disabled>Copy results</button><button id="download-result" class="secondary" type="button" disabled>Download complete</button></div></div><p id="result-preview-note" class="fine" hidden></p><pre id="query-result" class="result" tabindex="0" aria-describedby="result-preview-note">No query submitted.</pre><p class="fine">Large responses show a preview of at most 1,000 items or 64 KiB. Downloads retain the complete original response. Expansion has service limits; an error or timeout is not an empty routing policy.</p></article>
+      <article id="rpki-panel" class="panel" hidden>
+        <div class="panel-heading"><div><h2>RPKI validation</h2><p id="rpki-summary" class="muted" role="status"></p></div></div>
+        <details id="rpki-sync" hidden>
+          <summary id="rpki-sync-label">Repository status</summary>
+          <p class="fine" id="rpki-sync-description"></p>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Repositories that did not sync">
+            <table><thead><tr><th>Repository host</th><th>Last method</th><th>Reason</th></tr></thead><tbody id="rpki-sync-rows"></tbody></table>
+          </div>
+        </details>
+        <form id="rpki-form" class="form-grid">
+          <div><label for="rpki-prefix">Route prefix</label><input id="rpki-prefix" placeholder="192.0.2.0/24" maxlength="64" autocomplete="off" spellcheck="false"></div>
+          <div><label for="rpki-asn">Origin ASN</label><input id="rpki-asn" placeholder="AS64496" required maxlength="12" autocomplete="off" spellcheck="false"></div>
+          <button type="submit" id="rpki-submit">Check origin</button>
+        </form>
+        <p class="fine">Leave the prefix blank to browse authorized prefixes and AS provider authorizations (ASPAs).</p>
+        <p id="rpki-result" role="status" aria-live="polite"></p>
+        <div class="table-wrap" id="rpki-cover" hidden>
+          <table><thead><tr><th id="rpki-column">Prefix</th><th>Origin</th><th>Max length</th><th>Expires</th><th>Trust anchor</th></tr></thead><tbody id="rpki-rows"></tbody></table>
+        </div>
+        <div id="rpki-pages" hidden>
+          <button type="button" class="secondary" id="rpki-prev">Previous page</button>
+          <button type="button" class="secondary" id="rpki-next">Next page</button>
+        </div>
+      </article>
     </section>
 
+    <section id="page-validation" class="page" hidden>
+      <div class="page-heading"><div><p class="eyebrow">Routing security</p><h1>Validation</h1><p class="muted" id="validation-intro">Check origin permissions and provider authorizations.</p></div></div>
+      <article id="anchor-panel" class="panel" hidden>
+        <div class="panel-heading"><h2>Trust anchors</h2><span class="fine">Validated route origin payloads</span></div>
+        <div id="anchor-counts"></div><p class="fine" id="validation-expiry"></p>
+      </article>
+      <div id="validation-workspace"></div>
+      <article class="panel" id="bgp-observations" hidden>
+        <div class="panel-heading"><h2>Collector observations</h2><span class="badge neutral">Receive only</span></div>
+        <p class="fine" id="bgp-sessions" role="status">Reading collector status</p>
+        <form id="bgp-form" class="form-row">
+          <div class="grow"><label for="bgp-key">Origin ASN or exact prefix</label>
+          <input id="bgp-key" placeholder="AS64496 or 192.0.2.0/24" required maxlength="50" autocomplete="off" spellcheck="false"></div>
+          <button type="submit">Find observations</button>
+        </form>
+        <p id="bgp-note" class="fine" role="status">Results reflect this node's current BGP sessions. They do not represent a global routing table.</p>
+        <div class="table-wrap" id="bgp-results" hidden>
+          <table><thead><tr><th>Collector</th><th>Prefix</th><th>AS path</th><th>Origin</th><th>RPKI</th><th>Adjacent AS listed in ASPA</th></tr></thead><tbody id="bgp-rows"></tbody></table>
+        </div>
+        <p class="fine">The ASPA column shows whether the origin lists its adjacent AS as a provider. This checks one pair. It cannot establish the relationship or validate the whole path.</p>
+      </article>
+    </section>
     <section id="page-sources" class="page" hidden>
       <div class="page-heading"><div><p class="eyebrow">Mirror coverage</p><h1>Sources &amp; objects</h1><p class="muted">Current counts, update mode and per-source publication details.</p></div></div>
       <article class="panel"><div class="panel-heading source-toolbar"><input id="source-search" aria-label="Filter sources" placeholder="Filter sources…" type="search"><span id="sources-state" class="muted"></span></div><div class="table-scroll" tabindex="0" role="region" aria-label="Source counts and update status"><table><thead><tr><th>Source</th><th>Current objects</th><th>IPv4 routes</th><th>IPv6 routes</th><th>AS-sets</th><th>Update mode</th><th>Last check</th></tr></thead><tbody id="source-rows"></tbody></table></div></article>
@@ -84,6 +171,34 @@
       <article class="panel"><div class="panel-heading"><h2>GraphQL workbench</h2><button id="load-schema" class="secondary" type="button">Inspect schema</button></div><form id="graphql-form"><label for="graphql-query">Read-only GraphQL query</label><textarea id="graphql-query" rows="5" spellcheck="false">{ databaseStatus { source serialNewestMirror } }</textarea><button id="graphql-submit" type="submit">Run GraphQL</button></form><p id="graphql-status" role="status"></p><pre id="graphql-result" class="result compact"></pre><details><summary>Running schema</summary><pre id="schema-result" class="result compact">Use “Inspect schema” to load the current schema.</pre></details></article>
     </section>
 
+    <section id="page-filters" class="page" hidden>
+      <div class="page-heading"><div><p class="eyebrow">Router configuration</p><h1>Filter builder</h1><p class="muted">Generate a prefix list or AS-path filter from this registry. Review it before use.</p></div></div>
+      <article class="panel">
+        <form id="filter-form">
+          <div class="form-grid">
+            <div><label for="filter-target">ASN or AS-set</label><input id="filter-target" placeholder="AS3333 or AS-RIPENCC" maxlength="50" required spellcheck="false" autocomplete="off"></div>
+            <div><label for="filter-mode">Filter</label><select id="filter-mode"><option value="v4">IPv4 prefixes</option><option value="v6">IPv6 prefixes</option><option value="as-path-in">Inbound AS paths</option><option value="as-path-out">Outbound AS paths</option></select></div>
+            <div><label for="filter-vendor">Output format</label><select id="filter-vendor" required></select></div>
+            <div><label for="filter-source">IRR sources</label><select id="filter-source"><option value="">Node defaults</option></select></div>
+            <div><label for="filter-name">List name</label><input id="filter-name" value="NN" maxlength="64" required autocomplete="off" spellcheck="false"></div>
+            <div id="filter-merge"><label for="filter-aggregate">Adjacent prefixes</label><select id="filter-aggregate"><option value="true">Aggregate</option><option value="false">Keep separate</option></select></div>
+            <div id="filter-path" hidden><label for="filter-peer">Peer ASN</label><input id="filter-peer" placeholder="Required for sets" maxlength="12" spellcheck="false"></div>
+          </div>
+          <p class="fine" id="filter-policy" role="status">Reading node policy...</p>
+          <div class="inline-command"><div><span class="eyebrow">HTTP request</span><pre id="filter-url"></pre></div><button type="button" id="filter-url-copy" class="secondary" disabled>Copy URL</button></div>
+          <div class="filter-actions"><button id="filter-run" type="submit" disabled>Generate filter</button>
+            <button id="filter-stop" type="button" class="secondary" hidden>Cancel</button>
+          </div>
+        </form>
+      </article>
+      <article class="panel">
+        <div class="panel-heading"><h2>Generated configuration</h2>
+          <div class="filter-actions"><button type="button" class="secondary" id="filter-copy" disabled>Copy</button><button type="button" class="secondary" id="filter-download" disabled>Download</button></div></div>
+        <p id="filter-status" role="status" class="fine"></p>
+        <pre class="result" id="filter-result" tabindex="0">Your result will appear here.</pre>
+      </article>
+    </section>
+
     <section id="page-connect" class="page" hidden>
       <div class="page-heading"><div><p class="eyebrow">For network operators</p><h1>Connect BIRD or FRR</h1><p class="muted">Generate IRR prefix filters, review them and validate your router configuration.</p></div></div>
       <article class="panel"><p id="connect-endpoint"></p><div id="router-commands" class="command-grid"></div><p class="fine">bgpq4 generates configuration text; it does not change a router. Review source choice and compare the candidate with your current policy before applying it.</p><a id="router-guide" href="https://github.com/RIRRd/RIRRd/blob/dev/docs/operations/ROUTER_INTEGRATION.md">Read the router integration guide</a></article>
@@ -94,7 +209,7 @@
       <div id="resource-metrics" class="metrics"></div>
       <p id="resource-observed" class="fine">Waiting for a live resource observation.</p>
       <article id="resource-history-panel" class="panel" hidden><div class="panel-heading"><h2>Resource history</h2><div class="history-controls"><label>Show<select id="resource-scope" data-history-scope><option value="run" selected>Current daemon run</option><option value="all">All recorded runs</option></select></label><label>Time range<select id="resource-range" data-history-range><option value="3600" selected>Last hour</option><option value="21600">Last 6 hours</option><option value="86400">Last 24 hours</option></select></label></div></div><p id="resource-history-note" class="fine"></p><div id="resource-history" class="two-column" hidden><article><h2>Application RAM · RSS</h2><div id="memory-chart" class="chart"><p class="chart-empty">Loading measured data…</p></div></article><article><h2>CPU · one core = 100%</h2><div id="cpu-chart" class="chart"><p class="chart-empty">Loading measured data…</p></div></article></div><ul id="resource-events" class="fine"></ul></article>
-      <article class="panel"><h2>Understanding these numbers</h2><p>Application RAM is the process’s current resident memory (RSS). Filesystem cache is counted separately and can include reclaimable pages. A service limit is a ceiling, not RAM in use. Maintenance can raise historical peaks without representing normal query usage.</p><details><summary>View service totals, peaks and limits</summary><dl id="resource-accounting" class="resource-accounting"></dl></details><p id="resource-note" class="fine"></p><p class="fine">Current-run charts exclude older runs by default. Choose all recorded runs to inspect the original observations, including maintenance. No measurements are removed or replaced to flatten the graphs.</p></article>
+      <article class="panel"><h2>Understanding these numbers</h2><p>Application RAM is the process’s current resident memory (RSS). Filesystem cache is counted separately and can include reclaimable pages. A service limit is a ceiling, not RAM in use. Maintenance can raise historical peaks without representing normal query usage. Logical database file length and shared filesystem usage measure separate scopes. Shared totals cover all data and metadata and count once across service tiers.</p><details><summary>View service totals, peaks and limits</summary><dl id="resource-accounting" class="resource-accounting"></dl></details><p id="resource-note" class="fine"></p><p class="fine">Current-run charts exclude older runs by default. Choose all recorded runs to inspect the original observations, including maintenance. No measurements are removed or replaced to flatten the graphs.</p></article>
     </section>
   </main>
   <footer>RIRRd · Beta software · <a href="https://github.com/RIRRd/RIRRd">Project repository</a><span>Built with AI assistance · Contributions welcome with review and tests</span></footer>

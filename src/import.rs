@@ -9,15 +9,20 @@ use flate2::bufread::MultiGzDecoder;
 
 use crate::rpsl::{MAX_SNAPSHOT_OBJECT_BYTES as MAX_OBJECT_BYTES, Object, parse_snapshot_owned};
 
+// Fixed I/O buffers are independent of the decompressed and per-record caps.
+const INPUT_BUFFER_BYTES: usize = 64 * 1024;
+const INITIAL_RECORD_BYTES: usize = 512;
+
 pub fn snapshot(path: &Path, max_bytes: u64) -> Result<impl Iterator<Item = Result<Object>>> {
     let file = File::open(path).context("opening snapshot")?;
-    let mut file = BufReader::new(file);
+    let mut file = BufReader::with_capacity(INPUT_BUFFER_BYTES, file);
     let reader: Box<dyn Read> = if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
         Box::new(MultiGzDecoder::new(file))
     } else {
         Box::new(file)
     };
-    let mut input = BufReader::new(reader.take(max_bytes + 1));
+    let mut input =
+        BufReader::with_capacity(INPUT_BUFFER_BYTES, reader.take(max_bytes.saturating_add(1)));
     let mut remaining = max_bytes;
     let mut record = 0;
     let mut finished = false;
@@ -42,7 +47,7 @@ pub fn snapshot(path: &Path, max_bytes: u64) -> Result<impl Iterator<Item = Resu
 }
 
 fn next_record(input: &mut impl BufRead, remaining: &mut u64) -> Result<Option<String>> {
-    let mut raw = String::new();
+    let mut raw = String::with_capacity(INITIAL_RECORD_BYTES);
     loop {
         // Append directly to the record. Large policy lines otherwise require
         // a second full-sized temporary buffer before the owned parser sees them.
@@ -136,6 +141,55 @@ mod tests {
                 .collect::<Result<Vec<_>>>()
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_limit_overflow_and_terminal_error_preserve_record_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ordered.rpsl");
+        let first = "aut-num: AS64496\nsource: TEST\n\n";
+        std::fs::write(&path, format!("{first}aut-num: AS64497\nsource: TEST\n"))?;
+        let objects = snapshot(&path, u64::MAX)?.collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            objects
+                .iter()
+                .map(|object| object.key.as_str())
+                .collect::<Vec<_>>(),
+            ["AS64496", "AS64497"]
+        );
+        std::fs::write(
+            &path,
+            format!("{first}route: invalid\norigin: AS64497\nsource: TEST\n\n{first}"),
+        )?;
+        let mut input = snapshot(&path, 1024)?;
+        assert_eq!(input.next().unwrap()?.key, "AS64496");
+        assert!(input.next().unwrap().is_err());
+        assert!(input.next().is_none());
+        assert!(input.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn concatenated_gzip_members_are_checked_after_the_valid_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("members.gz");
+        let mut data = Vec::new();
+        for number in [64496, 64497] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            writeln!(encoder, "aut-num: AS{number}\nsource: TEST\n")?;
+            data.extend(encoder.finish()?);
+        }
+        std::fs::write(&path, &data)?;
+        assert_eq!(snapshot(&path, 1024)?.count(), 2);
+        data.pop();
+        std::fs::write(&path, data)?;
+        let mut input = snapshot(&path, 1024)?;
+        assert_eq!(input.next().unwrap()?.key, "AS64496");
+        assert_eq!(input.next().unwrap()?.key, "AS64497");
+        assert!(input.next().unwrap().is_err());
+        assert!(input.next().is_none());
         Ok(())
     }
 

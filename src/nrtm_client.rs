@@ -53,6 +53,7 @@ pub fn fetch_staged_until(
 /// Returns `None` for a complete, recognized no-updates response. The transport
 /// has no peer authentication or encryption. The caller must independently
 /// enforce its byte limit when parsing the returned stream.
+#[cfg(test)]
 pub fn fetch(
     endpoint: SocketAddr,
     source: &str,
@@ -63,7 +64,7 @@ pub fn fetch(
     fetch_until(endpoint, source, start, None, timeout, max_bytes)
 }
 
-fn fetch_until(
+pub(crate) fn fetch_until(
     endpoint: SocketAddr,
     source: &str,
     start: u64,

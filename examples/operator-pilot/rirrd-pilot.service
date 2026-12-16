@@ -1,0 +1,39 @@
+[Unit]
+Description=RIRRd operator pilot (dev only)
+After=local-fs.target
+ConditionPathExists=/var/lib/rirrd-pilot/registry.redb
+ConditionPathExists=/var/lib/rirrd-pilot/acl/accounts-v1.json
+
+[Service]
+Type=simple
+User=rirrd-pilot
+Group=rirrd-pilot
+WorkingDirectory=/var/lib/rirrd-pilot
+ExecStart=/usr/local/libexec/rirrd-pilot --config /etc/rirrd-pilot/irrd.toml server --account-listen 127.0.0.1:19981 --account-outbox /var/lib/rirrd-pilot/verification --mail-source RIRRDDEV --mail-outbox /var/lib/rirrd-pilot/notices
+ReadWritePaths=/var/lib/rirrd-pilot
+UMask=0077
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=640M
+TasksMax=48
+CPUQuota=100%
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

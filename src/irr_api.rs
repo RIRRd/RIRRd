@@ -52,15 +52,25 @@ async fn objects(State(context): State<Context>, Query(page): Query<Page>) -> Re
     let store = context.store.clone();
     let source_copy = source.clone();
     let class_copy = class.clone();
+    let control = crate::storage::QueryControl::new(context.deadline);
+    let _cancel = control.cancel_on_drop();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        store.object_keys(&source_copy, &class_copy, after.as_deref(), limit)
+        control.run(|| {
+            let view = store.public_query_view()?;
+            view.run(|| store.object_keys(&source_copy, &class_copy, after.as_deref(), limit))
+        })
     });
     match tokio::time::timeout(context.deadline, worker).await {
         Ok(Ok(Ok((keys, more)))) => {
             let next = if more { keys.last().cloned() } else { None };
             Json(json!({"source":source,"object_class":class,"keys":keys,"next_cursor":next,"pagination":"keyset; live data can change between pages"})).into_response()
         }
+        Ok(Ok(Err(error))) if error.is::<crate::rov_filter::Unavailable>() => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"RPKI validation unavailable"})),
+        )
+            .into_response(),
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"object index unavailable"})),

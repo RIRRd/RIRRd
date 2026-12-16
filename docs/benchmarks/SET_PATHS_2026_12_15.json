@@ -1,0 +1,368 @@
+[
+  {
+    "version": "before",
+    "queries": [
+      {
+        "query": "!iAS-CLOUDFLARE,1",
+        "bytes": 14209,
+        "sha256": "fa701a054c74564725656d7f2ce76c68047186ad6bbb58849c6f0cb329033983",
+        "first_us": 3349.274,
+        "median_us": 1231.9470000000001,
+        "p95_us": 2335.686
+      },
+      {
+        "query": "!a4AS-MICROSOFT",
+        "bytes": 31583,
+        "sha256": "71b1fc1af535210606babeb58d5c8ee8d678d7372799b121ead88f7c4de56ae5",
+        "first_us": 4333.874,
+        "median_us": 2151.4309999999996,
+        "p95_us": 2313.827
+      },
+      {
+        "query": "!a4AS-FACEBOOK",
+        "bytes": 10497,
+        "sha256": "5c1ce3464f8731b637380f875ab7e89c8369ea1730a729f6f35f6df5c7c6df7f",
+        "first_us": 2101.638,
+        "median_us": 763.2805000000001,
+        "p95_us": 1733.284
+      },
+      {
+        "query": "!a6AS-APPLE",
+        "bytes": 4476,
+        "sha256": "c3d5b180bf1453bfc2a5b73fc5af5c111158f1a949ef3a772432f1d073ec92b9",
+        "first_us": 718.791,
+        "median_us": 415.5505,
+        "p95_us": 470.226
+      },
+      {
+        "query": "!a4AS-AKAMAI",
+        "bytes": 131800,
+        "sha256": "585984998b6aa44ce14736d9274a0aacca20291e087a33bbeb01dafc018a395f",
+        "first_us": 12165.397,
+        "median_us": 6076.8805,
+        "p95_us": 7475.531
+      },
+      {
+        "query": "!gAS13335",
+        "bytes": 74990,
+        "sha256": "0f1d35c275cb9b45a080f56b3d299140c14e070e1c56bda1f86af9cfe17243e9",
+        "first_us": 2579.982,
+        "median_us": 2360.2995,
+        "p95_us": 3113.663
+      },
+      {
+        "query": "!a4AS-CLOUDFLARE",
+        "bytes": 3506878,
+        "sha256": "479cdaf77167cd5903468cd0a0847cd43beb9cddb3fb96446b83cf5a361eb11e",
+        "first_us": 300396.516,
+        "median_us": 247511.6335,
+        "p95_us": 253813.059
+      }
+    ]
+  },
+  {
+    "version": "after",
+    "queries": [
+      {
+        "query": "!iAS-CLOUDFLARE,1",
+        "bytes": 14209,
+        "sha256": "fa701a054c74564725656d7f2ce76c68047186ad6bbb58849c6f0cb329033983",
+        "first_us": 1545.952,
+        "median_us": 337.59450000000004,
+        "p95_us": 561.378
+      },
+      {
+        "query": "!a4AS-MICROSOFT",
+        "bytes": 31583,
+        "sha256": "71b1fc1af535210606babeb58d5c8ee8d678d7372799b121ead88f7c4de56ae5",
+        "first_us": 3887.946,
+        "median_us": 356.9525,
+        "p95_us": 405.245
+      },
+      {
+        "query": "!a4AS-FACEBOOK",
+        "bytes": 10497,
+        "sha256": "5c1ce3464f8731b637380f875ab7e89c8369ea1730a729f6f35f6df5c7c6df7f",
+        "first_us": 1724.727,
+        "median_us": 168.738,
+        "p95_us": 215.714
+      },
+      {
+        "query": "!a6AS-APPLE",
+        "bytes": 4476,
+        "sha256": "c3d5b180bf1453bfc2a5b73fc5af5c111158f1a949ef3a772432f1d073ec92b9",
+        "first_us": 736.687,
+        "median_us": 118.203,
+        "p95_us": 169.818
+      },
+      {
+        "query": "!a4AS-AKAMAI",
+        "bytes": 131800,
+        "sha256": "585984998b6aa44ce14736d9274a0aacca20291e087a33bbeb01dafc018a395f",
+        "first_us": 12623.136,
+        "median_us": 1283.7455,
+        "p95_us": 1321.775
+      },
+      {
+        "query": "!gAS13335",
+        "bytes": 74990,
+        "sha256": "0f1d35c275cb9b45a080f56b3d299140c14e070e1c56bda1f86af9cfe17243e9",
+        "first_us": 2607.482,
+        "median_us": 2278.0765,
+        "p95_us": 2397.552
+      },
+      {
+        "query": "!a4AS-CLOUDFLARE",
+        "bytes": 3506878,
+        "sha256": "479cdaf77167cd5903468cd0a0847cd43beb9cddb3fb96446b83cf5a361eb11e",
+        "first_us": 283625.444,
+        "median_us": 245822.36,
+        "p95_us": 247462.786
+      }
+    ]
+  },
+  {
+    "version": "after",
+    "queries": [
+      {
+        "query": "!iAS-CLOUDFLARE,1",
+        "bytes": 14209,
+        "sha256": "fa701a054c74564725656d7f2ce76c68047186ad6bbb58849c6f0cb329033983",
+        "first_us": 1509.85,
+        "median_us": 294.411,
+        "p95_us": 580.046
+      },
+      {
+        "query": "!a4AS-MICROSOFT",
+        "bytes": 31583,
+        "sha256": "71b1fc1af535210606babeb58d5c8ee8d678d7372799b121ead88f7c4de56ae5",
+        "first_us": 3576.116,
+        "median_us": 317.843,
+        "p95_us": 384.007
+      },
+      {
+        "query": "!a4AS-FACEBOOK",
+        "bytes": 10497,
+        "sha256": "5c1ce3464f8731b637380f875ab7e89c8369ea1730a729f6f35f6df5c7c6df7f",
+        "first_us": 1537.067,
+        "median_us": 164.05700000000002,
+        "p95_us": 218.463
+      },
+      {
+        "query": "!a6AS-APPLE",
+        "bytes": 4476,
+        "sha256": "c3d5b180bf1453bfc2a5b73fc5af5c111158f1a949ef3a772432f1d073ec92b9",
+        "first_us": 553.335,
+        "median_us": 111.16300000000001,
+        "p95_us": 160.925
+      },
+      {
+        "query": "!a4AS-AKAMAI",
+        "bytes": 131800,
+        "sha256": "585984998b6aa44ce14736d9274a0aacca20291e087a33bbeb01dafc018a395f",
+        "first_us": 9785.858,
+        "median_us": 1016.681,
+        "p95_us": 1051.364
+      },
+      {
+        "query": "!gAS13335",
+        "bytes": 74990,
+        "sha256": "0f1d35c275cb9b45a080f56b3d299140c14e070e1c56bda1f86af9cfe17243e9",
+        "first_us": 2642.438,
+        "median_us": 2260.874,
+        "p95_us": 2321.151
+      },
+      {
+        "query": "!a4AS-CLOUDFLARE",
+        "bytes": 3506878,
+        "sha256": "479cdaf77167cd5903468cd0a0847cd43beb9cddb3fb96446b83cf5a361eb11e",
+        "first_us": 282324.879,
+        "median_us": 243850.818,
+        "p95_us": 247569.112
+      }
+    ]
+  },
+  {
+    "version": "before",
+    "queries": [
+      {
+        "query": "!iAS-CLOUDFLARE,1",
+        "bytes": 14209,
+        "sha256": "fa701a054c74564725656d7f2ce76c68047186ad6bbb58849c6f0cb329033983",
+        "first_us": 1434.645,
+        "median_us": 949.2185,
+        "p95_us": 2243.091
+      },
+      {
+        "query": "!a4AS-MICROSOFT",
+        "bytes": 31583,
+        "sha256": "71b1fc1af535210606babeb58d5c8ee8d678d7372799b121ead88f7c4de56ae5",
+        "first_us": 3572.916,
+        "median_us": 1655.1480000000001,
+        "p95_us": 1756.368
+      },
+      {
+        "query": "!a4AS-FACEBOOK",
+        "bytes": 10497,
+        "sha256": "5c1ce3464f8731b637380f875ab7e89c8369ea1730a729f6f35f6df5c7c6df7f",
+        "first_us": 1344.01,
+        "median_us": 697.3445,
+        "p95_us": 716.371
+      },
+      {
+        "query": "!a6AS-APPLE",
+        "bytes": 4476,
+        "sha256": "c3d5b180bf1453bfc2a5b73fc5af5c111158f1a949ef3a772432f1d073ec92b9",
+        "first_us": 577.586,
+        "median_us": 280.46450000000004,
+        "p95_us": 299.634
+      },
+      {
+        "query": "!a4AS-AKAMAI",
+        "bytes": 131800,
+        "sha256": "585984998b6aa44ce14736d9274a0aacca20291e087a33bbeb01dafc018a395f",
+        "first_us": 9922.859,
+        "median_us": 5967.728999999999,
+        "p95_us": 7321.256
+      },
+      {
+        "query": "!gAS13335",
+        "bytes": 74990,
+        "sha256": "0f1d35c275cb9b45a080f56b3d299140c14e070e1c56bda1f86af9cfe17243e9",
+        "first_us": 2460.416,
+        "median_us": 2286.9625,
+        "p95_us": 2389.308
+      },
+      {
+        "query": "!a4AS-CLOUDFLARE",
+        "bytes": 3506878,
+        "sha256": "479cdaf77167cd5903468cd0a0847cd43beb9cddb3fb96446b83cf5a361eb11e",
+        "first_us": 293924.227,
+        "median_us": 263713.82,
+        "p95_us": 277343.832
+      }
+    ]
+  },
+  {
+    "version": "before",
+    "queries": [
+      {
+        "query": "!iAS-CLOUDFLARE,1",
+        "bytes": 14209,
+        "sha256": "fa701a054c74564725656d7f2ce76c68047186ad6bbb58849c6f0cb329033983",
+        "first_us": 1443.706,
+        "median_us": 933.403,
+        "p95_us": 999.754
+      },
+      {
+        "query": "!a4AS-MICROSOFT",
+        "bytes": 31583,
+        "sha256": "71b1fc1af535210606babeb58d5c8ee8d678d7372799b121ead88f7c4de56ae5",
+        "first_us": 3356.764,
+        "median_us": 1703.4315,
+        "p95_us": 1782.041
+      },
+      {
+        "query": "!a4AS-FACEBOOK",
+        "bytes": 10497,
+        "sha256": "5c1ce3464f8731b637380f875ab7e89c8369ea1730a729f6f35f6df5c7c6df7f",
+        "first_us": 1358.375,
+        "median_us": 737.932,
+        "p95_us": 784.669
+      },
+      {
+        "query": "!a6AS-APPLE",
+        "bytes": 4476,
+        "sha256": "c3d5b180bf1453bfc2a5b73fc5af5c111158f1a949ef3a772432f1d073ec92b9",
+        "first_us": 629.519,
+        "median_us": 285.46500000000003,
+        "p95_us": 398.061
+      },
+      {
+        "query": "!a4AS-AKAMAI",
+        "bytes": 131800,
+        "sha256": "585984998b6aa44ce14736d9274a0aacca20291e087a33bbeb01dafc018a395f",
+        "first_us": 9947.343,
+        "median_us": 5957.571,
+        "p95_us": 6192.161
+      },
+      {
+        "query": "!gAS13335",
+        "bytes": 74990,
+        "sha256": "0f1d35c275cb9b45a080f56b3d299140c14e070e1c56bda1f86af9cfe17243e9",
+        "first_us": 2574.919,
+        "median_us": 2258.718,
+        "p95_us": 2598.776
+      },
+      {
+        "query": "!a4AS-CLOUDFLARE",
+        "bytes": 3506878,
+        "sha256": "479cdaf77167cd5903468cd0a0847cd43beb9cddb3fb96446b83cf5a361eb11e",
+        "first_us": 293545.263,
+        "median_us": 248815.76799999998,
+        "p95_us": 250774.676
+      }
+    ]
+  },
+  {
+    "version": "after",
+    "queries": [
+      {
+        "query": "!iAS-CLOUDFLARE,1",
+        "bytes": 14209,
+        "sha256": "fa701a054c74564725656d7f2ce76c68047186ad6bbb58849c6f0cb329033983",
+        "first_us": 1563.356,
+        "median_us": 256.05949999999996,
+        "p95_us": 304.202
+      },
+      {
+        "query": "!a4AS-MICROSOFT",
+        "bytes": 31583,
+        "sha256": "71b1fc1af535210606babeb58d5c8ee8d678d7372799b121ead88f7c4de56ae5",
+        "first_us": 6972.224,
+        "median_us": 311.58,
+        "p95_us": 364.167
+      },
+      {
+        "query": "!a4AS-FACEBOOK",
+        "bytes": 10497,
+        "sha256": "5c1ce3464f8731b637380f875ab7e89c8369ea1730a729f6f35f6df5c7c6df7f",
+        "first_us": 1523.301,
+        "median_us": 158.1775,
+        "p95_us": 174.279
+      },
+      {
+        "query": "!a6AS-APPLE",
+        "bytes": 4476,
+        "sha256": "c3d5b180bf1453bfc2a5b73fc5af5c111158f1a949ef3a772432f1d073ec92b9",
+        "first_us": 684.019,
+        "median_us": 100.4245,
+        "p95_us": 114.181
+      },
+      {
+        "query": "!a4AS-AKAMAI",
+        "bytes": 131800,
+        "sha256": "585984998b6aa44ce14736d9274a0aacca20291e087a33bbeb01dafc018a395f",
+        "first_us": 10025.964,
+        "median_us": 1005.5805,
+        "p95_us": 1081.164
+      },
+      {
+        "query": "!gAS13335",
+        "bytes": 74990,
+        "sha256": "0f1d35c275cb9b45a080f56b3d299140c14e070e1c56bda1f86af9cfe17243e9",
+        "first_us": 2517.289,
+        "median_us": 2281.362,
+        "p95_us": 2801.284
+      },
+      {
+        "query": "!a4AS-CLOUDFLARE",
+        "bytes": 3506878,
+        "sha256": "479cdaf77167cd5903468cd0a0847cd43beb9cddb3fb96446b83cf5a361eb11e",
+        "first_us": 278677.824,
+        "median_us": 240764.34149999998,
+        "p95_us": 242288.968
+      }
+    ]
+  }
+]

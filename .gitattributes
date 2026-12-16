@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# These are embedded by include_str! and split at RPSL paragraph boundaries.
+tools/oracle/*.rpsl text eol=lf

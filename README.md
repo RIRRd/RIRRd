@@ -1,15 +1,17 @@
 # RIRRd
 
-**Beta 0.1.0-beta.5** · [MIT license](LICENSE) · [Project website](https://rirrd.net/)
+**[Beta.6 candidate](docs/releases/v0.1.0-beta.6.md)** · [MIT license](LICENSE) · [Project website](https://rirrd.net/)
 · [Community tools](https://irrd.tools/) · [Beta status](docs/BETA_STATUS.md)
 
 A Rust Internet Routing Registry daemon with embedded storage, bounded WHOIS,
 HTTP and GraphQL queries and a self-hosted console. PostgreSQL and Redis are not runtime dependencies. The project aims
 to make running an IRR service practical on smaller Linux hosts.
 
-**This is beta software. Full IRRd parity and production qualification remain
-incomplete.** The baseline is official IRRd v4.5.4 at
-`8e8080dab744a348b7d0e6efcb53f403301dd075`. Check the
+**Development is on 0.1.0-beta.6.** The last published package is
+[beta.5](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.5).
+The compatibility suite runs against official IRRd 4.5.4 and 4.5.6.
+Read the [GraphQL results](docs/compatibility/GRAPHQL_456.md),
+[release checklist](docs/PUBLIC_BETA_CHECKLIST.md),
 [compatibility matrix](docs/compatibility/IRRD_FEATURE_MATRIX.md),
 [known gaps](docs/BETA_STATUS.md) and [development status](docs/STATUS.md).
 The MIT-licensed source and public issue tracker are hosted at
@@ -28,9 +30,11 @@ daemon in Rust is not unique, and this project does not claim otherwise. It is
 not intended to take credit from, undermine or detract from other projects.
 We respect their work and welcome different approaches to the same problem.
 
-RIRRd is an independent implementation. No code was copied from another Rust
-IRR project. Protocol compatibility work uses official IRRd as its reference;
-compatibility claims are limited to the documented tests and evidence.
+RIRRd is an independent implementation. Protocol compatibility work uses official
+IRRd as its reference; compatibility claims are limited to the documented tests
+and evidence. The optional development RPKI layer uses attributed, pinned
+validator, export and RTR crates from
+[paradoxnetworks/rust-irrd](https://github.com/paradoxnetworks/rust-irrd/tree/4a473e98d2eb18e6b7591c396af3873e48b5296c).
 
 **Use RIRRd at your own risk and do your own testing.** It remains beta software
 with incomplete IRRd parity. Validate its behaviour, data and generated routing
@@ -56,9 +60,17 @@ maintained separately in a private repository.
 
 Start with [self-hosting](docs/operations/GETTING_STARTED.md),
 [API commands](docs/operations/API_COMMANDS.md),
+[local monitoring](docs/operations/MONITORING.md), [passive BGP observations](docs/operations/BGP_OBSERVATIONS.md), and
 [BIRD/FRR integration](docs/operations/ROUTER_INTEGRATION.md).
-RIRRd focuses on IRR hosting; cryptographic RPKI validation belongs to a separate
-validator chosen by the operator.
+The tagged beta.5 release focuses on IRR hosting. The `dev` branch adds optional
+RPKI repository validation or trusted-export ingestion, optional invalid-route
+filtering, selected authoritative route checks and RTR. These features require explicit configuration and are not in beta.5
+packages. See [RPKI operation](docs/operations/RPKI.md) and
+[query status semantics](docs/compatibility/RPKI_QUERY_STATUS.md).
+
+See [source acquisition and mirror retries](docs/operations/SOURCE_ACQUISITION.md)
+for the development download workflow and [21-source measurements](docs/benchmarks/SET_PATHS_2026_12_15.md)
+for the performance results, comparison fixtures and limits.
 
 ## Contributions and AI disclosure
 
@@ -75,13 +87,19 @@ With `http_listen` configured, open `/ui/` on that loopback listener. The bundle
 read-only dashboard queries the same local WHOIS/GraphQL APIs, shows source and
 replication status, and displays optional `[node]` name/location/sponsor labels.
 No Node process or external page assets are required. Missing freshness remains
-unreported; a configured source is not a freshness claim. Account/update UI is
-not implemented. The public community service hosts a real, read-only registry at irrd.tools.
+unreported. Check each source's actual age. Development builds provide a
+[private authority and account UI](docs/operations/AUTHORITY.md) on a
+separate opt-in listener. The public community service hosts a read-only registry at irrd.tools.
 Its node directory and submission service are deployed separately from the daemon.
 
 Start with [the small-host profile](examples/small-host/irrd.toml),
 [small-host operation](docs/operations/SMALL_HOSTS.md), and the
 [tested BIRD/FRR guide](docs/operations/ROUTER_INTEGRATION.md).
+
+The console includes light and dark themes, source receipts and optional
+validation views. Enable [native prefix lists](docs/operations/NATIVE_PREFIX_LISTS.md)
+for configuration previews and downloads. Check the
+[public beta checklist](docs/PUBLIC_BETA_CHECKLIST.md) for remaining release gates.
 
 ## Automated verification
 
@@ -112,8 +130,9 @@ python3 tools/testing/run.py --profile web --out /tmp/rirrd-web
 
 [Release packages](https://github.com/RIRRd/RIRRd/releases) support Linux x86-64
 and ARM64. See [installation and configuration](docs/operations/GETTING_STARTED.md).
-The checked-in `tools/install.sh` verifies the release checksum, supports
-`--download-only`, and leaves service startup to the operator.
+For beta.6 and later, [authenticate the installer](docs/releases/v0.1.0-beta.6.md#installing-a-published-tag)
+before running it. It checks provenance and SHA-256 for the selected package.
+Use `--download-only` for inspection. Service startup is always explicit.
 
 ## Local evaluation
 
@@ -135,7 +154,9 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 
 | WHOIS request | Behaviour |
 |---|---|
-| Bare primary key, `!m<class>,<key>` | Case-insensitive exact keys. `!m` returns the first result in source priority order and accepts legacy space or hyphen separators in route keys. |
+| IPv4 or IPv6 address or CIDR | Exact and covering routes and address allocations, including IPv4 ranges that contain the whole query. |
+| `-T <class-list>` | Restrict the next RIPE object search to comma-separated classes before applying the result limit. |
+| Other bare primary keys, `!m<class>,<key>` | Case-insensitive exact keys. `!m` returns the first result in source priority order and accepts legacy space or hyphen separators in route keys. |
 | `!r<prefix>[,o|l|L|M]`, `-x`, `-l`, `-L`, `-M` | Exact routes, exact origins, nearest strict cover, all covers including exact, and strict descendants. |
 | `!g<asn>`, `!6<asn>` | Distinct IPv4 and IPv6 prefixes for an origin. |
 | `!o<maintainer>`, `-i <field> <value>` | Maintainer or supported inverse-attribute lookup. |
@@ -210,6 +231,8 @@ cargo run --locked -- --config examples/irrd.toml export snapshot --source EXAMP
 Export reads one committed view, writes raw objects to a temporary file, then publishes it without overwriting an existing file. You can import the snapshot into a new database configured for that source. This source-level round trip carries the stored RPSL, with blank object separators added as needed. Use the full database backup below when you need replication and recovery metadata.
 
 Use the example on a trusted local machine. Keep database and snapshot files private because stored raw text can contain maintainer credentials. Public WHOIS rendering removes `auth` and supplied `rpki-ov-state` fields.
+On explicitly configured development builds, a fresh validator view can append
+a generated route status; it does not trust the supplied attribute.
 
 ## Full database backup and restore
 
@@ -231,7 +254,14 @@ With `http_listen` enabled, send a URL-encoded WHOIS command in the `q` paramete
 
 ## GraphQL
 
-Set `http_listen = "127.0.0.1:8080"` in TOML. Send JSON by POST to `/graphql/` with a `query` field. The implemented subset accepts bounded exact-key and indexed inverse queries through `rpslObjects`, prefix queries through `asnPrefixes` and `asSetPrefixes`, set expansion through `recursiveSetMembers`, and configured-source and replication metadata through `databaseStatus`. The optional `rootSource` argument selects the root independently of the source order used for nested set lookups. For example:
+Set `http_listen = "127.0.0.1:8080"` in TOML and send JSON by POST to
+`/graphql/` with a `query` field. Development builds support the
+[IRRd 4.5.6 query schema](docs/compatibility/GRAPHQL_456.md), including
+all 19 RPSL classes, resource and status filters, contact traversal and
+bounded pages. `asnPrefixes` and `asSetPrefixes` return routing prefixes.
+`recursiveSetMembers` expands sets and accepts an optional `rootSource` to
+pin the root independently of nested source order. `databaseStatus` returns
+source and replication metadata. This example reads a route by primary key.
 
 ```graphql
 {
@@ -244,6 +274,10 @@ Set `http_listen = "127.0.0.1:8080"` in TOML. Send JSON by POST to `/graphql/` w
   }
 }
 ```
+
+The optional [GraphQL journal](docs/operations/GRAPHQL_JOURNAL.md) exposes
+redacted history for selected authoritative sources on a direct, private
+loopback listener. It is disabled by default.
 
 ## Index upgrades and source purge
 
@@ -324,17 +358,59 @@ rust-irrd source sync-nrtm4 --source EXAMPLE --public-key peer.pem \
   --notification-url https://mirror.example.net/nrtm4/update-notification-file.jose
 ```
 
-Set the URL to a trusted peer. TLS uses the WebPKI root set. The client rejects redirects and fetches only signed relative references on the same HTTPS origin, after authenticating the notification. A sync processes up to 512 referenced files within the configured byte limits and a 600-second default download budget. Use `--timeout-seconds` to set that budget. Subsequent syncs use the persisted signing key. Online scheduling and NRTMv4 server publication remain open.
+Set the URL to a trusted peer. TLS uses the WebPKI root set. The client rejects redirects and fetches only signed relative references on the same HTTPS origin, after authenticating the notification. A sync processes up to 512 referenced files within the configured byte limits and a 600-second default download budget. Use `--timeout-seconds` to set that budget. Subsequent syncs use the persisted signing key.
+
+### Scheduled NRTMv4 client
+
+To poll a trusted peer while serving an existing database, include `EXAMPLE` in `sources` and add this table to the daemon configuration.
+
+```toml
+[nrtm4_sync.EXAMPLE]
+notification_url = "https://mirror.example.net/nrtm4/update-notification-file.jose"
+public_key = "peer.pem"
+interval_seconds = 300
+timeout_seconds = 600
+```
+
+- A source without committed NRTMv4 trust needs an independently obtained `public_key`. Relative paths resolve beside the TOML file. After the first successful sync, you can remove the `public_key` setting. Any file still configured must be readable at startup. Only the persisted signer and its authenticated successor are trusted for later updates. If the database does not exist yet, initialize it with the one-shot sync above before starting `server`.
+- Use a non-authoritative source with no NRTMv3 receive or serving configuration and no committed NRTMv3 or local serial. Scheduled sources reject generic snapshot imports, online snapshot reconciliation and NRTMv3 updates. Up to 16 scheduled peers are supported across both protocols.
+- The first poll runs as soon as a slot is available. The interval is 1–86,400 seconds. Failed polls retain the last committed source and retry with exponential backoff and jitter. The download budget defaults to 600 seconds and accepts 1–3,600 seconds. Each HTTPS request uses the shortest of `io_timeout_seconds`, 30 seconds and the remaining download budget.
+- One NRTMv4 poll at a time stages and verifies signed files outside the writer lock. `max_snapshot_bytes` independently bounds the combined compressed size and the combined decoded size. Downloads stream into a single private file per reference. Allow temporary space for the compressed files plus space for the database transaction. Shutdown cancels queued work and checks for cancellation between reads and records. In-flight network operations can wait for their timeout. A durable commit already in progress finishes before exit.
+- `/ui/mirrors.json` exposes `nrtm4_session_id` and reports the committed version as `serial`. The `rirrd_mirror_*` metrics track progress, failures and retries. Check the session before comparing versions across a rollover.
+
+Use the [offline NRTMv4 publisher](docs/operations/NRTMV4_PUBLISHER.md)
+for signed public snapshots and retained deltas. See
+[public views](docs/operations/PUBLIC_VIEWS.md) for query scope, route
+preference and a separate distribution journal including RPKI-derived routes.
 
 ## Authoritative submissions
 
 Set `authoritative_sources = ["EXAMPLE"]` alongside `sources` in TOML. Bootstrap operator-managed records and maintainers through a trusted snapshot using `import snapshot --authoritative-restore`. This flag explicitly permits full source replacement. The NRTMv3 client rejects authoritative sources.
 
-Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`. Pipe one password per line to standard input. Use `--delete` when every record in the file is a deletion. The supported write profile covers person, role, organisation, route, route6, AS-set, route-set, filter-set, peering-set, rtr-set, inet-rtr, aut-num, AS-block and domain creation, modification and deletion, and existing-maintainer changes. Operators bootstrap the first maintainer. AS-blocks can then be managed through authenticated updates. Domain objects require strong admin-c, tech-c and zone-c references and store delegation descriptions without changing DNS. New autonomous system records require authentication against the narrowest covering AS-block in the same source. Missing or equally specific overlapping AS-blocks cause creation to fail. Validation of aut-num identities and route origins rejects AS0, AS23456, AS65535 and AS4294967295 and accepts private-use ASNs. Authentication requires bounded `BCRYPT-PW` verification. An update requires a valid maintainer for both the existing and proposed record. A maintainer update also verifies the proposed credentials. Strong references are checked and can prevent deletion. New AS-, route-, filter-, peering- and router-sets require a leading ASN in their names. Creation also requires authentication against the same-source parent `aut-num` when it exists.
+Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`. Pipe one password per line to standard input. Use `--delete` when every record in the file is a deletion. The supported write profile covers person, role, organisation, inetnum, inet6num, irt, key-cert, route, route6, AS-set, route-set, filter-set, peering-set, rtr-set, inet-rtr, aut-num, AS-block and domain creation, modification and deletion, and existing-maintainer changes. Operators bootstrap the first maintainer. AS-blocks can then be managed through authenticated updates. Domain objects require strong admin-c, tech-c and zone-c references and store delegation descriptions without changing DNS. New autonomous system records require authentication against the narrowest covering AS-block in the same source. Missing or equally specific overlapping AS-blocks cause creation to fail. Validation of aut-num identities and route origins rejects AS0, AS23456, AS65535 and AS4294967295 and accepts private-use ASNs. Authentication requires bounded `BCRYPT-PW` verification. An update requires a valid maintainer for both the existing and proposed record. A maintainer update also verifies the proposed credentials. Strong references are checked and can prevent deletion. New AS-, route-, filter-, peering- and router-sets require a leading ASN in their names. Creation also requires authentication against the same-source parent `aut-num` when it exists.
+
+For a private installation, follow the [Linux authority runbook](docs/operations/AUTHORITY.md).
+It covers the [signed account editor](docs/compatibility/ACCOUNT_PORTAL.md),
+[Maildir and SMTP queues](docs/compatibility/MAIL_INTAKE.md), suspension,
+[operator provisioning](docs/operations/AUTHORITATIVE_OVERRIDE.md) and
+[review of legacy IRRd permissions](docs/compatibility/ACCOUNT_MIGRATION.md).
+Each extra service requires explicit configuration.
+
+Operators can enable [key registration and revocation](docs/compatibility/AUTHORITATIVE_KEY_CERT.md),
+[detached signatures](docs/compatibility/SIGNED_CLI_UPDATES.md),
+[offline signed mail](docs/compatibility/OFFLINE_SIGNED_MAIL.md) or
+[local MFA and scoped API tokens](docs/compatibility/LOCAL_ACCOUNTS.md).
+Registration alone grants no write access. Follow the
+[writer migration guide](docs/compatibility/WRITER_MIGRATION.md) before
+transferring permissions from another authority.
 
 Route creation also checks the same-source parent when one exists. Exact or smallest enclosing address allocations take precedence over the closest strict covering route. Ambiguous equally specific parents reject creation. The authoritative parser requires unambiguous CIDR syntax and rejects AS0, default routes and unspecified host routes. Aggregate policy attributes are outside the supported profile.
 
-Optionally set `authoritative_roa_file = "roas.json"` to reject incoming routes whose origin is invalid against a trusted, validator-produced feed. The daemon loads the file at startup. `authoritative_roa_exempt_sources` can exempt selected authoritative sources. Configure `[authoritative_scope]` with `prefixes`, `asns` or both to reject overlapping routes and excluded origin ranges. Its `exempt_sources` applies only to scope. These policies apply to new and modified authoritative routes. They leave existing and mirrored query results visible.
+Configure `[authoritative_scope]` with `prefixes`, `asns` or both to reject overlapping routes and excluded origin ranges. Its `exempt_sources` applies only to scope. These policies apply to new and modified authoritative routes and leave existing and mirrored query results visible.
+
+The old authoritative ROA-file admission settings are unsupported. Optional
+[development RPKI support](docs/operations/RPKI.md) reports validation status
+without changing authoritative admission, stored objects or default query visibility.
 
 The submission applies atomically. Run `source history --source EXAMPLE` offline to read recent committed identities and actions. The history omits passwords, hashes and object bodies.
 
@@ -376,3 +452,5 @@ and [live deployment guide](docs/STATUS.md). Public IPv4/IPv6 and AS-set command
 `sources`. TCP uses the full source list. This supports per-source distribution
 requirements. The current public deployment exposes all twenty-one loaded
 sources, including ARIN, through TCP WHOIS, HTTP WHOIS and GraphQL.
+
+Track upcoming changes in the [public beta release checklist](docs/PUBLIC_BETA_CHECKLIST.md).

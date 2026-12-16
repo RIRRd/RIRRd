@@ -1,0 +1,244 @@
+{
+  "date": "2026-12-15",
+  "baseline_commit": "c1fe0c4a4296e6208df84143beee878c4ea21a68",
+  "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "environment": "shared Linux VM, 8 vCPU; nice15, idle I/O; max2 build jobs; release opt-level3/codegen-units1, no LTO in either harness",
+  "method": "three alternating A/B rounds of five warm-cache passes; table uses median of per-round medians; RSS is max sampled Linux VmHWM after exec; counters from separate allocation-instrumented one-pass builds",
+  "inputs": [
+    {
+      "name": "LACNIC.rpsl",
+      "bytes": 19624588,
+      "objects": 32657,
+      "sha256": "e07e48a71b203e4cdd3760ec5f3e05043c7e83d8e3b549b3d48441550cdcfc70",
+      "url": "https://irr.lacnic.net/lacnic.db.gz"
+    },
+    {
+      "name": "LACNIC.db.gz",
+      "bytes": 880080,
+      "objects": 32657,
+      "sha256": "6e31983b79c95f5003ac111191bcd4beb2df31991fb2a6870c79e459dfca71b4"
+    },
+    {
+      "name": "MIXED.rpsl",
+      "bytes": 23367475,
+      "objects": 50000,
+      "sha256": "a399a58b4ac0f1ab634f30adbf2b707de79f19ed63dadb8061d3927c904b28a2",
+      "description": "10k APNIC route +10k APNIC aut-num +10k RIPE route +10k ARIN +10k RADB; shared public snapshot slices, not complete gzip integrity checks"
+    }
+  ],
+  "results": [
+    {
+      "corpus": "LACNIC.db.gz",
+      "mode": "snapshot",
+      "before": {
+        "median_seconds": 0.136728788,
+        "peak_rss_kib": 2728
+      },
+      "after": {
+        "median_seconds": 0.130319618,
+        "peak_rss_kib": 2532
+      },
+      "speedup": 1.049180392778622
+    },
+    {
+      "corpus": "LACNIC.rpsl",
+      "mode": "lookup",
+      "before": {
+        "median_seconds": 0.113920557,
+        "peak_rss_kib": 29908
+      },
+      "after": {
+        "median_seconds": 0.112091413,
+        "peak_rss_kib": 35836
+      },
+      "speedup": 1.0163183240450364
+    },
+    {
+      "corpus": "LACNIC.rpsl",
+      "mode": "parse",
+      "before": {
+        "median_seconds": 0.083484589,
+        "peak_rss_kib": 29800
+      },
+      "after": {
+        "median_seconds": 0.081956885,
+        "peak_rss_kib": 35760
+      },
+      "speedup": 1.018640337538451
+    },
+    {
+      "corpus": "LACNIC.rpsl",
+      "mode": "snapshot",
+      "before": {
+        "median_seconds": 0.126813148,
+        "peak_rss_kib": 2488
+      },
+      "after": {
+        "median_seconds": 0.120317943,
+        "peak_rss_kib": 2556
+      },
+      "speedup": 1.053983677230918
+    },
+    {
+      "corpus": "MIXED.rpsl",
+      "mode": "lookup",
+      "before": {
+        "median_seconds": 0.187752178,
+        "peak_rss_kib": 37440
+      },
+      "after": {
+        "median_seconds": 0.184262954,
+        "peak_rss_kib": 40200
+      },
+      "speedup": 1.0189361123560408
+    },
+    {
+      "corpus": "MIXED.rpsl",
+      "mode": "parse",
+      "before": {
+        "median_seconds": 0.12011794,
+        "peak_rss_kib": 37304
+      },
+      "after": {
+        "median_seconds": 0.117095915,
+        "peak_rss_kib": 40172
+      },
+      "speedup": 1.0258081163634103
+    },
+    {
+      "corpus": "MIXED.rpsl",
+      "mode": "snapshot",
+      "before": {
+        "median_seconds": 0.201528539,
+        "peak_rss_kib": 2768
+      },
+      "after": {
+        "median_seconds": 0.172140471,
+        "peak_rss_kib": 2920
+      },
+      "speedup": 1.1707214336598395
+    }
+  ],
+  "allocation_results": [
+    {
+      "mode": "parse",
+      "objects": 32657,
+      "repeats": 1,
+      "median_seconds": 0.070285297,
+      "min_seconds": 0.070285297,
+      "max_seconds": 0.070285297,
+      "objects_per_second": 464635,
+      "allocation_calls": 313647,
+      "allocated_bytes": 24012076,
+      "fingerprint": "d1fba762150c532c",
+      "corpus": "LACNIC.rpsl",
+      "version": "baseline"
+    },
+    {
+      "mode": "snapshot",
+      "objects": 32657,
+      "repeats": 1,
+      "median_seconds": 0.113521269,
+      "min_seconds": 0.113521269,
+      "max_seconds": 0.113521269,
+      "objects_per_second": 287673,
+      "allocation_calls": 442954,
+      "allocated_bytes": 55983066,
+      "fingerprint": "d1fba762150c532c",
+      "corpus": "LACNIC.rpsl",
+      "version": "baseline"
+    },
+    {
+      "mode": "parse",
+      "objects": 32657,
+      "repeats": 1,
+      "median_seconds": 0.071644412,
+      "min_seconds": 0.071644412,
+      "max_seconds": 0.071644412,
+      "objects_per_second": 455821,
+      "allocation_calls": 201171,
+      "allocated_bytes": 21711427,
+      "fingerprint": "d1fba762150c532c",
+      "corpus": "LACNIC.rpsl",
+      "version": "optimized"
+    },
+    {
+      "mode": "snapshot",
+      "objects": 32657,
+      "repeats": 1,
+      "median_seconds": 0.104424874,
+      "min_seconds": 0.104424874,
+      "max_seconds": 0.104424874,
+      "objects_per_second": 312732,
+      "allocation_calls": 232430,
+      "allocated_bytes": 51020365,
+      "fingerprint": "d1fba762150c532c",
+      "corpus": "LACNIC.rpsl",
+      "version": "optimized"
+    },
+    {
+      "mode": "parse",
+      "objects": 50000,
+      "repeats": 1,
+      "median_seconds": 0.104919505,
+      "min_seconds": 0.104919505,
+      "max_seconds": 0.104919505,
+      "objects_per_second": 476556,
+      "allocation_calls": 475753,
+      "allocated_bytes": 29048324,
+      "fingerprint": "d1fba762150c532c",
+      "corpus": "MIXED.rpsl",
+      "version": "baseline"
+    },
+    {
+      "mode": "snapshot",
+      "objects": 50000,
+      "repeats": 1,
+      "median_seconds": 0.190089688,
+      "min_seconds": 0.190089688,
+      "max_seconds": 0.190089688,
+      "objects_per_second": 263034,
+      "allocation_calls": 682231,
+      "allocated_bytes": 71732269,
+      "fingerprint": "d1fba762150c532c",
+      "corpus": "MIXED.rpsl",
+      "version": "baseline"
+    },
+    {
+      "mode": "parse",
+      "objects": 50000,
+      "repeats": 1,
+      "median_seconds": 0.101158328,
+      "min_seconds": 0.101158328,
+      "max_seconds": 0.101158328,
+      "objects_per_second": 494275,
+      "allocation_calls": 310126,
+      "allocated_bytes": 26158971,
+      "fingerprint": "d1fba762150c532c",
+      "corpus": "MIXED.rpsl",
+      "version": "optimized"
+    },
+    {
+      "mode": "snapshot",
+      "objects": 50000,
+      "repeats": 1,
+      "median_seconds": 0.156495611,
+      "min_seconds": 0.156495611,
+      "max_seconds": 0.156495611,
+      "objects_per_second": 319498,
+      "allocation_calls": 327738,
+      "allocated_bytes": 50641800,
+      "fingerprint": "d1fba762150c532c",
+      "corpus": "MIXED.rpsl",
+      "version": "optimized"
+    }
+  ],
+  "compatibility": {
+    "generated_differential_cases": 50000,
+    "public_records": 82657,
+    "original_text_identity_inverse_fingerprints": {
+      "LACNIC.rpsl": "9d8b6518c6989de7",
+      "MIXED.rpsl": "b3443b0951243f0a"
+    }
+  }
+}
