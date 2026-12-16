@@ -14,7 +14,10 @@ use crate::rpsl::{MAX_OBJECT_BYTES, Object, parse};
 const RS: u8 = 0x1e;
 // Bound encoded and decoded size independently. The RIPE feed includes
 // multi-megabyte AS sets in its signed snapshot and deltas.
-const MAX_RECORD_BYTES: usize = crate::rpsl::MAX_SNAPSHOT_OBJECT_BYTES + 4096;
+const MAX_RECORD_BYTES: usize = 6 * MAX_OBJECT_BYTES + 4096;
+const MAX_RIPE_RECORD_BYTES: usize = crate::rpsl::MAX_SNAPSHOT_OBJECT_BYTES + 4096;
+// Headers stay allocated while all the verified readers are staged.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -75,7 +78,9 @@ impl<R: BufRead> Reader<R> {
             remaining: max_bytes,
             buffer: Vec::new(),
         };
-        let data = sequence.read()?.context("missing NRTMv4 file header")?;
+        let data = sequence
+            .read(MAX_HEADER_BYTES)?
+            .context("missing NRTMv4 file header")?;
         let header: Header = decode(data).context("invalid NRTMv4 file header")?;
         ensure!(
             header.nrtm_version == 4,
@@ -106,7 +111,12 @@ impl<R: BufRead> Reader<R> {
     }
 
     fn read(&mut self) -> Result<Option<Record>> {
-        let Some(data) = self.sequence.read()? else {
+        let limit = if self.source == "RIPE" {
+            MAX_RIPE_RECORD_BYTES
+        } else {
+            MAX_RECORD_BYTES
+        };
+        let Some(data) = self.sequence.read(limit)? else {
             ensure!(
                 self.kind != FileKind::Delta || self.records != 0,
                 "empty NRTMv4 delta"
@@ -203,7 +213,7 @@ struct Sequence<R> {
 }
 
 impl<R: BufRead> Sequence<R> {
-    fn read(&mut self) -> Result<Option<&str>> {
+    fn read(&mut self, limit: usize) -> Result<Option<&str>> {
         let start = self.input.fill_buf()?.first().copied();
         let Some(start) = start else {
             return Ok(None);
@@ -226,7 +236,7 @@ impl<R: BufRead> Sequence<R> {
             // record boundary from an oversized record without scanning ahead.
             let file_window =
                 usize::try_from(self.remaining.saturating_add(1)).unwrap_or(usize::MAX);
-            let window = (MAX_RECORD_BYTES - self.buffer.len() + 1).min(file_window);
+            let window = (limit - self.buffer.len() + 1).min(file_window);
             let input = &input[..input.len().min(window)];
             let next_record = input.iter().position(|&byte| byte == RS);
             let count = next_record.unwrap_or(input.len());
@@ -235,8 +245,8 @@ impl<R: BufRead> Sequence<R> {
                 "NRTMv4 file exceeds the configured byte limit"
             );
             ensure!(
-                self.buffer.len() + count <= MAX_RECORD_BYTES,
-                "NRTMv4 JSON record exceeds {MAX_RECORD_BYTES} bytes"
+                self.buffer.len() + count <= limit,
+                "NRTMv4 JSON record exceeds {limit} bytes"
             );
             self.buffer.extend_from_slice(&input[..count]);
             self.input.consume(count);
@@ -477,6 +487,32 @@ mod tests {
         );
         assert!(parse_object(&object, "RIPE").is_ok());
         assert!(parse_object(&object.replace("RIPE", "TEST"), "TEST").is_err());
+    }
+
+    #[test]
+    fn header_budget_is_independent_of_the_payload_profile() -> Result<()> {
+        let mut head = header("snapshot");
+        head["extra"] = json!("h".repeat(MAX_HEADER_BYTES));
+        let err = read(&sequence(&[head]), FileKind::Snapshot).unwrap_err();
+        assert!(format!("{err:#}").contains("JSON record exceeds"));
+        let mut head = header("snapshot");
+        head["source"] = json!("RIPE");
+        let value = format!(
+            "as-set: AS-LARGE\nremarks: {}\nsource: RIPE\n",
+            "r".repeat(2 * 1024 * 1024)
+        );
+        let bytes = sequence(&[head, json!({"object":value})]);
+        let rows = Reader::new(
+            bytes.as_slice(),
+            FileKind::Snapshot,
+            "RIPE",
+            SESSION,
+            5,
+            bytes.len() as u64,
+        )?
+        .collect::<Result<Vec<_>>>()?;
+        assert!(matches!(&rows[..],[Record::Snapshot(object)] if object.key=="AS-LARGE"));
+        Ok(())
     }
 
     #[test]
