@@ -69,3 +69,29 @@ Monitor `rirrd_bgp_sessions`, `rirrd_bgp_established`, `rirrd_bgp_paths`
 and `rirrd_bgp_estimated_bytes` via the [local metrics listener](MONITORING.md).
 An idle session can mean that no peer has connected. A zero route count
 cannot establish that the Internet has no route to a prefix.
+
+## Reproducible collector history
+
+Capture a short public [RIS Live](https://ris-live.ripe.net/manual/) stream
+on a staging machine. Keep the private raw file and independent manifest.
+
+~~~sh
+python3 tools/router-integration/capture_ris.py sample.jsonl --host rrc00 --seconds 90
+hash=$(python3 -c "import json; print(json.load(open('sample.manifest.json'))['sha256'])")
+rust-irrd --config irrd.toml --rpki-config rpki.toml inspect-ris \
+  --file sample.jsonl --sha256 "$hash" --prefix 198.143.54.0/24 --limit 100
+~~~
+
+Each UPDATE must have matching wire NLRI, withdrawals and AS path. Two- and
+four-byte peers can share a collector. The collector supplies the peer, ID,
+timestamp and host. A digest only checks file integrity after capture. Keep
+the TLS acquisition evidence. A malformed frame or mismatched digest fails
+the whole inspection. No data enters the registry, peer RIB or public API.
+
+The report follows capture order, including repeated messages and
+withdrawals, with up to 1,000 trailing matching changes. Counts cover the
+whole capture. Compare the peer as well as the prefix when tracing a
+withdrawal. Validation uses the publication identified in the report at
+replay time. It cannot attest to historical ROA or ASPA validity. An
+unlisted adjacent AS alone does not identify the commercial relationship
+or path direction. No live feed is enabled by this command.

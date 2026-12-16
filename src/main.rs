@@ -24,6 +24,7 @@ mod operations;
 mod prefix_lists;
 mod public_http;
 mod query_sources;
+mod ris_history;
 mod route_policy;
 mod rov_filter;
 mod rpki;
@@ -89,6 +90,8 @@ fn database_file_usage(path: &Path) -> Result<serde_json::Value> {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect a local, digest-pinned RIPE RIS Live history against raw BGP UPDATEs.
+    InspectRis(ris_history::Args),
     /// Maintain and query validated route origin data independently of IRR writes.
     Rpki {
         #[command(subcommand)]
@@ -421,6 +424,9 @@ fn main() -> Result<()> {
             anyhow::bail!("snapshot fetch dispatch was not completed")
         }
 
+        Command::InspectRis(args) => {
+            println!("{}", ris_history::inspect(args, config.rpki.as_ref())?)
+        }
         Command::Rpki { command } => rpki::execute(
             config.rpki.as_ref().context("configure [rpki] first")?,
             command,

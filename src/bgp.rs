@@ -178,7 +178,7 @@ struct Search {
 
 // Only the unambiguous pair next to the origin. Skip prepends. Never guess
 // adjacency across an AS_SET, or infer a direction for an entire AS path.
-fn adjacent(path: &[Segment], origin: u32) -> Option<u32> {
+pub(crate) fn adjacent(path: &[Segment], origin: u32) -> Option<u32> {
     for segment in path.iter().rev() {
         let Segment::Seq(seq) = segment else {
             return None;
