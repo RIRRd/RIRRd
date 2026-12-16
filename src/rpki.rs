@@ -56,6 +56,7 @@ pub(crate) struct Config {
     #[serde(default = "default_parallel")]
     pub validator_parallel: usize,
     #[serde(default)]
+    #[cfg(target_os = "linux")]
     pub allow_nonstandard_authorities: bool,
     pub max_unsynced_repositories: Option<u64>,
     #[serde(default)]
