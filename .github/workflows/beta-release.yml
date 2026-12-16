@@ -35,7 +35,7 @@ jobs:
       - run: python3 tools/check_public_tree.py
       - name: Scan the complete reachable source history
         run: |
-          image=docker.io/zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          image=ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
           docker run --rm --network none --mount "type=bind,source=$PWD,target=/repo,readonly" \
             --entrypoint /bin/sh "$image" -c 'git config --global --add safe.directory /repo; exec gitleaks git /repo --log-opts=--all --redact --config /repo/.gitleaks.toml'
       - name: Verify tag matches package version, notes and installer
