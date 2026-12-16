@@ -3,16 +3,13 @@
 import argparse
 import json
 from pathlib import Path
-import shutil
-import sys
 import tempfile
 import time
 import unittest
 from urllib.parse import urlsplit
 from harness import Registry,ROOT
 from results import Result,write
-sys.path.insert(0,str(ROOT/'tools'))
-from check_dashboard import Browser
+from probe_browser import launch
 
 class Console(unittest.TestCase):
     @classmethod
@@ -31,7 +28,7 @@ class Console(unittest.TestCase):
         cls.registry.cli('import','snapshot','--source','SECOND','--file',str(second))
         cls.registry.start()
         cls.profile=tempfile.TemporaryDirectory(prefix='rirrd-console-check-')
-        cls.browser=Browser(shutil.which('chromium')or shutil.which('google-chrome'),cls.profile.name,extra_args=['--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=127.0.0.1;localhost'])
+        cls.browser=launch(cls.profile.name, 'console')
         cls.downloads=Path(cls.profile.name)/'downloads';cls.downloads.mkdir()
         cls.browser.call('Browser.setDownloadBehavior',{'behavior':'allow','downloadPath':str(cls.downloads),'eventsEnabled':True})
         cls.origin='http://'+cls.registry.http[0]+':'+str(cls.registry.http[1])
