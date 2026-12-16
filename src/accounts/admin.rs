@@ -47,7 +47,7 @@ pub(crate) enum Command {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum Action {
+pub(super) enum Action {
     CreateUser {
         user: String,
         public_key: String,
@@ -93,7 +93,7 @@ enum Action {
     List {},
 }
 
-fn validate_user(id: &str) -> Result<()> {
+pub(super) fn validate_user(id: &str) -> Result<()> {
     ensure!(
         (1..=48).contains(&id.len())
             && id
@@ -104,7 +104,7 @@ fn validate_user(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn public_key(pem: &str) -> Result<String> {
+pub(super) fn public_key(pem: &str) -> Result<String> {
     ensure!(
         pem.starts_with("-----BEGIN PUBLIC KEY-----")
             && pem.trim_end().ends_with("-----END PUBLIC KEY-----")
@@ -137,7 +137,7 @@ fn passwords(count: usize) -> Result<Zeroizing<Vec<String>>> {
     Ok(values)
 }
 
-fn hash(password: &str) -> Result<String> {
+pub(super) fn hash(password: &str) -> Result<String> {
     ensure!(
         password.chars().count() >= 15 && password.chars().any(|c| !c.is_whitespace()),
         "operator password must contain at least 15 characters"
@@ -149,8 +149,13 @@ fn hash(password: &str) -> Result<String> {
 impl Action {
     fn load(path: &Path) -> Result<Self> {
         let data = read_bounded(path, 8192)?;
-        let mut request: Self = serde_json::from_slice(&data)
+        let request: Self = serde_json::from_slice(&data)
             .map_err(|_| anyhow::anyhow!("invalid account request"))?;
+        request.validate()
+    }
+
+    pub(super) fn validate(self) -> Result<Self> {
+        let mut request = self;
         match &mut request {
             Self::CreateUser {
                 public_key: key, ..
@@ -221,7 +226,7 @@ impl Action {
 }
 
 impl Challenge {
-    fn message(&self, instance: &str, user: &str, request: &[u8]) -> Vec<u8> {
+    pub(super) fn message(&self, instance: &str, user: &str, request: &[u8]) -> Vec<u8> {
         let mut result = format!(
             "RIRRd-Account-v1\ninstance: {instance}\nuser: {user}\nrevision: {}\nissued: {}\nnonce: {}\n\n",
             self.revision,self.issued,self.nonce
@@ -231,7 +236,7 @@ impl Challenge {
         result
     }
 
-    fn verify(
+    pub(super) fn verify(
         &self,
         state: &State,
         user: &str,
@@ -240,23 +245,58 @@ impl Challenge {
         password: &str,
     ) -> Result<()> {
         let account = state.active(user)?;
-        let valid = || -> Option<bool> {
-            if self.revision != state.revision
-                || self.request_digest != digest(request)
-                || now().ok()?.checked_sub(self.issued)? > 300
-            {
-                return None;
-            }
-            let key = VerifyingKey::from(crate::nrtm4::parse_public_key(&account.public_key).ok()?);
-            key.verify(
-                &self.message(&state.instance, user, request),
-                &Signature::from_der(signature).ok()?,
-            )
-            .ok()?;
-            bcrypt::verify(password, &account.password_hash).ok()
-        };
-        ensure!(valid() == Some(true), "account authentication failed");
+        self.verify_key(state, user, request, signature, &account.public_key)?;
+        ensure!(
+            bcrypt::verify(password, &account.password_hash).ok() == Some(true),
+            "account authentication failed"
+        );
         Ok(())
+    }
+
+    pub(super) fn verify_key(
+        &self,
+        state: &State,
+        user: &str,
+        request: &[u8],
+        signature: &[u8],
+        key: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.revision == state.revision
+                && self.request_digest == digest(request)
+                && now()?
+                    .checked_sub(self.issued)
+                    .is_some_and(|age| age <= 300),
+            "stale account challenge"
+        );
+        let key = VerifyingKey::from(crate::nrtm4::parse_public_key(key)?);
+        key.verify(
+            &self.message(&state.instance, user, request),
+            &Signature::from_der(signature).map_err(|_| anyhow::anyhow!("invalid signature"))?,
+        )
+        .map_err(|_| anyhow::anyhow!("account authentication failed"))
+    }
+}
+
+/// A CLI migration opens its own database. The portal must reuse the active
+/// writer's handle so a live link can never reopen a different registry.
+pub(super) struct Authority {
+    pub database: PathBuf,
+    pub authoritative_sources: std::collections::HashSet<String>,
+    legacy_md5_sources: std::collections::HashSet<String>,
+    cache: usize,
+    store: Option<std::sync::Arc<Store>>,
+}
+
+impl Authority {
+    pub(super) fn new(config: &Config, store: Option<std::sync::Arc<Store>>) -> Self {
+        Self {
+            database: config.database.clone(),
+            authoritative_sources: config.authoritative_sources.clone(),
+            legacy_md5_sources: config.legacy_md5_sources.clone(),
+            cache: config.database_cache_bytes(),
+            store,
+        }
     }
 }
 
@@ -278,6 +318,8 @@ pub(crate) fn run(config: &Config, command: Command) -> Result<()> {
                 password_hash: hash(&passwords(1)?[0])?,
                 disabled: false,
                 pending: None,
+                email: None,
+                session_epoch: None,
             };
             let _lock = acl.lock(true)?;
             acl.save(
@@ -344,7 +386,13 @@ pub(crate) fn run(config: &Config, command: Command) -> Result<()> {
                 )?;
                 let time = now()?;
                 state.prune(time);
-                let output = state.apply(config, &user, request, secrets.get(1), time)?;
+                let output = state.apply(
+                    &Authority::new(config, None),
+                    &user,
+                    request,
+                    secrets.get(1),
+                    time,
+                )?;
                 state.prune(time);
                 acl.save(&state, false)?;
                 output
@@ -366,7 +414,7 @@ impl State {
         Ok(())
     }
 
-    fn require_new_key(&self, key: &str) -> Result<()> {
+    pub(super) fn require_new_key(&self, key: &str) -> Result<()> {
         ensure!(
             !self.users.values().any(|u| u.public_key == key),
             "operator signing key already registered"
@@ -385,7 +433,7 @@ impl State {
             })
     }
 
-    fn list(&self, actor: &str) -> Value {
+    pub(super) fn list(&self, actor: &str) -> Value {
         let users: Vec<_> = self
             .users
             .iter()
@@ -430,9 +478,9 @@ impl State {
         json!({"users":users,"grants":grants,"tokens":tokens,"audit":audit})
     }
 
-    fn apply(
+    pub(super) fn apply(
         &mut self,
-        config: &Config,
+        config: &Authority,
         actor: &str,
         request: Action,
         secret: Option<&String>,
@@ -464,6 +512,8 @@ impl State {
                         password_hash,
                         public_key,
                         pending: None,
+                        email: None,
+                        session_epoch: None,
                         disabled: false,
                     },
                 );
@@ -477,6 +527,7 @@ impl State {
                     "invalid account lifecycle transition"
                 );
                 operator.disabled = disabled;
+                operator.session_epoch = Some(random::<16>()?);
                 operator.pending = None;
                 user
             }
@@ -522,10 +573,14 @@ impl State {
                         .any(|g| g.source == source && g.maintainer == maintainer),
                     "revoke existing link before migration"
                 );
-                let store = Store::open_existing_with_cache(
-                    &config.database,
-                    config.database_cache_bytes(),
-                )?;
+                let offline;
+                let store = match config.store.as_deref() {
+                    Some(store) => store,
+                    None => {
+                        offline = Store::open_existing_with_cache(&config.database, config.cache)?;
+                        &offline
+                    }
+                };
                 let binding = store.account_binding(
                     &source,
                     &maintainer,
@@ -616,6 +671,20 @@ impl State {
             }
             Action::List {} => return Ok(Zeroizing::new(serde_json::to_vec(&self.list(actor))?)),
         };
+        self.record(actor, action, target, time)?;
+        match issued {
+            Some(bytes) => Ok(bytes),
+            None => Ok(Zeroizing::new(serde_json::to_vec(&result)?)),
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        actor: &str,
+        action: String,
+        target: String,
+        time: u64,
+    ) -> Result<()> {
         self.revision = self
             .revision
             .checked_add(1)
@@ -631,9 +700,6 @@ impl State {
         if self.audit.len() > 128 {
             self.audit.pop_front();
         }
-        match issued {
-            Some(bytes) => Ok(bytes),
-            None => Ok(Zeroizing::new(serde_json::to_vec(&result)?)),
-        }
+        Ok(())
     }
 }

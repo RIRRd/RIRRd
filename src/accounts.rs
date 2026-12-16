@@ -15,7 +15,10 @@ use subtle::ConstantTimeEq;
 
 mod admin;
 mod files;
+#[path = "account_portal.rs"]
+mod portal;
 pub(crate) use admin::{Command, run};
+pub(crate) use portal::serve_portal;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +62,12 @@ struct User {
     password_hash: String,
     disabled: bool,
     pending: Option<Challenge>,
+    /// Set only after mailbox verification. Existing CLI records have no address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    /// Prevent sessions from reviving after disable / enable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_epoch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Operator access · RIRRd</title>
+<link rel="stylesheet" href="/portal.css">
+<script defer src="/portal.js"></script>
+</head>
+<body>
+<header><div class="bar">
+<a class="brand" href="/" aria-label="RIRRd operator home">
+<svg width="34" height="34" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+<path d="M5 31V9l9-5 20 11v11l-10 6L5 21M14 37V15l11 6v13" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/>
+</svg>RIRRd</a>
+<span class="section">Operator access</span>
+<span class="private"><i></i> Private node</span>
+<button id="logout" class="quiet" type="button" hidden>Sign out</button>
+</div></header>
+<main>
+<div id="status" role="status" aria-live="polite">Opening the private workspace…</div>
+<noscript>This local operator portal requires JavaScript. You can also use the account CLI.</noscript>
+<section id="entry" hidden>
+<div class="intro">
+<svg class="routes" viewBox="0 0 500 150" fill="none" aria-hidden="true">
+<g stroke="currentColor" stroke-width="1.35">
+<path d="M0 106H99L161 44H267L329 106H500M0 69H96L148 121H215L304 32H500M0 136H99L179 56H252L316 120H500"/>
+<path d="M0 27H94L130 63H237L271 29H409L431 51H500" stroke-dasharray="4 6"/>
+<path stroke="#55ddca" d="M0 106H99L161 44H267L329 106H500"/>
+</g>
+<g fill="#101e34" stroke="#55ddca" stroke-width="2">
+<circle cx="99" cy="106" r="5"/><circle cx="161" cy="44" r="5"/><circle cx="267" cy="44" r="5"/><circle cx="329" cy="106" r="5"/>
+</g>
+<g fill="#a2b6ff"><circle cx="96" cy="69" r="4"/><circle cx="215" cy="121" r="4"/><circle cx="409" cy="29" r="4"/></g>
+</svg>
+<p class="eyebrow">Private registry</p>
+<h1>Manage registry <br>access.</h1>
+<p>Link maintainers, delegate updates and issue scoped API tokens. Sign each change with your own P-256 key.</p>
+</div>
+<div class="panel entry">
+<nav id="modes" aria-label="Account access">
+<button data-mode="login" aria-pressed="true">Sign in</button>
+<button data-mode="enroll">Join</button>
+<button data-mode="recover">Recover</button>
+</nav>
+<h2 id="entry-title">Sign in</h2>
+<p id="entry-hint"></p>
+<form id="access">
+<label>Operator name<input id="username" required autocomplete="username" pattern="[a-z0-9_\-]{1,48}" maxlength="48" placeholder="Your account name" autocapitalize="none" spellcheck="false"></label>
+<label id="join-key" hidden>Public key in PEM format<textarea id="public-key" rows="4" spellcheck="false" maxlength="4096" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></label>
+<button type="submit" class="primary wide" id="access-continue">Prepare challenge</button>
+</form>
+<details>
+<summary>How do I sign in?</summary>
+<p>Download a one-time challenge, check its contents and sign it on your separate signing device. Bring back the DER signature and enter your password here.</p>
+<p>New operators need an invitation and their own P-256 public key. For a lost signing key, contact your local administrator.</p>
+</details>
+</div>
+</section>
+<section id="workspace" hidden>
+<div class="title-row"><div><p class="eyebrow" id="role"></p><h1 id="operator"></h1></div>
+<span id="lifetime"></span></div>
+<nav id="tabs" aria-label="Operator tools"></nav>
+<section id="content"></section>
+</section>
+</main>
+<footer><span>RIRRd</span><span>Private operator service</span></footer>
+<dialog id="modal" aria-labelledby="task">
+<div class="title-row"><h2 id="task"></h2><button id="close" class="quiet" type="button" aria-label="Close">Close</button></div>
+<div id="modal-status" role="alert"></div>
+<div id="dialog-body"></div>
+</dialog>
+</body>
+</html>
