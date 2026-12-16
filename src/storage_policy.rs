@@ -50,7 +50,12 @@ impl Policy {
             .iter()
             .find_map(|(name, n)| (name == source).then_some(*n))
     }
-    fn scope_status(&self, source: &str, class: &str, key: &str) -> Result<&'static str> {
+    pub(super) fn scope_status(
+        &self,
+        source: &str,
+        class: &str,
+        key: &str,
+    ) -> Result<&'static str> {
         let Some(scope) = &self.scope else {
             return Ok("in_scope");
         };
@@ -128,7 +133,7 @@ impl Pinned {
         }
         self.preferred(source, class, key)
     }
-    fn preferred(&self, source: &str, class: &str, key: &str) -> Result<bool> {
+    pub(super) fn preferred(&self, source: &str, class: &str, key: &str) -> Result<bool> {
         let Some(priority) = self.policy.priority(source) else {
             return Ok(true);
         };

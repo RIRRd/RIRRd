@@ -5,13 +5,40 @@ const MAX_LOOKUPS: usize = 64;
 const MAX_KEYS: usize = 1024;
 const MAX_KEYS_PER_FIELD: usize = 256;
 const MAX_OBJECTS: usize = 256;
+const MAX_ROOTS: usize = 512;
+const MAX_ROOT_BYTES: usize = 4 * crate::storage::MAX_QUERY_OBJECT_BYTES;
 
 #[derive(Default)]
 pub(super) struct Budget {
+    roots: AtomicUsize,
+    root_bytes: AtomicUsize,
     lookups: AtomicUsize,
     keys: AtomicUsize,
     rows: AtomicUsize,
     bytes: AtomicUsize,
+}
+
+impl Budget {
+    pub(super) fn charge_roots(&self, rows: &[Object], copies: usize) -> Result<()> {
+        charge(&self.roots, rows.len(), MAX_ROOTS)?;
+        charge(&self.root_bytes, size(rows, copies), MAX_ROOT_BYTES)
+    }
+}
+
+// Store reads are already bounded to 2 MiB. Repeated aliases of objectText
+// add a full copy to the response and must also use the request allowance.
+fn size(rows: &[Object], copies: usize) -> usize {
+    rows.iter()
+        .map(|r| r.key.len() + r.class.len() + r.source.len() + copies * r.text.len())
+        .sum()
+}
+
+pub(super) fn copies(ctx: &ResolverContext<'_>) -> usize {
+    ctx.field()
+        .selection_set()
+        .filter(|field| field.name() == "objectText")
+        .count()
+        .max(1)
 }
 
 fn charge(counter: &AtomicUsize, amount: usize, limit: usize) -> Result<()> {
@@ -80,6 +107,7 @@ impl Reference {
             .2
             .get_or_init(Default::default)
             .clone();
+        let copies = copies(&ctx);
         let sources = if self.sticky {
             vec![parent.object.source.clone()]
         } else {
@@ -123,11 +151,11 @@ impl Reference {
                     let records =
                         store.exact_objects(&keys, &sources, &classes, MAX_OBJECTS + 1)?;
                     charge(&budget.rows, records.len(), MAX_OBJECTS)?;
-                    let size = records
-                        .iter()
-                        .map(|r| r.key.len() + r.class.len() + r.source.len() + r.text.len())
-                        .sum();
-                    charge(&budget.bytes, size, crate::storage::MAX_QUERY_OBJECT_BYTES)?;
+                    charge(
+                        &budget.bytes,
+                        size(&records, copies),
+                        crate::storage::MAX_QUERY_OBJECT_BYTES,
+                    )?;
                     Ok(records)
                 },
             )

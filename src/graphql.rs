@@ -16,6 +16,9 @@ use std::{
 #[path = "graphql_journal.rs"]
 pub(crate) mod journal;
 
+#[path = "graphql_filters.rs"]
+mod filters;
+
 #[path = "graphql_references.rs"]
 mod references;
 
@@ -300,6 +303,7 @@ enum Output {
     Updated,
     Auth,
     Reference(references::Reference),
+    Unresolved(&'static str),
     First(&'static str),
     AsnText(&'static str),
     Repeated(&'static str),
@@ -333,7 +337,7 @@ const CONTACT_FIELDS: &[(&str, Output)] = &[
 ];
 
 fn class_fields(class: &str) -> Vec<(&'static str, Output)> {
-    use Output::{CommaList, First, Repeated};
+    use Output::{CommaList, First, Repeated, Unresolved};
     let mut fields = Vec::new();
     if class != "person" {
         fields.extend([
@@ -398,8 +402,10 @@ fn class_fields(class: &str) -> Vec<(&'static str, Output)> {
                     Output::Reference(Reference::set("members", target)),
                 ));
                 if class == "rtr-set" {
+                    // IRRd declares mpMembersObjs but registers no resolver.
+                    fields.push(("mpMembersObjs", Unresolved("RPSLRtrSet")));
                     fields.push((
-                        "mpMembersObjs",
+                        "resolvedMpMembersObjs",
                         Output::Reference(Reference::set("mp-members", target)),
                     ));
                 }
@@ -411,7 +417,12 @@ fn class_fields(class: &str) -> Vec<(&'static str, Output)> {
             ("refer", First("refer")),
             ("subDom", Repeated("sub-dom")),
             ("zoneC", CommaList("zone-c")),
-            ("zoneCObjs", Output::Reference(Reference::contact("zone-c"))),
+            // Preserve IRRd's nullable result and offer explicit traversal.
+            ("zoneCObjs", Unresolved("RPSLContactUnion")),
+            (
+                "resolvedZoneCObjs",
+                Output::Reference(Reference::contact("zone-c")),
+            ),
         ]),
         "filter-set" => fields.extend([
             ("filter", First("filter")),
@@ -734,6 +745,7 @@ impl Output {
             Self::PrefixLength | Self::RpkiMaxLength => TypeRef::named(TypeRef::INT),
             Self::Auth => TypeRef::named_nn_list(TypeRef::STRING),
             Self::Reference(reference) => TypeRef::named_nn_list(reference.target),
+            Self::Unresolved(target) => TypeRef::named_nn_list(target),
             _ => TypeRef::named(TypeRef::STRING),
         }
     }
@@ -742,7 +754,7 @@ impl Output {
         match self {
             Self::Key => Some(FieldValue::value(parent.object.key.clone())),
             // Imported records do not store a reliable per-object write time.
-            Self::Updated => None,
+            Self::Updated | Self::Unresolved(_) => None,
             Self::Auth => (!parent.auth.is_empty())
                 .then(|| FieldValue::list(parent.auth.iter().copied().map(FieldValue::value))),
             Self::Reference(_) => unreachable!("references have a dedicated resolver"),
@@ -954,35 +966,8 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
             filters.push(InverseFilter { field, values });
         }
     }
-    if keys.is_none() && filters.is_empty() {
-        return Err(query_error(
-            QueryFailure::Limit,
-            "Your query must be more specific.",
-        ));
-    }
-
-    let statuses = ctx
-        .args
-        .get("rpkiStatus")
-        .filter(|value| !value.is_null())
-        .map(|value| -> async_graphql::Result<Vec<String>> {
-            let values = value.list()?;
-            if values.len() > MAX_FILTER_VALUES {
-                return Err(query_error(
-                    QueryFailure::Limit,
-                    "Too many values for rpkiStatus.",
-                ));
-            }
-            let mut statuses = Vec::new();
-            for value in values.iter() {
-                let status = value.enum_name()?.to_owned();
-                if !statuses.contains(&status) {
-                    statuses.push(status);
-                }
-            }
-            Ok(statuses)
-        })
-        .transpose()?;
+    let (options, limit) = filters::parse(&ctx, keys.is_some() || !filters.is_empty())?;
+    let extended = options.active() || (keys.is_none() && filters.is_empty());
     let classes = list_filter(&ctx, "objectClass")?;
     let sources = source_filter(&ctx, &lookup.sources)?;
 
@@ -990,7 +975,7 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     // selections. Aliases do not change the underlying name. Every other
     // field keeps the normal materialization and public text redaction.
     let fields = if filters.is_empty()
-        && statuses.is_none()
+        && !extended
         && ctx.field().selection_set().all(|field| {
             matches!(
                 field.name(),
@@ -1004,48 +989,40 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     let journal = if fields == ExactFields::Identity {
         None
     } else {
-        journal::request(&ctx, &sources, statuses.is_some())?
+        journal::request(&ctx, &sources, options.explicit_status())?
     };
-
-    let limit = ctx
-        .args
-        .get("recordLimit")
-        .filter(|value| !value.is_null())
-        .map(|value| value.i64())
-        .transpose()?
-        .unwrap_or(MAX_RECORDS as i64);
-    let limit = usize::try_from(limit)
-        .ok()
-        .filter(|&limit| limit <= MAX_RECORDS)
-        .ok_or_else(|| {
-            query_error(
-                QueryFailure::Limit,
-                format!("recordLimit must be between 0 and {MAX_RECORDS}."),
-            )
-        })?;
 
     if keys.as_ref().is_some_and(Vec::is_empty)
         || sources.is_empty()
         || classes.as_ref().is_some_and(Vec::is_empty)
-        || limit == 0
-        || statuses.as_ref().is_some_and(Vec::is_empty)
+        || options.empty()
     {
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
 
+    let budget = ctx
+        .data_unchecked::<Arc<PrefixListCache>>()
+        .2
+        .get_or_init(Default::default)
+        .clone();
+    let copies = if fields == ExactFields::Identity {
+        1
+    } else {
+        references::copies(&ctx)
+    };
     let (records, histories) = lookup
         .run(
             ctx.data::<QueryView>()?.clone(),
             ctx.data_opt::<crate::storage::QueryControl>().cloned(),
             move |store| {
                 let classes = classes.unwrap_or_default();
-                let records = if let Some(statuses) = statuses {
-                    store.filtered_objects_rpki(
+                let records = if extended {
+                    store.graphql_objects(
                         keys.as_deref(),
                         &sources,
                         &classes,
                         &filters,
-                        &statuses,
+                        &options,
                         limit,
                     )?
                 } else if filters.is_empty() {
@@ -1059,6 +1036,7 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                 } else {
                     store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)?
                 };
+                budget.charge_roots(&records, copies)?;
                 let histories = journal
                     .map(|(budget, copies)| store.graphql_journal(&records, &budget, copies))
                     .transpose()?
@@ -1449,16 +1427,7 @@ fn set_names(ctx: &ResolverContext<'_>) -> async_graphql::Result<Vec<String>> {
             "Too many values for setNames.",
         ));
     }
-    if ctx
-        .args
-        .get("sqlTrace")
-        .filter(|value| !value.is_null())
-        .map(|value| value.boolean())
-        .transpose()?
-        .unwrap_or(false)
-    {
-        return Err(Error::new("SQL tracing is unavailable."));
-    }
+    filters::reject_trace(ctx)?;
     let mut seen = HashSet::new();
     names.retain_mut(|name| {
         name.make_ascii_uppercase();
@@ -1951,12 +1920,8 @@ fn schema_builder(
     )
     .argument(InputValue::new("rpslPk", list.clone()))
     .argument(InputValue::new("objectClass", list.clone()))
-    .argument(InputValue::new("sources", list.clone()))
-    .argument(InputValue::new("recordLimit", TypeRef::named(TypeRef::INT)))
-    .argument(InputValue::new(
-        "rpkiStatus",
-        TypeRef::named_nn_list("RPKIStatus"),
-    ));
+    .argument(InputValue::new("sources", list.clone()));
+    object_query = filters::arguments(object_query);
     for &(argument, _) in INVERSE_FILTERS {
         object_query = object_query.argument(InputValue::new(argument, list.clone()));
     }
@@ -2589,7 +2554,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            2
         );
         for statuses in [
             json!([]),
@@ -2603,9 +2568,17 @@ mod tests {
                 assert!(!response.errors.is_empty());
             }
         }
+        let invalid = schema
+            .execute("{rpslObjects(rpkiStatus:[invalid]){rpslPk}}")
+            .await;
+        assert!(invalid.errors.is_empty(), "{:?}", invalid.errors);
+        assert_eq!(
+            invalid.data.into_json()?,
+            json!({"rpslObjects":[{"rpslPk":"192.0.2.0/25AS64497"}]})
+        );
         assert!(
             !schema
-                .execute("{rpslObjects(rpkiStatus:[invalid]){rpslPk}}")
+                .execute("{rpslObjects(rpkiStatus:[not_found]){rpslPk}}")
                 .await
                 .errors
                 .is_empty()
@@ -2633,7 +2606,10 @@ mod tests {
         );
         let filtered = schema.execute(request(json!(["not_found"]), 8)).await;
         assert!(filtered.errors.is_empty());
-        assert_eq!(filtered.data.into_json()?, json!({"rpslObjects":[]}));
+        assert_eq!(
+            filtered.data.into_json()?,
+            json!({"rpslObjects":[{"rpslPk":"AS64496"}]})
+        );
         let all = schema.execute(request(JsonValue::Null, 8)).await;
         assert!(all.errors.is_empty());
         let rows = all.data.into_json()?["rpslObjects"]
@@ -3517,7 +3493,6 @@ mod tests {
             (r#"memberOf:["AS64496:RTRS-DEMO"]"#, vec!["R1.EXAMPLE"]),
             (r#"mbrsByRef:["ANY"]"#, vec!["AS64496:RTRS-DEMO"]),
             (r#"mntBy:[]"#, vec![]),
-            (r#"mntBy:["TEST-MNT"],recordLimit:0"#, vec![]),
         ] {
             let query = format!("{{ rpslObjects({arguments}) {{ rpslPk }} }}");
             let response = schema.execute(query).await;
@@ -3753,7 +3728,8 @@ mod tests {
         let (_directory, schema) = test_schema()?;
         for query in [
             r#"{ rpslObjects { rpslPk } }"#,
-            r#"{ rpslObjects(rpslPk:["AS64496"], recordLimit:9) { rpslPk } }"#,
+            r#"{ rpslObjects(rpslPk:["AS64496"], recordLimit:129) { rpslPk } }"#,
+            r#"{ rpslObjects(mntBy:["TEST-MNT"], recordLimit:0) { rpslPk } }"#,
             r#"{ rpslObjects(rpslPk:["AS64496"], sources:["UNKNOWN"]) { rpslPk } }"#,
             r#"{ asnPrefixes(asns:[4294967296]) { prefixes } }"#,
             r#"{ asnPrefixes(asns:[64496], ipVersion:5) { prefixes } }"#,
