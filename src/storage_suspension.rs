@@ -49,6 +49,7 @@ pub(super) fn verify(read: &ReadTransaction, cancel: Option<&AtomicBool>) -> Res
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
         Err(e) => return Err(e.into()),
     };
+    check_capacity(&archive)?;
     let active = read.open_table(OBJECTS)?;
     for row in archive.iter()? {
         maintenance::check_cancelled(cancel)?;
@@ -63,6 +64,17 @@ pub(super) fn verify(read: &ReadTransaction, cancel: Option<&AtomicBool>) -> Res
             ensure!(active.get(id)?.is_none(), "duplicate suspended maintainer");
         }
     }
+    Ok(())
+}
+
+// Bound cumulative suspensions as well as individual requests. A sequence
+// of small suspensions must never make a single restore exceed the scan or
+// materialization budget.
+fn check_capacity(archive: &impl ReadableTableMetadata) -> Result<()> {
+    ensure!(
+        archive.len()? <= MAX_RECORDS as u64 && archive.stats()?.stored_bytes() <= MAX_BYTES as u64,
+        "suspension archive limit exceeded"
+    );
     Ok(())
 }
 
@@ -287,6 +299,7 @@ impl Store {
                     serial,
                 });
             }
+            check_capacity(&archive)?;
             journal.retain_in(
                 (src, 0)..=(src, serial.saturating_sub(NRTM3_RETAINED_OPERATIONS)),
                 |_, _| false,
