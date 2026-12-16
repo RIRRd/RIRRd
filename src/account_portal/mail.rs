@@ -172,8 +172,10 @@ impl Outbox {
         Ok(())
     }
 
-    pub(super) fn redeem(
-        &mut self,
+    /// Validate without consuming the invitation. The portal serializes requests
+    /// and removes it only after the account has been durably saved.
+    pub(super) fn verified_email(
+        &self,
         state: &State,
         user: &str,
         code: &str,
@@ -199,10 +201,6 @@ impl Outbox {
             "invitation superseded"
         );
         check_code(code, Some(&invite.code_hash))?;
-        Ok(self
-            .invitations
-            .remove(user)
-            .context("expired invitation")?
-            .email)
+        Ok(invite.email.clone())
     }
 }

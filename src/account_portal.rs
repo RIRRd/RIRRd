@@ -489,6 +489,7 @@ impl Portal {
                         return self.open(Some(Operator::new(&state, &actor)?), now()?);
                     }
                     let time = now()?;
+                    let enrolling = matches!(&intent, Intent::Enroll { .. });
                     let mut invitation = None;
                     let data = match intent {
                         Intent::Login { .. } => unreachable!(),
@@ -522,7 +523,9 @@ impl Portal {
                         }
                         Intent::Enroll { public_key, .. } => {
                             ensure!(!state.users.contains_key(&actor), "operator exists");
-                            let email = self.mail.redeem(&state, &actor, &proof.code, time)?;
+                            let email =
+                                self.mail
+                                    .verified_email(&state, &actor, &proof.code, time)?;
                             state.require_new_key(&public_key)?;
                             password(&proof.secret)?;
                             state.users.insert(
@@ -592,6 +595,11 @@ impl Portal {
                     };
                     state.prune(time);
                     self.acl.save(&state, false)?;
+                    // A failed proof always consumes the challenge. A failed
+                    // enrollment must not consume the invitation as well.
+                    if enrolling {
+                        self.mail.cancel(&actor)?;
+                    }
                     // Failed ACL commits may have queued mail but never activate a code.
                     if let Some((user, staged)) = invitation {
                         self.mail.activate(user, staged);

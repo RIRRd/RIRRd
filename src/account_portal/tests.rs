@@ -211,7 +211,7 @@ fn only_verified_mail_and_existing_key_allow_recovery() -> Result<()> {
 }
 
 #[test]
-fn invitations_require_commit_and_are_single_use_revocable_and_short_lived() -> Result<()> {
+fn invitations_require_commit_and_are_revocable_and_short_lived() -> Result<()> {
     let mut lab = Fixture::new()?;
     let now = now()?;
     let mut state = lab.portal.acl.load(&lab.portal.authority.database)?;
@@ -221,19 +221,23 @@ fn invitations_require_commit_and_are_single_use_revocable_and_short_lived() -> 
     let file = fs::read_dir(dir)?.next().unwrap()?.path();
     let msg: Value = serde_json::from_slice(&fs::read(file)?)?;
     let code = msg["text"].as_str().unwrap().lines().nth(2).unwrap();
-    assert!(mail.redeem(&state, "new", code, now).is_err());
+    assert!(mail.verified_email(&state, "new", code, now).is_err());
     state.record("admin", "invite".into(), "new".into(), now)?;
     mail.activate("new".into(), invite);
     let mut recycled = lab.portal.acl.load(&lab.portal.authority.database)?;
     recycled.record("admin", "invite".into(), "new".into(), now)?;
     recycled.record("admin", "create_user".into(), "new".into(), now)?;
     recycled.record("admin", "remove_user".into(), "new".into(), now)?;
-    assert!(mail.redeem(&recycled, "new", code, now).is_err());
-    assert!(mail.redeem(&state, "other", code, now).is_err());
-    assert!(mail.redeem(&state, "new", code, now + 900).is_err());
-    assert!(mail.redeem(&state, "new", "wrong", now).is_err());
-    assert_eq!(mail.redeem(&state, "new", code, now)?, "a@example.invalid");
-    assert!(mail.redeem(&state, "new", code, now).is_err());
+    assert!(mail.verified_email(&recycled, "new", code, now).is_err());
+    assert!(mail.verified_email(&state, "other", code, now).is_err());
+    assert!(mail.verified_email(&state, "new", code, now + 900).is_err());
+    assert!(mail.verified_email(&state, "new", "wrong", now).is_err());
+    assert_eq!(
+        mail.verified_email(&state, "new", code, now)?,
+        "a@example.invalid"
+    );
+    mail.cancel("new")?;
+    assert!(mail.verified_email(&state, "new", code, now).is_err());
     assert!(
         mail.prepare_invite(&state, "user", "a@example.invalid", now)
             .is_err()
@@ -388,5 +392,74 @@ fn retired_authority_cannot_publish_delegate_or_issue_but_can_revoke() -> Result
     )?;
     assert_eq!(state.grants.len(), 1);
     assert!(state.grants.contains_key(&links["TEST"]));
+    Ok(())
+}
+
+#[test]
+fn enrollment_can_retry_with_fresh_bounded_proofs_until_commit() -> Result<()> {
+    let mut lab = Fixture::new()?;
+    let time = now()?;
+    let portal = &mut lab.portal;
+    let mut state = portal.acl.load(&portal.authority.database)?;
+    let invite = portal
+        .mail
+        .prepare_invite(&state, "new", "new@example.invalid", time)?;
+    state.record("admin", "invite".into(), "new".into(), time)?;
+    portal.acl.save(&state, false)?;
+    portal.mail.activate("new".into(), invite);
+    let path = fs::read_dir(lab.root.path().join("outbox"))?
+        .next()
+        .unwrap()?
+        .path();
+    let msg: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let code = msg["text"].as_str().unwrap().lines().nth(2).unwrap();
+    let key = SigningKey::from_slice(&rand::random::<[u8; 32]>()).unwrap();
+    let guest = portal.open(None, time)?;
+    let request = |signer: &SigningKey| -> Result<Vec<u8>> {
+        let public_key =
+            PublicKey::from(signer.verifying_key()).to_public_key_pem(LineEnding::LF)?;
+        Ok(serde_json::to_vec(
+            &json!({"operation":"enroll", "user":"new", "public_key":public_key}),
+        )?)
+    };
+    let prove = |portal: &mut Portal,
+                 signer: &SigningKey,
+                 secret: &str,
+                 email_code: &str|
+     -> Result<Vec<u8>> {
+        let start = call(portal, &guest, "start", &request(signer)?)?;
+        let sig: Signature = signer.sign(start.data["message"].as_str().unwrap().as_bytes());
+        Ok(serde_json::to_vec(
+            &json!({"signature":STANDARD.encode(sig.to_der()), "secret":secret, "code":email_code}),
+        )?)
+    };
+    let secret = random::<24>()?;
+    let duplicate_key = prove(portal, &lab.signer, &secret, code)?;
+    assert!(call(portal, &guest, "finish", &duplicate_key).is_err());
+    let weak_password = prove(portal, &key, "short", code)?;
+    assert!(call(portal, &guest, "finish", &weak_password).is_err());
+    let mut retry: Value = serde_json::from_slice(&weak_password)?;
+    retry["secret"] = json!(secret);
+    assert!(call(portal, &guest, "finish", &serde_json::to_vec(&retry)?).is_err());
+    for _ in 2..12 {
+        let wrong = prove(portal, &key, &secret, "invalid")?;
+        assert!(call(portal, &guest, "finish", &wrong).is_err());
+    }
+    let another_guest = portal.open(None, time)?;
+    assert!(call(portal, &another_guest, "start", &request(&key)?).is_err());
+    assert_eq!(portal.mail.invitations().len(), 1);
+    assert_eq!(portal.acl.load(&portal.authority.database)?.revision, 1);
+    portal.prune(now()? + WINDOW);
+    let valid = prove(portal, &key, &secret, code)?;
+    call(portal, &guest, "finish", &valid)?;
+    assert!(portal.mail.invitations().is_empty());
+    assert!(call(portal, &guest, "finish", &valid).is_err());
+    let saved = portal.acl.load(&portal.authority.database)?;
+    assert_eq!(saved.revision, 2);
+    assert_eq!(
+        saved.active("new")?.email.as_deref(),
+        Some("new@example.invalid")
+    );
+    assert!(saved.grants.is_empty() && saved.tokens.is_empty());
     Ok(())
 }
