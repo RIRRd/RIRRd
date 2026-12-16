@@ -79,3 +79,94 @@ gzip deltas containing seven journal operations in total.
 
 For the opposite direction, see the [Rust publisher and IRRd consumer
 check](../../docs/operations/NRTMV4_PUBLISHER.md#repeatable-verification).
+
+## Repeat the public RIPE test
+
+Run this separately from the isolated oracle. Use a private empty directory
+on a scratch volume with a generous reserve, a dedicated non-root account
+and a trusted binary. This imports millions of objects. Do not reuse a
+production configuration, database, signing key or listening service.
+Limit the job's CPU, memory and I/O relative to the serving workload.
+Monitor free space on both the database volume and temporary filesystem.
+The full import and index scan can each take many minutes.
+
+Review the [operator's NRTMv4 documentation](https://docs.db.ripe.net/RIPE-Database-Mirror/Near-Real-Time-Mirroring-v4/)
+and independently validate the current RIPE P-256 public key. The qualification
+used the [RIPE key distribution endpoint](https://ftp.ripe.net/ripe/dbase/nrtmv4/nrtmv4_public_key.txt).
+Save the trusted key as `ripe-public.pem`. Never trust a replacement key
+simply because a notification advertises it.
+
+~~~sh
+(
+set -eu
+umask 077
+test -s ripe-public.pem
+test ! -e trial.toml
+test ! -e trial.redb
+cat >trial.toml <<'TOML'
+database = "trial.redb"
+database_cache_mib = 1536
+listen = "127.0.0.1:19633"
+worker_threads = 2
+max_blocking_threads = 4
+max_connections = 8
+io_timeout_seconds = 30
+sources = ["RIPE"]
+max_snapshot_bytes = 8589934592
+TOML
+rust-irrd --config trial.toml config check
+url=https://nrtm.db.ripe.net/nrtmv4/RIPE/update-notification-file.jose
+sync_ripe() {
+    rust-irrd --config trial.toml source sync-nrtm4 --source RIPE \
+        --notification-url "$url" --timeout-seconds 1200 "$@"
+}
+sync_ripe --public-key ripe-public.pem > bootstrap.json
+rust-irrd --config trial.toml database verify > before.json
+for run in 1 2 3; do
+    sleep 85
+    sync_ripe > "follow-$run.json"
+done
+rust-irrd --config trial.toml database verify > after.json
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+def load(name):
+    return json.loads(Path(name + ".json").read_text())
+
+start = load("bootstrap")
+steps = [load(f"follow-{n}") for n in (1, 2, 3)]
+if start["source"] != "RIPE" or not start["replaced_snapshot"]:
+    raise SystemExit("Missing RIPE bootstrap")
+if min(load("before")["objects"], load("after")["objects"]) <= 0:
+    raise SystemExit("Empty registry")
+previous = start
+for item in steps:
+    if (item["source"] != start["source"] or
+        item["session_id"] != start["session_id"] or
+        item["replaced_snapshot"] or item["version"] < previous["version"]):
+        raise SystemExit("Inspect session change, rebase or version regression")
+    previous = item
+if steps[-1]["version"] == steps[0]["version"] or not any(
+    row["records"] for row in steps[1:]
+):
+    raise SystemExit("No later changes observed. Extend the follow window")
+print("Verified signed incremental updates", start["version"], previous["version"])
+PY
+)
+~~~
+
+The first command downloads and applies the current chain. To reproduce
+a specific point in time, retain the signed notification and its original
+compressed files instead. Use `source verify-nrtm4` to check each file and
+`source apply-nrtm4` with a repeated `--file` argument in version order.
+Use the trusted key for bootstrap only. The follow requests exercise trust
+persisted in the database. A quiet stream is inconclusive. A legitimately
+changed session requires inspection and a fresh test window. Never force
+the prior serial into a new session.
+
+The [beta.6 measurements](../../docs/compatibility/BETA6_QUALIFICATION.md)
+used a retained signed chain for the initial transaction and direct HTTPS
+for catch-up, with a separate observer validating new notifications and
+latest delta digests. Its large import cache was a temporary lab setting.
+Size the cache and total memory limit separately.

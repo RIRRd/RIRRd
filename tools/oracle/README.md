@@ -237,3 +237,7 @@ The [IRRd 4.5.6 interoperability check](NRTMV4_INTEROP.md) runs a disposable
 upstream publisher and verifies the Rust client's snapshot import, delta
 catch-up, signing key rotation, failure recovery and session rollover. It
 uses private loopback and runs independently of the WHOIS stack.
+
+The same lab runs the [downstream client against a Rust publisher](NRTMV4_INTEROP.md)
+with `--rust-publisher`. A separate [public RIPE exercise](NRTMV4_INTEROP.md#repeat-the-public-ripe-test)
+checks the external publication and persisted trust over time.

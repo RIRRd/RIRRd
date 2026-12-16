@@ -1,0 +1,303 @@
+{
+  "availability": {
+    "first": "2026-12-16T09:05:13.173788+00:00",
+    "interval_seconds": 15,
+    "last": "2026-12-16T11:23:28.240773+00:00",
+    "live_http": {
+      "max_ms": 434.08,
+      "p95_ms": 1.56
+    },
+    "live_tcp": {
+      "max_ms": 44.34,
+      "p95_ms": 5.83
+    },
+    "paired_samples": 554,
+    "pid_unchanged": true,
+    "production_binary_unchanged": true
+  },
+  "bgpq4": 152,
+  "date_utc": "2026-12-16",
+  "dev_restart": {
+    "failed_samples": 3,
+    "first_new_success": "2026-12-16T10:41:20.196401+00:00",
+    "samples": 4
+  },
+  "digest_comparison": {
+    "identical": true,
+    "queries_per_round": 11,
+    "rounds": 6
+  },
+  "fuzz_iterations": {
+    "nrtm": 1402661,
+    "rpsl": 1770717
+  },
+  "graphql": {
+    "arguments": 40,
+    "checked": 426,
+    "fields": 513,
+    "matching": 407,
+    "object_classes": 19,
+    "pages": 3,
+    "paired_queries": 71,
+    "types": 36,
+    "unavailable_timestamp_count": 19
+  },
+  "irrd_versions": [
+    "4.5.4",
+    "4.5.6"
+  ],
+  "isolated_packages": {
+    "arch": "x86_64",
+    "baseline": "0.1.0-beta.5",
+    "baseline_manifest_sha256": "dfadef544b8f6b62f701441d2f5c2c1fd13690edfdbe27a6dbf0362999ecf373",
+    "candidate": "0.1.0-beta.6",
+    "commit": "24486d92d74263f387b0e96c4fff5c232e913851",
+    "failed": 0,
+    "passed": 16
+  },
+  "linux": {
+    "http-load": 6,
+    "protocols": 67,
+    "report-exporter": 38,
+    "rust": 383,
+    "web": 22
+  },
+  "linux_amd64_sha256": "bb67c2a670914d4bac48e4a1e6b6cb477a6b01c7b46f61d98b435ab9108ac422",
+  "nrtm4_interop_checks": 14,
+  "projection": {
+    "initial": {
+      "add": 1047378,
+      "del": 0,
+      "serial": 1047378
+    },
+    "input": 1048273,
+    "repeat": {
+      "add": 0,
+      "del": 0,
+      "serial": 1047378
+    }
+  },
+  "query_medians_us": {
+    "!a4AS-AKAMAI": {
+      "after": 1046,
+      "before": 1053
+    },
+    "!a4AS-CLOUDFLARE": {
+      "after": 319640,
+      "before": 331342
+    },
+    "!a4AS-FACEBOOK": {
+      "after": 151,
+      "before": 167
+    },
+    "!a4AS-MICROSOFT": {
+      "after": 325,
+      "before": 306
+    },
+    "!a6AS-APPLE": {
+      "after": 85,
+      "before": 76
+    },
+    "!gAS13335": {
+      "after": 2512,
+      "before": 2473
+    },
+    "!iAS-CLOUDFLARE,1": {
+      "after": 260,
+      "before": 264
+    },
+    "graphql_exact": {
+      "after": 302,
+      "before": 301
+    },
+    "graphql_multiple": {
+      "after": 366,
+      "before": 360
+    },
+    "graphql_origin": {
+      "after": 3483,
+      "before": 3310
+    },
+    "graphql_variables": {
+      "after": 308,
+      "before": 319
+    }
+  },
+  "registry": {
+    "classes": 19,
+    "current_keys_probed_by_tier": {
+      "development": 21,
+      "live": 21
+    },
+    "dev_objects_at_deploy": 14103810,
+    "following": 14,
+    "native_verified_offline": 14103330,
+    "router_formats": 19,
+    "sources": 21
+  },
+  "restore": {
+    "bytes": 30068502528,
+    "canary_removed": true,
+    "restore_and_hash_seconds": 116.76,
+    "sha256": "0301471eab57c9df8517c4d5075d2729046966d4e12bcf817c3a963d29dd238d",
+    "sources": 21
+  },
+  "ripe_chain_recheck": {
+    "deltas": 301,
+    "snapshot": {
+      "deletions": 0,
+      "excluded_ripe_extensions": 259,
+      "identity_bytes": 242911509,
+      "objects": 7588570,
+      "version": 966890
+    },
+    "totals": {
+      "deletions": 463,
+      "excluded_ripe_extensions": 0,
+      "identity_bytes": 58723,
+      "objects": 1415
+    },
+    "version": 967191
+  },
+  "ripe_native": {
+    "candidate_follow": [
+      {
+        "records": 13,
+        "replaced_snapshot": false,
+        "version": 967309
+      },
+      {
+        "records": 21,
+        "replaced_snapshot": false,
+        "version": 967311
+      },
+      {
+        "records": 8,
+        "replaced_snapshot": false,
+        "version": 967312
+      }
+    ],
+    "catchup": [
+      {
+        "records": 1151,
+        "replaced_snapshot": false,
+        "version": 967307
+      }
+    ],
+    "completed": "2026-12-16T11:23:30.315360+00:00",
+    "final_verify": 7589516,
+    "first_verify": 7589128,
+    "initial": {
+      "records": 7590707,
+      "replaced_snapshot": true,
+      "source": "RIPE",
+      "version": 967191
+    },
+    "source": "https://nrtm.db.ripe.net/nrtmv4/RIPE/update-notification-file.jose",
+    "unindexed_lookup_values_at_bootstrap": 133
+  },
+  "ripe_observations": {
+    "distinct": 74,
+    "first": "2026-12-16T09:05:00Z",
+    "last": "2026-12-16T10:37:00Z",
+    "polls": 75,
+    "versions": [
+      967191,
+      967282
+    ]
+  },
+  "ris_live": {
+    "adjacency": {
+      "listed": 12441,
+      "not_listed": 1203,
+      "unknown": 175902
+    },
+    "capture": "a8e0e3c901d9177ecb156cfbdf97c9bb2379491bf99bb0b38272a91d6811c5b6",
+    "changes": {
+      "announced": 189546,
+      "withdrawn": 11106
+    },
+    "checked": {
+      "not_found": 464,
+      "valid": 519,
+      "withdrawn": 17
+    },
+    "events": 75000,
+    "generation": 1797411680,
+    "observed_withdrawals": 4483,
+    "peers": 90,
+    "prefix_window": {
+      "valid": 742,
+      "withdrawn": 258
+    }
+  },
+  "rtr_after_live_reload": {
+    "aspas": 4665,
+    "degraded": true,
+    "generated": 1797419020,
+    "series": [
+      {
+        "aspa": 0,
+        "same_serial_query": true,
+        "serial": 1,
+        "v4": 807038,
+        "v6": 241372,
+        "version": 0
+      },
+      {
+        "aspa": 0,
+        "same_serial_query": true,
+        "serial": 1,
+        "v4": 807038,
+        "v6": 241372,
+        "version": 1
+      },
+      {
+        "aspa": 4665,
+        "same_serial_query": true,
+        "serial": 1,
+        "v4": 807038,
+        "v6": 241372,
+        "version": 2
+      }
+    ],
+    "synced": 121,
+    "total": 127,
+    "vrps": 1048410
+  },
+  "rtr_at_deploy": {
+    "aspas": 4665,
+    "degraded": true,
+    "generated": 1797417359,
+    "series": [
+      {
+        "aspa": 0,
+        "same_serial_query": true,
+        "serial": 0,
+        "v4": 806995,
+        "v6": 241352,
+        "version": 0
+      },
+      {
+        "aspa": 0,
+        "same_serial_query": true,
+        "serial": 0,
+        "v4": 806995,
+        "v6": 241352,
+        "version": 1
+      },
+      {
+        "aspa": 4665,
+        "same_serial_query": true,
+        "serial": 0,
+        "v4": 806995,
+        "v6": 241352,
+        "version": 2
+      }
+    ],
+    "synced": 121,
+    "total": 127,
+    "vrps": 1048347
+  },
+  "tested_revision": "913dd01b35a7af7cd23b2f8c7d7f8c54e1cdb3ea"
+}

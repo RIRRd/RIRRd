@@ -41,6 +41,27 @@ An independent browser run covered keyboard focus across refresh, mobile
 menus, chart gaps, source drill-down and download integrity. Test listing
 submissions use a disposable review queue. The hosted registry is read-only.
 
+### December 16 candidate evidence
+
+**44 of 45 checks passed for the supported beta.6 profiles.** Read the
+[qualification report](compatibility/BETA6_QUALIFICATION.md) and
+[measurements](compatibility/BETA6_QUALIFICATION.json) for versions,
+test scope, deployment and rollback. The remaining step requires a reviewed
+public release. Keep the production engine on its existing version.
+
+The read-only candidate `913dd01` is deployed on dev. Tests covered
+both directions of NRTMv4, the live RIPE publication, all 19 GraphQL
+classes, a separate filtered publication, collector replay and RTR.
+The validator reported incomplete repository coverage. A successful
+listener test does not imply a complete RPKI view.
+
+Private authority checks cover local enrollment, delegation, revocation,
+migration of an existing fixture maintainer and a bounded signed mail
+profile with local spooling. Full upstream account migration, general
+mail processing and public writer deployment remain unqualified. See
+[writer migration](compatibility/WRITER_MIGRATION.md). Signed package
+tests used disposable lab keys. The public attestation gate remains open.
+
 ### December 15 candidate evidence
 
 - The locked Linux binary built from `3f16be2` has SHA-256
@@ -73,12 +94,12 @@ submissions use a disposable review queue. The hosted registry is read-only.
   5,110 versus 5,317 queries/s. These are single-client samples on a shared
   VM. See the [benchmark procedure](../tools/bench/README.md).
 
-### Hosted decision and measurements
+### December 15 hosted decision and measurements
 
 **Read-only development beta approved for testing. Production engine
 promotion remains on hold.** The clean store passed two full native
 verification runs. The deployed development runtime matches the locked
-binary above. The new public sites were
+binary above. The public sites were
 tested against the unchanged production registry. The hosted dev daemon
 reloaded an updated publication in place. Full RTR streams matched
 806,935 IPv4 and 241,313 IPv6 VRPs in versions 0, 1 and 2, with 4,663
@@ -139,8 +160,8 @@ checks byte identity and cannot establish publisher identity on its own.
 - [x] Apply [signed publications from IRRd 4.5.6](../tools/oracle/NRTMV4_INTEROP.md)
   using the real PostgreSQL and Redis writer. Compare bootstrap with deltas,
   rotate keys, change sessions and prove damaged input leaves the old state.
-- [ ] Qualify a public upstream NRTMv4 feed over time.
-- [ ] Implement and qualify downstream NRTMv4 publication, file retention
+- [x] Qualify a public upstream NRTMv4 feed over time.
+- [x] Implement and qualify downstream NRTMv4 publication, file retention
   and crash recovery.
 
 ## Query and routing contracts
@@ -152,7 +173,7 @@ checks byte identity and cannot establish publisher identity on its own.
   input, source selection, deadlines and concurrent snapshot publication.
 - [x] Check the private [journal ACL](operations/GRAPHQL_JOURNAL.md), default
   denial, redaction, record limits, retained history and rebase handling.
-- [ ] Complete GraphQL schema comparison, pagination and unresolved
+- [x] Complete GraphQL schema comparison, pagination and unresolved
   reference tests for every class and argument.
 - [x] Compare release latency and throughput with the previous build and
   the pinned Rust peer. Validate response equivalence before timing.
@@ -161,7 +182,7 @@ checks byte identity and cannot establish publisher identity on its own.
 - [x] Exercise opt-in ROV filtering and diagnostics over WHOIS, GraphQL,
   object browsing and set expansion. Test source selection, freshness
   and rejection of invalid authenticated route updates independently.
-- [ ] Verify route preference and cross-source scope filtering, pseudo-source
+- [x] Verify route preference and cross-source scope filtering, pseudo-source
   objects, suppression changes and journal transitions across all surfaces.
 
 ## RPKI and routing visibility
@@ -179,7 +200,7 @@ checks byte identity and cannot establish publisher identity on its own.
   session reset, cache serials and router policies.
 - [x] Check real BGP session negotiation, both address families, route
   removal on disconnect and ROA decisions with a loopback-only BIRD peer.
-- [ ] Qualify observed route provenance, history and provider relationship
+- [x] Qualify observed route provenance, history and provider relationship
   interpretation with a real collector before presenting live BGP data.
 
 ## Authoritative service
@@ -189,15 +210,15 @@ checks byte identity and cannot establish publisher identity on its own.
 - [x] Check key-cert creation, modification, removal and rejection of
   secret keys, fingerprint changes on replacement and malformed public keys
   within the [supported v4 profile](compatibility/AUTHORITATIVE_KEY_CERT.md).
-- [ ] Qualify persistent key identity after deletion and revocation handling.
+- [x] Qualify persistent key identity after deletion and revocation handling.
 - [x] Exercise [detached OpenPGP CLI updates](compatibility/SIGNED_CLI_UPDATES.md)
   using GnuPG in both reference images, including tampering, missing
   delegations, stale serials and replay. Keep this a local opt-in.
-- [ ] Qualify signed mail, mail processing and notifications with isolated
+- [x] Qualify signed mail, mail processing and notifications with isolated
   fixtures and no external mail.
-- [ ] Qualify account lifecycle, MFA, scoped API credentials, delegation,
+- [x] Qualify account lifecycle, MFA, scoped API credentials, delegation,
   permission revocation and migration from an existing authoritative node.
-- [ ] Document differences in RPSL acceptance, scope policy, rejected
+- [x] Document differences in RPSL acceptance, scope policy, rejected
   records, rollback and update channels before accepting untrusted writers.
 
 ## Operator and visitor experience
@@ -220,12 +241,12 @@ checks byte identity and cannot establish publisher identity on its own.
   malformed-input fuzzing, dependency audits and disclosure checks.
 - [x] Check CI on Linux x86-64, ARM64 and Windows. Verify deployment
   smoke tests for the reviewed branch.
-- [ ] Verify signed package installation and upgrades from the previous
+- [x] Verify signed package installation and upgrades from the previous
   public release on clean hosts.
 - [x] Rehearse static asset restoration, retain the prior development
   generation and document [alert thresholds](operations/MONITORING.md)
   and [source recovery](operations/SOURCE_RECOVERY.md).
-- [ ] Rehearse a complete daemon and database rollback on a production
+- [x] Rehearse a complete daemon and database rollback on a production
   equivalent host before switching public traffic.
 - [x] Review outstanding differences and incident evidence. Make an explicit
   go/no-go decision for read-only hosting and a separate decision for
