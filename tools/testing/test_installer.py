@@ -31,8 +31,23 @@ args=sys.argv[1:];dest=pathlib.Path(args[args.index('--output')+1]);url=args[-1]
 assert url.startswith('https://github.com/RIRRd/RIRRd/releases/download/v'+os.environ['INSTALL_VERSION']+'/')
 shutil.copyfile(pathlib.Path(os.environ['INSTALL_FIXTURE'])/('manifest' if url.endswith('/SHA256SUMS') else 'package'),dest)
 ''')
+            (bin_dir/'gh').write_text("""#!/usr/bin/env python3
+import os,pathlib,sys
+args=sys.argv[1:]
+assert args[:2]==['attestation','verify']
+assert args[args.index('--repo')+1]=='RIRRd/RIRRd'
+assert args[args.index('--source-ref')+1]=='refs/tags/v'+os.environ['INSTALL_VERSION']
+assert args[args.index('--signer-workflow')+1]=='RIRRd/RIRRd/.github/workflows/beta-release.yml'
+assert '--deny-self-hosted-runners' in args
+assert pathlib.Path(args[args.index('--bundle')+1]).name=='provenance.sigstore.json'
+name=pathlib.Path(args[2]).name
+state=pathlib.Path(os.environ['INSTALL_FIXTURE'])/'verified'
+with state.open('a') as stream:print(name,file=stream)
+if os.environ['PROOF_FAILURE']=='bad-manifest-proof' and name=='SHA256SUMS':sys.exit(1)
+if os.environ['PROOF_FAILURE']=='bad-archive-proof' and name!='SHA256SUMS':sys.exit(1)
+""")
             for path in bin_dir.iterdir():path.chmod(0o755)
-            env={**os.environ,'PATH':str(bin_dir)+os.pathsep+os.environ['PATH'],'INSTALL_FIXTURE':str(root),'INSTALL_VERSION':selected}
+            env={**os.environ,'PATH':str(bin_dir)+os.pathsep+os.environ['PATH'],'INSTALL_FIXTURE':str(root),'INSTALL_VERSION':selected,'PROOF_FAILURE':manifest}
             command=['bash',str(ROOT/'tools/install.sh'),'--format',format,'--download-only',str(output)]
             if version:command+=['--version',version]
             result=subprocess.run(command,env=env,text=True,capture_output=True,timeout=10)
@@ -40,6 +55,11 @@ shutil.copyfile(pathlib.Path(os.environ['INSTALL_FIXTURE'])/('manifest' if url.e
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual((output/archive).read_bytes(),content)
                 self.assertEqual((output/archive).stat().st_mode&0o777,0o644)
+                if version is None:
+                    self.assertEqual((root/'verified').read_text().splitlines(),['SHA256SUMS',archive])
+                    self.assertTrue((output/'provenance.sigstore.json').is_file())
+                else:
+                    self.assertFalse((root/'verified').exists())
                 again=subprocess.run(command,env=env,text=True,capture_output=True,timeout=10)
                 self.assertNotEqual(again.returncode,0)
             else:
@@ -54,3 +74,7 @@ shutil.copyfile(pathlib.Path(os.environ['INSTALL_FIXTURE'])/('manifest' if url.e
     def test_duplicate_manifest(self):self.run_installer('x86_64','deb','duplicate')
     def test_missing_package_in_manifest(self):self.run_installer('x86_64','deb','wrong')
     def test_unsupported_architecture(self):self.run_installer('riscv64','deb')
+
+    def test_bad_proof(self):
+        for asset in ['bad-archive-proof','bad-manifest-proof']:
+            self.run_installer('x86_64','deb',asset)
