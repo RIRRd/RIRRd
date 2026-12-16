@@ -63,14 +63,14 @@ def fixture(root, binary, admin, maintainer):
         'worker_threads=2\nmax_blocking_threads=3\ndatabase_cache_mib=16\n'
         'max_snapshot_bytes=65536\n[accounts]\ndirectory="acl"\n'
     )
-    for d in ('acl', 'mail'):
+    for d in ('acl', 'mail', 'notices', 'inbox', 'inbox/cur', 'inbox/new', 'inbox/tmp'):
         (root/d).mkdir(mode=0o700)
     for user in ('admin', 'alex'):
         key = root/(user+'.pem')
         openssl('genpkey', '-algorithm','EC','-pkeyopt','ec_paramgen_curve:P-256','-out',key)
         (root/(user+'.pub')).write_bytes(openssl('pkey','-pubout','-in',key))
     fixture_file = root/'fixture.rpsl'
-    fixture_file.write_text('mntner: OWNER-MNT\nauth: BCRYPT-PW ' + bcrypt_hash(maintainer)
+    fixture_file.write_text('mntner: OWNER-MNT\nmnt-nfy: registry@example.invalid\nauth: BCRYPT-PW ' + bcrypt_hash(maintainer)
                             + '\nmnt-by: OWNER-MNT\nsource: TEST\n')
     base = [binary, '--config', config]
     subprocess.run([*base, 'import','snapshot','--authoritative-restore','--source','TEST',
@@ -78,7 +78,9 @@ def fixture(root, binary, admin, maintainer):
     subprocess.run([*base, 'account','init','--user','admin','--public-key',root/'admin.pub'],
                    input=(admin+'\n').encode(),check=True,timeout=30)
     return [*base,'server','--account-listen',f'127.0.0.1:{portal}',
-            '--account-outbox', root/'mail'], http, portal
+            '--account-outbox', root/'mail', '--mail-source','TEST','--mail-outbox',root/'notices',
+            '--mail-inbox',root/'inbox','--mail-recipient','updates@example.invalid',
+            '--mail-allow-passwords'], http, portal
 
 
 @contextmanager
@@ -270,6 +272,30 @@ def exercise(ctx, args):
         ui.click('Review change')
         ui.challenge('admin',admin)
         browser.wait('document.getElementById("status").textContent.includes("Registry change committed")')
+        def notification():
+            limit = time.monotonic()+12
+            while not list((root/'notices').glob('*.json')):
+                if time.monotonic() > limit:
+                    raise RuntimeError('authority notification missing')
+                time.sleep(.1)
+            [notice] = deliver(command[0], root/'notices')
+            assert notice['To'] == 'registry@example.invalid'
+            assert maintainer not in str(notice) and 'Example Street' not in str(notice)
+        notification()
+        # One running authority and the same object across the browser, Maildir,
+        # SMTP and subsequent scoped HTTP requests.
+        from email.utils import formatdate
+        incoming = root/'inbox/tmp/change'
+        incoming.write_text(f'From: user@example.invalid\nTo: updates@example.invalid\nDate: {formatdate(usegmt=True)}\n'
+            'Subject: Change\nMessage-ID: <editor-change@example.invalid>\n'
+            'MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n\n'
+            'person: Portal Test\naddress: Updated Street\nphone: +1 202 555 0100\n'
+            'e-mail: test@example.invalid\nnic-hdl: ID7-TEST\nmnt-by: OWNER-MNT\nsource: TEST\n'
+            f'password: {maintainer}\n')
+        incoming.chmod(0o600)
+        incoming.rename(root/'inbox/new/change')
+        notification()
+        print('PASS browser to Maildir edit with separate private SMTP notifications',flush=True)
         owner = ui.token('admin',admin)
         submit(http,owner,7,False)
         print('PASS signed portal create and duplicate refusal under create-only grant',flush=True)

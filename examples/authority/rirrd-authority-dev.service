@@ -1,0 +1,47 @@
+[Unit]
+Description=RIRRd private development authority (TEST only)
+After=local-fs.target
+ConditionPathExists=/etc/rirrd-authority-dev/irrd.toml
+ConditionPathExists=/var/lib/rirrd-authority-dev/registry.redb
+
+[Service]
+Type=simple
+User=rirrd-auth-dev
+Group=rirrd-auth-dev
+StateDirectory=rirrd-authority-dev
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/rirrd-authority-dev
+UMask=0077
+ExecStart=/usr/local/libexec/rirrd-authority-dev --config /etc/rirrd-authority-dev/irrd.toml server \
+  --account-listen 127.0.0.1:19881 --account-outbox /var/lib/rirrd-authority-dev/verification \
+  --mail-source TEST --mail-inbox /var/lib/rirrd-authority-dev/inbox \
+  --mail-recipient updates@example.invalid --mail-outbox /var/lib/rirrd-authority-dev/notices \
+  --mail-allow-passwords --suspension-hash-file /etc/rirrd-authority-dev/suspension.hash \
+  --authoritative-override-hash-file /etc/rirrd-authority-dev/operator.hash
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=640M
+TasksMax=48
+CPUQuota=100%
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
