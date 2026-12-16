@@ -16,12 +16,15 @@ use std::{
 #[path = "graphql_journal.rs"]
 pub(crate) mod journal;
 
+#[path = "graphql_references.rs"]
+mod references;
+
 use anyhow::{Context, Result};
 use async_graphql::{
     Error, ErrorExtensions, Name, Request, Value,
     dynamic::{
         Enum, EnumItem, Field, FieldFuture, FieldValue, InputValue, Interface, InterfaceField,
-        Object as GraphqlObject, ResolverContext, Scalar, Schema, SchemaBuilder, TypeRef,
+        Object as GraphqlObject, ResolverContext, Scalar, Schema, SchemaBuilder, TypeRef, Union,
     },
 };
 use axum::{
@@ -285,92 +288,220 @@ enum Output {
     RoutePrefix,
     RouteOrigin,
     RpkiStatus,
+    RpkiMaxLength,
+    RoutePreference,
+    Asn,
+    FirstAsn,
+    LastAsn,
+    FirstIp,
+    LastIp,
+    Prefix,
+    PrefixLength,
+    Updated,
+    Auth,
+    Reference(references::Reference),
     First(&'static str),
     AsnText(&'static str),
     Repeated(&'static str),
     CommaList(&'static str),
 }
 
+use references::Reference;
+
 const COMMON_FIELDS: &[(&str, Output)] = &[
     ("rpslPk", Output::Key),
     ("objectClass", Output::Class),
     ("source", Output::Source),
     ("objectText", Output::Text),
+    ("updated", Output::Updated),
     ("changed", Output::Repeated("changed")),
     ("mntBy", Output::CommaList("mnt-by")),
+    (
+        "mntByObjs",
+        Output::Reference(Reference::maintainer("mnt-by")),
+    ),
     ("notify", Output::Repeated("notify")),
     ("remarks", Output::Repeated("remarks")),
 ];
 
-fn class_fields(class: &str) -> &'static [(&'static str, Output)] {
-    match class {
-        "aut-num" => &[
-            ("autNum", Output::Key),
-            ("asName", Output::First("as-name")),
-            ("descr", Output::Repeated("descr")),
-            ("memberOf", Output::CommaList("member-of")),
-        ],
-        "as-set" | "route-set" => &[
-            ("members", Output::CommaList("members")),
-            ("mbrsByRef", Output::CommaList("mbrs-by-ref")),
-            ("descr", Output::Repeated("descr")),
-        ],
-        "filter-set" => &[
-            ("filter", Output::First("filter")),
-            ("mpFilter", Output::First("mp-filter")),
-            ("descr", Output::Repeated("descr")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "peering-set" => &[
-            ("peering", Output::Repeated("peering")),
-            ("mpPeering", Output::Repeated("mp-peering")),
-            ("descr", Output::Repeated("descr")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "rtr-set" => &[
-            ("members", Output::CommaList("members")),
-            ("mpMembers", Output::CommaList("mp-members")),
-            ("mbrsByRef", Output::CommaList("mbrs-by-ref")),
-            ("descr", Output::Repeated("descr")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "inet-rtr" => &[
-            ("localAs", Output::AsnText("local-as")),
-            ("alias", Output::CommaList("alias")),
-            ("ifaddr", Output::Repeated("ifaddr")),
-            ("interface", Output::Repeated("interface")),
-            ("peer", Output::Repeated("peer")),
-            ("mpPeer", Output::Repeated("mp-peer")),
-            ("memberOf", Output::CommaList("member-of")),
-            ("rsIn", Output::First("rs-in")),
-            ("rsOut", Output::First("rs-out")),
-            ("descr", Output::Repeated("descr")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "route" | "route6" => &[
-            ("origin", Output::RouteOrigin),
-            ("rpkiStatus", Output::RpkiStatus),
-            ("descr", Output::Repeated("descr")),
-            ("memberOf", Output::CommaList("member-of")),
-        ],
-        "organisation" => &[
-            ("orgName", Output::First("org-name")),
-            ("country", Output::Repeated("country")),
-            ("address", Output::Repeated("address")),
-            ("phone", Output::Repeated("phone")),
-            ("faxNo", Output::Repeated("fax-no")),
-            ("eMail", Output::Repeated("e-mail")),
-            ("adminC", Output::CommaList("admin-c")),
-            ("techC", Output::CommaList("tech-c")),
-        ],
-        "mntner" => &[("descr", Output::Repeated("descr"))],
-        "person" | "role" => &[("nicHdl", Output::Key)],
-        _ => &[],
+const CONTACT_FIELDS: &[(&str, Output)] = &[
+    ("nicHdl", Output::Key),
+    ("address", Output::Repeated("address")),
+    ("eMail", Output::Repeated("e-mail")),
+    ("phone", Output::Repeated("phone")),
+    ("faxNo", Output::Repeated("fax-no")),
+];
+
+fn class_fields(class: &str) -> Vec<(&'static str, Output)> {
+    use Output::{CommaList, First, Repeated};
+    let mut fields = Vec::new();
+    if class != "person" {
+        fields.extend([
+            ("adminC", CommaList("admin-c")),
+            ("techC", CommaList("tech-c")),
+            (
+                "adminCObjs",
+                Output::Reference(Reference::contact("admin-c")),
+            ),
+            ("techCObjs", Output::Reference(Reference::contact("tech-c"))),
+        ]);
     }
+    if !matches!(
+        class,
+        "irt" | "key-cert" | "person" | "role" | "organisation"
+    ) {
+        fields.push(("descr", Repeated("descr")));
+    }
+    match class {
+        "person" | "role" => {
+            fields.extend_from_slice(CONTACT_FIELDS);
+            if class == "role" {
+                fields.push(("trouble", Repeated("trouble")));
+            }
+        }
+        "as-block" => fields.extend([("asnFirst", Output::FirstAsn), ("asnLast", Output::LastAsn)]),
+        "aut-num" => fields.extend([
+            ("autNum", Output::Key),
+            ("asn", Output::Asn),
+            ("asName", First("as-name")),
+            ("import", Repeated("import")),
+            ("export", Repeated("export")),
+            ("importVia", Repeated("import-via")),
+            ("exportVia", Repeated("export-via")),
+            ("default", Repeated("default")),
+            ("mpDefault", Repeated("mp-default")),
+            ("mpImport", Repeated("mp-import")),
+            ("mpExport", Repeated("mp-export")),
+        ]),
+        "as-set" | "route-set" | "rtr-set" => {
+            fields.extend([
+                ("members", CommaList("members")),
+                ("mbrsByRef", CommaList("mbrs-by-ref")),
+                (
+                    "mbrsByRefObjs",
+                    Output::Reference(Reference::maintainer("mbrs-by-ref")),
+                ),
+            ]);
+            if class != "as-set" {
+                fields.push(("mpMembers", CommaList("mp-members")));
+            }
+            // Route-set entries are expressions. Only real set references
+            // resolve. Weak ASN and router names stay in the scalar lists.
+            if class != "route-set" {
+                let target = if class == "as-set" {
+                    "as-set"
+                } else {
+                    "rtr-set"
+                };
+                fields.push((
+                    "membersObjs",
+                    Output::Reference(Reference::set("members", target)),
+                ));
+                if class == "rtr-set" {
+                    fields.push((
+                        "mpMembersObjs",
+                        Output::Reference(Reference::set("mp-members", target)),
+                    ));
+                }
+            }
+        }
+        "domain" => fields.extend([
+            ("domNet", Repeated("dom-net")),
+            ("nserver", Repeated("nserver")),
+            ("refer", First("refer")),
+            ("subDom", Repeated("sub-dom")),
+            ("zoneC", CommaList("zone-c")),
+            ("zoneCObjs", Output::Reference(Reference::contact("zone-c"))),
+        ]),
+        "filter-set" => fields.extend([
+            ("filter", First("filter")),
+            ("mpFilter", First("mp-filter")),
+        ]),
+        "peering-set" => fields.extend([
+            ("peering", Repeated("peering")),
+            ("mpPeering", Repeated("mp-peering")),
+        ]),
+        "inet-rtr" => fields.extend([
+            ("localAs", Output::AsnText("local-as")),
+            ("alias", CommaList("alias")),
+            ("ifaddr", Repeated("ifaddr")),
+            ("interface", Repeated("interface")),
+            ("peer", Repeated("peer")),
+            ("mpPeer", Repeated("mp-peer")),
+            ("rsIn", First("rs-in")),
+            ("rsOut", First("rs-out")),
+        ]),
+        "inetnum" | "inet6num" => fields.extend([
+            ("country", Repeated("country")),
+            ("geofeed", First("geofeed")),
+            ("netname", First("netname")),
+            ("revSrv", Repeated("rev-srv")),
+            ("status", First("status")),
+        ]),
+        "route" | "route6" => fields.extend([
+            ("origin", Output::RouteOrigin),
+            ("asn", Output::Asn),
+            ("aggrBndry", First("aggr-bndry")),
+            ("aggrMtd", First("aggr-mtd")),
+            ("components", First("components")),
+            ("exportComps", First("export-comps")),
+            ("geoidx", Repeated("geoidx")),
+            ("holes", Repeated("holes")),
+            ("inject", Repeated("inject")),
+            ("roaUri", First("roa-uri")),
+            ("rpkiStatus", Output::RpkiStatus),
+            ("rpkiMaxLength", Output::RpkiMaxLength),
+            ("routePreferenceStatus", Output::RoutePreference),
+        ]),
+        "organisation" | "irt" => {
+            fields.extend_from_slice(&CONTACT_FIELDS[1..]);
+            if class == "irt" {
+                fields.push(("abuseMailbox", Repeated("abuse-mailbox")));
+            } else {
+                fields.extend([
+                    ("orgName", First("org-name")),
+                    ("country", Repeated("country")),
+                ]);
+            }
+        }
+        "mntner" => fields.extend([
+            ("auth", Output::Auth),
+            ("mntNfy", Repeated("mnt-nfy")),
+            ("updTo", Repeated("upd-to")),
+        ]),
+        "key-cert" => fields.extend([
+            ("certif", Repeated("certif")),
+            ("fingerpr", First("fingerpr")),
+            ("method", First("method")),
+            ("owner", Repeated("owner")),
+        ]),
+        _ => {}
+    }
+    if matches!(class, "route" | "route6" | "inetnum" | "inet6num") {
+        fields.extend([("ipFirst", Output::FirstIp), ("ipLast", Output::LastIp)]);
+        if class != "inetnum" {
+            fields.extend([
+                ("prefix", Output::Prefix),
+                ("prefixLength", Output::PrefixLength),
+            ]);
+        }
+    }
+    let membership = match class {
+        "route" | "route6" => Some("route-set"),
+        "aut-num" => Some("as-set"),
+        "inet-rtr" => Some("rtr-set"),
+        _ => None,
+    };
+    if let Some(target) = membership {
+        fields.extend([
+            ("memberOf", CommaList("member-of")),
+            (
+                "memberOfObjs",
+                Output::Reference(Reference::set("member-of", target)),
+            ),
+        ]);
+    }
+    fields
 }
 
 fn camel_case(attribute: &str) -> String {
@@ -493,12 +624,41 @@ struct VisibleObject {
     journal: Option<Box<[crate::storage::graphql_journal::Entry]>>,
     object: Object,
     rpki_status: Option<&'static str>,
+    route_preference: Option<&'static str>,
+    auth: Vec<&'static str>,
     text: String,
     attributes: OnceLock<HashMap<String, Vec<String>>>,
 }
 
 impl VisibleObject {
     fn new(mut object: Object) -> Self {
+        // Never place an authentication value, comment or continuation in a
+        // resolver. Only emit fixed placeholders for known password schemes.
+        let auth = if object.class == "mntner" {
+            object
+                .text
+                .lines()
+                .filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if !name.eq_ignore_ascii_case("auth") {
+                        return None;
+                    }
+                    match value
+                        .split_whitespace()
+                        .next()?
+                        .to_ascii_uppercase()
+                        .as_str()
+                    {
+                        "BCRYPT-PW" => Some("BCRYPT-PW DummyValue  # Filtered for security"),
+                        "MD5-PW" => Some("MD5-PW DummyValue  # Filtered for security"),
+                        "CRYPT-PW" => Some("CRYPT-PW DummyValue  # Filtered for security"),
+                        _ => None,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let text = match object.public_text() {
             Cow::Borrowed(_) => std::mem::take(&mut object.text),
             Cow::Owned(public) => {
@@ -512,6 +672,8 @@ impl VisibleObject {
         Self {
             object,
             rpki_status: None,
+            route_preference: None,
+            auth,
             journal: None,
             text,
             attributes: OnceLock::new(),
@@ -566,6 +728,12 @@ impl Output {
         match self {
             Self::Repeated(_) | Self::CommaList(_) => TypeRef::named_nn_list(TypeRef::STRING),
             Self::RpkiStatus => TypeRef::named("RPKIStatus"),
+            Self::RoutePreference => TypeRef::named("RoutePreferenceStatus"),
+            Self::Asn | Self::FirstAsn | Self::LastAsn => TypeRef::named("ASN"),
+            Self::Prefix => TypeRef::named("IP"),
+            Self::PrefixLength | Self::RpkiMaxLength => TypeRef::named(TypeRef::INT),
+            Self::Auth => TypeRef::named_nn_list(TypeRef::STRING),
+            Self::Reference(reference) => TypeRef::named_nn_list(reference.target),
             _ => TypeRef::named(TypeRef::STRING),
         }
     }
@@ -573,6 +741,54 @@ impl Output {
     fn value(self, parent: &VisibleObject) -> Option<FieldValue<'_>> {
         match self {
             Self::Key => Some(FieldValue::value(parent.object.key.clone())),
+            // Imported records do not store a reliable per-object write time.
+            Self::Updated => None,
+            Self::Auth => (!parent.auth.is_empty())
+                .then(|| FieldValue::list(parent.auth.iter().copied().map(FieldValue::value))),
+            Self::Reference(_) => unreachable!("references have a dedicated resolver"),
+            Self::RoutePreference => parent
+                .route_preference
+                .map(|value| FieldValue::value(Value::Enum(Name::new(value)))),
+            Self::RpkiMaxLength => parent
+                .values("rpki-max-length")
+                .next()?
+                .parse::<u8>()
+                .ok()
+                .filter(|&length| {
+                    length
+                        <= if parent.object.class == "route" {
+                            32
+                        } else {
+                            128
+                        }
+                })
+                .map(FieldValue::value),
+            Self::Asn | Self::FirstAsn | Self::LastAsn => {
+                let (first, last) =
+                    crate::storage::graphql::asn_range(&parent.object.class, &parent.object.key)?;
+                Some(FieldValue::value(if matches!(self, Self::LastAsn) {
+                    last
+                } else {
+                    first
+                }))
+            }
+            Self::FirstIp | Self::LastIp | Self::Prefix | Self::PrefixLength => {
+                let ip = crate::storage::graphql::IpSpan::for_key(
+                    &parent.object.class,
+                    &parent.object.key,
+                )?;
+                match self {
+                    Self::FirstIp => Some(FieldValue::value(ip.address(ip.first))),
+                    Self::LastIp => Some(FieldValue::value(ip.address(ip.last))),
+                    Self::Prefix => Some(FieldValue::value(format!(
+                        "{}/{}",
+                        ip.address(ip.first),
+                        ip.length?
+                    ))),
+                    Self::PrefixLength => Some(FieldValue::value(ip.length?)),
+                    _ => unreachable!(),
+                }
+            }
             Self::Class => Some(FieldValue::value(parent.object.class.clone())),
             Self::Source => Some(FieldValue::value(parent.object.source.clone())),
             Self::Text => Some(FieldValue::value(parent.text.clone())),
@@ -609,7 +825,15 @@ impl Output {
                         .iter()
                         .flat_map(|value| value.split(',').map(str::trim))
                         .filter(|value| !value.is_empty())
-                        .map(|value| Value::String(value.to_ascii_uppercase()))
+                        .map(|value| {
+                            Value::String(
+                                if parent.object.class == "route-set" && value.contains('/') {
+                                    value.to_ascii_lowercase()
+                                } else {
+                                    value.to_ascii_uppercase()
+                                },
+                            )
+                        })
                         .collect(),
                 ))
             }),
@@ -617,6 +841,9 @@ impl Output {
     }
 
     fn field(self, name: impl Into<String>) -> Field {
+        if let Self::Reference(reference) = self {
+            return reference.field(name);
+        }
         Field::new(name, self.graphql_type(), move |ctx| {
             match ctx.parent_value.try_downcast_ref::<VisibleObject>() {
                 Ok(parent) => FieldFuture::Value(self.value(parent)),
@@ -634,6 +861,15 @@ fn type_name(class: &str) -> Option<&'static str> {
         .find_map(|&(name, type_name)| (class == name).then_some(type_name))
 }
 
+// GraphQL coerces an individual value into a singleton list. Dynamic
+// resolvers also receive unwrapped scalar literals and variables.
+fn input_sequence(value: &Value) -> &[Value] {
+    match value {
+        Value::List(items) => items,
+        one => std::slice::from_ref(one),
+    }
+}
+
 fn list_filter(
     ctx: &ResolverContext<'_>,
     name: &str,
@@ -641,7 +877,7 @@ fn list_filter(
     let Some(value) = ctx.args.get(name).filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let list = value.list()?;
+    let list = input_sequence(value.as_value());
     if list.len() > MAX_FILTER_VALUES {
         return Err(query_error(
             QueryFailure::Limit,
@@ -650,7 +886,10 @@ fn list_filter(
     }
     let mut values = Vec::with_capacity(list.len());
     for entry in list.iter() {
-        let value = entry.string()?.trim();
+        let Value::String(value) = entry else {
+            return Err(Error::new(format!("Invalid value for {name}.")));
+        };
+        let value = value.trim();
         if value.is_empty() || value.len() > MAX_FILTER_BYTES || value.chars().any(char::is_control)
         {
             return Err(Error::new(format!("Invalid value for {name}.")));
@@ -830,12 +1069,25 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                     .into_iter()
                     .map(|record| {
                         let status = match fields {
-                            ExactFields::Complete => store.rpki_status(&record.class, &record.key),
+                            ExactFields::Complete => {
+                                store.graphql_rpki_status(&record.class, &record.key)
+                            }
                             ExactFields::Identity => None,
                         };
-                        (record, status)
+                        let preference = if fields == ExactFields::Complete
+                            && matches!(record.class.as_str(), "route" | "route6")
+                        {
+                            Some(store.route_preference_status(
+                                &record.source,
+                                &record.class,
+                                &record.key,
+                            )?)
+                        } else {
+                            None
+                        };
+                        Ok((record, status, preference))
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>>>()?;
                 Ok((records, histories))
             },
         )
@@ -844,11 +1096,12 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     let mut histories = histories.into_iter();
     let objects = records
         .into_iter()
-        .map(|(record, status)| {
+        .map(|(record, status, preference)| {
             let class = type_name(&record.class)
                 .ok_or_else(|| Error::new("Unknown stored object class."))?;
             let mut object = VisibleObject::new(record);
             object.rpki_status = status;
+            object.route_preference = preference;
             object.journal = histories.next();
             Ok(FieldValue::owned_any(object).with_type(class))
         })
@@ -876,6 +1129,7 @@ struct PrefixListEntry {
 struct PrefixListCache(
     Mutex<HashMap<String, Arc<PrefixListEntry>>>,
     Arc<sets::ResultBudget>,
+    OnceLock<Arc<references::Budget>>,
 );
 struct PrefixListExtension(Arc<PrefixListCache>);
 struct PrefixLists;
@@ -1125,7 +1379,7 @@ fn result_budget(ctx: &ResolverContext<'_>) -> Arc<sets::ResultBudget> {
 
 async fn asn_prefixes(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<FieldValue<'_>>> {
     let lookup = ctx.data::<Lookup>()?;
-    let asns = ctx.args.try_get("asns")?.list()?;
+    let asns = input_sequence(ctx.args.try_get("asns")?.as_value());
     if asns.len() > MAX_FILTER_VALUES {
         return Err(query_error(
             QueryFailure::Limit,
@@ -1134,7 +1388,7 @@ async fn asn_prefixes(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<
     }
     let asns = asns
         .iter()
-        .map(|asn| asn_value(asn.as_value()).ok_or_else(|| Error::new("Invalid ASN.")))
+        .map(|asn| asn_value(asn).ok_or_else(|| Error::new("Invalid ASN.")))
         .collect::<async_graphql::Result<Vec<_>>>()?;
     let sources = source_filter(&ctx, &lookup.sources)?;
     let family = ip_family(&ctx)?;
@@ -1781,7 +2035,28 @@ fn schema_builder(
         interface = interface.field(InterfaceField::new(name, output.graphql_type()));
     }
 
+    let mut contact = Interface::new("RPSLContact");
+    for &(name, output) in COMMON_FIELDS.iter().chain(CONTACT_FIELDS) {
+        contact = contact.field(InterfaceField::new(name, output.graphql_type()));
+    }
     let mut builder = Schema::build("Query", None, None)
+        .register(contact)
+        .register(
+            Union::new("RPSLContactUnion")
+                .possible_type("RPSLPerson")
+                .possible_type("RPSLRole"),
+        )
+        .register(
+            Enum::new("RoutePreferenceStatus")
+                .item(EnumItem::new("visible"))
+                .item(EnumItem::new("suppressed")),
+        )
+        .register(
+            Enum::new("ScopeFilterStatus")
+                .item(EnumItem::new("in_scope"))
+                .item(EnumItem::new("out_scope_as"))
+                .item(EnumItem::new("out_scope_prefix")),
+        )
         .extension(PrefixLists)
         .data(ParsedQueries::default())
         .data(SourceAliases::new())
@@ -1816,7 +2091,10 @@ fn schema_builder(
         let mut object = GraphqlObject::new(name)
             .implement(OBJECT_INTERFACE)
             .field(journal::field());
-        for &(field, output) in COMMON_FIELDS.iter().chain(class_fields(class)) {
+        if matches!(class, "person" | "role") {
+            object = object.implement("RPSLContact");
+        }
+        for (field, output) in COMMON_FIELDS.iter().copied().chain(class_fields(class)) {
             object = object.field(output.field(field));
         }
         if class != "aut-num" {

@@ -1,0 +1,108 @@
+mntner:         EXAMPLE-MNT
+descr:          GraphQL fixture maintainer
+admin-c:        OP1-EXAMPLE
+tech-c:         NP1-EXAMPLE
+upd-to:         updates@example.invalid
+mnt-nfy:        notifications@example.invalid
+auth:           BCRYPT-PW DummyValue
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+person:         Example Person
+address:        Test Street 1
+phone:          +44 20 7946 0001
+fax-no:         +44 20 7946 0002
+e-mail:         person@example.invalid
+nic-hdl:        OP1-EXAMPLE
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+role:           Example Network Operations
+address:        Test Street 2
+phone:          +44 20 7946 0003
+e-mail:         role@example.invalid
+nic-hdl:        NP1-EXAMPLE
+trouble:        Escalate to the documentation team
+admin-c:        OP1-EXAMPLE
+tech-c:         MISSING-EXAMPLE
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+inetnum:        192.0.2.0 - 192.0.2.255
+netname:        V4-TEST
+country:        GB
+admin-c:        OP1-EXAMPLE
+tech-c:         NP1-EXAMPLE
+status:         ASSIGNED PA
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+inet6num:       2001:db8::/32
+netname:        V6-TEST
+country:        GB
+admin-c:        OP1-EXAMPLE
+tech-c:         NP1-EXAMPLE
+status:         ASSIGNED
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+irt:            IRT-EXAMPLE
+address:        Test Street 3
+e-mail:         irt@example.invalid
+abuse-mailbox:  abuse@example.invalid
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+key-cert:       PGPKEY-DEADBEEF
+method:         PGP
+owner:          Synthetic Fixture
+fingerpr:       1234 5678 1234 5678 1234  5678 1234 5678 DEAD BEEF
+certif:         synthetic certificate
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+as-set:         AS-ROOT
+members:        AS-CHILD, AS64496, AS-MISSING
+mbrs-by-ref:    EXAMPLE-MNT
+admin-c:        OP1-EXAMPLE
+tech-c:         NP1-EXAMPLE
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+as-set:         AS-CHILD
+members:        AS64497
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+route-set:      RS-EXAMPLE
+members:        192.0.2.0/24
+mp-members:     2001:db8::/32
+mbrs-by-ref:    EXAMPLE-MNT
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+aut-num:        AS64496
+as-name:        GRAPHQL
+member-of:      AS-ROOT
+import:         from AS64497 accept ANY
+export:         to AS64497 announce AS64496
+admin-c:        OP1-EXAMPLE
+tech-c:         NP1-EXAMPLE
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+route:          192.0.2.0/25
+origin:         AS64496
+member-of:      RS-EXAMPLE
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+route:          192.0.2.0/26
+origin:         AS64497
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP
+
+route6:         2001:db8:100::/48
+origin:         AS64496
+mnt-by:         EXAMPLE-MNT
+source:         QUERY-LOOKUP

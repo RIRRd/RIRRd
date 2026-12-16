@@ -44,6 +44,9 @@ pub(crate) mod publication;
 #[path = "storage_graphql_journal.rs"]
 pub(crate) mod graphql_journal;
 
+#[path = "storage_graphql.rs"]
+pub(crate) mod graphql;
+
 #[path = "storage_reconcile.rs"]
 mod reconcile;
 
