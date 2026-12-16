@@ -44,6 +44,19 @@ an untrusted host or share a browser profile with untrusted extensions.
 Loopback HTTP has no TLS. Local applications on the same host are inside the
 operator trust boundary.
 
+A failed enrollment consumes the signed challenge. An unexpired invitation
+can still be used with a fresh challenge after correcting the password or
+choosing a unique key. Attempt limits apply across browser sessions.
+Committing the account consumes the invitation.
+
+## Retire a source
+
+Before removing a source from the authoritative configuration, inventory its
+delegations and revoke access that is no longer required. Existing links can
+remain visible for review and revocation. While the source is absent, the
+portal refuses to prepare or commit signed writes, delegate or issue tokens
+for it. Recheck all retained grants before enabling the source again.
+
 ## Deliver verification codes
 
 The portal writes short-lived messages to private files. It has no SMTP

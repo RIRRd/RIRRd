@@ -56,7 +56,9 @@ See [source queries](compatibility/QUERY_SOURCE_PARITY.md),
 
 ## Source coverage
 
-Install Chromium or Google Chrome, OpenSSL and libxcrypt on the Linux runner.\nThe coverage job includes the private portal, SMTP handoff and suspended\ndatabase recovery on the instrumented executable. No external mail is sent.
+Install Chromium or Google Chrome, OpenSSL and libxcrypt on the Linux runner.
+The coverage job includes the private portal, SMTP handoff and suspended
+database recovery on the instrumented executable. No external mail is sent.
 
 ```sh
 cargo install --locked --version 0.9.1 cargo-llvm-cov

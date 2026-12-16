@@ -46,8 +46,9 @@ The [private authority](operations/AUTHORITY.md) supports signed browser
 edits, scoped tokens, invitations, verified recovery, suspension, operator
 bootstrap and bounded Maildir processing with a local SMTP worker. Legacy
 accounts require separate enrollment. The signed mail profile uses explicit
-delegations. Inline cleartext signatures and byte-identical upstream report
-templates are outside this profile. The [GraphQL comparison](compatibility/GRAPHQL_456.md)
+delegations and supports both PGP/MIME and [inline cleartext
+signatures](compatibility/OFFLINE_SIGNED_MAIL.md). Notifications use a
+compact report with limited personal information. The [GraphQL comparison](compatibility/GRAPHQL_456.md)
 covers local update times. Older rows remain null until a real write or
 fresh import. Signed
 [NRTMv4 publication](operations/NRTMV4_PUBLISHER.md) and

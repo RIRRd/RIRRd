@@ -38,6 +38,29 @@ logical equivalence. Login, WHOIS, revocation and replay protection still
 worked. The private portal script, submission and suspension routes returned
 404 on both public endpoints tested. No public writer or MX was configured.
 
+## Follow-up regression checks
+
+The following changes postdate the initial executable and counts above.
+
+- A two-source fixture retired one authority while keeping the other.
+  Prepared and new edits, delegation and token issuance failed for the
+  retired source. Its serial stayed unchanged. The other source still
+  accepted an authenticated edit. Invites survived a rejected enrollment
+  without allowing challenge replay or removing attempt limits.
+- Both reference mail parsers and GnuPG exercised PGP/MIME and inline
+  cleartext updates. The new profile still requires the signed deployment
+  context, current serial and an explicit key delegation. A real Exim
+  fixture accepted two notices, delivered one and returned a delayed
+  failure to a separate operator mailbox. Replay created no second notice.
+- A private copy of the 1,048,458-record export used three individual
+  expiries one second apart and a damaged file after initial load. For
+  an unaffected origin the installed read-only dev executable returned
+  65 unavailable results in 450 checks. The revised rotation code returned
+  450 valid results in 450 checks, with all three withdrawals and no
+  expired view observed. Peak resident memory was 537.8 and 538.2 MiB
+  respectively. A separate regression covers two deadlines during a
+  blocked file read. This exercise does not measure repository reachability.
+
 ## Conditions before accepting real traffic
 
 - Inventory a closed copy of the actual authority. Confirm mappings,
@@ -51,8 +74,9 @@ worked. The private portal script, submission and suspension routes returned
   DNS failures, refused connections or unreachable repositories.
 - Review differences from IRRd. The portal uses P-256 proofs and fresh
   enrollment. The signed profile uses explicit delegation and serials.
-  Inline cleartext signatures and upstream message templates are outside
-  the tested profile. A protected name cannot be reclaimed by override.
+  The newer candidate also supports an inline cleartext profile. Compact
+  notices differ from upstream message templates. A protected name cannot
+  be reclaimed by override.
 - Keep previous files with their matching executable. Verify published
   artifacts and release provenance before promotion. No public release
   or cutover is authorized by this report.

@@ -137,7 +137,11 @@ delete: Contact retired
 | Invalid envelope, missing or invalid key, malformed request, unrecognized token, duplicate or other policy failure | No automated reply. |
 
 The ordinary From, Reply-To and proposed notification fields never choose a
-recipient. Addresses are deduplicated case-insensitively. Accepted notices
+recipient. Verification, duplicate suppression and failed-authentication
+alerts preserve the case of the mailbox name and compare only the domain
+case-insensitively, following [SMTP section 2.4](https://www.rfc-editor.org/rfc/rfc5321#section-2.4).
+For example, confirming Owner@example.invalid does not confirm
+owner@example.invalid. Review pending notices before upgrading. Accepted notices
 contain only the source, final local serial and counts of changes. Each batch
 has at most 64 recipients. Failed-authentication alerts carry no submitted
 object details. They are best effort, use at most eight stored recipients and
