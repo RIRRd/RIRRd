@@ -36,4 +36,9 @@ Prefix, inverse and origin indexes publish in the same transaction as source dat
 
 ## Upstream material
 
-The implementation uses protocol specifications and upstream IRRd as behavioural references. It was written independently. The example route uses documentation address and ASN ranges. See the [pinned upstream licence and sources](compatibility/IRRD_FEATURE_MATRIX.md) before importing any upstream fixture or source material.
+RIRRd uses protocol specifications and official IRRd as behavioural
+references. The example route uses documentation address and ASN ranges.
+Check the [pinned upstream licence and sources](compatibility/IRRD_FEATURE_MATRIX.md)
+before importing any upstream fixture or source material. See the
+[third-party notices](../THIRD_PARTY_NOTICES.md) for component provenance
+and licences.

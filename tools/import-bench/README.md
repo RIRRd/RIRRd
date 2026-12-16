@@ -76,21 +76,13 @@ exercise folded attributes, UTF-8, large policies, record limits, concatenated g
 members, corrupt/truncated trailers, fused failure ordering, and owned-text buffer
 retention.
 
-## Comparison with the reference implementation
+## Parser changes
 
-The inspected `paradoxnetworks/rust-irrd` revision
-`4a473e98d2eb18e6b7591c396af3873e48b5296c` import code batches up to 4096 texts or
-its byte threshold, then creates scoped parser threads and writes ordered results.
-Its RPSL parser uses borrowed scalar values and allocates when unfolding fields.
-Its paragraph reader also has bounded byte scanning, but replacement decoding,
-oversize skipping and comment rewriting differ from our stricter snapshot contract.
+The parser borrows identity fields until a continuation requires ownership,
+avoids temporary uppercase copies and normalizes folded values without a
+temporary vector. The reader starts each record with a small initial capacity
+and uses two fixed 64 KiB I/O buffers.
 
-These changes implement the applicable allocation and I/O improvements in our own
-parser: borrow identity fields until a continuation requires ownership; avoid
-temporary uppercase copies; normalize folded values without a temporary vector;
-start records with a modest fixed capacity; use fixed larger I/O buffers.
-Submission credential rejection, UTF-8 errors, byte limits, original text, class
-and key rules, duplicate handling, record ordering and terminal error behavior
-remain in the existing path. No reference code was copied. Parallel parse batches
-were not introduced: the measured benefit comes without increasing the number of
-resident objects or adding cancellation/reordering behavior to storage imports.
+The streaming path still processes one record at a time. It preserves original
+text, record order, class and key rules, duplicate handling and terminal errors.
+The same checks reject submission credentials, invalid UTF-8 and oversize input.

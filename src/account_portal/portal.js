@@ -85,8 +85,11 @@ async function api(endpoint, payload = {}) {
     method:"POST", cache:"no-store", credentials:"same-origin", redirect:"error",
     headers, body:JSON.stringify(payload)
   });
-  if (response.status === 429) throw Error("Another verification is in progress. Try again shortly.");
-  if (!response.ok) throw Error("Could not verify this request. Check the details or sign in again.");
+  if (!response.ok) {
+    const message = response.status === 429 ? "Another verification is in progress. Try again shortly." :
+      "Could not verify this request. Check the details or sign in again.";
+    throw Object.assign(Error(message), {status:response.status});
+  }
   const result = await response.json();
   if (result.csrf) { csrf = result.csrf; sessionStorage.setItem(tabKey, csrf); }
   return result;
@@ -137,7 +140,7 @@ function accessMode(value) {
   };
   byId("entry-title").textContent = hints[mode][0];
   byId("entry-hint").textContent = hints[mode][1];
-  byId("join-key").hidden = mode !== "enroll";
+  byId("join-method").hidden = byId("join-key").hidden = mode !== "enroll";
   byId("public-key").required = mode === "enroll";
   for (const el of byId("modes").children) el.setAttribute("aria-pressed", String(el.dataset.mode === value));
   notify("");
@@ -155,20 +158,27 @@ byId("access").onsubmit = e => {
   e.preventDefault();
   run(async () => {
     const intent = {operation:mode, user:byId("username").value};
-    if (mode === "enroll") intent.public_key = checkedKey(byId("public-key").value);
+    if (mode === "enroll") {
+      intent.public_key = checkedKey(byId("public-key").value);
+      if (byId("invite-type").value === "key") intent.operation = "enroll_key";
+    }
     await challenge(intent);
   }, byId("access-continue"));
 };
 
 async function challenge(intent) {
-  const {message, expires} = await api("start", intent);
+  const {message, expires, key_digest} = await api("start", intent);
   const op = intent.operation, action = intent.request?.action;
-  const enroll = op === "enroll", recover = op === "recover";
+  const enroll = op === "enroll" || op === "enroll_key", recover = op === "recover";
   const change = action === "change_password";
-  const code = enroll || recover || op === "address";
+  const code = op === "enroll" || recover || op === "address";
   const reset = enroll || recover || change || action === "change_key" || op === "address";
   dialog("Sign the challenge");
   body.append(node("p", "Check the operator, action and scope before signing. This request expires at " + date(expires) + "."));
+  if (key_digest) {
+    body.append(node("p", "Confirm this fingerprint with the key holder through a trusted channel before signing."),
+      node("pre", key_digest));
+  }
   const text = node("pre", message);
   text.id = "challenge";
   const file = node("a", "Download challenge", "download");
@@ -209,10 +219,14 @@ async function challenge(intent) {
         new TextEncoder().encode(payload.secret).length > 72)) throw Error("Check your new password and its length.");
     let output;
     try { output = await api("finish", payload); }
-    catch {
-      dialog("Verification failed");
-      body.append(node("p","This challenge has been consumed. Check your credentials, scope and expiry, then prepare a new challenge."),
-        button("Return", close, "wide"));
+    catch (error) {
+      const refused = error.status === 403;
+      const busy = error.status === 429;
+      dialog(refused ? "Verification failed" : busy ? "Service busy" : "Result unconfirmed");
+      const hint = refused ? "Check your credentials, scope and expiry, then prepare a new challenge." :
+        busy ? "The server was busy before it could verify the proof. Wait briefly and prepare a new challenge." :
+        "The server may have committed this request. Check the current registry record or account activity before retrying. Revoke any newly issued token you could not save.";
+      body.append(node("p",hint), button("Return", close, "wide"));
       return;
     }
     close();
@@ -227,6 +241,7 @@ async function challenge(intent) {
     if (op === "login") tab = "Maintainers";
     await refresh();
     if (output.published) notify("Registry change committed.");
+    else if (op === "invite_key") notify("Key approved for 15 minutes. The operator can now join with the matching key.");
     else if (op === "invite") notify("Invitation queued. The code expires in 15 minutes.");
     else if (!output.api_key && op !== "login") notify("Changes saved.");
   });
@@ -245,14 +260,80 @@ function publish(grant) {
   }
   label.append(operation);
   form.append(label);
+  const lookup = node("fieldset");
+  const objectClass = node("select");
+  objectClass.id = "lookup-class";
+  const classLabel = node("label", "Object class");
+  for (const name of grant.scope.classes) objectClass.append(new Option(name, name));
+  classLabel.append(objectClass);
+  lookup.append(node("legend","Load an existing record"), classLabel);
+  const key = input(lookup,"Primary key", "lookup-key");
+  key.required = false;
+  key.removeAttribute("name");
+  key.maxLength = 512;
+  const loaded = node("p");
+  loaded.setAttribute("role","status");
+  let selection = null, loading = false, reviewing = false;
   const editor = input(form, "RPSL object", "object_text", "textarea");
+  const load = button("Load object", async () => {
+    if (loading || selection || reviewing) return;
+    const target = {action:operation.value, class:objectClass.value, key:key.value.trim()};
+    if (!target.key) throw Error("Enter the primary key exactly as it appears in the registry.");
+    if (editor.value && !confirm("Replace the editor contents and load this record?")) return;
+    loading = true;
+    editor.value = "";
+    update();
+    try {
+      const record = await api("object", {grant:grant.grant, ...target});
+      if (!form.isConnected) return;
+      if (!Number.isSafeInteger(record.serial)) throw Error("Use the command line for this serial.");
+      selection = {...target, serial:record.serial};
+      editor.value = record.object_text;
+      loaded.textContent = "Loaded " + target.class + " " + target.key + " at serial " + record.serial;
+    } finally {
+      loading = false;
+      update();
+    }
+  });
+  const clear = button("Clear record", () => {
+    if (!selection || reviewing) return;
+    if (!editor.readOnly && !confirm("Discard the loaded draft?")) return;
+    selection = null;
+    editor.value = key.value = loaded.textContent = "";
+    update();
+    key.focus();
+  });
+  lookup.append(load,clear,loaded);
+  form.insertBefore(lookup,editor.parentElement);
+  function update() {
+    const busy = loading || reviewing;
+    operation.disabled = key.disabled = objectClass.disabled = busy || !!selection;
+    lookup.hidden = operation.value === "create";
+    load.hidden = !!selection;
+    clear.hidden = !selection;
+    editor.readOnly = busy || selection?.action === "delete";
+    form.querySelector('[type="submit"]').disabled = busy;
+  }
+  operation.onchange = update;
   editor.className = "rpsl";
   editor.maxLength = 7600;
   editor.rows = 10;
   editor.placeholder = "Paste one complete object including mnt-by and source";
   body.append(node("p", grant.maintainer + " · " + grant.source + " · " + grant.scope.classes.join(", ")),
-    node("p", "Leave out credentials. For deletion, paste the current object exactly. Review the full change before signing."), form);
-  submit(form, "Review change", fields => challenge({operation:"publish", grant:grant.grant,...Object.fromEntries(fields)}));
+    node("p", "Leave out credentials. For edits, load the current record or paste a complete object. Review the full change before signing."), form);
+  submit(form, "Review change", async () => {
+    if (loading || reviewing) return;
+    if (selection && (selection.action !== operation.value || selection.class !== objectClass.value ||
+        selection.key !== key.value.trim())) throw Error("Clear this record and load the intended object again.");
+    if (!editor.value.trim()) throw Error("Load or paste an object to review.");
+    const intent = {operation:"publish", grant:grant.grant, action:operation.value, object_text:editor.value};
+    if (selection) intent.serial = selection.serial;
+    reviewing = true;
+    update();
+    try { await challenge(intent); }
+    finally { reviewing = false; update(); }
+  });
+  update();
 }
 
 function request(action, fields = {}) {
@@ -307,6 +388,20 @@ function grantForm(type, grant) {
     return request(type,{...values,scope});
   });
   body.append(form);
+}
+
+function keyInvitation() {
+  dialog("Invite by public key");
+  const form = node("form");
+  input(form, "New operator name", "user");
+  const field = input(form, "Operator’s P-256 public key", "recipient-key", "textarea");
+  field.rows = 5;
+  field.maxLength = 4096;
+  field.placeholder = "-----BEGIN PUBLIC KEY-----";
+  body.append(node("p", "Verify the operator’s identity and confirm their public key independently. Signing approves this exact key for 15 minutes. The new account starts without permissions."), form);
+  submit(form, "Review invitation", fields => challenge({
+    operation:"invite_key", user:fields.get("user"), public_key:checkedKey(fields.get("recipient-key"))
+  }));
 }
 
 function emailForm(invite) {
@@ -383,9 +478,10 @@ function render() {
     }
     if (!data.tokens.length) empty(box,"No active tokens","Issue a token from a maintainer grant.");
   } else if (tab === "Operators") {
-    const box = panel("Operators",button("Invite operator",()=>emailForm(true),"primary"));
+    const box = panel("Operators",button("Invite by key",keyInvitation,"primary"));
+    box.append(button("Invite operator",()=>emailForm(true)),node("p","Use Invite by key for enrolment without email. Invite operator sends an email code."));
     for (const invite of data.invitations) {
-      row(box,invite.user,["Invitation pending until " + date(invite.expires)],
+      row(box,invite.user,[(invite.key_bound ? "Approved key" : "Email invitation") + " · Expires " + date(invite.expires)],
         [button("Cancel invitation",()=>challenge({operation:"cancel_invite",user:invite.user}),"danger")]);
     }
     for (const user of data.users) {

@@ -7,8 +7,12 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
-use irrd_bgp::{BgpView, wire::Segment};
-use irrd_core::Prefix;
+#[cfg(test)]
+mod lab;
+mod receiver;
+mod view;
+pub(crate) mod wire;
+use crate::network_prefix::Prefix;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +21,8 @@ use std::{
     sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
+pub(crate) use view::BgpView;
+use wire::Segment;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,8 +46,19 @@ struct Neighbor {
     remote_as: u32,
 }
 
+pub(crate) struct Settings {
+    listen: Vec<SocketAddr>,
+    local_as: u32,
+    router_id: Ipv4Addr,
+    neighbors: Vec<Neighbor>,
+    max_rib_bytes: usize,
+    max_prefixes: usize,
+    hold_time: u16,
+    blackhole_communities: Vec<u32>,
+}
+
 impl Config {
-    pub fn checked(&self) -> Result<irrd_bgp::Config> {
+    pub fn checked(&self) -> Result<Settings> {
         ensure!(
             (1..=8).contains(&self.listen.len()),
             "BGP needs one to eight explicit listeners"
@@ -89,7 +106,7 @@ impl Config {
                     && names.insert(name),
                 "invalid or duplicate BGP name"
             );
-            neighbors.push(irrd_bgp::Neighbor {
+            neighbors.push(Neighbor {
                 name: name.clone(),
                 address,
                 remote_as: neighbor.remote_as,
@@ -116,8 +133,8 @@ impl Config {
             blackhole_communities
                 .push((u32::from(a.parse::<u16>()?) << 16) | u32::from(b.parse::<u16>()?));
         }
-        Ok(irrd_bgp::Config {
-            listen: self.listen.iter().map(ToString::to_string).collect(),
+        Ok(Settings {
+            listen: self.listen.clone(),
             local_as: self.local_as,
             router_id: self.router_id,
             neighbors,
@@ -129,8 +146,12 @@ impl Config {
     }
 
     pub fn start(&self, store: &Store, cancel: CancellationToken) -> Result<()> {
-        let view = irrd_bgp::start(self.checked()?, cancel)?;
-        ensure!(store.bgp.set(view).is_ok(), "BGP already configured");
+        let server = receiver::Server::bind(self.checked()?)?;
+        ensure!(
+            store.bgp.set(server.view.clone()).is_ok(),
+            "BGP already configured"
+        );
+        server.run(cancel);
         Ok(())
     }
 }

@@ -1,20 +1,20 @@
-# Self-host RIRRd beta
+# Self-host RIRRd
 
 RIRRd is a Rust Internet Routing Registry daemon with embedded storage and a bundled
 console. It runs independently of the community service at [irrd.tools](https://irrd.tools/).
 
-For evaluation, download [beta.6 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6).
-Review the [beta status](../BETA_STATUS.md) for the supported profile and
+Download [0.1.0 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0).
+Review the [release status](../RELEASE_STATUS.md) for the supported profile and
 remaining gaps. The project is MIT licensed.
 
 ## Linux release packages
 
-[Beta.6](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0-beta.6)
+[0.1.0](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0)
 provides x86-64 and ARM64 DEB and RPM packages. Follow the
-[verified download procedure](../releases/v0.1.0-beta.6.md#installing-a-published-tag)
+[verified download procedure](../releases/v0.1.0.md#download-and-verify)
 before executing `install.sh`. Use GitHub CLI and `provenance.sigstore.json`
 to verify the installer against the release workflow and
-`refs/tags/v0.1.0-beta.6`. The installer verifies the attestations for
+`refs/tags/v0.1.0`. The installer verifies the attestations for
 `SHA256SUMS` and the selected package, then compares the package SHA-256
 digest. Stop if any check fails. Review the download before using your
 system package manager to install it.
@@ -35,10 +35,10 @@ modified installer. The download directory must be new.
 ~~~sh
 (
 set -eu
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.0-beta.6^{commit}')"
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.0^{commit}')"
 git diff --quiet HEAD -- tools/install.sh
 cd tools
-bash install.sh --version 0.1.0-beta.6 --download-only "$HOME/rirrd-packages"
+bash install.sh --version 0.1.0 --download-only "$HOME/rirrd-packages"
 )
 ~~~
 
@@ -56,7 +56,7 @@ On Linux, install stable Rust, a C compiler/linker, pkg-config and CA certificat
 Build from the source checkout:
 
 ```sh
-git clone --branch v0.1.0-beta.6 --single-branch https://github.com/RIRRd/RIRRd.git
+git clone --branch v0.1.0 --single-branch https://github.com/RIRRd/RIRRd.git
 cd RIRRd
 cargo build --locked --release
 ./target/release/rust-irrd --config examples/irrd.toml config check
@@ -103,5 +103,5 @@ separately from registry freshness. Public WHOIS and GraphQL keep invalid
 registrations visible. The native prefix generator excludes invalid origins.
 
 On your own server, enable [native prefix lists](NATIVE_PREFIX_LISTS.md)
-and [RPKI validation](RPKI.md) explicitly. Beta.6 supports local validation
+and [RPKI validation](RPKI.md) explicitly. 0.1.0 supports local validation
 or a trusted export. Configure RTR separately for your own clients.

@@ -12,8 +12,8 @@ fi
 kind=$1
 mode=$2
 [[ $mode == fresh || $mode == upgrade ]]
-old=0.1.0-beta.5
-new=0.1.0-beta.6
+old=0.1.0-beta.6
+new=$(cat /fixture/candidate-version)
 config=/etc/rust-irrd/irrd.toml
 state=/var/lib/rust-irrd/state/irrd.redb
 prev=/fixture/previous.$kind

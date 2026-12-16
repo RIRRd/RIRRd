@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Download a tagged beta package and check provenance and SHA-256.
+# Download a tagged package and check provenance and SHA-256.
 set -euo pipefail
-version=0.1.0-beta.6
+version=0.1.0
 format=auto
 destination=
-usage() { printf '%s\n' 'Usage: bash tools/install.sh [--version X.Y.Z-beta.N] [--format deb|rpm] [--download-only DIRECTORY]'; }
+usage() { printf '%s\n' 'Usage: bash tools/install.sh [--version X.Y.Z|X.Y.Z-beta.N] [--format deb|rpm] [--download-only DIRECTORY]'; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 while (($#)); do
     case $1 in
@@ -16,7 +16,8 @@ while (($#)); do
         *) usage >&2; die 'Unknown argument' ;;
     esac
 done
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] || die 'Select an explicit beta version'
+[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ ]] ||
+    die 'Select an explicit X.Y.Z or X.Y.Z-beta.N version'
 [[ $(uname -s) = Linux ]] || die 'Release packages require Linux'
 case $(uname -m) in
     x86_64) deb_arch=amd64; rpm_arch=x86_64;;
@@ -28,9 +29,16 @@ if [[ $format = auto ]]; then
     elif command -v dnf >/dev/null; then format=rpm
     else die 'Select --format deb or --format rpm for downloading'; fi
 fi
+base=${version%%-*}
+deb_version=$base
+rpm_release=1
+if [[ $version == *-beta.* ]]; then
+    deb_version="$base.${version#*-}"
+    rpm_release="0.1.${version#*-}"
+fi
 case $format in
-    deb) archive="rust-irrd_${version%%-*}.${version#*-}-1_${deb_arch}.deb"; manager=apt-get;;
-    rpm) archive="rust-irrd-${version%%-*}-0.1.${version#*-}.${rpm_arch}.rpm"; manager=dnf;;
+    deb) archive="rust-irrd_${deb_version}-1_${deb_arch}.deb"; manager=apt-get;;
+    rpm) archive="rust-irrd-$base-$rpm_release.${rpm_arch}.rpm"; manager=dnf;;
     *) die 'Package format must be deb or rpm';;
 esac
 for tool in curl sha256sum awk mktemp; do command -v "$tool" >/dev/null || die "Missing required tool: $tool"; done

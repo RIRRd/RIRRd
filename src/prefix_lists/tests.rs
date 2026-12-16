@@ -354,3 +354,84 @@ async fn worker_capacity_deadlines_and_missing_validator_return_no_partial_list(
     }
     Ok(())
 }
+
+#[test]
+fn as_paths_order_filter_split_and_handle_absent_peer() -> Result<()> {
+    for n in [23456, 64496, 64512, 65535, 65551, 4_200_000_000, u32::MAX] {
+        assert!(special_asn(n));
+    }
+    for n in [1, 23455, 23457, 64495, 65552, 4_199_999_999] {
+        assert!(!special_asn(n));
+    }
+    let input = vec![
+        15169,
+        13335,
+        1,
+        2,
+        1,
+        23456,
+        65552,
+        4_199_999_999,
+        64512,
+        4_200_000_000,
+    ];
+    assert_eq!(
+        paths::render(input.clone(), AsPath::Input, Format::Cisco, 13335, "P")?,
+        concat!(
+            "no ip as-path access-list P\n",
+            "ip as-path access-list P permit ^13335(_13335)*$\n",
+            "ip as-path access-list P permit ^13335(_[0-9]+)*_(1|2|15169|65552)$\n",
+            "ip as-path access-list P permit ^13335(_[0-9]+)*_(4199999999)$\n"
+        )
+    );
+    assert_eq!(
+        paths::render(input, AsPath::Input, Format::Json, 32934, "P")?,
+        "{\"P\": [\n  1,2,13335,15169,65552,4199999999\n]}\n"
+    );
+    assert_eq!(
+        paths::render(vec![15169], AsPath::Output, Format::Cisco, 13335, "P")?,
+        concat!(
+            "no ip as-path access-list P\n",
+            "ip as-path access-list P permit ^(_[0-9]+)*_(15169)$\n"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_results_and_direction_rejections_are_explicit_for_every_vendor() -> Result<()> {
+    let mut supported = 0;
+    for &(vendor, format) in VENDORS {
+        for direction in [AsPath::Input, AsPath::Output] {
+            let rendered = paths::render(vec![64512], direction, format, 13335, "NN");
+            if paths::supported(format, direction) {
+                supported += 1;
+                finish_output(rendered?, vendor, "NN")?;
+            } else {
+                assert!(rendered.is_err());
+            }
+        }
+        for v6 in [false, true] {
+            if v6 && format == Format::CiscoExtAcl {
+                continue;
+            }
+            let body = prefixes::render(BTreeSet::new(), v6, format, None, false, "NN")?;
+            assert_eq!(finish_output(body, vendor, "NN").is_err(), vendor == "eos");
+        }
+    }
+    assert_eq!(supported, 26);
+    Ok(())
+}
+
+#[test]
+fn renderers_observe_the_query_deadline() {
+    let input = [Prefix::parse("192.0.2.0/24").unwrap()].into();
+    let error = QueryControl::new(Duration::ZERO)
+        .run(|| prefixes::render(input, false, Format::Json, None, true, "P"))
+        .unwrap_err();
+    assert!(error.is::<storage::QueryDeadlineExceeded>());
+    let error = QueryControl::new(Duration::ZERO)
+        .run(|| paths::render(vec![123], AsPath::Input, Format::Cisco, 123, "P"))
+        .unwrap_err();
+    assert!(error.is::<storage::QueryDeadlineExceeded>());
+}

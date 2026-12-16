@@ -463,3 +463,88 @@ fn enrollment_can_retry_with_fresh_bounded_proofs_until_commit() -> Result<()> {
     assert!(saved.grants.is_empty() && saved.tokens.is_empty());
     Ok(())
 }
+
+#[test]
+fn administrator_key_invites_are_scoped_and_not_interchangeable_with_mail() -> Result<()> {
+    let mut lab = Fixture::new()?;
+    let root = lab.portal.open(None, now()?)?;
+    let proof = lab.login(&root)?;
+    let root = call(&mut lab.portal, &root, "finish", &proof)?;
+    let portal = &mut lab.portal;
+    let guest = portal.open(None, now()?)?;
+    let pem = |signer: &SigningKey| {
+        PublicKey::from(signer.verifying_key()).to_public_key_pem(LineEnding::LF)
+    };
+    let approved = SigningKey::from_slice(&rand::random::<[u8; 32]>()).unwrap();
+    let other = SigningKey::from_slice(&rand::random::<[u8; 32]>()).unwrap();
+    let new_key = pem(&approved)?;
+    let invitation =
+        serde_json::to_vec(&json!({"operation":"invite_key","user":"new","public_key":new_key}))?;
+    assert!(call(portal, &guest, "start", &invitation).is_err());
+    let approve = call(portal, &root, "start", &invitation)?;
+    assert_eq!(approve.data["key_digest"], digest(&new_key));
+    let sig: Signature = lab
+        .signer
+        .sign(approve.data["message"].as_str().unwrap().as_bytes());
+    let proof = serde_json::to_vec(
+        &json!({"password":"fixture-only operator","signature":STANDARD.encode(sig.to_der())}),
+    )?;
+    call(portal, &root, "finish", &proof)?;
+    let state = portal.acl.load(&portal.authority.database)?;
+    assert!(
+        portal
+            .mail
+            .verify_key_invite(&state, "new", &new_key, now()? + 900)
+            .is_err()
+    );
+    let mut retired = portal.acl.load(&portal.authority.database)?;
+    retired.users.get_mut("admin").unwrap().session_epoch = Some(random::<16>()?);
+    assert!(
+        portal
+            .mail
+            .verify_key_invite(&retired, "new", &new_key, now()?)
+            .is_err()
+    );
+    let enroll = |portal: &mut Portal,
+                  signer: &SigningKey,
+                  operation: &str,
+                  code: &str,
+                  secret: &str|
+     -> Result<Vec<u8>> {
+        let intent = serde_json::to_vec(
+            &json!({"operation":operation,"user":"new","public_key":pem(signer)?}),
+        )?;
+        let start = call(portal, &guest, "start", &intent)?;
+        let signature: Signature = signer.sign(start.data["message"].as_str().unwrap().as_bytes());
+        Ok(serde_json::to_vec(
+            &json!({"signature":STANDARD.encode(signature.to_der()),"secret":secret,"code":code}),
+        )?)
+    };
+    let secret = random::<24>()?;
+    for (key, op, code, pw) in [
+        (&other, "enroll_key", "", secret.as_str()),
+        (&approved, "enroll", "", secret.as_str()),
+        (&approved, "enroll_key", "unused", secret.as_str()),
+        (&approved, "enroll_key", "", "short"),
+    ] {
+        let attempt = enroll(portal, key, op, code, pw)?;
+        assert!(call(portal, &guest, "finish", &attempt).is_err());
+        assert!(call(portal, &guest, "finish", &attempt).is_err());
+        assert_eq!(portal.mail.invitations().len(), 1);
+    }
+    let ok = enroll(portal, &approved, "enroll_key", "", &secret)?;
+    call(portal, &guest, "finish", &ok)?;
+    assert!(call(portal, &guest, "finish", &ok).is_err());
+    assert!(portal.mail.invitations().is_empty());
+    assert!(
+        fs::read_dir(lab.root.path().join("outbox"))?
+            .next()
+            .is_none()
+    );
+    let state = portal.acl.load(&portal.authority.database)?;
+    assert_eq!(state.active("new")?.public_key, new_key);
+    assert!(state.active("new")?.email.is_none());
+    assert!(state.grants.is_empty() && state.tokens.is_empty());
+    assert!(state.revision == 2);
+    Ok(())
+}

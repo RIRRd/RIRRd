@@ -90,6 +90,79 @@ permission lists only the first hold.
   snapshot. Restoring an old account file can restore revoked authority.
   Review credentials and unprocessed mail separately before allowing writes.
 
+## Compare the enrolled ACL with the approved mapping
+
+Use `tools/account_migration.py reconcile` on a trusted offline supervisor
+during a change freeze. It reads four private files and writes one new
+private report. It has no database, network, signing key or credential
+dependency. Keep each file mode 0600 in an owned mode 0700 directory
+outside the checkout. Supply only the contact-free export, the approved
+map, and the exact challenge and output of an administrator's successful
+[CLI list action](LOCAL_ACCOUNTS.md#bootstrap-and-operator-proof).
+Never supply the ACL file or the response to `issue_token`.
+
+Prepare a JSON mapping with these exact fields. Empty collections use `[]`.
+Have an independent reviewer approve the mapping and record its SHA-256
+outside this directory before the final comparison.
+
+| Field | Contents |
+| --- | --- |
+| `format` | `rirrd-permission-map-v1` |
+| `review_sha256` | SHA-256 of the exact exported review file, lowercase hex |
+| `instance` | Independently recorded destination instance ID from enrollment |
+| `administrator` | Object with local `user` and `key_digest` for the separate administrator |
+| `operators` | Array of objects with legacy `user_id`, local `user` and approved `key_digest` |
+| `grants` | Array of expected list grant objects with `grant`, `user`, `source`, `maintainer`, `serial`, `parent`, `scope` and an additional `permission_id` from the review |
+| `held_permissions` | Array of all remaining permission row IDs, including every hold |
+| `tokens` | Array of expected list token records with `token_id`, `grant`, `scope` and an additional legacy `record_id` |
+| `retired_tokens` | Array of every remaining legacy token record ID, with no replacement |
+
+Verify operator fingerprints independently against the new public signing
+keys. `key_digest` is unpadded base64url SHA-256 of canonical P-256 SPKI
+public PEM with LF endings. Approve exact scopes, including `classes`,
+`operations` and absolute Unix `expires`. Use the maintainer's migration
+serial and the new random management IDs. Never derive the approved map
+automatically from the final list under test.
+
+Each old permission and token row must appear exactly once. A direct grant
+has `parent: null` and can delegate, so it requires an eligible legacy
+user-management permission. An updates-only owner must receive a child
+grant. To represent independently approved administrator custody, use
+`permission_id: null` on a direct administrator grant with an approved
+child. A legacy user can never become the destination administrator through
+this map. Token replacements require an enabled Web API credential without
+email access or IP restrictions and a grant matching the exact creator and
+maintainer IDs. Retire unsupported tokens and document revocation separately.
+
+Capture a fresh `{"action":"list"}` challenge and successful output on the
+supervisor. The CLI signs the request and consumes the challenge in its
+normal authentication flow. The response itself is unsigned. Protect the
+pair together. Run within five minutes with the independently approved
+digest in `APPROVED_MAP_SHA256`.
+
+~~~sh
+python3 -I -B tools/account_migration.py reconcile \
+  --review /private/irrd-review/review.json \
+  --mapping /private/irrd-review/approved.json \
+  --mapping-sha256 "$APPROVED_MAP_SHA256" \
+  --challenge /private/irrd-review/list.challenge \
+  --listing /private/irrd-review/list.json \
+  --output /private/irrd-review/comparison-01.json
+~~~
+
+Exit 0 means the complete destination snapshot matched, including its
+operator keys, grants and token metadata. Exit 2 with a `differences`
+report identifies missing expected IDs, changed fields and unexpected
+counts. A refused input produces no new report. Investigate differences,
+repeat with a new capture and output name, and retain both report digests.
+
+The comparison checks the challenge instance, administrator, time and
+audit revision. It trusts the capture and cannot prove current registry
+bindings, target authority configuration, old credential revocation or
+future access. Independently verify those conditions at cutover, including
+[maintainer changes and journal expiry](LOCAL_ACCOUNTS.md#submission-and-revocation).
+A matching report can still include held permissions.
+
 ## Reproduce the model checks
 
 Use the [pinned oracle images](../../tools/oracle/README.md) already built
@@ -111,4 +184,11 @@ registrations yielded six permission holds, two review candidates, one
 unlinked device and three tokens requiring revocation. Tests cover optional
 contacts, private output permissions, no overwrite, symlink rejection and
 credential exclusion. Source row identities and PostgreSQL row versions
-remain unchanged. These checks qualify the inventory procedure only.
+remain unchanged. The worker also compares eligible rows with a synthetic destination,
+tests a cross-source mismatch and rejects replacing an IP-restricted token.
+
+Run the [offline comparison tests](../../tools/testing/test_account_migration.py)
+with `python3 -B tools/testing/test_account_migration.py -v`. On Linux set
+`RIRRD_BINARY` to a trusted local binary to include a disposable offline
+authority using OpenSSL and libxcrypt. This exercises signed enrollment,
+delegation, token revocation and username reuse without opening a server.

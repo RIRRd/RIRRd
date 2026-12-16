@@ -31,6 +31,12 @@ No ports are published. BIRD has only validation channels and a private
 control socket. The lab uses loopback and has no kernel routing protocol,
 BGP peers, real routes, public repositories or access to a registry store.
 
+The synthetic clients poll every five seconds. This keeps the 12-second
+expiry exercise independent of the one-minute Serial Notify limit in
+[RFC 6810](https://www.rfc-editor.org/rfc/rfc6810#section-6.2) and
+[RFC 8210](https://www.rfc-editor.org/rfc/rfc8210#section-8.2).
+The production reader keeps the normal RTR intervals.
+
 ## What a pass means
 
 1. BIRD establishes RTR versions 0, 1 and 2 separately and imports IPv4 and

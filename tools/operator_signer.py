@@ -21,7 +21,7 @@ HEADER = re.compile(
     rb'RIRRd-Account-v1\ninstance: ([\w-]{22})\nuser: ([a-z0-9_-]{1,48})\n'
     rb'revision: (0|[1-9]\d{0,19})\nissued: ([1-9]\d{0,19})\nnonce: ([\w-]{43})\n\n([^\r\n]{1,8192})\n'
 )
-OPERATOR = {'login', 'enroll', 'recover', 'invite', 'address', 'cancel_invite', 'publish'}
+OPERATOR = {'login', 'enroll', 'enroll_key', 'recover', 'invite', 'invite_key', 'address', 'cancel_invite', 'publish'}
 MANAGEMENT = {'change_password', 'change_key', 'migrate', 'delegate', 'issue_token',
               'revoke_token', 'revoke_grant', 'enable', 'disable', 'remove_user'}
 CLI = MANAGEMENT | {'list', 'create_user', 'reset_user'}
@@ -89,6 +89,21 @@ def parse(challenge: bytes, *, instance: str, actor: str) -> tuple[str, dict, in
           'Expected canonical challenge JSON')
     if 'operation' in body:
         operation = body['operation']
+        check(isinstance(operation, str), 'Unknown portal operation')
+        if operation in {'invite_key', 'enroll_key'}:
+            check(set(body) == {'operation', 'user', 'public_key'}
+                  and isinstance(body['user'], str) and re.fullmatch(r'[a-z0-9_-]{1,48}', body['user'])
+                  and isinstance(body['public_key'], str) and body['public_key'].isascii(),
+                  'Invalid key invitation')
+            try:
+                encoded = body['public_key'].encode('ascii')
+                recipient = pem.load_pem_public_key(encoded)
+            except (ValueError, UnsupportedAlgorithm):
+                raise Refused('Invalid invitation public key') from None
+            check(isinstance(recipient, ec.EllipticCurvePublicKey)
+                  and isinstance(recipient.curve, ec.SECP256R1)
+                  and recipient.public_bytes(pem.Encoding.PEM, pem.PublicFormat.SubjectPublicKeyInfo) == encoded,
+                  'Expected a canonical P-256 public key')
         if operation == 'publish':
             check(set(body) == {'operation', 'grant', 'action', 'object_text', 'serial'}
                   and body['action'] in {'create', 'modify', 'delete'}
@@ -105,7 +120,7 @@ def parse(challenge: bytes, *, instance: str, actor: str) -> tuple[str, dict, in
             operation = request['action']
         else:
             check(operation in OPERATOR, 'Unknown portal operation')
-            if operation in {'login', 'recover', 'enroll'}:
+            if operation in {'login', 'recover', 'enroll', 'enroll_key'}:
                 check(body.get('user') == actor, 'Wrong operator')
     else:
         operation = body.get('action')
@@ -120,7 +135,7 @@ def sign(challenge: bytes, key: ec.EllipticCurvePrivateKey, *,
     check(json.dumps(body, sort_keys=True) == json.dumps(expected, sort_keys=True, allow_nan=False),
           'Challenge does not match the expected intent')
     current = public_key(key).decode('ascii')
-    if operation == 'enroll':
+    if operation in {'enroll', 'enroll_key'}:
         check(body.get('public_key') == current, 'Enrollment key differs from signer')
     if operation == 'change_key':
         check(body.get('request', body).get('public_key') != current, 'Replacement key is unchanged')
@@ -182,6 +197,8 @@ def main(argv=None):
             challenge = read(args.challenge, 8704)
             action, body, revision, issued = parse(challenge, instance=args.instance, actor=args.actor)
             check(action == args.action, 'Unexpected action')
+            if action in {'invite_key','enroll_key'}:
+                print('Invitation public key digest', fingerprint(body['public_key'].encode('ascii')))
             if action == 'change_key':
                 check(args.replacement_public, 'Supply the separately generated replacement public PEM')
                 new = pem.load_pem_public_key(read(args.replacement_public))

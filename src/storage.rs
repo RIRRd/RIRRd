@@ -324,7 +324,7 @@ pub struct AuditEntry {
 
 pub struct Store {
     pub(crate) mail: std::sync::OnceLock<Arc<crate::mail_intake::Settings>>,
-    pub(crate) bgp: std::sync::OnceLock<irrd_bgp::BgpView>,
+    pub(crate) bgp: std::sync::OnceLock<crate::bgp::BgpView>,
     pub(crate) rpki_configured: bool,
     pub(crate) rpki_rov_filter: bool,
     pub(crate) query_policy: Option<Arc<policy::Policy>>,

@@ -38,8 +38,8 @@ struct Failure {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Repositories {
-    total: u64,
-    synced: u64,
+    pub(super) total: u64,
+    pub(super) synced: u64,
     #[serde(deserialize_with = "read_failures")]
     failures: Vec<Failure>,
     omitted: u64,
@@ -117,7 +117,7 @@ fn category(method: Method, reason: Option<&str>) -> Category {
 
 #[cfg(target_os = "linux")]
 impl Repositories {
-    pub(super) fn from_fetch(fetch: &irrd_rpki::fetch::FetchStats) -> Result<Self> {
+    pub(super) fn from_fetch(fetch: &crate::rpki::collector::FetchStats) -> Result<Self> {
         let mut failures = Vec::new();
         let total = fetch.repos.len() as u64;
         for repo in &fetch.repos {
@@ -238,7 +238,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn transport_fallback_and_redaction() -> Result<()> {
-        use irrd_rpki::fetch::{FetchStats, RepoOutcome};
+        use crate::rpki::collector::{FetchStats, RepoOutcome};
         let mut fetch = FetchStats {
             rrdp_fails: 3,
             repos: vec![RepoOutcome {
@@ -286,7 +286,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cap_rows_without_dropping_failure_counts() -> Result<()> {
-        use irrd_rpki::fetch::{FetchStats, RepoOutcome};
+        use crate::rpki::collector::{FetchStats, RepoOutcome};
         let mut fetch = FetchStats {
             repos: vec![
                 RepoOutcome {

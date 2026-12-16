@@ -1,5 +1,8 @@
 //! Read-only HTTP prefix lists and AS paths from an explicitly scoped IRR view.
-//! The renderer is the pinned irrd-core port of bgpq4. No command is executed.
+//! Render from typed values in-process. No command is executed.
+
+mod paths;
+mod prefixes;
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -15,18 +18,77 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use irrd_core::{
-    Prefix,
-    bgpq4::{self, AsPath, Format},
-};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::{
+    network_prefix::Prefix,
     sets,
     storage::{self, QueryControl, Store, check_query_deadline},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Arista,
+    Bird,
+    Cisco,
+    CiscoExtAcl,
+    Huawei,
+    HuaweiXpl,
+    IosXr,
+    Json,
+    JuniperPrefixList,
+    JuniperRouteFilter,
+    JuniperRouteFilterList,
+    Nokia,
+    NokiaMd,
+    NokiaSrl,
+    OpenBgpd,
+    OpenBgpdPrefixSet,
+    RouterOs6,
+    RouterOs7,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AsPath {
+    Input,
+    Output,
+}
+
+// bgpq4 1.12 excludes AS_TRANS, documentation, private-use and reserved ASNs
+// from explicit targets and from AS-path members. The IRR set lookup itself
+// remains independent of this rendering policy.
+fn special_asn(n: u32) -> bool {
+    matches!(n, 23_456 | 64_496..=65_551 | 4_200_000_000..)
+}
+
+// Maximum peer argument accepted by bgpq4 1.12 (-f and -G).
+const MAX_PEER: u32 = 4_294_836_225;
+
+// Bound the actual write, including vendor-specific expansion, before growing
+// the response. Preserve the limit error for the HTTP 422 mapping.
+struct Output(String);
+
+impl Output {
+    fn new() -> Self {
+        Self(String::with_capacity(1024))
+    }
+
+    fn write_fmt(&mut self, arguments: std::fmt::Arguments<'_>) -> Result<()> {
+        std::fmt::write(self, arguments).map_err(|_| storage::QueryMaterializationLimit.into())
+    }
+}
+
+impl std::fmt::Write for Output {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if value.len() > MAX_OUTPUT - self.0.len() {
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(value);
+        Ok(())
+    }
+}
 
 const INFO: &str = "/api/prefix-lists";
 const VENDORS: &[(&str, Format)] = &[
@@ -341,18 +403,11 @@ impl Service {
                     Some("false" | "no" | "0" | "n" | "off") => false,
                     _ => return Err(bad("aggregate must be true or false.")),
                 };
-                if plain && aggregate || v6 && format == Format::CiscoExtAcl {
-                    // Preserve the renderer's diagnostic without visiting any records.
-                    bgpq4::generate(
-                        [],
-                        v6,
-                        format,
-                        if v6 { 48 } else { 24 },
-                        None,
-                        aggregate,
-                        &name,
-                    )
-                    .map_err(bad)?;
+                if plain && aggregate {
+                    return Err(bad("Plain Junos prefix lists cannot use aggregation."));
+                }
+                if v6 && format == Format::CiscoExtAcl {
+                    return Err(bad("Extended ACLs support IPv4 only."));
                 }
                 Mode::Prefixes {
                     v6,
@@ -379,10 +434,12 @@ impl Service {
                         Target::Set(_) => None,
                     },
                 }
-                .filter(|v| *v <= bgpq4::MAX_ASN)
+                .filter(|v| *v <= MAX_PEER)
                 .ok_or_else(|| bad("Provide a valid peer ASN with ?asn=."))?;
                 // Reject unsupported vendor/direction pairs before doing any IRR work.
-                bgpq4::generate_as_path([], kind, format, peer, &name).map_err(bad)?;
+                if !paths::supported(format, kind) {
+                    return Err(bad("Unsupported vendor or AS-path direction."));
+                }
                 Mode::Paths { kind, peer }
             }
             _ => return Err(bad("Expected v4, v6, as-path-in or as-path-out.")),
@@ -419,13 +476,13 @@ impl Request {
         &self,
         store: &Store,
         v6: bool,
-        max_length: u32,
+        max_length: u8,
         validator: Option<&crate::rpki::Snapshot>,
     ) -> Result<BTreeSet<Prefix>> {
         let mut prefixes = BTreeSet::new();
         // bgpq4 filters special direct targets but resolves the members of
         // a server-expanded set as one IRR query.
-        if matches!(self.target, Target::Origin(n) if bgpq4::special_asn(n)) {
+        if matches!(self.target, Target::Origin(n) if special_asn(n)) {
             return Ok(prefixes);
         }
         let members = self.target.members(store, &self.sources)?;
@@ -450,7 +507,7 @@ impl Request {
                         charge()?;
                         let prefix = Prefix::parse(text).context("invalid origin index prefix")?;
                         ensure!(prefix.v6 == v6, "incorrect family in origin index");
-                        if u32::from(prefix.len) > max_length
+                        if prefix.len > max_length
                             || prefixes.contains(&prefix)
                             || !store.route_in_scope(source, text, origin)?
                         {
@@ -487,8 +544,7 @@ impl Request {
                     storage::acquire_heavy_query()?;
                 }
                 check_query_deadline()?;
-                let body = bgpq4::generate_as_path(members, kind, format, peer, &self.name)
-                    .map_err(anyhow::Error::msg)?;
+                let body = paths::render(members, kind, format, peer, &self.name)?;
                 (body, "not-applicable")
             }
             Mode::Prefixes {
@@ -499,16 +555,14 @@ impl Request {
                 let max_length = if v6 { 48 } else { 24 };
                 let prefixes = self.prefixes(store, v6, max_length, snapshot.as_deref())?;
                 check_query_deadline()?;
-                let body = bgpq4::generate(
+                let body = prefixes::render(
                     prefixes,
                     v6,
                     format,
-                    max_length,
                     refine.then_some(max_length),
                     aggregate,
                     &self.name,
-                )
-                .map_err(anyhow::Error::msg)?;
+                )?;
                 let policy = if snapshot.is_some() {
                     "invalid-excluded"
                 } else {

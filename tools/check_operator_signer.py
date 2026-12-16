@@ -58,6 +58,19 @@ def offline(root):
     for offset in [-1, 300]:
         with patch('operator_signer.time.time', return_value=issued + offset):
             refuse(signer.sign, message, key, **opts)
+    def challenge(intent):
+        return header + json.dumps(intent, separators=(',', ':')).encode() + b'\n'
+    enroll = dict(operation='enroll_key', user=operator, public_key=public.decode('ascii'))
+    invitation = dict(enroll, operation='invite_key', user='colleague')
+    for intent in (enroll, invitation):
+        data = challenge(intent)
+        proof = signer.sign(data, key, **(opts | dict(expected=intent)))
+        key.public_key().verify(proof, data, ec.ECDSA(hashes.SHA256()))
+        for change in [dict(public_key=0), dict(public_key='PEM'), dict(user='Bad name'),
+                       dict(public_key=public.decode('ascii').strip()), dict(email='unexpected')]:
+            refuse(signer.parse, challenge(intent | change), actor=operator, instance=instance)
+        refuse(signer.parse, challenge(dict(operation=intent['operation'], user=operator)),
+               actor=operator, instance=instance)
     publication = {'operation': 'publish', 'grant': secrets.token_urlsafe(16), 'action': 'delete',
                    'object_text': 'person: Pilot\nsource: RIRRDDEV\n', 'serial': 23}
     document = header + json.dumps(publication, separators=(',', ':')).encode() + b'\n'

@@ -1,7 +1,7 @@
 //! Verify a bounded RIS Live capture against its raw messages. This CLI never
 //! opens a peer, changes the live RIB or installs public collector data.
+use crate::bgp::wire::{self, Message, Segment};
 use anyhow::{Context, Result, ensure};
-use irrd_bgp::wire::{self, Message, Segment};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -66,7 +66,7 @@ fn check(row: &Event) -> Result<wire::Update> {
     // does not include the OPEN. Require an exact path and NLRI match.
     for as4 in [true, false] {
         if let Ok(Message::Update(update)) = wire::decode(&bytes, as4)
-            && update.treat_as_withdraw.is_none()
+            && !update.treat_as_withdraw
             && matches_event(row, &update)?
         {
             return Ok(update);
@@ -84,7 +84,7 @@ fn matches_event(row: &Event, update: &wire::Update) -> Result<bool> {
             }
         }
     }
-    let parse = |s: &String| irrd_core::Prefix::parse(s).context("invalid RIS prefix");
+    let parse = |s: &String| crate::network_prefix::Prefix::parse(s).context("invalid RIS prefix");
     let announced = row
         .announcements
         .iter()
@@ -106,7 +106,7 @@ pub(crate) fn inspect(args: Args, cfg: Option<&crate::rpki::Config>) -> Result<V
     );
     if let Some(prefix) = &args.prefix {
         ensure!(
-            irrd_core::Prefix::parse(prefix).is_some_and(|p| p.to_string() == *prefix),
+            crate::network_prefix::Prefix::parse(prefix).is_some_and(|p| p.to_string() == *prefix),
             "use canonical prefix"
         )
     }
@@ -274,6 +274,43 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn verifies_dual_asn_widths_against_independent_mp_reach_frames() -> Result<()> {
+        // Fixed network-order UPDATE bytes, independent of the live sender.
+        let mut body = String::new();
+        for (origin, raw) in [
+            (
+                64496u32,
+                "ffffffffffffffffffffffffffffffff0042020000002b400101004002060202fbf1fbf0800e1b0002011020010db8000000000000000000000002002120010db800",
+            ),
+            (
+                70000,
+                "ffffffffffffffffffffffffffffffff0046020000002f4001010040020a02020000fbf100011170800e1b0002011020010db8000000000000000000000002002120010db800",
+            ),
+        ] {
+            let mut event: Value = serde_json::from_str(WITHDRAWAL)?;
+            let metadata = &mut event["data"];
+            metadata["path"] = json!([64497, origin]);
+            metadata["withdrawals"] = json!([]);
+            metadata["announcements"] = json!([{"prefixes":["2001:db8::/33"]}]);
+            metadata["raw"] = json!(raw);
+            body.push_str(&event.to_string());
+            body.push('\n');
+        }
+        let report = run(&body, &body)?;
+        assert_eq!(report["announced"], 2);
+        assert_eq!(report["history"][0]["origin"], 70000);
+        assert_eq!(report["history"][0]["adjacent_as"], 64497);
+        for bad in [
+            body.replace("70000", "70001"),
+            body.replace("2001:db8::/33", "2001:db8::/32"),
+            body.replace("40010100", "40010103"),
+        ] {
+            assert!(run(&bad, &bad).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn skip_prepends_but_never_infer_a_neighbor_across_sets() {
         assert_eq!(

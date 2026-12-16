@@ -14,10 +14,14 @@ pub(super) enum Purpose {
 
 pub(super) struct Invite {
     revision: u64,
-    code_hash: String,
-    email: String,
+    proof: InvitationProof,
     admin: Operator,
     expires: u64,
+}
+
+enum InvitationProof {
+    Mail { email: String, code_hash: String },
+    Key { public_key: String },
 }
 
 pub(super) struct Outbox {
@@ -138,14 +142,47 @@ impl Outbox {
         );
         let admin = Operator::new(state, &state.admin)?;
         let code_hash = self.send(email, user, Purpose::Enrollment, time, INVITE_SECONDS)?;
+        Self::prepare(
+            state,
+            admin,
+            InvitationProof::Mail {
+                email: email.to_owned(),
+                code_hash,
+            },
+            time,
+        )
+    }
+
+    /// The administrator approves the canonical public key through a trusted
+    /// channel. No shared secret or asserted mailbox belongs to this flow.
+    pub(super) fn prepare_key(
+        &self,
+        state: &State,
+        user: &str,
+        public_key: String,
+        time: u64,
+    ) -> Result<Invite> {
+        ensure!(
+            state.users.len() + self.invitations.len() < 64 || self.invitations.contains_key(user),
+            "invitation quota"
+        );
+        let admin = Operator::new(state, &state.admin)?;
+        Self::prepare(state, admin, InvitationProof::Key { public_key }, time)
+    }
+
+    fn prepare(
+        state: &State,
+        admin: Operator,
+        proof: InvitationProof,
+        time: u64,
+    ) -> Result<Invite> {
         Ok(Invite {
             revision: state
                 .revision
                 .checked_add(1)
                 .context("revision exhausted")?,
             admin,
-            email: email.to_owned(),
-            code_hash,
+            proof,
             expires: time + INVITE_SECONDS,
         })
     }
@@ -159,7 +196,7 @@ impl Outbox {
             .iter()
             .map(|(user, invite)| {
                 serde_json::json!({
-                    "user":user,"expires":invite.expires
+                    "user":user,"expires":invite.expires,"key_bound": matches!(&invite.proof,InvitationProof::Key { .. })
                 })
             })
             .collect()
@@ -181,7 +218,35 @@ impl Outbox {
         code: &str,
         time: u64,
     ) -> Result<String> {
+        let InvitationProof::Mail { email, code_hash } =
+            self.active_invitation(state, user, time)?
+        else {
+            anyhow::bail!("mail invitation required")
+        };
+        check_code(code, Some(code_hash))?;
+        Ok(email.clone())
+    }
+
+    pub(super) fn verify_key_invite(
+        &self,
+        state: &State,
+        user: &str,
+        key: &str,
+        time: u64,
+    ) -> Result<()> {
+        ensure!(
+            matches!(self.active_invitation(state,user,time)?,InvitationProof::Key { public_key } if public_key==key),
+            "key not invited"
+        );
+        Ok(())
+    }
+
+    fn active_invitation(&self, state: &State, user: &str, time: u64) -> Result<&InvitationProof> {
         let invite = self.invitations.get(user).context("missing invitation")?;
+        let action = match &invite.proof {
+            InvitationProof::Mail { .. } => "invite",
+            InvitationProof::Key { .. } => "invite_key",
+        };
         ensure!(
             time < invite.expires && invite.admin.user == state.admin,
             "expired invitation"
@@ -196,11 +261,10 @@ impl Outbox {
                 .rev()
                 .find(|entry| entry.target == user)
                 .is_some_and(|entry| entry.revision == invite.revision
-                    && entry.action == "invite"
+                    && entry.action == action
                     && entry.actor == state.admin),
             "invitation superseded"
         );
-        check_code(code, Some(&invite.code_hash))?;
-        Ok(invite.email.clone())
+        Ok(&invite.proof)
     }
 }

@@ -10,6 +10,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::network_prefix::Prefix;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -17,11 +18,12 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
-use irrd_core::{
-    Prefix,
-    rpki::{RoaExport, load_export},
-};
-use irrd_rtr::{Aspas, Cache, Intervals, Vrp};
+#[cfg(target_os = "linux")]
+pub(crate) mod collector;
+mod export;
+mod rtr;
+use export::{RoaExport, load_export};
+use rtr::{Aspas, Cache, Intervals, Vrp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -53,6 +55,9 @@ pub(crate) struct Config {
     pub reload_seconds: u32,
     #[serde(default = "default_parallel")]
     pub validator_parallel: usize,
+    #[serde(default)]
+    #[cfg(target_os = "linux")]
+    pub allow_nonstandard_authorities: bool,
     pub max_unsynced_repositories: Option<u64>,
     #[serde(default)]
     pub retry_on_sync_regression: bool,
@@ -146,7 +151,7 @@ fn parse(config: &Config, bytes: &[u8], instant: i64) -> Result<RoaExport> {
         .as_deref()
         .map(|path| read_bounded(path, MAX_SLURM))
         .transpose()?;
-    let data = load_export(bytes, slurm.as_deref(), instant + 1).map_err(anyhow::Error::msg)?;
+    let data = load_export(bytes, slurm.as_deref(), instant + 1)?;
     let built = data
         .built_unix
         .context("RPKI metadata.generated or metadata.buildtime required")?;
@@ -643,7 +648,7 @@ fn lock_cache(path: &Path) -> Result<(File, Option<File>)> {
             let file = File::open(&legacy_path)?;
             fs2::FileExt::try_lock_exclusive(&file).context("legacy RPKI refresh is running")?;
             ensure!(
-                path.join(irrd_rpki::fetch::CACHE_MARKER).is_file(),
+                path.join(collector::MARKER).is_file(),
                 "unmarked RPKI cache contains a legacy lock; use a dedicated empty cache"
             );
             Some(file)
@@ -676,7 +681,6 @@ fn coverage_improved(previous: (u64, u64), retry: (u64, u64)) -> bool {
 
 #[cfg(target_os = "linux")]
 fn validate_repositories(cfg: &Config) -> Result<Publication> {
-    use std::sync::atomic::AtomicBool;
     let tal_dir = cfg
         .tal_dir
         .as_ref()
@@ -685,31 +689,15 @@ fn validate_repositories(cfg: &Config) -> Result<Publication> {
         .cache_dir
         .as_ref()
         .context("missing RPKI cache directory")?;
-    let _cache_lock = lock_cache(cache_dir)?;
-    let mut options = irrd_rpki::Config::new(tal_dir, cache_dir);
-    options.limits = irrd_rpki::fetch::Limits::with_timeout(Duration::from_secs(u64::from(
-        cfg.validator_timeout_seconds,
-    )));
-    options.max_parallel = cfg.validator_parallel;
     let started = std::time::Instant::now();
-    let run = irrd_rpki::run(&options, now(), &AtomicBool::new(false))
-        .context("RPKI repository validation")?;
-    ensure!(run.fetch.panics == 0, "RPKI repository worker failed");
-    let tals = std::fs::read_dir(tal_dir)?
-        .collect::<std::io::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|f| {
-            f.path().extension().is_some_and(|s| s == "tal")
-                && !f.file_name().to_string_lossy().starts_with('.')
-        })
-        .count();
-    ensure!(
-        tals > 0
-            && run.ta_counts().len() == tals
-            && run.ta_counts().iter().all(|(_, count, _)| *count > 0),
-        "validator did not produce VRPs for every configured trust anchor"
-    );
-    let first_failures = run.fetch.unsynced_repositories();
+    let run = collector::collect(
+        tal_dir,
+        cache_dir,
+        cfg,
+        Duration::from_secs(cfg.validator_timeout_seconds.into()),
+    )?;
+    let tals = run.counts.len();
+    let first_failures = run.repositories.total - run.repositories.synced;
     let mut retry = "not_requested";
     if cfg.retry_on_sync_regression && first_failures != 0 {
         let previous = read_snapshot(cfg)
@@ -718,23 +706,21 @@ fn validate_repositories(cfg: &Config) -> Result<Publication> {
         let remaining = Duration::from_secs(u64::from(cfg.validator_timeout_seconds))
             .saturating_sub(started.elapsed());
         if let Some(budget) = retry_budget(remaining, previous, first_failures) {
-            options.limits = irrd_rpki::fetch::Limits::with_timeout(budget);
             retry = "no_improvement";
             // Independent complete publications only. No blending of payloads
             // across validation passes. The normal thresholds still apply.
-            match irrd_rpki::run(&options, now(), &AtomicBool::new(false)) {
+            match collector::collect(tal_dir, cache_dir, cfg, budget) {
                 Err(_) => retry = "failed",
                 Ok(second)
-                    if second.fetch.panics == 0
-                        && second.ta_counts().len() == tals
-                        && run.ta_counts().iter().zip(second.ta_counts()).all(
+                    if second.counts.len() == tals
+                        && run.counts.iter().zip(&second.counts).all(
                             |((name, n, _), (other, m, _))| name == other && *m > 0 && *m * 2 >= *n,
                         )
                         && coverage_improved(
-                            (run.fetch.repos.len() as u64, first_failures),
+                            (run.repositories.total, first_failures),
                             (
-                                second.fetch.repos.len() as u64,
-                                second.fetch.unsynced_repositories(),
+                                second.repositories.total,
+                                second.repositories.total - second.repositories.synced,
                             ),
                         ) =>
                 {
@@ -766,13 +752,13 @@ fn prefer_retry(
 #[cfg(target_os = "linux")]
 fn prepare_run(
     cfg: &Config,
-    run: irrd_rpki::Run,
+    run: collector::Run,
     first_failures: u64,
     retry: &str,
     started: std::time::Instant,
 ) -> Result<Publication> {
-    let repositories = health::Repositories::from_fetch(&run.fetch)?;
-    let unsynced = run.fetch.unsynced_repositories();
+    let repositories = run.repositories;
+    let unsynced = repositories.total - repositories.synced;
     if unsynced != 0 {
         tracing::warn!(health = %serde_json::to_string(&repositories)?, "RPKI repository synchronization incomplete");
     }
@@ -780,12 +766,14 @@ fn prepare_run(
         "mode": "validator",
         "unsynced_repositories": unsynced,
         "transport_failures": {
-            "rrdp": run.fetch.rrdp_fails,
-            "rsync": run.fetch.rsync_fails,
-            "https": run.fetch.http_fails
+            "rrdp": run.rrdp_fails,
+            "rsync": run.rsync_fails,
+
         },
         "cache_bytes": run.cache_bytes,
-        "anchors": run.ta_counts(),
+        "anchors": run.counts,
+        "rejected_points":run.rejected_points,
+        "outside_constraints":run.outside_constraints,
         "first_pass_unsynced": first_failures,
         "retry": retry,
         "elapsed_seconds": started.elapsed().as_secs()
@@ -824,7 +812,7 @@ fn check_replacement(old: &Snapshot, new: &Snapshot) -> Result<()> {
         "RPKI publication lost more than 20% of VRPs"
     );
     for (name, count) in &old.counts {
-        if !name.is_empty() && name != irrd_core::rpki::SLURM_TRUST_ANCHOR {
+        if !name.is_empty() && name != export::LOCAL {
             ensure!(
                 new.counts.get(name).copied().unwrap_or_default() * 2 >= *count,
                 "RPKI trust anchor lost more than half of its VRPs"
@@ -852,7 +840,7 @@ fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Pu
     if cfg.export.try_exists()? {
         let previous = read_bounded(&cfg.export, MAX_EXPORT)?;
         // Check the destination is an actual validator export, even after expiry.
-        let prior = load_export(&previous, None, now() + 1).map_err(anyhow::Error::msg)?;
+        let prior = load_export(&previous, None, now() + 1)?;
         let prior_time = prior
             .built_unix
             .context("existing file is not a timestamped RPKI publication")?;
@@ -975,16 +963,17 @@ impl Rotation {
                 let view = next
                     .take()
                     .or_else(|| old.surviving(now(), age).map(Arc::new));
-                let values = cache
-                    .as_ref()
-                    .and_then(|_| view.as_ref().map(|s| (s.rtr_values(), s.aspas.clone())));
+                let values = cache.as_ref().and_then(|_| {
+                    view.as_ref()
+                        .map(|s| (s.rtr_values(), s.aspas.clone(), s.expires))
+                });
                 if view.as_ref().is_some_and(|s| !s.current()) {
                     continue;
                 }
                 registry.publish_rpki(view.clone());
                 if let Some(cache) = &cache {
-                    let (vrps, aspas) = values.unwrap_or_default();
-                    cache.update(vrps, aspas);
+                    let (vrps, aspas, expires) = values.unwrap_or_default();
+                    cache.update(vrps, aspas, expires);
                 }
                 return view;
             }
@@ -1004,7 +993,7 @@ pub(crate) async fn serve(
     let _shutdown = cancel.clone().drop_guard();
     let rtr = if let Some(addr) = cfg.rtr_listen {
         let cache = Cache::new(Intervals::default());
-        irrd_rtr::serve(cache.clone(), &[addr.to_string()], 64, 4, cancel)
+        rtr::serve(cache.clone(), &[addr.to_string()], 64, 4, cancel)
             .await
             .context("bind RPKI router feed")?;
         Some(cache)
@@ -1055,9 +1044,13 @@ pub(crate) async fn serve(
                 let published = snapshot.clone();
                 let previous = rotation.active.clone();
                 let result = tokio::task::spawn_blocking(move || -> Result<()> {
-                    let values = cache
-                        .as_ref()
-                        .map(|_| (snapshot.rtr_values(), snapshot.aspas.clone()));
+                    let values = cache.as_ref().map(|_| {
+                        (
+                            snapshot.rtr_values(),
+                            snapshot.aspas.clone(),
+                            snapshot.expires,
+                        )
+                    });
                     // A row deadline during reload must not bypass regression
                     // checks while the old publication still has survivors.
                     if let Some(old) = registry
@@ -1071,8 +1064,8 @@ pub(crate) async fn serve(
                         "RPKI payloads expired before activation"
                     );
                     registry.publish_rpki(Some(snapshot));
-                    if let (Some(cache), Some((vrps, aspas))) = (cache, values) {
-                        cache.update(vrps, aspas);
+                    if let (Some(cache), Some((vrps, aspas, expires))) = (cache, values) {
+                        cache.update(vrps, aspas, expires);
                     }
                     Ok(())
                 })
@@ -1266,7 +1259,7 @@ mod tests {
     fn cache_lock_respects_legacy_holder_and_preserves_unmarked_files() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cache = dir.path();
-        let marker = cache.join(irrd_rpki::fetch::CACHE_MARKER);
+        let marker = cache.join(collector::MARKER);
         let legacy = cache.join(".rirrd-validation.lock");
         let unrelated = cache.join("unrelated");
         std::fs::write(&unrelated, b"private data")?;

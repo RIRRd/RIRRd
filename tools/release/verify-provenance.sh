@@ -5,7 +5,7 @@ dir=$1
 bundle=$2
 test -s "$bundle"
 test "$GITHUB_REPOSITORY" = RIRRd/RIRRd
-[[ $GITHUB_REF == refs/tags/v*-beta.* ]]
+[[ $GITHUB_REF =~ ^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ ]]
 (cd "$dir" && sha256sum --strict --check SHA256SUMS)
 for asset in "$dir"/{*.deb,*.rpm,install.sh,SHA256SUMS}; do
     gh attestation verify "$asset" --hostname github.com --repo "$GITHUB_REPOSITORY" \

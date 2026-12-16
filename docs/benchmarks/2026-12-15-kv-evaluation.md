@@ -2,7 +2,10 @@
 
 Retain redb for the current daemon. SurrealKV is a credible candidate for a separate backend prototype: it improved durable mutation throughput and closed disk usage here, but increased harness process memory and slowed reads. This test does not justify replacing the production engine.
 
-The new benchmark is original code under `tools/kv-bench/`, with an independent manifest and lock. No reference repository code was copied, and no serving redb file was read or changed. Raw public input remains private on the benchmark VM; the committed JSON contains receipts and metrics, not object bodies. Runtime dependencies and registry formats are unchanged.
+The [benchmark](../../tools/kv-bench/README.md) uses a separate manifest
+and lockfile. It never opened the serving redb file. The committed JSON
+contains receipts and metrics. Raw object bodies stayed on the benchmark VM.
+Runtime dependencies and registry formats are unchanged.
 
 ## Versions and controls
 
@@ -12,7 +15,9 @@ The new benchmark is original code under `tools/kv-bench/`, with an independent 
 - Each engine has a 64 MiB read/block cache; SurrealKV also has a 32 MiB memtable arena setting. This is not a total-memory limit: transaction buffers, values and the common correctness model consume additional memory.
 - The virtual host has eight logical CPUs and about 31 GiB available RAM. Each job is limited to two CPU equivalents and 5 GiB including page cache, with no swap. Compilation uses two jobs. Runs are sequential; engine order rotates over three rounds on each filesystem.
 - ext4 and the deployed `compress-force=zstd:3` Btrfs layout are tested separately. The Btrfs experiment has its own private subvolume; parent rollback snapshots do not share its data. Production maintenance and services are unchanged.
-- RocksDB was not tested: there was no existing native RocksDB library on the host. A new bundled C++ build was deferred to keep this evaluation focused and bounded. These results establish no comparison with RocksDB or the reference daemon's end-to-end performance.
+- The host lacked a native RocksDB library. The experiment excluded RocksDB
+  to avoid a bundled C++ build. These measurements cover the storage operations
+  listed below. Measure end-to-end registry performance separately.
 
 Primary API references: [SurrealKV 1.4.0](https://crates.io/crates/surrealkv/1.4.0), [SurrealKV durability](https://docs.rs/surrealkv/1.4.0/surrealkv/enum.Durability.html), [redb 2.6.3 durability](https://docs.rs/redb/2.6.3/redb/enum.Durability.html). Exact dependencies are in the separate Cargo.lock.
 
