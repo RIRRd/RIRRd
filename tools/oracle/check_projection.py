@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import socket
+import urllib.request
+from contextlib import closing
 import time
 
 
@@ -17,7 +20,7 @@ def cases():
         ('LOW', '203.0.113.0/24', 64496),
         ('HIGH', '198.51.100.0/24', 64500),
         ('LOW', '2001:db8:1::/48', 64497),
-        ('HIGH', '2001:db8::/32', 64496),
+        ('HIGH', '2001:db8::/32', 13335),
         ('EXEMPT', '203.0.113.0/24', 64500),
     ]
 
@@ -52,6 +55,73 @@ def reference():
                                        if st == 'in_scope' and str(i) not in hidden],
                               key=obj.pk(), source=obj.source(), scope=status,
                               text=obj.render_rpsl_text())))
+
+
+def exercise_view(binary, root):
+    with closing(socket.socket()) as a, closing(socket.socket()) as b:
+        a.bind(('127.0.0.1', 0))
+        b.bind(('127.0.0.1', 0))
+        who, web = a.getsockname()[1], b.getsockname()[1]
+    cfg = (root / 'published.toml').read_text().replace(':19443', ':' + str(who))
+    cfg += f'http_listen="127.0.0.1:{web}"\n[nrtm3_serve]\nLOW=["127.0.0.1"]\n'
+    (root / 'serve.toml').write_text(cfg)
+    proc = subprocess.Popen([binary, '--config', 'serve.toml', 'server', '--prefix-lists'],
+                            cwd=root, stdout=subprocess.DEVNULL)
+    try:
+        def http(path, query=None):
+            payload = json.dumps({'query': query}).encode() if query else None
+            req = urllib.request.Request(f'http://127.0.0.1:{web}' + path, payload,
+                                         {'Content-Type': 'application/json'})
+            with urllib.request.urlopen(req, timeout=8) as res:
+                return res.read()
+
+        def tcp(cmd):
+            with socket.create_connection(('127.0.0.1', who), timeout=8) as stream:
+                stream.sendall(cmd.encode() + b'\n')
+                return stream.makefile('rb').read()
+
+        for _ in range(120):
+            if proc.poll() is not None:
+                raise RuntimeError('private test server exited')
+            try:
+                if json.loads(http('/readyz'))['ready']:
+                    break
+            except OSError:
+                pass
+            time.sleep(.1)
+        else:
+            raise RuntimeError('readiness deadline')
+        selected = '192.0.2.128/25AS64497'
+        excluded = '192.0.2.0/24AS64496'
+        assert json.loads(http('/v1/irr/objects?source=LOW&class=route'))['keys'] == [selected]
+        assert selected[:14].encode() in tcp('-s LOW ' + selected)
+        assert b'source: LOW' not in tcp('-s LOW ' + excluded)
+        assert b'source: LOW' not in http('/v1/whois/?q=-s%20LOW%20' + excluded)
+        assert b'source: LOW' in http('/v1/whois/?q=-s%20LOW%20' + selected)
+        journal = tcp('-g LOW:3:1-LAST')
+        assert b'%START Version: 3 LOW 1-3' in journal, journal[:80]
+        assert journal.index(b'ADD 1') < journal.index(b'DEL 2') < journal.index(b'ADD 3')
+        assert b'%END LOW' in journal and b'AS64496' not in journal
+        result = json.loads(http('/graphql/', """
+          {rpslObjects(sources:["RPKI"],rpslPk:["192.0.2.0/24AS64496"]) {
+            source ... on RPSLRoute {rpkiMaxLength}
+          }}
+        """))
+        assert result['data']['rpslObjects'] == [{'source':'RPKI','rpkiMaxLength':26}], result
+        assert b'192.0.2.128/25' in tcp('!gAS64497')
+        reply = http('/json/v4/AS64497?aggregate=false&sources=LOW')
+        # The default IPv4 limit is /24 and special direct ASNs are excluded.
+        assert not json.loads(reply)['NN']
+        prefixes = json.loads(http('/json/v6/AS13335?aggregate=false&sources=HIGH'))['NN']
+        assert [r['prefix'] for r in prefixes] == ['2001:db8::/32'], prefixes
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
 
 
 def main():
@@ -111,6 +181,12 @@ def main():
             for i, (s, p, n) in enumerate(cases()):
                 if s == source:
                     assert (record(s, p, n) in actual) == (i in oracle['visible']), (s, p, n)
+        normal = config.read_text()
+        config.write_text(normal.replace("64499-64501", "64497-64501"))
+        assert json.loads(run(*project))['LOW']['del'] == 1
+        config.write_text(normal)
+        assert json.loads(run(*project))['LOW']['add'] == 1
+        exercise_view(binary, root)
         print(json.dumps(dict(reference=args.image, matches=len(cases()), derived=changes,
                               visible=oracle['visible'], pseudo=oracle['key'])))
 

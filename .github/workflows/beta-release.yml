@@ -44,6 +44,9 @@ jobs:
           with open('Cargo.toml','rb') as f: version=tomllib.load(f)['package']['version']
           assert os.environ['GITHUB_REF_NAME']=='v'+version
           assert '-beta.' in version
+          from pathlib import Path
+          assert (Path('docs/releases')/f'v{version}.md').stat().st_size > 0
+          assert f'version={version}' in Path('tools/install.sh').read_text().splitlines()
           PY
   packages:
     needs: verify
