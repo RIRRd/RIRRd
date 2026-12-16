@@ -150,6 +150,7 @@ jobs:
           binary=target/release/rust-irrd
           python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary"
           python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary" --rust-publisher
+          python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary" --suspension
           python3 tools/oracle/run_graphql_parity.py --reference-image "$image" --binary "$binary" --report "$RUNNER_TEMP/graphql-456.json"
           cmp docs/compatibility/GRAPHQL_456.json "$RUNNER_TEMP/graphql-456.json"
       - name: Upload source comparison report

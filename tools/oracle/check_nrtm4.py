@@ -361,7 +361,7 @@ def service(user, image, network, memory, volume, command):
                        timeout=10, check=True, stdout=subprocess.DEVNULL)
 
 
-def run_isolated(candidate, image, rust_publisher):
+def run_isolated(candidate, image, rust_publisher, suspension=False):
     postgres = [
         "/bin/sh", "-ec",
         "initdb -D /tmp/db -U publisher --locale=C --encoding=UTF8 --auth=trust --no-sync "
@@ -378,15 +378,15 @@ def run_isolated(candidate, image, rust_publisher):
         namespace = "container:" + db
         with service("redis", REDIS_IMAGE, namespace, 64, "/data", redis):
             extra = []
-            if rust_publisher:
-                fixture = Path(__file__).resolve().with_name("nrtm4_consumer.py")
+            if rust_publisher or suspension:
+                fixture = Path(__file__).resolve().with_name("suspension_case.py" if suspension else "nrtm4_consumer.py")
                 extra = ["--mount", f"type=bind,src={fixture},dst=/consumer.py,readonly"]
             subprocess.run(container("irrd", namespace, 384) + extra + [
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
                 "--mount", f"type=bind,src={candidate},dst={BINARY},readonly",
                 "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/case.py,readonly",
                 image, "--kill-after=2s", "90s", "python", "-I", "-B", "-u", "/case.py",
-                "--inside-consumer" if rust_publisher else "--inside",
+                "--inside-consumer" if rust_publisher or suspension else "--inside",
             ], check=True, timeout=110)
 
 
@@ -396,7 +396,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="rirrd-456-check-reference:latest")
     parser.add_argument("--binary", default="target/release/rust-irrd", type=Path)
-    parser.add_argument("--rust-publisher", action="store_true",
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--suspension", action="store_true", help="Compare authoritative suspension and restoration")
+    cases.add_argument("--rust-publisher", action="store_true",
                         help="Consume Rust publications using IRRd's NRTM4Client")
     args = parser.parse_args()
     candidate = args.binary.resolve(strict=True)
@@ -411,7 +413,7 @@ def main():
     same(labels["org.opencontainers.image.revision"], RELEASES[VERSION][0], "image revision")
     print("IRRd", VERSION, RELEASES[VERSION][0], "image", image, flush=True)
     print("Candidate SHA-256", digest, flush=True)
-    run_isolated(candidate, image, args.rust_publisher)
+    run_isolated(candidate, image, args.rust_publisher, args.suspension)
 
 
 if __name__ == "__main__":

@@ -85,7 +85,7 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
-fn mailbox(s: &str) -> bool {
+pub(crate) fn mailbox(s: &str) -> bool {
     s.len() <= 254
         && crate::offline_mail::mailbox(s)
         && s.split_once('@').is_some_and(|(a, d)| {
