@@ -779,8 +779,9 @@ mod tests {
 
     #[test]
     fn private_armor_cannot_swallow_public_identity() {
-        let begin = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
-        let end = "-----END PGP PRIVATE KEY BLOCK-----";
+        let label = "PGP PRIVATE KEY BLOCK";
+        let begin = format!("-----BEGIN {label}-----");
+        let end = format!("-----END {label}-----");
         for text in [
             format!("mntner: TEST-MNT\nremarks: test\n\t{end}\n\t{begin}\nsource: TEST\n"),
             format!("mntner: TEST-MNT\nremarks: test\n+ {begin}\n+ secret\nsource: TEST\n"),
