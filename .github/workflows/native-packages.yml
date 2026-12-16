@@ -95,6 +95,22 @@ jobs:
             registry.fedoraproject.org/fedora:43@sha256:d3a43e7fcc63b7098ddcaa3356baabe5fd5f3001b1d84fafef9545d352871970 \
             bash -euc 'dnf -y install /packages/*.rpm util-linux
               bash /source/deploy/packages/test-install.sh /source/examples/example.rpsl'
+      - name: Fetch the pinned release for the upgrade rehearsal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEB_ARCH: ${{ matrix.deb }}
+          RPM_ARCH: ${{ matrix.rpm }}
+        run: |
+          # Use the job's read-only API quota. Keep credentials out of the
+          # signing process and containers. The rehearsal verifies this cache.
+          base=v0.1.0-beta.5
+          prior="$RUNNER_TEMP/native-packages/previous"
+          mkdir -m 700 "$prior"
+          gh api "repos/RIRRd/RIRRd/releases/tags/$base" > "$prior/release.json"
+          gh release download "$base" --repo RIRRd/RIRRd --dir "$prior" \
+            --pattern SHA256SUMS \
+            --pattern "rust-irrd_0.1.0.beta.5-1_${DEB_ARCH}.deb" \
+            --pattern "rust-irrd-0.1.0-0.1.beta.5.${RPM_ARCH}.rpm"
       - name: Rehearse signed fresh installs, upgrades and rollback
         run: |
           sudo apt-get install -y --no-install-recommends apt-utils gnupg
@@ -108,6 +124,7 @@ jobs:
           DOCKER
           python3 -B deploy/packages/rehearsal/run.py \
             --packages "$RUNNER_TEMP/native-packages/dist" \
+            --previous-dir "$RUNNER_TEMP/native-packages/previous" \
             --debian-image rirrd-rehearsal-debian:13 \
             --fedora-image rirrd-rehearsal-fedora:43
       - name: Exercise the packaged unit under systemd
