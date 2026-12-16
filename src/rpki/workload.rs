@@ -1,0 +1,168 @@
+use super::*;
+
+#[test]
+#[ignore = "requires RIRRD_BENCH_EXPORT"]
+fn frozen_export() -> Result<()> {
+    use std::{hint::black_box, time::Instant};
+    let path = std::env::var_os("RIRRD_BENCH_EXPORT").context("set RIRRD_BENCH_EXPORT")?;
+    let bytes = read_bounded(Path::new(&path), MAX_EXPORT)?;
+    let start = Instant::now();
+    let export = load_export(&bytes, None, 0)?;
+    drop(bytes);
+    let decoded = start.elapsed();
+    let view = Snapshot::build(export, 10800)?;
+    let indexed = start.elapsed();
+    ensure!(view.vrps > 0, "empty workload");
+    let mut hits = 0;
+    let n = 500_000;
+    let mut seed = 17u64;
+    let start = Instant::now();
+    for i in 0..n {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let (asn, family, b, r) = view.origins[(seed >> 16) as usize % view.vrps];
+        let bucket = &view.by_family[family as usize][b as usize];
+        let mut p = Prefix {
+            v6: family == 1,
+            net: bucket.rows[r as usize].0,
+            len: bucket.len,
+        };
+        if i % 3 == 2 {
+            p.len = if p.v6 { 128 } else { 32 };
+        }
+        let origin = if i % 3 == 1 { asn ^ 1 } else { asn };
+        hits += usize::from(black_box(view.evaluate(p, origin, None)).0 == "valid");
+    }
+    println!(
+        "vrps={} decode_ms={} ready_ms={} queries={n} valid={hits} lookup_ms={}",
+        view.vrps,
+        decoded.as_millis(),
+        indexed.as_millis(),
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_matches_full_search_at_boundaries() {
+    for (v6, width) in [(false, 32u8), (true, 128)] {
+        for len in [0, 1, 8, 24, width] {
+            for size in [0, 1, 511, 512, 513, 2048] {
+                let mut bucket = Bucket {
+                    len,
+                    rows: Vec::new(),
+                    offsets: Vec::new(),
+                    shift: 0,
+                };
+                // Clusters, duplicate prefixes, empty spans and both endpoints.
+                for i in 0..size {
+                    let key = if i % 3 == 0 {
+                        0
+                    } else if i % 3 == 1 {
+                        65535
+                    } else {
+                        i * 25
+                    };
+                    let p = Prefix {
+                        v6,
+                        net: (key as u128) << (width - 16),
+                        len,
+                    }
+                    .truncate(len);
+                    bucket.rows.push((p.net, 64496, len, 0, 100));
+                }
+                bucket.rows.sort_unstable();
+                bucket.rebuild_directory(v6);
+                for key in (0..=65535u128).step_by(257) {
+                    let net = Prefix {
+                        v6,
+                        net: key << (width - 16),
+                        len,
+                    }
+                    .truncate(len)
+                    .net;
+                    assert_eq!(
+                        bucket.first(net),
+                        bucket.rows.partition_point(|row| row.0 < net),
+                        "family={width} len={len} size={size} key={key}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn expiry_reindexes_both_families_and_preserves_evidence() -> Result<()> {
+    let mut rows = Vec::new();
+    for i in 0..1200u32 {
+        for (prefix, max) in [
+            (format!("10.{}.{}.0/24", i / 256, i % 256), 25),
+            (format!("2001:db8:{i:x}::/48"), 64),
+        ] {
+            rows.push(
+                json!({"prefix":prefix,"ta":"test","asn":i+1,"maxLength":max,
+                             "expires":if i%2==0 {110}else{150}}),
+            );
+        }
+    }
+    let bytes = serde_json::to_vec(&json!({"metadata":{"generated":100},"roas":rows}))?;
+    let view = Snapshot::build(load_export(&bytes, None, 100)?, 100)?;
+    let next = view.surviving(110, 100).unwrap();
+    assert_eq!(next.vrps, 1200);
+    assert_eq!(next.counts["test"], 1200);
+    for i in 0..1200u32 {
+        for key in [
+            format!("10.{}.{}.128/25", i / 256, i % 256),
+            format!("2001:db8:{i:x}::/64"),
+        ] {
+            let p = Prefix::parse(&key).unwrap();
+            assert_eq!(view.evaluate(p, i + 1, None).0, "valid");
+            if i % 2 == 0 {
+                assert_eq!(
+                    next.evaluate(p, i + 1, None),
+                    ("not_found", "no_covering_roa", 0)
+                );
+            } else {
+                let mut evidence = Vec::new();
+                assert_eq!(
+                    next.evaluate(p, i + 1, Some(&mut evidence)),
+                    ("valid", "authorized", 1)
+                );
+                assert_eq!(evidence[0]["asn"], i + 1);
+                assert_eq!(next.evaluate(p, 0, None).1, "invalid_asn");
+                assert_eq!(
+                    next.evaluate(
+                        Prefix {
+                            len: p.len + 1,
+                            ..p
+                        },
+                        i + 1,
+                        None
+                    )
+                    .1,
+                    "invalid_length"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_strings_share_names_and_bad_tail_fails() -> Result<()> {
+    let bytes = br#"{"metadata":{"generated":1},"roas":[
+      {"prefix":"::\/0","ta":"t\u0061","asn":"AS0","maxLength":128},
+      {"prefix":"0.0.0.0/0","ta":"ta","asn":4294967295,"maxLength":32}]}"#;
+    let data = load_export(bytes, None, 1)?;
+    assert!(Arc::ptr_eq(
+        &data.roas[0].trust_anchor,
+        &data.roas[1].trust_anchor
+    ));
+    let view = Snapshot::build(data, 300)?;
+    assert_eq!(view.status("::/0", 0), Some("invalid"));
+    assert_eq!(view.status("255.255.255.255/32", u32::MAX), Some("valid"));
+    let mut bad: Value = serde_json::from_slice(bytes)?;
+    bad["roas"][1]["maxLength"] = json!(33);
+    assert!(load_export(&serde_json::to_vec(&bad)?, None, 1).is_err());
+    Ok(())
+}

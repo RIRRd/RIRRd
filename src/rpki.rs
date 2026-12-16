@@ -169,6 +169,37 @@ fn parse(config: &Config, bytes: &[u8], instant: i64) -> Result<RoaExport> {
 struct Bucket {
     len: u8,
     rows: Vec<(u128, u32, u8, u16, i64)>,
+    // Only large buckets get a directory. Offsets delimit contiguous spans
+    // sharing the high address bits, including empty spans.
+    offsets: Vec<u32>,
+    shift: u32,
+}
+impl Bucket {
+    fn rebuild_directory(&mut self, v6: bool) {
+        self.offsets.clear();
+        if self.len == 0 || self.rows.len() < 512 {
+            return;
+        }
+        let bits = (self.rows.len().ilog2() - 3).min(14).min(self.len.into());
+        self.shift = if v6 { 128 - bits } else { 32 - bits };
+        let mut index = 0;
+        for key in 0..(1usize << bits) {
+            while index < self.rows.len() && ((self.rows[index].0 >> self.shift) as usize) < key {
+                index += 1;
+            }
+            self.offsets.push(index as u32);
+        }
+        self.offsets.push(self.rows.len() as u32);
+    }
+    fn first(&self, net: u128) -> usize {
+        let (lo, hi) = if self.offsets.is_empty() {
+            (0, self.rows.len())
+        } else {
+            let key = (net >> self.shift) as usize;
+            (self.offsets[key] as usize, self.offsets[key + 1] as usize)
+        };
+        lo + self.rows[lo..hi].partition_point(|row| row.0 < net)
+    }
 }
 /// Only the active publication and one survivor view are retained. Readers
 /// pin individual snapshots and never retain a linked history of old views.
@@ -238,18 +269,19 @@ impl Snapshot {
                 *id
             } else {
                 let id = u16::try_from(names.len()).context("too many trust anchors")?;
-                names.push(row.trust_anchor.clone());
+                names.push(row.trust_anchor.to_string());
                 anchors.insert(row.trust_anchor.clone(), id);
                 id
             };
-            *counts.entry(row.trust_anchor).or_default() += 1;
+            *counts.entry(id).or_default() += 1;
+            let prefix = Prefix::from_address(row.limit.addr(), row.limit.prefix_len());
             buckets
-                .entry((row.prefix.v6, row.prefix.len))
+                .entry((prefix.v6, prefix.len))
                 .or_insert_with(Vec::new)
                 .push((
-                    row.prefix.net,
+                    prefix.net,
                     row.asn,
-                    row.max_length,
+                    row.limit.resolved_max_len(),
                     id,
                     row.expires.unwrap_or(i64::MAX),
                 ));
@@ -257,10 +289,21 @@ impl Snapshot {
         if let Some(end) = export.aspa_expires.values().min() {
             expires = expires.min(*end);
         }
+        let counts = counts
+            .into_iter()
+            .map(|(id, n)| (names[id as usize].clone(), n))
+            .collect();
         let mut by_family = [Vec::new(), Vec::new()];
         for ((v6, len), mut rows) in buckets {
             rows.sort_unstable();
-            by_family[v6 as usize].push(Bucket { len, rows });
+            let mut bucket = Bucket {
+                len,
+                rows,
+                offsets: Vec::new(),
+                shift: 0,
+            };
+            bucket.rebuild_directory(v6);
+            by_family[v6 as usize].push(bucket);
         }
         Ok(Self {
             built,
@@ -311,7 +354,7 @@ impl Snapshot {
         }
         let mut by_family = self.by_family.clone();
         let mut totals = vec![0usize; self.anchors.len()];
-        for buckets in &mut by_family {
+        for (family, buckets) in by_family.iter_mut().enumerate() {
             for bucket in buckets.iter_mut() {
                 bucket.rows.retain(|row| {
                     if row.4 <= instant {
@@ -321,6 +364,7 @@ impl Snapshot {
                     expires = expires.min(row.4);
                     true
                 });
+                bucket.rebuild_directory(family == 1);
             }
             buckets.retain(|bucket| !bucket.rows.is_empty());
         }
@@ -481,7 +525,7 @@ impl Snapshot {
                 break;
             }
             let cover = prefix.truncate(bucket.len);
-            let start = bucket.rows.partition_point(|row| row.0 < cover.net);
+            let start = bucket.first(cover.net);
             for &(_, asn, max_len, anchor, expiry) in bucket.rows[start..]
                 .iter()
                 .take_while(|row| row.0 == cover.net)
@@ -517,7 +561,7 @@ impl Snapshot {
     pub(crate) fn provider_authorized(&self, customer: u32, provider: u32) -> Option<bool> {
         self.aspas
             .get(&customer)
-            .map(|values| values.contains(&provider))
+            .map(|values| values.binary_search(&provider).is_ok())
     }
     pub(crate) fn report(&self) -> Value {
         json!({
@@ -1503,3 +1547,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod workload;

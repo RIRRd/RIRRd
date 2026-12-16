@@ -1,10 +1,6 @@
 <div align="center">
 
-<img src="web/dashboard/mark.svg" width="76" alt="">
-
-# RIRRd
-
-**Internet Routing Registry in Rust**
+<img src="docs/assets/registry.svg" width="100%" alt="RIRRd · Internet Routing Registry in Rust">
 
 [![Release](https://img.shields.io/github/v/release/RIRRd/RIRRd?color=087f72)](https://github.com/RIRRd/RIRRd/releases/latest)
 [![Build and tests](https://github.com/RIRRd/RIRRd/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/RIRRd/RIRRd/actions/workflows/ci.yml?query=branch%3Adev)
@@ -46,7 +42,7 @@ Check [source freshness](https://irrd.tools/dashboard/#sources) and publisher co
 ## Development
 
 Work lands on [dev](https://github.com/RIRRd/RIRRd/tree/dev). See [test instructions](docs/TESTING.md),
-[benchmarks](tools/bench/README.md) and [development status](docs/STATUS.md).
+[RPKI measurements](docs/bench/RPKI_SNAPSHOT.md), [benchmarks](tools/bench/README.md) and [development status](docs/STATUS.md).
 
 RIRRd is a community project by **Lostepic (AaranCloud)**, built with AI assistance.
 Test it against your own data and policies. The [MIT licence](LICENSE) offers no warranty.

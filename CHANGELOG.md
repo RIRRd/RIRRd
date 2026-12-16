@@ -2,6 +2,12 @@
 
 [Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.0](https://github.com/RIRRd/RIRRd/compare/v0.1.0...dev)
 
+## Unreleased
+
+- The Rust RPKI reader shares trust-anchor names and narrows lookups in large prefix tables. [Benchmark and methodology](docs/bench/RPKI_SNAPSHOT.md)
+- New regression tests cover directory boundaries, expiry, malformed input and repository navigation.
+- Chromium startup diagnostics now record the launch phase separately from dashboard checks.
+
 ## [0.1.0](docs/releases/v0.1.0.md) · 16 December 2026
 
 - Generate prefix lists and AS paths in Rust with per-origin RPKI filtering for prefixes.

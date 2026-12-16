@@ -1,6 +1,10 @@
 //! Decode local and HTTPS publications. Filter validated records before
 //! applying local assertions, so a filter cannot remove its own replacement.
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use rpki::{
@@ -11,7 +15,7 @@ use rpki::{
 use serde::Deserialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{Aspas, Prefix};
+use super::Aspas;
 
 pub(super) const LOCAL: &str = "SLURM";
 pub(super) struct RoaExport {
@@ -21,10 +25,9 @@ pub(super) struct RoaExport {
     pub aspa_expires: BTreeMap<u32, i64>,
 }
 pub(super) struct Authorization {
-    pub prefix: Prefix,
+    pub limit: MaxLenPrefix,
     pub asn: u32,
-    pub max_length: u8,
-    pub trust_anchor: String,
+    pub trust_anchor: Arc<str>,
     pub expires: Option<i64>,
 }
 
@@ -56,12 +59,14 @@ struct Metadata {
     buildtime: Option<String>,
 }
 #[derive(Deserialize)]
-struct Record {
-    prefix: String,
+struct Record<'a> {
+    #[serde(borrow)]
+    prefix: Cow<'a, str>,
     asn: Number,
     #[serde(rename = "maxLength")]
     max_length: u8,
-    ta: String,
+    #[serde(borrow)]
+    ta: Cow<'a, str>,
     expires: Option<i64>,
 }
 #[derive(Deserialize)]
@@ -74,9 +79,51 @@ struct ProviderSet {
 #[derive(Deserialize)]
 struct Publication {
     metadata: Metadata,
-    roas: Vec<Record>,
+    #[serde(deserialize_with = "decode_roas")]
+    roas: Vec<Authorization>,
     #[serde(default)]
     aspas: Vec<ProviderSet>,
+}
+
+// Decode one record at a time so a million input strings never coexist
+// with the validated table. Escaped JSON strings still use Serde's owned path.
+fn decode_roas<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Authorization>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
+    struct Records;
+    impl<'de> Visitor<'de> for Records {
+        type Value = Vec<Authorization>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of route authorizations")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut names = BTreeSet::<Arc<str>>::new();
+            let mut rows = Vec::new();
+            while let Some(record) = seq.next_element::<Record<'de>>()? {
+                let net = record
+                    .prefix
+                    .parse::<Resource>()
+                    .map_err(A::Error::custom)?;
+                let limit =
+                    MaxLenPrefix::new(net, Some(record.max_length)).map_err(A::Error::custom)?;
+                let asn = record.asn.asn().map_err(A::Error::custom)?;
+                let trust_anchor = if let Some(name) = names.get(record.ta.as_ref()) {
+                    Arc::clone(name)
+                } else {
+                    let name = Arc::<str>::from(record.ta.as_ref());
+                    names.insert(Arc::clone(&name));
+                    name
+                };
+                rows.push(Authorization {
+                    limit,
+                    asn,
+                    trust_anchor,
+                    expires: record.expires,
+                });
+            }
+            Ok(rows)
+        }
+    }
+    d.deserialize_seq(Records)
 }
 
 pub(super) fn load_export(bytes: &[u8], local: Option<&[u8]>, cutoff: i64) -> Result<RoaExport> {
@@ -106,36 +153,18 @@ pub(super) fn load_export(bytes: &[u8], local: Option<&[u8]>, cutoff: i64) -> Re
     );
     let mut out = RoaExport {
         built_unix: metadata.generated.or(date),
-        roas: Vec::with_capacity(roas.len()),
+        roas,
         aspas: BTreeMap::new(),
         aspa_expires: BTreeMap::new(),
     };
-    for record in roas {
-        let net = record
-            .prefix
-            .parse::<Resource>()
-            .context("invalid RPKI prefix")?;
-        let limit = MaxLenPrefix::new(net, Some(record.max_length))?;
-        let asn = record.asn.asn()?;
-        if record.expires.is_some_and(|end| end < cutoff) {
-            continue;
-        }
-        if policy
-            .filters
-            .prefix
-            .iter()
-            .any(|filter| filter.drop_origin(RouteOrigin::new(limit, asn.into())))
-        {
-            continue;
-        }
-        out.roas.push(Authorization {
-            prefix: Prefix::from_address(net.addr(), net.len()),
-            asn,
-            max_length: record.max_length,
-            trust_anchor: record.ta,
-            expires: record.expires,
-        });
-    }
+    out.roas.retain(|row| {
+        row.expires.is_none_or(|end| end >= cutoff)
+            && !policy
+                .filters
+                .prefix
+                .iter()
+                .any(|filter| filter.drop_origin(RouteOrigin::new(row.limit, row.asn.into())))
+    });
     for record in aspas {
         let customer = record.customer_asid.asn()?;
         ensure!(
@@ -165,9 +194,8 @@ pub(super) fn load_export(bytes: &[u8], local: Option<&[u8]>, cutoff: i64) -> Re
     }
     for a in policy.assertions.prefix {
         out.roas.push(Authorization {
-            prefix: Prefix::from_address(a.prefix.addr(), a.prefix.prefix_len()),
+            limit: a.prefix,
             asn: a.asn.into_u32(),
-            max_length: a.prefix.resolved_max_len(),
             trust_anchor: LOCAL.into(),
             expires: None,
         });
@@ -212,8 +240,11 @@ mod tests {
         let data = load_export(&publication, Some(&rules), 61)?;
         assert_eq!(data.built_unix, Some(60));
         assert_eq!(data.roas.len(), 1);
-        assert_eq!((data.roas[0].asn, data.roas[0].max_length), (64497, 25));
-        assert_eq!(data.roas[0].trust_anchor, LOCAL);
+        assert_eq!(
+            (data.roas[0].asn, data.roas[0].limit.resolved_max_len()),
+            (64497, 25)
+        );
+        assert_eq!(data.roas[0].trust_anchor.as_ref(), LOCAL);
         assert_eq!(data.aspas[&64500], [1, 2, 3]);
         assert_eq!(data.aspa_expires[&64500], 62);
         Ok(())
