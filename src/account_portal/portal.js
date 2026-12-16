@@ -85,8 +85,11 @@ async function api(endpoint, payload = {}) {
     method:"POST", cache:"no-store", credentials:"same-origin", redirect:"error",
     headers, body:JSON.stringify(payload)
   });
-  if (response.status === 429) throw Error("Another verification is in progress. Try again shortly.");
-  if (!response.ok) throw Error("Could not verify this request. Check the details or sign in again.");
+  if (!response.ok) {
+    const message = response.status === 429 ? "Another verification is in progress. Try again shortly." :
+      "Could not verify this request. Check the details or sign in again.";
+    throw Object.assign(Error(message), {status:response.status});
+  }
   const result = await response.json();
   if (result.csrf) { csrf = result.csrf; sessionStorage.setItem(tabKey, csrf); }
   return result;
@@ -216,10 +219,14 @@ async function challenge(intent) {
         new TextEncoder().encode(payload.secret).length > 72)) throw Error("Check your new password and its length.");
     let output;
     try { output = await api("finish", payload); }
-    catch {
-      dialog("Verification failed");
-      body.append(node("p","This challenge has been consumed. Check your credentials, scope and expiry, then prepare a new challenge."),
-        button("Return", close, "wide"));
+    catch (error) {
+      const refused = error.status === 403;
+      const busy = error.status === 429;
+      dialog(refused ? "Verification failed" : busy ? "Service busy" : "Result unconfirmed");
+      const hint = refused ? "Check your credentials, scope and expiry, then prepare a new challenge." :
+        busy ? "The server was busy before it could verify the proof. Wait briefly and prepare a new challenge." :
+        "The server may have committed this request. Check the current registry record or account activity before retrying. Revoke any newly issued token you could not save.";
+      body.append(node("p",hint), button("Return", close, "wide"));
       return;
     }
     close();
@@ -266,51 +273,67 @@ function publish(grant) {
   key.maxLength = 512;
   const loaded = node("p");
   loaded.setAttribute("role","status");
-  let version = null;
-  const load = button("Load object", async () => {
-    const original = editor.value;
-    if (!key.value.trim()) throw Error("Enter the primary key exactly as it appears in the registry.");
-    if (editor.value && !confirm("Replace the text in the editor with the current registry object?")) return;
-    const selection = {action:operation.value, class:objectClass.value, key:key.value.trim()};
-    const record = await api("object", {grant:grant.grant, ...selection});
-    if (!form.isConnected || editor.value !== original || selection.action !== operation.value || selection.class !== objectClass.value ||
-        selection.key !== key.value.trim()) return;
-    if (!Number.isSafeInteger(record.serial)) throw Error("Use the command line for this serial.");
-    version = record.serial;
-    editor.value = record.object_text;
-    editor.readOnly = operation.value === "delete";
-    loaded.textContent = "Loaded " + selection.key + " at serial " + version;
-  });
-  lookup.append(load,loaded);
-  form.append(lookup);
+  let selection = null, loading = false, reviewing = false;
   const editor = input(form, "RPSL object", "object_text", "textarea");
-  function resetLookup() {
+  const load = button("Load object", async () => {
+    if (loading || selection || reviewing) return;
+    const target = {action:operation.value, class:objectClass.value, key:key.value.trim()};
+    if (!target.key) throw Error("Enter the primary key exactly as it appears in the registry.");
+    if (editor.value && !confirm("Replace the editor contents and load this record?")) return;
+    loading = true;
+    editor.value = "";
+    update();
+    try {
+      const record = await api("object", {grant:grant.grant, ...target});
+      if (!form.isConnected) return;
+      if (!Number.isSafeInteger(record.serial)) throw Error("Use the command line for this serial.");
+      selection = {...target, serial:record.serial};
+      editor.value = record.object_text;
+      loaded.textContent = "Loaded " + target.class + " " + target.key + " at serial " + record.serial;
+    } finally {
+      loading = false;
+      update();
+    }
+  });
+  const clear = button("Clear record", () => {
+    if (!selection || reviewing) return;
+    if (!editor.readOnly && !confirm("Discard the loaded draft?")) return;
+    selection = null;
+    editor.value = key.value = loaded.textContent = "";
+    update();
+    key.focus();
+  });
+  lookup.append(load,clear,loaded);
+  form.insertBefore(lookup,editor.parentElement);
+  function update() {
+    const busy = loading || reviewing;
+    operation.disabled = key.disabled = objectClass.disabled = busy || !!selection;
     lookup.hidden = operation.value === "create";
-    if (version !== null && !editor.readOnly && !confirm("Changing operation clears the loaded draft. Continue?")) {
-      operation.value = "modify";
-      lookup.hidden = false;
-      return;
-    }
-    if (version !== null) {
-      editor.value = "";
-      version = null;
-      loaded.textContent = "";
-      editor.readOnly = false;
-    }
+    load.hidden = !!selection;
+    clear.hidden = !selection;
+    editor.readOnly = busy || selection?.action === "delete";
+    form.querySelector('[type="submit"]').disabled = busy;
   }
-  operation.onchange = resetLookup;
-  resetLookup();
+  operation.onchange = update;
   editor.className = "rpsl";
   editor.maxLength = 7600;
   editor.rows = 10;
   editor.placeholder = "Paste one complete object including mnt-by and source";
   body.append(node("p", grant.maintainer + " · " + grant.source + " · " + grant.scope.classes.join(", ")),
     node("p", "Leave out credentials. For edits, load the current record or paste a complete object. Review the full change before signing."), form);
-  submit(form, "Review change", fields => {
-    const intent = {operation:"publish", grant:grant.grant, action:fields.get("action"), object_text:editor.value};
-    if (version !== null) intent.serial = version;
-    return challenge(intent);
+  submit(form, "Review change", async () => {
+    if (loading || reviewing) return;
+    if (selection && (selection.action !== operation.value || selection.class !== objectClass.value ||
+        selection.key !== key.value.trim())) throw Error("Clear this record and load the intended object again.");
+    if (!editor.value.trim()) throw Error("Load or paste an object to review.");
+    const intent = {operation:"publish", grant:grant.grant, action:operation.value, object_text:editor.value};
+    if (selection) intent.serial = selection.serial;
+    reviewing = true;
+    update();
+    try { await challenge(intent); }
+    finally { reviewing = false; update(); }
   });
+  update();
 }
 
 function request(action, fields = {}) {

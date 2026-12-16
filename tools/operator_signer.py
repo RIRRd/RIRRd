@@ -89,6 +89,21 @@ def parse(challenge: bytes, *, instance: str, actor: str) -> tuple[str, dict, in
           'Expected canonical challenge JSON')
     if 'operation' in body:
         operation = body['operation']
+        check(isinstance(operation, str), 'Unknown portal operation')
+        if operation in {'invite_key', 'enroll_key'}:
+            check(set(body) == {'operation', 'user', 'public_key'}
+                  and isinstance(body['user'], str) and re.fullmatch(r'[a-z0-9_-]{1,48}', body['user'])
+                  and isinstance(body['public_key'], str) and body['public_key'].isascii(),
+                  'Invalid key invitation')
+            try:
+                encoded = body['public_key'].encode('ascii')
+                recipient = pem.load_pem_public_key(encoded)
+            except (ValueError, UnsupportedAlgorithm):
+                raise Refused('Invalid invitation public key') from None
+            check(isinstance(recipient, ec.EllipticCurvePublicKey)
+                  and isinstance(recipient.curve, ec.SECP256R1)
+                  and recipient.public_bytes(pem.Encoding.PEM, pem.PublicFormat.SubjectPublicKeyInfo) == encoded,
+                  'Expected a canonical P-256 public key')
         if operation == 'publish':
             check(set(body) == {'operation', 'grant', 'action', 'object_text', 'serial'}
                   and body['action'] in {'create', 'modify', 'delete'}
