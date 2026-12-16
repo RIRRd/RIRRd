@@ -119,7 +119,7 @@ def sign(directory):
             invoke(gpg + ["--output", directory / "fixture.gpg", "--export", key])
             invoke(gpg + ["--armor", "--output", directory / "fixture.asc", "--export", key])
             rpm = directory / "rpm/candidate.rpm"
-            invoke(["rpmsign", "--define", "_gpg_name " + key, "--define", "_gpg_path " + scratch,
+            invoke(["rpmsign", "--define", "__gpg " + shutil.which("gpg"), "--define", "_gpg_name " + key, "--define", "_gpg_path " + scratch,
                     "--define", "_gpg_digest_algo sha256", "--addsign", rpm])
             apt = directory / "apt"
             with (apt / "Packages").open("wb") as packages:
