@@ -140,7 +140,7 @@ jobs:
         run: python3 tools/oracle/check_key_cert.py
       - name: Check offline signatures, scoped authorization and public route projections
         run: |
-          for checker in check_signed_cli check_account_tokens check_projection; do
+          for checker in check_signed_cli check_account_tokens check_mail_intake check_projection; do
             python3 "tools/oracle/$checker.py" --binary target/release/rust-irrd --image irrd-454-oracle-reference:latest
           done
       - name: Verify both NRTMv4 directions and GraphQL wire compatibility
