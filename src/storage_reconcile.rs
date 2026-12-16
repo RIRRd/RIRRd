@@ -135,7 +135,8 @@ impl Store {
             .snapshot_comparisons
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        self.set_cache.commit(changes, || Ok(write.commit()?))?;
+        self.set_cache
+            .commit(changes, || self.publish_write(write))?;
         if let Some(changed) = comparisons.get(source).and_then(std::sync::Weak::upgrade) {
             changed.store(true, AtomicOrdering::Release);
         }

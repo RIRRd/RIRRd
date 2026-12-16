@@ -371,7 +371,7 @@ impl Store {
         if cleanup {
             prune(&write, now()?)?;
         }
-        write.commit()?;
+        self.publish_write(write)?;
         Ok(())
     }
 }

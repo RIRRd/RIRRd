@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Download a tagged package and check provenance and SHA-256.
 set -euo pipefail
-version=0.1.0
+version=0.1.1
 format=auto
 destination=
 usage() { printf '%s\n' 'Usage: bash tools/install.sh [--version X.Y.Z|X.Y.Z-beta.N] [--format deb|rpm] [--download-only DIRECTORY]'; }

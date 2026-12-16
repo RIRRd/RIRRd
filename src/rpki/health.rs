@@ -94,6 +94,10 @@ fn category(method: Method, reason: Option<&str>) -> Category {
     } else if message.contains("dns error")
         || message.contains("name resolution")
         || message.contains("lookup address")
+        || message.contains("failed to resolve")
+        || message.contains("could not resolve host")
+        || message.contains("name or service not known")
+        || message.contains("servfail")
     {
         Category::Dns
     } else if message.contains("no route to host")
@@ -198,6 +202,27 @@ pub(super) fn read(bytes: &[u8], limit: Option<u64>) -> Result<Health> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn resolver_diagnostics_are_distinct_from_transport_failures() {
+        for message in [
+            "SERVFAIL",
+            "rsync: failed to resolve host",
+            "Name or service not known",
+            "Could not resolve host",
+        ] {
+            assert_eq!(category(Method::Rsync, Some(message)), Category::Dns);
+        }
+        assert_eq!(
+            category(Method::Rrdp, Some("connection refused")),
+            Category::ConnectionRefused
+        );
+        assert_eq!(
+            category(Method::Rsync, Some("No route to host")),
+            Category::NetworkUnreachable
+        );
+    }
 
     #[test]
     fn reject_inconsistent_or_unbounded_details() -> Result<()> {

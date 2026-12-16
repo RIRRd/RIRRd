@@ -1,8 +1,12 @@
 # Changelog
 
-[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.0](https://github.com/RIRRd/RIRRd/compare/v0.1.0...dev)
+[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.1](https://github.com/RIRRd/RIRRd/compare/v0.1.1...dev)
 
-## Unreleased
+## [0.1.1](docs/releases/v0.1.1.md) · 16 December 2026
+
+- Concurrent queries reuse the same immutable database and object table until the next registry commit.
+- File imports overlap parsing with indexing and roll back incomplete input.
+- Repository diagnostics recognise additional DNS errors from the validator and rsync.
 
 - The Rust RPKI reader shares trust-anchor names and narrows lookups in large prefix tables. [Benchmark and methodology](docs/bench/RPKI_SNAPSHOT.md)
 - New regression tests cover directory boundaries, expiry, malformed input and repository navigation.

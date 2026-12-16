@@ -150,6 +150,14 @@ pub struct ReconcileReport {
     pub unchanged: u64,
 }
 
+type ObjectReader = redb::ReadOnlyTable<Identity<'static>, &'static str>;
+
+#[derive(Clone)]
+struct SharedRead {
+    transaction: Arc<ReadTransaction>,
+    objects: Arc<std::sync::OnceLock<ObjectReader>>,
+}
+
 /// One immutable redb snapshot for an entire logical query. It is registry
 /// bound and owned by calculation scopes, never by outgoing response bodies.
 /// redb readers coexist with staged and committing writers, so mirrors need
@@ -158,6 +166,7 @@ pub struct ReconcileReport {
 pub(crate) struct QueryView {
     visibility: crate::rov_filter::Visibility,
     rpki: Option<Arc<crate::rpki::Snapshot>>,
+    objects: Arc<std::sync::OnceLock<ObjectReader>>,
     set_revision: Option<crate::sets::cache::Revision>,
     registry: Arc<RwLock<()>>,
     transaction: Arc<ReadTransaction>,
@@ -330,6 +339,7 @@ pub struct Store {
     pub(crate) query_policy: Option<Arc<policy::Policy>>,
     rpki: std::sync::RwLock<crate::rpki::LiveViews>,
     pub(crate) set_cache: crate::sets::cache::Cache,
+    shared_read: std::sync::RwLock<std::sync::OnceLock<SharedRead>>,
     db: Database,
     query_gate: Arc<RwLock<()>>,
     legacy_md5_sources: HashSet<String>,
@@ -512,6 +522,7 @@ impl Store {
     pub(crate) fn from_database(db: Database) -> Self {
         Self {
             db,
+            shared_read: Default::default(),
             query_gate: Arc::new(RwLock::new(())),
             set_cache: Default::default(),
             rpki: Default::default(),
@@ -531,16 +542,42 @@ impl Store {
         }
     }
 
+    // Only immutable redb handles are shared. Request policy, expiry, deadlines
+    // and RPKI state are still resolved independently on every request.
+    fn shared_snapshot(&self) -> Result<SharedRead> {
+        let slot = self.shared_read.try_read().ok();
+        if let Some(read) = slot.as_ref().and_then(|s| s.get()) {
+            return Ok(read.clone());
+        }
+        let read = SharedRead {
+            transaction: Arc::new(self.db.begin_read()?),
+            objects: Default::default(),
+        };
+        Ok(match slot {
+            Some(slot) => slot.get_or_init(|| read).clone(),
+            None => read,
+        })
+    }
+
+    // Hold the slot through publication, even on an uncertain commit. Readers
+    // racing fsync get independent snapshots and cannot reinstall an old view.
+    fn publish_write(&self, write: redb::WriteTransaction) -> Result<()> {
+        let mut slot = self.shared_read.write().unwrap_or_else(|p| p.into_inner());
+        slot.take();
+        write.commit()?;
+        Ok(())
+    }
+
     /// Pin a committed view without taking the writer-ordering gate. Capture
     /// this once per logical TCP/HTTP/GraphQL request and clone it into workers.
     pub(crate) fn query_view(&self) -> Result<QueryView> {
-        let (transaction, set_revision) =
-            self.set_cache.snapshot(|| Ok(self.db.begin_read()?))?;
+        let (transaction, set_revision) = self.set_cache.snapshot(|| self.shared_snapshot())?;
         Ok(QueryView {
             visibility: Default::default(),
             rpki: self.current_rpki(),
             registry: self.query_gate.clone(),
-            transaction: Arc::new(transaction),
+            transaction: transaction.transaction,
+            objects: transaction.objects,
             set_revision,
             #[cfg(test)]
             lifetime: Arc::new(()),
@@ -1954,7 +1991,16 @@ impl Store {
             visibility.require_snapshot()?;
         }
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
+        let slot = QUERY_VIEW
+            .with(|active| active.borrow().as_ref().map(|view| view.objects.clone()))
+            .unwrap_or_default();
+        let records = match slot.get() {
+            Some(table) => table,
+            None => {
+                let table = read.open_table(OBJECTS)?;
+                slot.get_or_init(|| table)
+            }
+        };
         let mut objects = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         // A single requested class supplies the entire primary key. Preserve
@@ -1964,7 +2010,7 @@ impl Store {
                 for source in sources {
                     check_query_deadline()?;
                     if let Some(object) = read_visible_object(
-                        &records,
+                        records,
                         source,
                         class,
                         &key,
@@ -1991,7 +2037,7 @@ impl Store {
                         && visibility.object_at(source, class, &key)?
                     {
                         let object = read_visible_object(
-                            &records,
+                            records,
                             source,
                             class,
                             &key,
@@ -6500,6 +6546,26 @@ mod tests {
                 .to_string()
                 .contains("points to a missing route")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_reads_rotate_on_non_set_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let sources = [String::from("TEST")];
+        let old = store.query_view()?;
+        let count = || store.exact("ONE", &sources, 10).map(|v| v.len());
+        assert_eq!(old.run(count)?, 0);
+        assert!(Arc::ptr_eq(
+            &old.transaction,
+            &store.query_view()?.transaction
+        ));
+        store.replace_source("TEST", [Ok(object("TEST", "person", "ONE"))])?;
+        let new = store.query_view()?;
+        assert!(!Arc::ptr_eq(&old.transaction, &new.transaction));
+        assert_eq!(new.run(count)?, 1);
+        assert_eq!(old.run(count)?, 0);
         Ok(())
     }
 

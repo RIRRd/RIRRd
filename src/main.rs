@@ -826,7 +826,7 @@ fn main() -> Result<()> {
                 changes = Some(report);
                 objects
             } else {
-                store.replace_source(&source, records)?
+                import::replace(&store, &source, records)?
             };
             let mut result = serde_json::json!({
                 "source": source, "objects": objects, "elapsed_seconds": start.elapsed().as_secs_f64()
