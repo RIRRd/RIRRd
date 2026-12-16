@@ -1,4 +1,4 @@
-"""Isolated real MTA, synthetic private registry and two local Maildirs."""
+"""Isolated real MTA, synthetic private registry and private Maildirs."""
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -22,6 +22,7 @@ root = Path.cwd()
 updates = root / 'mail/updates'
 outbox = root / 'outbox'
 received = root / 'mail/owner/new'
+bounces = root / 'mail/administrator/new'
 for name in ('updates', 'owner', 'administrator'):
     for part in ('cur', 'tmp', 'new'):
         (root / 'mail' / name / part).mkdir(parents=True, mode=0o700)
@@ -40,7 +41,7 @@ io_timeout_seconds = 5
 credential = secrets.token_urlsafe(24)
 hashed = bcrypt.hashpw(credential.encode(), bcrypt.gensalt(rounds=10)).decode()
 (root / 'seed').write_text('mntner: FIXTURE-MNT\nmnt-by: FIXTURE-MNT\n'
-                           f'mnt-nfy: owner@example.invalid\nauth: BCRYPT-PW {hashed}\nsource: TEST\n')
+                           f'mnt-nfy: owner@example.invalid\nmnt-nfy: departed@example.invalid\nauth: BCRYPT-PW {hashed}\nsource: TEST\n')
 subprocess.run([binary, 'import', 'snapshot', '--source', 'TEST', '--file', 'seed',
                 '--authoritative-restore'], check=True, timeout=15)
 
@@ -79,7 +80,7 @@ def send():
 
 def deliver():
     result = subprocess.check_output([binary, 'mail-deliver', '--outbox', outbox, '--once',
-                                      '--relay', '127.0.0.1:2525', '--from', 'registry@example.invalid'],
+                                      '--relay', '127.0.0.1:2525', '--from', 'administrator@example.invalid'],
                                      timeout=30)
     return json.loads(result)['accepted']
 
@@ -92,7 +93,9 @@ with subprocess.Popen(['exim4', '-C', '/fixture.conf', '-bdf']) as mta, subproce
         wait_for(ready)
         send()
         wait_for(lambda: any(outbox.glob('*.json')))
-        assert deliver() == 1
+        # Both deliveries transfer custody to Exim. Its delayed bounce
+        # must stay with the operator and must never trigger a second update.
+        assert deliver() == 2
         wait_for(lambda: any(received.iterdir()))
         [file] = received.iterdir()
         received_mail = BytesParser(policy=policy.default).parsebytes(file.read_bytes())
@@ -100,10 +103,21 @@ with subprocess.Popen(['exim4', '-C', '/fixture.conf', '-bdf']) as mta, subproce
         assert received_mail['Auto-Submitted'] == 'auto-generated'
         assert not any(x in received_mail.get_content() for x in [credential, hashed, 'Test Road'])
         print('PASS real SMTP input, Maildir update and local SMTP output')
+        wait_for(lambda: any(bounces.iterdir()))
+        [bounce] = bounces.iterdir()
+        raw = bounce.read_bytes()
+        dsn = BytesParser(policy=policy.default).parsebytes(raw)
+        assert str(dsn['To']) == 'administrator@example.invalid'
+        assert dsn.get_content_type() == 'multipart/report'
+        assert any(p.get_content_type() == 'message/delivery-status' for p in dsn.walk())
+        assert b'departed@example.invalid' in raw and b'Retired fixture mailbox' in raw
+        assert not any(x.encode() in raw for x in [credential, hashed, 'Test Road'])
+        print('PASS delayed non-delivery notice isolated in the operator mailbox')
         send()
         wait_for(lambda: Path('mainlog').read_text().count('=> updates') >= 2)
         wait_for(lambda: not any((updates / 'new').iterdir()) and not any((updates / 'cur').iterdir()))
         assert deliver() == 0 and list(received.iterdir()) == [file]
+        assert list(bounces.iterdir()) == [bounce]
     finally:
         daemon.terminate()
         mta.terminate()

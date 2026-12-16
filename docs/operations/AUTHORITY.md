@@ -110,7 +110,14 @@ Protect unprocessed messages and account codes as secrets.
 Run one supervised delivery worker per queue, as its owner, only after
 validating the relay policy. The local MTA is responsible for authentication,
 TLS on onward hops, DKIM, DSNs, routing and abuse controls. A loopback
-acceptance confirms local custody only. For a controlled delivery test use
+acceptance confirms local custody only. Use a dedicated, monitored return
+mailbox for the sender. Keep it separate from the update address. A delayed
+delivery failure must go to the operator, who can reconcile it against the
+relay log and receipt. Never resubmit the embedded original message.
+The Exim fixture checks this by accepting two notifications, delivering one
+and returning a delivery status report for a retired recipient.
+
+For a controlled delivery test use
 
 ~~~sh
 rust-irrd mail-deliver --once --outbox "$QUEUE" --from "$SENDER" --relay 127.0.0.1:2525
