@@ -120,8 +120,12 @@ remote_as = 64496
         self.assertTrue(b.js('document.documentElement.scrollWidth<=innerWidth'))
         b.js('document.getElementById("theme-switch").click()')
         self.assertEqual(b.js('localStorage.getItem("rirrd-theme")'),'light')
+        # Page.reload can return before Chromium has replaced the old
+        # document, or during the interval before the new root exists.
+        b.js('window.rirrdBeforeThemeReload=true')
         b.call('Page.reload',{},True)
-        b.wait('document.documentElement.dataset.theme==="light" && document.getElementById("theme-switch")')
+        b.wait('!window.rirrdBeforeThemeReload && document.readyState==="complete" && '
+               'document.documentElement?.dataset.theme==="light" && document.getElementById("theme-switch")')
         b.js('document.getElementById("theme-switch").click()')
         self.assertEqual(b.js('document.documentElement.dataset.theme'),'dark')
         b.js('localStorage.removeItem("rirrd-theme")')
