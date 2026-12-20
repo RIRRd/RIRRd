@@ -16,6 +16,7 @@ pub fn replace(
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
         std::thread::Builder::new().spawn_scoped(scope, move || {
             let mut batch = Vec::new();
+            let mut deferred = Vec::new();
             let mut bytes = 0;
             for item in records {
                 if let Ok(object) = &item {
@@ -23,14 +24,28 @@ pub fn replace(
                 }
                 let item = item.and_then(crate::storage::SnapshotRecord::prepare);
                 let stop = item.is_err();
-                batch.push(item);
-                if stop || bytes >= 256 * 1024 || batch.len() == 512 {
+                // Sorted snapshots repeatedly split the rightmost leaf, leaving
+                // half-empty pages behind. Lay down just over half the keys
+                // first and fill the gaps on a second pass in this same batch.
+                // Every error ends its batch and still reaches the writer last.
+                let index = batch.len() + deferred.len();
+                if !stop && matches!(index % 9, 2 | 4 | 6 | 8) {
+                    deferred.push(item);
+                } else {
+                    if stop {
+                        batch.append(&mut deferred);
+                    }
+                    batch.push(item);
+                }
+                if stop || bytes >= 256 * 1024 || index + 1 == 2048 {
+                    batch.append(&mut deferred);
                     if tx.send(Some(std::mem::take(&mut batch))).is_err() || stop {
                         return;
                     }
                     bytes = 0;
                 }
             }
+            batch.append(&mut deferred);
             if batch.is_empty() || tx.send(Some(batch)).is_ok() {
                 let _ = tx.send(None);
             }
@@ -53,12 +68,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = crate::storage::Store::open(&dir.path().join("db"))?;
         let records = || {
-            (1..=1100).map(|n| {
+            (1..=4100).map(|n| {
                 parse_snapshot_owned(format!("aut-num: AS{n}\nsource: TEST\n"))
                     .map_err(anyhow::Error::msg)
             })
         };
-        assert_eq!(replace(&store, "TEST", records())?, 1100);
+        assert_eq!(replace(&store, "TEST", records())?, 4100);
         assert!(
             replace(
                 &store,
@@ -69,8 +84,16 @@ mod tests {
         );
         assert_eq!(store.exact("AS1", &["TEST".into()], 1)?.len(), 1);
         assert!(replace(&store, "TEST", records().take(1).chain(records())).is_err());
-        assert_eq!(store.class_counts()?["TEST"]["aut-num"], 1100);
-        assert_eq!(store.verify()?, 1100);
+        assert_eq!(store.class_counts()?["TEST"]["aut-num"], 4100);
+        for number in [2, 3, 8, 9, 2047, 2048, 2049, 4096, 4100] {
+            assert_eq!(
+                store
+                    .exact(&format!("AS{number}"), &["TEST".into()], 1)?
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(store.verify()?, 4100);
         Ok(())
     }
 
