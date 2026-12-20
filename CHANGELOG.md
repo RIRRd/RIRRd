@@ -2,6 +2,11 @@
 
 [Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.3](https://github.com/RIRRd/RIRRd/compare/v0.1.3...dev)
 
+## Unreleased
+
+- Writable snapshot imports fill gaps in partially occupied pages and share one timestamp per bulk load. Edits retain individual timestamps. Short index keys avoid heap allocations.
+- [Compact snapshots](docs/operations/COMPACT_SNAPSHOTS.md) can serve one static source from a compressed, indexed file. The indexes expand into memory at startup.
+
 ## [0.1.3](docs/releases/v0.1.3.md) · 20 December 2026
 
 - Snapshot imports prepare lookup attributes alongside parsing and batch class counts in the same transaction. Index comparisons preserve existing string ordering without repeatedly decoding keys. The standalone benchmark uses the production reader again.

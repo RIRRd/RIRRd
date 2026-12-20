@@ -50,7 +50,7 @@ pub(super) fn validate(micros: u64) -> Result<()> {
     Ok(())
 }
 
-fn now() -> Result<u64> {
+pub(super) fn now() -> Result<u64> {
     let micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system time before Unix epoch")?
@@ -135,7 +135,7 @@ impl Store {
         }
         let txn = self.read_transaction()?;
         let base = match defaults(&txn)? {
-            Some(table) => Some((table, Self::object_reader(&txn)?)),
+            Some(table) => Some((table, self.object_reader(&txn)?)),
             None => None,
         };
         Ok(Reader {

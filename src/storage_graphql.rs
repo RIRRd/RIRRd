@@ -213,7 +213,7 @@ impl Filters {
         &self,
         store: &Store,
         identity: Identity<'_>,
-        records: &impl ReadableTable<IdentityKey, &'static str>,
+        records: &impl ObjectLookup,
         text_budget: &mut usize,
     ) -> Result<bool> {
         let (source, class, key) = identity;
@@ -243,7 +243,7 @@ impl Filters {
                 if !matches!(class, "person" | "role") {
                     return Ok(false);
                 }
-                let record = records.get(identity)?.context("missing contact")?;
+                let record = records.text_at(identity)?.context("missing contact")?;
                 *text_budget = text_budget
                     .checked_sub(record.value().len())
                     .ok_or(QueryScanLimit)?;
@@ -294,6 +294,7 @@ impl Filters {
 
     pub(super) fn candidates(
         &self,
+        store: &Store,
         read: &ReadTransaction,
         sources: &[String],
         classes: &[String],
@@ -301,6 +302,7 @@ impl Filters {
         visit: &mut dyn FnMut(&str, &str, &str) -> Result<bool>,
     ) -> Result<()> {
         let index = Index {
+            store,
             read,
             classes,
             work,
@@ -348,6 +350,7 @@ type Visitor<'a> = dyn FnMut(&str, &str, &str) -> Result<bool> + 'a;
 /// Index walks never decode rejected RPSL text. Seeks and skipped index
 /// entries also consume the operation work budget.
 struct Index<'a> {
+    store: &'a Store,
     read: &'a ReadTransaction,
     classes: &'a [String],
     work: &'a std::cell::Cell<usize>,
@@ -363,7 +366,7 @@ impl Index<'_> {
     }
 
     fn rows(&self, source: &str, routes_only: bool, visit: &mut Visitor<'_>) -> Result<bool> {
-        let records = self.read.open_table(OBJECTS)?;
+        let records = self.store.objects_table(self.read)?;
         let classes: Vec<&str> = if routes_only {
             ["route", "route6"]
                 .into_iter()
@@ -401,9 +404,9 @@ impl Index<'_> {
         text: bool,
         visit: &mut Visitor<'_>,
     ) -> Result<bool> {
-        let records = self.read.open_table(OBJECTS)?;
-        let origins = self.read.open_multimap_table(ORIGINS)?;
-        let blocks = self.read.open_table(AS_BLOCK_COVER)?;
+        let records = self.store.objects_table(self.read)?;
+        let origins = self.store.origins_table(self.read)?;
+        let blocks = self.store.blocks_table(self.read)?;
         for &asn in numbers {
             let name = format!("AS{asn}");
             self.charge()?;
@@ -460,14 +463,14 @@ impl Index<'_> {
         bytes: &mut usize,
         visit: &mut Visitor<'_>,
     ) -> Result<bool> {
-        let exact = self.read.open_multimap_table(EXACT)?;
+        let exact = self.store.exact_table(self.read)?;
         self.charge()?;
         for class in exact.get((source, value))? {
             if visit(source, class?.value(), value)? {
                 return Ok(true);
             }
         }
-        let inverse = self.read.open_table(INVERSE)?;
+        let inverse = self.store.inverse_table(self.read)?;
         for class in ["person", "role"] {
             if !self.selected(class) {
                 continue;
@@ -508,14 +511,14 @@ impl Index<'_> {
         };
         let routes = self
             .selected(class)
-            .then(|| self.read.open_table(PREFIXES))
+            .then(|| self.store.prefixes_table(self.read))
             .transpose()?;
         let allocations = self.selected(allocation);
         let v4 = (allocations && !query.v6)
-            .then(|| self.read.open_table(INETNUM_COVER))
+            .then(|| self.store.inetnum_table(self.read))
             .transpose()?;
         let v6 = (allocations && query.v6)
-            .then(|| self.read.open_table(OBJECTS))
+            .then(|| self.store.objects_table(self.read))
             .transpose()?;
         if relation != IpRelation::Contained {
             let start = if relation == IpRelation::Exact {
