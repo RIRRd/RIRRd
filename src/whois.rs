@@ -820,6 +820,22 @@ async fn lookup(
     let irrd = query.uses_irrd_framing();
     let control = crate::storage::QueryControl::new(deadline);
     let _cancel = control.cancel_on_drop();
+    if let Query::Set { name, recursive } = &query {
+        let response = control.run(|| {
+            let packed = crate::sets::cache::try_public_members(
+                &store, &sources, name, *recursive, &excluded,
+            );
+            let framed =
+                packed.map(|members| frame_nonempty_values(members.len() + 1, members.split('\0')));
+            crate::storage::check_query_deadline()?;
+            Ok(framed)
+        });
+        match response {
+            Ok(Some(response)) => return Some((response, permit, control)),
+            Err(_) => return Some(("F Query timed out\n".into(), permit, control)),
+            Ok(None) => {}
+        }
+    }
     let worker_control = control.clone();
     // Database diagnostics are scoped to this connection. IRRd's origin,
     // set and prefix expansion commands always retain suppression.
@@ -1136,13 +1152,20 @@ fn frame_values(values: Vec<String>) -> String {
     // Consume each owned value while framing, avoiding a second full joined
     // payload alongside the final TCP response for multi-million-prefix sets.
     let bytes = values.iter().map(|value| value.len() + 1).sum::<usize>();
+    frame_nonempty_values(bytes, values)
+}
+
+fn frame_nonempty_values(
+    bytes: usize,
+    values: impl IntoIterator<Item = impl AsRef<str>>,
+) -> String {
     let mut response = String::with_capacity(bytes + 32);
     writeln!(response, "A{bytes}").expect("writing to a String");
     for (index, value) in values.into_iter().enumerate() {
         if index != 0 {
             response.push(' ');
         }
-        response.push_str(&value);
+        response.push_str(value.as_ref());
     }
     response.push_str("\nC\n");
     response
@@ -1479,6 +1502,61 @@ fn parse_origin(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_set_lookup_finishes_in_one_poll_and_keeps_connection_permits() -> Result<()> {
+        use std::task::{Context, Poll, Waker};
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&dir.path().join("test.redb"))?);
+        let input = "as-set: AS-FOO\nmembers: AS64496, AS64497\nsource: TEST\n";
+        store.replace_source(
+            "TEST",
+            [crate::rpsl::parse(input).map_err(anyhow::Error::msg)],
+        )?;
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let client = Client {
+            access: Arc::new(Access {
+                sources: sources.clone(),
+                aliases: Default::default(),
+                defaults: sources.clone(),
+                nrtm3: HashMap::new(),
+            }),
+            peer: "127.0.0.1".parse()?,
+            include_invalid: true,
+            include_scope: true,
+            include_suppressed: true,
+        };
+        let query = || parse_query(b"!ias-foo,1\n").unwrap();
+        let expected = store
+            .public_query_view()?
+            .run(|| execute_resolved(query(), &store, &sources, &[], &client))?;
+        let slots = Arc::new(Semaphore::new(1));
+        let mut peers = HashMap::new();
+        let permit = admit(&slots, &mut peers, client.peer, Some(1), 1).unwrap();
+        let mut future = Box::pin(lookup(
+            query(),
+            store.clone(),
+            sources,
+            Arc::from([]),
+            client,
+            Duration::from_secs(5),
+            permit,
+        ));
+        // No runtime is installed. A blocking-pool dispatch would fail here.
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
+            panic!("warm lookup suspended")
+        };
+        assert_eq!(response, expected);
+        assert_eq!(response, "A16\nAS64496 AS64497\nC\n");
+        assert_eq!(slots.available_permits(), 0);
+        assert!(permit._peer.is_some());
+        drop(permit);
+        assert_eq!(slots.available_permits(), 1);
+        let stats = store.set_cache.statistics();
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+        Ok(())
+    }
 
     #[test]
     fn cancelled_lookup_keeps_its_snapshot_until_worker_exit_not_body_delivery() -> Result<()> {

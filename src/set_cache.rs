@@ -1,5 +1,6 @@
-//! Bounded expansion results. Only a request with a pinned registry snapshot
-//! can use the cache. Values contain public members/prefixes, never redb guards.
+//! Bounded expansion results. Readers pin either the registry snapshot or,
+//! for complete small public answers, the revision through cache lookup.
+//! Values contain public members/prefixes, never redb guards.
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, RwLock},
@@ -130,6 +131,79 @@ fn string_bytes(values: &[String]) -> usize {
     size_of_val(values) + values.iter().map(String::len).sum::<usize>()
 }
 
+impl Key {
+    fn build(
+        sources: &[String],
+        name: &str,
+        excluded: &[String],
+        mode: Mode,
+    ) -> Option<(Self, usize)> {
+        let root_size = match &mode {
+            Mode::Root(root, _) => root.len(),
+            _ => 0,
+        };
+        let bytes = size_of::<Key>()
+            + root_size
+            + name.len()
+            + string_bytes(sources)
+            + string_bytes(excluded);
+        if bytes > MAX_KEY {
+            return None;
+        }
+        Some((
+            Self {
+                name: name.into(),
+                sources: sources.to_vec(),
+                excluded: excluded.to_vec(),
+                mode,
+            },
+            bytes,
+        ))
+    }
+}
+
+impl Entries {
+    fn current(&self, key: &Key, revision: Revision) -> Option<&Value> {
+        self.values.get(key).filter(|item| {
+            item.revision.members == revision.members
+                && (!item.depends_on_routes || item.revision.routes == revision.routes)
+        })
+    }
+}
+
+/// Only TCP !i can consume the entire cached answer without additional reads.
+/// Match selected_query_view(false, false, false): diagnostic flags never
+/// disable suppression for set expansion. Policy and ROV require a worker.
+/// Misses, busy locks and large answers are counted only by the worker.
+pub(crate) fn try_public_members(
+    store: &Store,
+    sources: &[String],
+    name: &str,
+    recursive: bool,
+    excluded: &[String],
+) -> Option<Arc<str>> {
+    if store.rpki_rov_filter
+        || store.query_policy.is_some()
+        || sources.len() > 64
+        || excluded.len() > 64
+    {
+        return None;
+    }
+    let (key, _) = Key::build(sources, name, excluded, Mode::Members(recursive))?;
+    // The revision guard excludes commit until the immutable answer is pinned.
+    // Neither guard is held during formatting or socket writes.
+    let revision = store.set_cache.revision.try_read().ok()?;
+    let mut entries = store.set_cache.entries.try_lock().ok()?;
+    let item = entries.current(&key, *revision)?;
+    if item.count > 256 || item.values.len() >= 4096 {
+        return None;
+    }
+    let packed = item.values.clone();
+    entries.lookups = entries.lookups.saturating_add(1);
+    entries.hits = entries.hits.saturating_add(1);
+    Some(packed)
+}
+
 pub(super) struct Request<'a> {
     cache: &'a Cache,
     key: Key,
@@ -146,26 +220,10 @@ impl<'a> Request<'a> {
         mode: Mode,
     ) -> Option<Self> {
         let revision = store.set_revision()?;
-        let root_size = match &mode {
-            Mode::Root(root, _) => root.len(),
-            _ => 0,
-        };
-        let key_bytes = size_of::<Key>()
-            + root_size
-            + name.len()
-            + string_bytes(sources)
-            + string_bytes(excluded);
-        if key_bytes > MAX_KEY {
-            return None;
-        }
+        let (key, key_bytes) = Key::build(sources, name, excluded, mode)?;
         Some(Self {
             cache: &store.set_cache,
-            key: Key {
-                name: name.into(),
-                sources: sources.to_vec(),
-                excluded: excluded.to_vec(),
-                mode,
-            },
+            key,
             revision,
             key_bytes,
         })
@@ -176,14 +234,9 @@ impl<'a> Request<'a> {
         let (result, count) = {
             let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries.lookups = entries.lookups.saturating_add(1);
-            let Some(item) = entries.values.get(&self.key) else {
+            let Some(item) = entries.current(&self.key, self.revision) else {
                 return Ok(None);
             };
-            if item.revision.members != self.revision.members
-                || (item.depends_on_routes && item.revision.routes != self.revision.routes)
-            {
-                return Ok(None);
-            }
             let hit = (item.values.clone(), item.count);
             entries.hits = entries.hits.saturating_add(1);
             hit
@@ -250,6 +303,78 @@ mod tests {
         text.iter()
             .map(|r| parse_snapshot(&format!("{r}\nsource: TEST\n")).map_err(anyhow::Error::msg))
             .collect()
+    }
+
+    #[test]
+    fn public_member_hits_require_current_unfiltered_uncontended_answers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("test.redb"))?;
+        let sources = ["TEST".to_owned()];
+        let hit = |store: &Store| try_public_members(store, &sources, "AS-FOO", true, &[]);
+        store.replace_source(
+            "TEST",
+            records(&["as-set: AS-FOO\nmembers: AS64496, AS64497"]),
+        )?;
+        assert!(hit(&store).is_none());
+        let before = store.public_query_view()?;
+        before.run(|| members(&store, &sources, "AS-FOO", true, &[]))?;
+        assert_eq!(hit(&store).as_deref(), Some("AS64496\0AS64497"));
+        assert!(try_public_members(&store, &sources, "AS-FOO", false, &[]).is_none());
+        assert!(try_public_members(&store, &sources, "AS-FOO", true, &["AS-X".into()]).is_none());
+        assert!(try_public_members(&store, &["B".into()], "AS-FOO", true, &[]).is_none());
+        {
+            let _entries = store.set_cache.entries.lock().unwrap();
+            assert!(hit(&store).is_none());
+        }
+        {
+            let _commit = store.set_cache.revision.write().unwrap();
+            assert!(hit(&store).is_none());
+        }
+        let stats = store.set_cache.statistics();
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+        store.replace_source("TEST", records(&["as-set: AS-FOO\nmembers: AS64498"]))?;
+        assert!(hit(&store).is_none());
+        before.run(|| members(&store, &sources, "AS-FOO", true, &[]))?;
+        assert!(hit(&store).is_none());
+        store
+            .public_query_view()?
+            .run(|| members(&store, &sources, "AS-FOO", true, &[]))?;
+        assert_eq!(hit(&store).as_deref(), Some("AS64498"));
+        let config: crate::config::Config = toml::from_str(
+            r#"database = "test.redb"
+               sources = ["TEST"]
+               listen = "127.0.0.1:0"
+               max_connections = 1
+               io_timeout_seconds = 5
+               max_snapshot_bytes = 4096
+               route_object_preference.TEST = 1"#,
+        )?;
+        let policy = crate::storage::policy::Policy::load(&config)?;
+        let store = store.with_query_policy(policy);
+        assert!(hit(&store).is_none());
+        let store = store.with_query_policy(None);
+        assert!(hit(&store.with_rpki_filter(true)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn public_member_probe_leaves_oversized_hits_for_the_worker() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("test.redb"))?;
+        let sources = ["TEST".to_owned()];
+        store.public_query_view()?.run(|| -> Result<()> {
+            for values in [vec!["x".repeat(4096)], vec!["x".to_owned(); 257]] {
+                let make =
+                    || Request::new(&store, &sources, "AS-FOO", &[], Mode::Members(false)).unwrap();
+                make().publish(&values, false);
+                assert!(try_public_members(&store, &sources, "AS-FOO", false, &[]).is_none());
+                assert_eq!(make().lookup(None)?, Some(values));
+            }
+            Ok(())
+        })?;
+        let stats = store.set_cache.statistics();
+        assert_eq!((stats.hits, stats.misses), (2, 0));
+        Ok(())
     }
 
     #[test]
