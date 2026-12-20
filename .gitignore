@@ -1,5 +1,6 @@
 /target/
 /fuzz/target/
+/tools/import-bench/target/
 /fuzz/artifacts/
 /fuzz/corpus/
 __pycache__/

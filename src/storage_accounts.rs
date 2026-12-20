@@ -168,7 +168,7 @@ pub(super) fn verify(
 /// Use the same maintainer identity and uninterrupted history for the editor
 /// lookup and the eventual transaction. The caller holds the ACL lock.
 fn check_binding<'a>(
-    records: &impl ReadableTable<super::Identity<'static>, &'static str>,
+    records: &impl ReadableTable<super::IdentityKey, &'static str>,
     source: &str,
     serial: u64,
     access: &'a Access,

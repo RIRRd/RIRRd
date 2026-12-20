@@ -1,6 +1,6 @@
 # Optional origin validation and RTR
 
-RPKI support is optional in 0.1.2. Without configuration the server does
+RPKI support is optional in 0.1.3. Without configuration the server does
 no validation, opens no RTR socket and exposes no RPKI HTTP routes.
 Beta.5 predates this interface.
 
@@ -98,7 +98,7 @@ their own publisher instead of the refresh command. Reload intervals are 1 to
 
 Native refresh on Linux locks the cache directory itself. Use a local
 filesystem that supports exclusive directory locks. Stop older validators
-before upgrading. Start the 0.1.2 validator with an empty dedicated cache
+before upgrading. Start the 0.1.3 validator with an empty dedicated cache
 directory. Keep the previous cache and current export for rollback. The worker
 creates its repository subtree after checking the directory is empty.
 Never create a marker manually. Run a separate test refresh and check every
@@ -293,8 +293,14 @@ one extra validation pass when the new unsynced count exceeds the previous
 current publication's count. It defaults to false. A new cache, an expired
 snapshot and a persistent outage at the same count cannot trigger a retry.
 The retry uses the lesser of 300 seconds and the remaining validation time
-budget. It needs at least 90 seconds and a further 120 seconds of validity
-on the prior publication.
+budget. It needs at least 90 seconds and a reserve of at least 120 seconds
+on the prior publication. For slower readers the reserve grows to cover
+a full reload interval plus five seconds. If individual records expire during that window,
+RIRRd checks the remaining authorizations at the end of the reserve.
+A retry requires at least 80% of current VRPs overall, at least half from
+each existing trust anchor and a publication still within its maximum age.
+Time spent projecting expiry comes out of the retry budget. The projection
+is never served or merged into a new validation result.
 
 This is a full network pass and increases upstream traffic. Use it only on
 a schedule with adequate headroom. The second result must have all configured

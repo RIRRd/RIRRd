@@ -213,7 +213,7 @@ impl Filters {
         &self,
         store: &Store,
         identity: Identity<'_>,
-        records: &impl ReadableTable<Identity<'static>, &'static str>,
+        records: &impl ReadableTable<IdentityKey, &'static str>,
         text_budget: &mut usize,
     ) -> Result<bool> {
         let (source, class, key) = identity;

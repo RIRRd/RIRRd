@@ -48,6 +48,36 @@ class Console(unittest.TestCase):
             if event.get('method')=='Network.requestWillBeSent':
                 url=urlsplit(event['params']['request']['url'])
                 if url.scheme in ['http','https']:self.assertIn(url.hostname,['127.0.0.1','localhost'])
+    def test_local_archive_receipt_distinguishes_verification_from_a_download(self):
+        b = self.browser
+        script = b.call('Page.addScriptToEvaluateOnNewDocument', {'source': '''
+            const fetchOriginal = window.fetch;
+            window.fetch = async (url, options) => {
+                if (url === 'meta.json') {
+                    const meta = await (await fetchOriginal(url, options)).json();
+                    return Response.json({...meta, public_service:true});
+                }
+                if (url === 'live.json') {
+                    const stamp = new Date().toISOString();
+                    return Response.json({service:'online', observed_at:stamp, total_objects:6,
+                        sources:[{source:'EXAMPLE',state:'loaded',classes:{route:6},
+                        snapshot_reconciled_at:stamp,downloads:[{archived_at_serial:49,
+                        transport:'local-pinned-archive',url:'ftp://example.invalid/archive.gz',
+                        verified_at:stamp, fetched_at:null,sha256:'a'.repeat(64)}]}]});
+                }
+                return fetchOriginal(url,options);
+            };'''}, True)
+        try:
+            b.call('Page.navigate', {'url':self.origin+'/ui/?fixture=local#sources'}, True)
+            b.wait('document.querySelector("#source-rows .badge")?.textContent==="Local archive"')
+            note=b.js('document.getElementById("source-detail-content").textContent')
+            self.assertIn("Pinned archive at serial 49",note)
+            self.assertIn("local archive verified",note)
+            self.assertNotIn("fetched null",note)
+            self.assertNotIn("Unauthenticated FTP",note)
+        finally:
+            b.call('Page.removeScriptToEvaluateOnNewDocument',script,True)
+
     def test_blocked_browser_storage_still_allows_switching(self):
         b=self.browser
         script=b.call('Page.addScriptToEvaluateOnNewDocument',{'source':'''
@@ -327,6 +357,7 @@ remote_as = 64496
             self.browser.call('Page.navigate',{'url':url},True)
             self.browser.wait('document.getElementById("rpki-summary")?.textContent.includes("2 repositories")')
             self.assertFalse(self.browser.js('document.getElementById("rpki-sync").hidden'))
+            self.assertIn('Publication age limit',self.browser.js('document.getElementById("validation-expiry").textContent'))
             self.assertIn('18 of 20',self.browser.js('document.getElementById("rpki-sync-label").textContent'))
             self.browser.js('document.getElementById("rpki-sync-label").click()')
             self.assertEqual(self.browser.js('Array.from(document.querySelectorAll("#rpki-sync-rows td"),cell=>cell.innerText)'),

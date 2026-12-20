@@ -140,7 +140,10 @@
     if (!Number.isFinite(checked) || checked > Date.now() + 60000) return ['Snapshot age unknown', true];
     const stale = Date.now() - checked > 48 * 3600000;
     if (stale) return ['Snapshot check overdue', true];
-    if (archived(row)) return ['Pinned archive', false];
+    if (archived(row)) {
+      if (row.downloads.some(file => file.transport === 'local-pinned-archive')) return ['Local archive', true];
+      return ['Pinned archive', false];
+    }
     return row.snapshot_reconciled_at ? ['Snapshot checked', false] : ['Scheduled snapshot', false];
   }
   function refreshSummary(state) {
@@ -279,7 +282,10 @@
       const peerSerial = file.mirror_serial != null ? ' · peer serial ' + file.mirror_serial : '';
       const peerUpdate = file.mirror_last_update ? ' · peer source updated ' + file.mirror_last_update : '';
       info.className = 'fine';
-      info.textContent = file.url + ' · fetched ' + file.fetched_at + ' · ' + (file.transport_authenticated ? 'HTTPS' : 'Unauthenticated FTP') + publication + peerSerial + peerUpdate + (!publication && !peerUpdate ? ' · publisher timestamp unreported' : '');
+      if (file.transport === 'local-pinned-archive') {
+        const verified = Number.isFinite(Date.parse(file.verified_at)) ? file.verified_at : 'time unreported';
+        info.textContent = 'Upstream unavailable · local archive verified ' + verified + '. No new publication was fetched.';
+      } else info.textContent = file.url + ' · fetched ' + file.fetched_at + ' · ' + (file.transport_authenticated ? 'HTTPS' : 'Unauthenticated FTP') + publication + peerSerial + peerUpdate + (!publication && !peerUpdate ? ' · publisher timestamp unreported' : '');
       if (Number.isFinite(file.bytes)) info.textContent += ' / ' + count(file.bytes) + ' bytes';
       if (Number.isFinite(file.attempts)) info.textContent += ' / ' + count(file.attempts) + (file.attempts === 1 ? ' attempt' : ' attempts');
       hash.textContent = 'SHA-256: ' + file.sha256;
@@ -822,7 +828,15 @@
       block.append(label, number, bar);
       target.append(block);
     }
-    text('validation-expiry', valid ? 'Next expiry or age limit ' + new Date(state.valid_until * 1000).toLocaleString() : '');
+    const deadline = seconds => new Date(seconds * 1000).toLocaleString();
+    let expiry = '';
+    if (valid && Number.isFinite(state.valid_until)) {
+      if (Number.isFinite(state.max_age_until) && state.max_age_until >= state.valid_until) {
+        if (state.valid_until < state.max_age_until) expiry = 'Next record expiry ' + deadline(state.valid_until) + ' · ';
+        expiry += 'Publication age limit ' + deadline(state.max_age_until);
+      } else expiry = 'Next expiry or age limit ' + deadline(state.valid_until);
+    }
+    text('validation-expiry', expiry);
   }
   let collectorRequest = 0, observationRequest = 0;
   async function refreshCollector() {

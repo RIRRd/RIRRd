@@ -1,6 +1,6 @@
 # Import and RPSL benchmark
 
-This independent workspace compiles the actual repository `src/import.rs` and
+This independent workspace compiles the actual repository `src/import/reader.rs` and
 `src/rpsl.rs` through path modules. It opens local files only and has no database,
 listener, or acquisition logic. Its dependency versions match the production lock
 at the recorded baseline. No production manifest changes are needed.
