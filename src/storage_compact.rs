@@ -247,13 +247,16 @@ fn checked_key(mut key: &[u8], layout: &[usize], source: &str) -> Result<()> {
     Ok(())
 }
 
-fn unpack<K: Key>(
-    src: &mut &[u8],
-    budget: &mut usize,
-    layout: &[usize],
-    multi: bool,
-    source: &str,
-) -> Result<Run> {
+// Validate every frame and charge its expanded size to one common budget
+// before any worker allocates or inflates an index.
+struct Frame<'a> {
+    count: usize,
+    arena: usize,
+    encoded: usize,
+    data: &'a [u8],
+}
+
+fn frame<'a>(src: &mut &'a [u8], budget: &mut usize) -> Result<Frame<'a>> {
     let count = get_size(src)?;
     let arena = get_size(src)?;
     let encoded = get_size(src)?;
@@ -270,13 +273,29 @@ fn unpack<K: Key>(
         "compact database exceeds memory budget"
     );
     *budget -= total;
-    let mut input = flate2::bufread::DeflateDecoder::new(take(src, size)?);
+    Ok(Frame {
+        count,
+        arena,
+        encoded,
+        data: take(src, size)?,
+    })
+}
+
+fn unpack<K: Key>(frame: Frame<'_>, layout: &[usize], multi: bool, source: &str) -> Result<Run> {
+    let Frame {
+        count,
+        arena,
+        encoded,
+        data,
+    } = frame;
+    let mut input = flate2::bufread::DeflateDecoder::new(data);
     let mut buf = Vec::new();
+    buf.try_reserve_exact(encoded + 1)?;
     (&mut input)
         .take(encoded as u64 + 1)
         .read_to_end(&mut buf)?;
     ensure!(
-        buf.len() == encoded && input.total_in() == size as u64,
+        buf.len() == encoded && input.total_in() == data.len() as u64,
         "bad compact payload"
     );
     let mut cursor = buf.as_slice();
@@ -412,37 +431,62 @@ fn load(config: &Config) -> Result<Image> {
     let updated = u64::from_le_bytes(take(&mut src, 8)?.try_into()?);
     object_times::validate(updated)?;
     let mut left = LIMIT;
-    let objects = unpack::<IdentityKey>(&mut src, &mut left, &[0; 3], false, &source)?;
-    let exact = unpack::<ExactKey>(&mut src, &mut left, &[0; 2], true, &source)?;
-    let inverse = unpack::<InverseKey>(&mut src, &mut left, &[0; 5], false, &source)?;
-    let prefixes =
-        unpack::<PrefixIndexKey>(&mut src, &mut left, &[0, 0, 16, 1, 4], false, &source)?;
-    let origins = unpack::<IdentityKey>(&mut src, &mut left, &[0; 3], true, &source)?;
-    let inetnum = unpack::<CoverIndexKey>(&mut src, &mut left, &[0, 4, 1, 4, 0], false, &source)?;
-    let blocks = unpack::<CoverIndexKey>(&mut src, &mut left, &[0, 4, 1, 4, 0], false, &source)?;
+    let objects = frame(&mut src, &mut left)?;
+    let exact = frame(&mut src, &mut left)?;
+    let inverse = frame(&mut src, &mut left)?;
+    let prefixes = frame(&mut src, &mut left)?;
+    let origins = frame(&mut src, &mut left)?;
+    let inetnum = frame(&mut src, &mut left)?;
+    let blocks = frame(&mut src, &mut left)?;
     ensure!(
         src.is_empty()
-            && objects.len() > 0
-            && objects.len() == exact.len()
-            && prefixes.len() == origins.len(),
+            && objects.count > 0
+            && objects.count == exact.count
+            && prefixes.count == origins.count,
         "bad compact table counts"
     );
-    let mut counts = BTreeMap::new();
-    for i in 0..objects.len() {
-        let (_, class, _) = <IdentityKey as redb::Value>::from_bytes(objects.key(i));
-        *counts.entry(class.to_owned()).or_default() += 1;
-    }
-    Ok(Image {
-        source,
-        updated,
-        counts,
-        objects,
-        exact,
-        inverse,
-        prefixes,
-        origins,
-        inetnum,
-        blocks,
+    // The text and inverse runs dominate real snapshots. Decode them on
+    // separate workers while the caller reads the smaller routing indexes.
+    std::thread::scope(|scope| -> Result<Image> {
+        let objects = std::thread::Builder::new().spawn_scoped(scope, || -> Result<_> {
+            let objects = unpack::<IdentityKey>(objects, &[0; 3], false, &source)?;
+            let mut counts = BTreeMap::<String, u64>::new();
+            for i in 0..objects.len() {
+                let (_, class, _) = <IdentityKey as redb::Value>::from_bytes(objects.key(i));
+                if let Some(count) = counts.get_mut(class) {
+                    *count += 1;
+                } else {
+                    counts.insert(class.to_owned(), 1);
+                }
+            }
+            Ok((objects, counts))
+        })?;
+        let inverse = std::thread::Builder::new().spawn_scoped(scope, || {
+            unpack::<InverseKey>(inverse, &[0; 5], false, &source)
+        })?;
+        let exact = unpack::<ExactKey>(exact, &[0; 2], true, &source)?;
+        let prefixes = unpack::<PrefixIndexKey>(prefixes, &[0, 0, 16, 1, 4], false, &source)?;
+        let origins = unpack::<IdentityKey>(origins, &[0; 3], true, &source)?;
+        let inetnum = unpack::<CoverIndexKey>(inetnum, &[0, 4, 1, 4, 0], false, &source)?;
+        let blocks = unpack::<CoverIndexKey>(blocks, &[0, 4, 1, 4, 0], false, &source)?;
+        let (objects, counts) = objects
+            .join()
+            .map_err(|_| anyhow::anyhow!("compact record decoder failed"))??;
+        let inverse = inverse
+            .join()
+            .map_err(|_| anyhow::anyhow!("compact inverse decoder failed"))??;
+        Ok(Image {
+            source: source.clone(),
+            updated,
+            counts,
+            objects,
+            exact,
+            inverse,
+            prefixes,
+            origins,
+            inetnum,
+            blocks,
+        })
     })
 }
 
@@ -519,5 +563,40 @@ impl Store {
             Some(image) => Ok(ReadMulti::Packed(image.origins.clone())),
             None => Ok(ReadMulti::Native(read.open_multimap_table(ORIGINS)?)),
         }
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn all_frames_share_one_uncompressed_budget() -> Result<()> {
+        let mut run = Run::default();
+        let identity = ("TEST", "route", "192.0.2.0/24AS64497");
+        run.push(
+            <IdentityKey as redb::Value>::as_bytes(&identity).as_ref(),
+            b"body",
+        )?;
+        let bytes = pack(&run)?;
+        let cost = run.arena.len() + size_of::<Slot>();
+        let mut remaining = cost * 2 - 1;
+        let first = frame(&mut bytes.as_slice(), &mut remaining)?;
+        assert_eq!(first.count, 1);
+        assert_eq!(remaining, cost - 1);
+        assert!(frame(&mut bytes.as_slice(), &mut remaining).is_err());
+        for end in 0..bytes.len() {
+            let mut limit = cost;
+            assert!(frame(&mut &bytes[..end], &mut limit).is_err());
+        }
+        let mut limit = cost;
+        let second = frame(&mut bytes.as_slice(), &mut limit)?;
+        assert_eq!(limit, 0);
+        assert!(unpack::<IdentityKey>(second, &[0; 3], false, "OTHER").is_err());
+        assert_eq!(
+            unpack::<IdentityKey>(first, &[0; 3], false, "TEST")?.value(0),
+            b"body"
+        );
+        Ok(())
     }
 }
