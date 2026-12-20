@@ -299,12 +299,12 @@ remote_as=64497
         try:
             feed = registry.root/'validated.json'
             sidecar = registry.root/'rpki.toml'
-            sidecar.write_text('export = '+json.dumps(str(feed))+'\nreload_seconds = 1\n')
-            def publish(asn, built):
+            sidecar.write_text('export = '+json.dumps(str(feed))+'\nreload_seconds = 1\nmax_age_seconds = 7200\n')
+            def publish(asn, built, **health):
                 candidate = registry.root/'next.json'
                 candidate.write_text(json.dumps({
-                    'metadata':{'generated':built},
-                    'roas':[{'prefix':'192.0.2.0/24','maxLength':24,'asn':asn,'ta':'test'}],
+                    **health, 'metadata':{'generated':built},
+                    'roas':[{'prefix':'192.0.2.0/24','maxLength':24,'asn':asn,'ta':'test','expires':built+3600}],
                     'aspas':[{'customer_asid':64496,'providers':[64497]}]}))
                 os.replace(candidate,feed)
             def origin():
@@ -328,7 +328,13 @@ remote_as=64497
             self.assertIn(b'rirrd_rpki_available 1\n', metrics)
             self.assertIn(b'rirrd_rpki_vrps 1\n', metrics)
             self.assertIn(b'rirrd_rpki_aspas 1\n', metrics)
-            self.assertNotIn(b'rirrd_rpki_unsynced_repositories', metrics)
+            for name in ('unsynced', 'synced', 'total'):
+                self.assertNotIn(f'rirrd_rpki_{name}_repositories'.encode(), metrics)
+            status = json.loads(registry.request('/v1/rpki/status')[1])
+            self.assertEqual(status['valid_until'], initial+3600)
+            self.assertEqual(status['max_age_until'], initial+7200)
+            self.assertIn(f'rirrd_rpki_next_expiry_timestamp_seconds {initial+3600}\n'.encode(), metrics)
+            self.assertIn(f'rirrd_rpki_max_age_timestamp_seconds {initial+7200}\n'.encode(), metrics)
             self.assertEqual(json.loads(registry.request('/v1/rpki/aspa?asn=64496')[1])['providers'],[64497])
             self.assertEqual(registry.request('/v1/rpki/validate?prefix=bad&asn=64496')[0],400)
             publish(64497,initial-1)
@@ -337,8 +343,13 @@ remote_as=64497
             feed.write_text('{broken')
             time.sleep(1.3)
             self.assertEqual(origin(),'valid')
-            publish(64497,initial+1)
+            publish(64497, initial+1, rirrd_unsynced_repositories=1,
+                    rirrd_repository_health={'total':12, 'synced':11, 'omitted':0, 'failures':[
+                        {'host':'rpki.example.org', 'method':'rsync', 'category':'dns'}]})
             wait_for('invalid')
+            metrics = registry.request('/metrics')[1]
+            for name, value in [('synced',11), ('total',12), ('unsynced',1)]:
+                self.assertIn(f'rirrd_rpki_{name}_repositories {value}\n'.encode(), metrics)
             self.assertEqual(json.loads(registry.request('/v1/rpki/status')[1])['generated'],initial+1)
         finally:
             registry.close()

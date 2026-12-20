@@ -1,6 +1,13 @@
 # Changelog
 
-[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.1](https://github.com/RIRRd/RIRRd/compare/v0.1.1...dev)
+[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.2](https://github.com/RIRRd/RIRRd/compare/v0.1.2...dev)
+
+## [0.1.2](docs/releases/v0.1.2.md) · 20 December 2026
+
+- The installer rejects blank or missing download directories before attempting an installation. The [package guide](deploy/packages/README.md) covers all four Linux packages and first startup.
+- RPKI keeps surviving provider authorizations when a shorter-lived ASPA expires. A fresh publication can recover from an empty prior view with local filters enabled.
+- The status endpoint and Prometheus metrics distinguish the next record expiry from the publication age limit. Coverage metrics include synced and total repositories when available.
+- Dashboard lookups accept bare AS numbers and leading double colons in IPv6 addresses. Changing a query clears previous output and cancels pending requests.
 
 ## [0.1.1](docs/releases/v0.1.1.md) · 16 December 2026
 

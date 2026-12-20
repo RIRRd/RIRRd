@@ -2,6 +2,7 @@
 //! applying local assertions, so a filter cannot remove its own replacement.
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -21,9 +22,33 @@ pub(super) const LOCAL: &str = "SLURM";
 pub(super) struct RoaExport {
     pub built_unix: Option<i64>,
     pub roas: Vec<Authorization>,
-    pub aspas: Aspas,
-    pub aspa_expires: BTreeMap<u32, i64>,
+    pub aspa_providers: ProviderLifetimes,
 }
+
+// A provider remains authorized while any assertion for that pair survives.
+// Keep AS0 in the source data in case the other providers expire first.
+pub(super) type ProviderLifetimes = BTreeMap<u32, Vec<(u32, i64)>>;
+
+pub(super) fn aspa_view(lifetimes: &ProviderLifetimes, instant: i64, expires: &mut i64) -> Aspas {
+    let mut aspas = Aspas::new();
+    for (&customer, records) in lifetimes {
+        let mut providers = Vec::with_capacity(records.len());
+        for &(provider, end) in records {
+            if end > instant {
+                providers.push(provider);
+                *expires = (*expires).min(end);
+            }
+        }
+        if providers.len() > 1 && providers[0] == 0 {
+            providers.remove(0);
+        }
+        if !providers.is_empty() {
+            aspas.insert(customer, providers);
+        }
+    }
+    aspas
+}
+
 pub(super) struct Authorization {
     pub limit: MaxLenPrefix,
     pub asn: u32,
@@ -154,8 +179,7 @@ pub(super) fn load_export(bytes: &[u8], local: Option<&[u8]>, cutoff: i64) -> Re
     let mut out = RoaExport {
         built_unix: metadata.generated.or(date),
         roas,
-        aspas: BTreeMap::new(),
-        aspa_expires: BTreeMap::new(),
+        aspa_providers: BTreeMap::new(),
     };
     out.roas.retain(|row| {
         row.expires.is_none_or(|end| end >= cutoff)
@@ -181,15 +205,10 @@ pub(super) fn load_export(bytes: &[u8], local: Option<&[u8]>, cutoff: i64) -> Re
         {
             continue;
         }
-        let list = out.aspas.entry(customer).or_default();
+        let list = out.aspa_providers.entry(customer).or_default();
+        let end = record.expires.unwrap_or(i64::MAX);
         for item in record.providers {
-            list.push(item.asn()?);
-        }
-        if let Some(date) = record.expires {
-            out.aspa_expires
-                .entry(customer)
-                .and_modify(|end| *end = (*end).min(date))
-                .or_insert(date);
+            list.push((item.asn()?, end));
         }
     }
     for a in policy.assertions.prefix {
@@ -203,19 +222,17 @@ pub(super) fn load_export(bytes: &[u8], local: Option<&[u8]>, cutoff: i64) -> Re
     for a in policy.assertions.aspa.into_iter().flatten() {
         let customer = a.customer_asn.into_u32();
         ensure!(customer != 0, "invalid SLURM customer");
-        out.aspas
+        out.aspa_providers
             .entry(customer)
             .or_default()
-            .extend(a.provider_asns.iter().map(|id| id.into_u32()));
+            .extend(a.provider_asns.iter().map(|id| (id.into_u32(), i64::MAX)));
     }
-    for providers in out.aspas.values_mut() {
-        providers.sort_unstable();
-        providers.dedup();
-        if providers.len() > 1 && providers[0] == 0 {
-            providers.remove(0);
-        }
+    for providers in out.aspa_providers.values_mut() {
+        providers.sort_unstable_by_key(|&(asn, end)| (asn, Reverse(end)));
+        providers.dedup_by_key(|(asn, _)| *asn);
+        let zero_count = providers.partition_point(|&(asn, _)| asn == 0);
         ensure!(
-            !providers.is_empty() && providers.len() <= 16380,
+            !providers.is_empty() && providers.len() - zero_count <= 16380,
             "invalid ASPA size"
         );
     }
@@ -245,8 +262,7 @@ mod tests {
             (64497, 25)
         );
         assert_eq!(data.roas[0].trust_anchor.as_ref(), LOCAL);
-        assert_eq!(data.aspas[&64500], [1, 2, 3]);
-        assert_eq!(data.aspa_expires[&64500], 62);
+        assert_eq!(data.aspa_providers[&64500], [(1, 65), (2, 62), (3, 65)]);
         Ok(())
     }
     #[test]

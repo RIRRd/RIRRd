@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 class Browser:
@@ -133,6 +133,71 @@ class Browser:
         self.stderr.close()
 
 
+def check_query_edits(browser, url):
+    """Exercise query presets, edits and a response arriving after a scope change."""
+    preset = urlsplit(url)._replace(query='task=origin6&value=64497&run=1', fragment='query')
+    browser.call('Page.navigate', {'url': preset.geturl()}, True)
+    browser.wait('document.getElementById("query-result")?.textContent === "2001:db8:200::/48"')
+    assert not browser.js('new URLSearchParams(location.search).has("run")')
+
+    def command():
+        curl = browser.js('document.getElementById("query-command").textContent')
+        return parse_qs(urlsplit(curl.split("'")[1]).query)['q'][0]
+
+    def edit(field, value):
+        event = 'input' if field == 'value' else 'change'
+        browser.js(f'''(() => {{
+            const field = document.getElementById("query-{field}");
+            field.value = {json.dumps(value)};
+            field.dispatchEvent(new Event("{event}"));
+        }})()''')
+
+    def cleared():
+        return browser.js('''document.getElementById("query-result").textContent === "No query submitted." &&
+            !document.getElementById("result-count").textContent &&
+            document.getElementById("result-preview-note").hidden &&
+            document.getElementById("copy-result").disabled &&
+            document.getElementById("download-result").disabled &&
+            document.getElementById("query-cancel").hidden &&
+            !document.getElementById("query-submit").disabled''')
+
+    assert command() == '!6AS64497'
+    for field, value, expected in [('family', '4', '!gAS64497'), ('source', 'EXAMPLE', '!gAS64497'),
+                                   ('kind', 'object', 'AS64497'), ('value', '64496', 'AS64496')]:
+        edit(field, value)
+        assert cleared(), field
+        assert command() == expected
+        browser.js('document.getElementById("query-form").requestSubmit()')
+        browser.wait('!document.getElementById("copy-result").disabled')
+    assert 'AS64496' in browser.js('document.getElementById("query-result").textContent')
+    browser.js('document.querySelector("[data-task=origin4]").click()')
+    assert cleared()
+
+    # Hold a response across an edit even if the fetch implementation ignores abort.
+    browser.js('''(() => {
+        const original = window.fetch;
+        window.fetch = (url, options) => {
+            if (!String(url).startsWith("/v1/whois/")) return original(url, options);
+            window.fetch = original;
+            window.pendingSignal = options.signal;
+            return new Promise(resolve => { window.finishOld = resolve; });
+        };
+        document.getElementById("query-form").requestSubmit();
+    })()''')
+    assert browser.js('!window.pendingSignal.aborted && !document.getElementById("query-cancel").hidden')
+    edit('value', '64497')
+    assert browser.js('window.pendingSignal.aborted') and cleared()
+    browser.js('document.getElementById("query-form").requestSubmit()')
+    browser.wait('document.getElementById("query-result").textContent === "198.51.100.0/24"')
+    browser.js('window.finishOld(new Response("192.0.2.0/24")); new Promise(resolve => setTimeout(resolve, 0))')
+    assert browser.js('document.getElementById("query-result").textContent') == '198.51.100.0/24'
+    assert not browser.js('document.getElementById("download-result").disabled')
+    edit('kind', 'object')
+    for value, expected in [('::1', '-L ::1/128'), ('::/0', '-x ::/0'), ('::ffff:192.0.2.1', '-L ::ffff:192.0.2.1/128')]:
+        edit('value', value)
+        assert command() == expected
+
+
 def main():
     parser=argparse.ArgumentParser(description='Check the independent bundled RIRRd console')
     parser.add_argument('--url',required=True)
@@ -174,6 +239,7 @@ def main():
             assert 'databaseStatus' in browser.js('document.getElementById("graphql-result").textContent')
             assert browser.js('document.querySelectorAll("#command-examples .command-card").length')==6
             assert '!6AS64496' in browser.js('document.getElementById("command-examples").textContent')
+            check_query_edits(browser, args.url)
             for width in [320,390,1440]:
                 browser.call('Emulation.setDeviceMetricsOverride',{'width':width,'height':1100,'deviceScaleFactor':1,'mobile':width<650},True)
                 for page in ['overview','query','sources','api','connect','system']:

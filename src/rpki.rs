@@ -145,13 +145,16 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn parse(config: &Config, bytes: &[u8], instant: i64) -> Result<RoaExport> {
-    let slurm = config
+fn read_slurm(config: &Config) -> Result<Option<Vec<u8>>> {
+    config
         .slurm
         .as_deref()
         .map(|path| read_bounded(path, MAX_SLURM))
-        .transpose()?;
-    let data = load_export(bytes, slurm.as_deref(), instant + 1)?;
+        .transpose()
+}
+
+fn parse(config: &Config, bytes: &[u8], slurm: Option<&[u8]>, instant: i64) -> Result<RoaExport> {
+    let data = load_export(bytes, slurm, instant + 1)?;
     let built = data
         .built_unix
         .context("RPKI metadata.generated or metadata.buildtime required")?;
@@ -235,12 +238,13 @@ fn expiry_delay(end: i64) -> Duration {
 
 pub(crate) struct Snapshot {
     built: i64,
+    max_age_until: i64,
     expires: i64,
     by_family: [Vec<Bucket>; 2],
     anchors: Vec<String>,
     counts: BTreeMap<String, usize>,
     aspas: Aspas,
-    aspa_expires: BTreeMap<u32, i64>,
+    aspa_providers: Arc<export::ProviderLifetimes>,
     // Fixed-width locators into the same immutable prefix buckets.
     origins: Vec<(u32, u8, u8, u32)>,
     revision: String,
@@ -286,9 +290,8 @@ impl Snapshot {
                     row.expires.unwrap_or(i64::MAX),
                 ));
         }
-        if let Some(end) = export.aspa_expires.values().min() {
-            expires = expires.min(*end);
-        }
+        // Input has already been filtered at the publication cutoff.
+        let aspas = export::aspa_view(&export.aspa_providers, i64::MIN, &mut expires);
         let counts = counts
             .into_iter()
             .map(|(id, n)| (names[id as usize].clone(), n))
@@ -307,12 +310,13 @@ impl Snapshot {
         }
         Ok(Self {
             built,
+            max_age_until: built + i64::from(age),
             expires,
             by_family,
             anchors: names,
             counts,
-            aspas: export.aspas,
-            aspa_expires: export.aspa_expires,
+            aspas,
+            aspa_providers: Arc::new(export.aspa_providers),
             origins: Vec::new(),
             revision: String::new(),
             vrps,
@@ -379,25 +383,17 @@ impl Snapshot {
             .zip(totals)
             .filter(|(_, n)| *n > 0)
             .collect();
-        let mut aspas = self.aspas.clone();
-        let mut aspa_expires = self.aspa_expires.clone();
-        aspa_expires.retain(|customer, end| {
-            if *end <= instant {
-                aspas.remove(customer);
-                return false;
-            }
-            expires = expires.min(*end);
-            true
-        });
+        let aspas = export::aspa_view(&self.aspa_providers, instant, &mut expires);
         Some(
             Self {
                 built: self.built,
+                max_age_until: self.built + i64::from(max_age),
                 expires,
                 by_family,
                 anchors: self.anchors.clone(),
                 counts,
                 aspas,
-                aspa_expires,
+                aspa_providers: Arc::clone(&self.aspa_providers),
                 origins: Vec::new(),
                 revision: String::new(),
                 vrps,
@@ -566,6 +562,7 @@ impl Snapshot {
     pub(crate) fn report(&self) -> Value {
         json!({
             "generated": self.built, "valid_until":self.expires,
+            "max_age_until": self.max_age_until,
             "vrps":self.vrps,"aspas":self.aspas.len(),"trust_anchors":self.counts,
             "unsynced_repositories":self.unsynced_repositories,
             "repository_health": self.repositories,
@@ -599,7 +596,7 @@ impl Snapshot {
 
 pub(crate) fn read_snapshot(cfg: &Config) -> Result<Snapshot> {
     let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
-    let export = parse(cfg, &bytes, now())?;
+    let export = parse(cfg, &bytes, read_slurm(cfg)?.as_deref(), now())?;
     let health = health::read(&bytes, cfg.max_unsynced_repositories)?;
     drop(bytes);
     let mut snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
@@ -877,26 +874,24 @@ fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Pu
         data.len() as u64 <= MAX_EXPORT,
         "validator result too large"
     );
-    let mut new = Snapshot::build(parse(cfg, &data, now())?, cfg.max_age_seconds)?;
+    let slurm = read_slurm(cfg)?;
+    let instant = now();
+    let candidate = parse(cfg, &data, slurm.as_deref(), instant)?;
+    let mut new = Snapshot::build(candidate, cfg.max_age_seconds)?;
     let health = health::read(&data, cfg.max_unsynced_repositories)?;
     new.unsynced_repositories = health.unsynced;
     new.repositories = health.repositories;
     if cfg.export.try_exists()? {
         let previous = read_bounded(&cfg.export, MAX_EXPORT)?;
-        // Check the destination is an actual validator export, even after expiry.
-        let prior = load_export(&previous, None, now() + 1)?;
+        // Compare survivors under the same policy and cutoff. The previous
+        // export may now have no VRPs, but its timestamp still prevents rollback.
+        let prior = load_export(&previous, slurm.as_deref(), instant + 1)?;
         let prior_time = prior
             .built_unix
             .context("existing file is not a timestamped RPKI publication")?;
         ensure!(new.built >= prior_time, "refusing older RPKI publication");
-        if prior_time > now() - i64::from(cfg.max_age_seconds) {
-            let comparable = if cfg.slurm.is_some() {
-                drop(prior);
-                parse(cfg, &previous, now())?
-            } else {
-                prior
-            };
-            let old = Snapshot::build(comparable, cfg.max_age_seconds)?;
+        if prior_time > instant - i64::from(cfg.max_age_seconds) {
+            let old = Snapshot::build(prior, cfg.max_age_seconds)?;
             check_replacement(&old, &new)?;
         }
     }
@@ -1238,6 +1233,80 @@ mod tests {
     fn install(cfg: &Config, data: Value) -> Result<Snapshot> {
         std::fs::write(&cfg.export, data.to_string())?;
         read_snapshot(cfg)
+    }
+
+    #[test]
+    fn slurm_refresh_recovers_after_all_prior_vrps_expire_or_are_filtered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let policy = dir.path().join("rules.json");
+        let rules = json!({
+            "slurmVersion":1,
+            "validationOutputFilters":{"prefixFilters":[{"asn":64499}],"bgpsecFilters":[]},
+            "locallyAddedAssertions":{"prefixAssertions":[],"bgpsecAssertions":[]}
+        });
+        std::fs::write(&policy, rules.to_string())?;
+        cfg.slurm = Some(policy);
+        let t = now();
+        let prepare =
+            |data: Value| prepare_publication(&cfg, data.to_string().into_bytes(), Value::Null);
+        for filtered in [false, true] {
+            let mut prior = publication(64496, t - 10);
+            for row in prior["roas"].as_array_mut().unwrap() {
+                if filtered {
+                    row["asn"] = 64499.into();
+                } else {
+                    row["expires"] = (t - 1).into();
+                }
+            }
+            std::fs::write(&cfg.export, prior.to_string())?;
+            assert!(read_snapshot(&cfg).is_err());
+            assert_eq!(prepare(publication(64496, t))?.snapshot.vrps, 3);
+            assert!(prepare(publication(64496, t - 11)).is_err());
+            assert!(prepare(prior).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aspa_rotation_matches_reload_with_overlaps_slurm_and_as_zero() -> Result<()> {
+        let mut data = publication(64496, 100);
+        data["aspas"] = json!([
+            {"customer":64500,"providers":[1,3],"expires":130},
+            {"customer":64500,"providers":[2,3],"expires":110},
+            {"customer":64501,"providers":[0],"expires":145},
+            {"customer":64501,"providers":[3],"expires":110},
+            {"customer":64502,"providers":[4,5],"expires":110},
+            {"customer":64502,"providers":[4,6]}
+        ]);
+        let bytes = serde_json::to_vec(&data)?;
+        let rules = serde_json::to_vec(&json!({
+            "slurmVersion":2,
+            "validationOutputFilters":{"prefixFilters":[],"bgpsecFilters":[],"aspaFilters":[]},
+            "locallyAddedAssertions":{"prefixAssertions":[],"bgpsecAssertions":[],
+                "aspaAssertions":[{"customerAsn":64500,"providerAsns":[1,4]}]}
+        }))?;
+        let reload = |t: i64| Snapshot::build(load_export(&bytes, Some(&rules), t + 1)?, 120);
+        let mut snapshot = reload(100)?;
+        assert_eq!(snapshot.aspas[&64500], [1, 2, 3, 4]);
+        assert_eq!(snapshot.aspas[&64501], [3]);
+        for t in [110, 130, 145] {
+            assert_eq!(snapshot.expires, t);
+            snapshot = snapshot.surviving(t, 120).unwrap();
+            let loaded = reload(t)?;
+            assert_eq!(snapshot.aspas, loaded.aspas);
+            assert_eq!(snapshot.expires, loaded.expires);
+            assert_eq!(snapshot.aspas[&64502], [4, 6]);
+            if t == 110 {
+                assert_eq!(snapshot.aspas[&64500], [1, 3, 4]);
+                assert_eq!(snapshot.aspas[&64501], [0]);
+            }
+        }
+        assert_eq!(snapshot.aspas[&64500], [1, 4]);
+        assert!(!snapshot.aspas.contains_key(&64501));
+        assert_eq!(snapshot.expires, 220);
+        assert!(snapshot.surviving(220, 120).is_none());
+        Ok(())
     }
 
     #[test]

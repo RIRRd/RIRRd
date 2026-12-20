@@ -205,6 +205,14 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
         gauge!("rpki_aspas", report["aspas"]);
         gauge!("rpki_generated_timestamp_seconds", report["generated"]);
         gauge!("rpki_next_expiry_timestamp_seconds", report["valid_until"]);
+        gauge!("rpki_max_age_timestamp_seconds", report["max_age_until"]);
+        let coverage = &report["repository_health"];
+        if let (Some(synced), Some(total)) =
+            (coverage["synced"].as_u64(), coverage["total"].as_u64())
+        {
+            gauge!("rpki_synced_repositories", synced);
+            gauge!("rpki_total_repositories", total);
+        }
         if let Some(n) = report["unsynced_repositories"].as_u64() {
             gauge!("rpki_unsynced_repositories", n);
         }
