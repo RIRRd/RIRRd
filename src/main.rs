@@ -541,12 +541,15 @@ fn main() -> Result<()> {
         );
     }
     // Independent tools (notably the RPKI scheduler) may run under a
-    // different account with no access to the registry at all.
+    // different account with no access to the registry at all. Account
+    // commands use a separate ACL while the server owns the Windows file
+    // lock. Only actions which actually need a store should open it.
     let packed = !matches!(
         &cli.command,
         Command::Config { .. }
             | Command::Rpki { .. }
             | Command::InspectRis(_)
+            | Command::Account { .. }
             | Command::Source {
                 command: SourceCommand::VerifyNrtm4 { .. }
                     | SourceCommand::ReconcileSnapshot { .. }

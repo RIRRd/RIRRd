@@ -310,6 +310,18 @@ fn rejected_snapshots_leave_no_partial_files_or_overwrites() {
             assert!(answer["serial"].is_null());
         }
     }
+    let account = cli(root)
+        .args([
+            "account",
+            "challenge",
+            "--user",
+            "operator",
+            "--request",
+            "request.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&account.stderr).contains("local accounts disabled"));
     let independent = cli(root).args(["rpki", "status"]).output().unwrap();
     assert!(String::from_utf8_lossy(&independent.stderr).contains("configure [rpki] first"));
     // A copied image retains its original source even when another profile opens it.
