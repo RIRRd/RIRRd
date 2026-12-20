@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Download a tagged package and check provenance and SHA-256.
 set -euo pipefail
-version=0.1.1
+version=0.1.2
 format=auto
+download_only=0
 destination=
 usage() { printf '%s\n' 'Usage: bash tools/install.sh [--version X.Y.Z|X.Y.Z-beta.N] [--format deb|rpm] [--download-only DIRECTORY]'; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -10,7 +11,15 @@ while (($#)); do
     case $1 in
         --version|--format|--download-only)
             (($# >= 2)) || die 'Missing option value'
-            case $1 in --version) version=$2;; --format) format=$2;; --download-only) destination=$2;; esac
+            case $1 in
+                --version) version=$2 ;;
+                --format) format=$2 ;;
+                --download-only)
+                    [[ $2 == *[![:space:]]* && $2 != -* ]] ||
+                        die 'Expected a directory after --download-only (use ./ for names starting with -)'
+                    download_only=1
+                    destination=$2 ;;
+            esac
             shift 2 ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; die 'Unknown argument' ;;
@@ -42,7 +51,7 @@ case $format in
     *) die 'Package format must be deb or rpm';;
 esac
 for tool in curl sha256sum awk mktemp; do command -v "$tool" >/dev/null || die "Missing required tool: $tool"; done
-if [[ -z $destination ]]; then
+if (( ! download_only )); then
     [[ $EUID -eq 0 ]] || die 'Install as root, or use --download-only DIRECTORY'
     command -v "$manager" >/dev/null || die "Missing package manager: $manager"
 fi
@@ -69,7 +78,7 @@ esac
 # Match exactly one expected basename. Never trust a manifest's arbitrary paths.
 awk -v name="$archive" '$2 == "./" name || $2 == name { print $1 "  " name; count++ } END { if (count != 1) exit 1 }' "$work/SHA256SUMS" > "$work/selected.sha256" || die 'Checksum manifest does not contain exactly one matching package'
 (cd "$work" && sha256sum --strict --check selected.sha256) || die 'Package checksum verification failed'
-if [[ -n $destination ]]; then
+if (( download_only )); then
     mkdir -p -- "$destination"
     [[ ! -e $destination/$archive && ! -e $destination/SHA256SUMS ]] || die 'Download destination already contains release files'
     files=("$work/$archive" "$work/SHA256SUMS")
@@ -78,7 +87,7 @@ if [[ -n $destination ]]; then
         files+=("$work/provenance.sigstore.json")
     fi
     [[ ! -L $destination/$archive && ! -L $destination/SHA256SUMS ]] || die 'Cannot replace a symbolic link'
-    install -m 0644 "${files[@]}" "$destination/"
+    install -m 0644 -- "${files[@]}" "$destination/"
     printf 'Verified package saved to %s/%s\n' "$destination" "$archive"
 else
     case $format in

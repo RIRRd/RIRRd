@@ -3,18 +3,18 @@
 RIRRd is a Rust Internet Routing Registry daemon with embedded storage and a bundled
 console. It runs independently of the community service at [irrd.tools](https://irrd.tools/).
 
-Download [0.1.1 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.1).
+Download [0.1.2 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.2).
 Review the [release status](../RELEASE_STATUS.md) for the supported profile and
 remaining gaps. The project is MIT licensed.
 
 ## Linux release packages
 
-[0.1.1](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.1)
+[0.1.2](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.2)
 provides x86-64 and ARM64 DEB and RPM packages. Follow the
-[verified download procedure](../releases/v0.1.1.md#download-and-verify)
+[verified download procedure](../releases/v0.1.2.md#download-and-verify)
 before executing `install.sh`. Use GitHub CLI and `provenance.sigstore.json`
 to verify the installer against the release workflow and
-`refs/tags/v0.1.1`. The installer verifies the attestations for
+`refs/tags/v0.1.2`. The installer verifies the attestations for
 `SHA256SUMS` and the selected package, then compares the package SHA-256
 digest. Stop if any check fails. Review the download before using your
 system package manager to install it.
@@ -35,10 +35,10 @@ modified installer. The download directory must be new.
 ~~~sh
 (
 set -eu
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.1^{commit}')"
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.2^{commit}')"
 git diff --quiet HEAD -- tools/install.sh
 cd tools
-bash install.sh --version 0.1.1 --download-only "$HOME/rirrd-packages"
+bash install.sh --version 0.1.2 --download-only "$HOME/rirrd-packages"
 )
 ~~~
 
@@ -46,23 +46,27 @@ For a development branch without a published tag, build the local fixture
 below. Keep downloaded archives outside your working tree when publishing
 source changes.
 
-Follow the [package bootstrap steps](../../deploy/packages/README.md#install-and-bootstrap).
-Configure `/etc/rust-irrd/irrd.toml` and run `config check`. With the daemon
-stopped, import the snapshot and run `database verify` as the `rust-irrd`
-service account. Start `rust-irrd.service` explicitly. Keep HTTP on loopback
-behind your own proxy.
+Follow the [package installation and local WHOIS test](../../deploy/packages/README.md#install-and-bootstrap).
+For the trusted checkout command above, use `"$HOME/rirrd-packages/"`
+in place of `./packages/`. The example runs without a source checkout.
+For your own data, configure `/etc/rust-irrd/irrd.toml` and run `config check`.
+With the daemon stopped, import the snapshot and run `database verify` as
+the `rust-irrd` service account. Start `rust-irrd.service` explicitly. Keep
+HTTP on loopback behind your own proxy.
 
-When upgrading the [native RPKI validator](RPKI.md#operate-and-monitor),
-stop the previous validator and use a new empty cache directory. Keep the
-old cache and export for rollback.
+When migrating the [native RPKI validator](RPKI.md#operate-and-monitor)
+from a beta, stop the previous validator and use a new empty cache
+directory. [0.1.2 retains the 0.1.0 cache format](../releases/v0.1.2.md#upgrading).
+Keep the old cache and export for rollback.
 
 ## Build and try a local fixture
 
-On Linux, install stable Rust, a C compiler/linker, pkg-config and CA certificates.
-Build from the source checkout:
+On Linux, install Git, stable Rust, a C compiler/linker, CMake, pkg-config
+and CA certificates. Install the `whois` client for the local test. Build
+from the source checkout.
 
 ```sh
-git clone --branch v0.1.1 --single-branch https://github.com/RIRRd/RIRRd.git
+git clone --branch v0.1.2 --single-branch https://github.com/RIRRd/RIRRd.git
 cd RIRRd
 cargo build --locked --release
 ./target/release/rust-irrd --config examples/irrd.toml config check
@@ -72,14 +76,16 @@ cargo build --locked --release
 ./target/release/rust-irrd --config examples/irrd.toml server
 ```
 
-The synthetic fixture listens on local port 4343. In another terminal:
+The daemon listens on local port 4343. In another terminal, look up the
+route object and then the IPv4 prefixes originated by AS64496.
 
 ```sh
+whois -h 127.0.0.1 -p 4343 '!mroute,192.0.2.0/24AS64496'
 whois -h 127.0.0.1 -p 4343 '!gAS64496'
-whois -h 127.0.0.1 -p 4343 '!6AS64496'
 ```
 
-These are **local evaluation commands**; public-node commands use `irrd.tools`.
+Both responses should include `192.0.2.0/24`. The example contains only
+this IPv4 route. For IPv6 queries use the [public examples](PUBLIC_ROUTER_QUERIES.md).
 To enable the bundled console, add `http_listen = "127.0.0.1:8080"` at the top
 level of the example configuration, restart and open `http://127.0.0.1:8080/ui/`.
 For a remote host use your own authenticated management tunnel. The native
@@ -109,5 +115,5 @@ separately from registry freshness. Public WHOIS and GraphQL keep invalid
 registrations visible. The native prefix generator excludes invalid origins.
 
 On your own server, enable [native prefix lists](NATIVE_PREFIX_LISTS.md)
-and [RPKI validation](RPKI.md) explicitly. 0.1.1 supports local validation
+and [RPKI validation](RPKI.md) explicitly. 0.1.2 supports local validation
 or a trusted export. Configure RTR separately for your own clients.

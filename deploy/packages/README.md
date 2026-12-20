@@ -24,14 +24,13 @@ test in Fedora 43.
 The workflow also installs the Debian archive on native Ubuntu 24.04 amd64
 and ARM64 runners. On each host, it imports a fixture as the service account,
 starts the packaged unit through systemd, queries the running daemon over
-WHOIS, stops it through systemd and verifies the database. Both supervised
-checks passed in the linked run.
-[Workflow](../../.github/workflows/native-packages.yml) · [Passing run](https://github.com/Peravix/Rirrd/actions/runs/41615975939)
+WHOIS, stops it through systemd and verifies the database.
+[Workflow](../../.github/workflows/native-packages.yml) · [Package test runs](https://github.com/RIRRd/RIRRd/actions/workflows/native-packages.yml)
 
 ## Signed installation and rollback
 
 The [private package rehearsal](rehearsal/README.md) verifies the previous
-public beta, signs disposable copies of the local candidate and exercises
+public release, signs disposable copies of the local candidate and exercises
 fresh installs, upgrades and rollback in clean Debian and Fedora containers.
 Run it on both native architectures before release.
 
@@ -63,10 +62,17 @@ records both successful release-profile checks and an emulated debug timeout.
 
 ## Install and bootstrap
 
-Install the single package matching the target architecture. On Debian, run
-`sudo apt install ./rust-irrd_VERSION_ARCH.deb`. On Fedora, run
-`sudo dnf install ./rust-irrd-VERSION.ARCH.rpm`. Replace the filenames with
-the artifacts from the build.
+Complete the [verified download](../../docs/releases/v0.1.2.md#download-and-verify)
+first. From the same directory, run **one** command for your system.
+If you used a trusted checkout or built the package yourself, replace
+`./packages/` with the directory containing your verified archive.
+
+| System | Architecture (`uname -m`) | Command |
+| --- | --- | --- |
+| Debian / Ubuntu | `x86_64` | `sudo apt install ./packages/rust-irrd_0.1.2-1_amd64.deb` |
+| Debian / Ubuntu | `aarch64` | `sudo apt install ./packages/rust-irrd_0.1.2-1_arm64.deb` |
+| Fedora | `x86_64` | `sudo dnf install ./packages/rust-irrd-0.1.2-1.x86_64.rpm` |
+| Fedora | `aarch64` | `sudo dnf install ./packages/rust-irrd-0.1.2-1.aarch64.rpm` |
 
 Installation creates the `rust-irrd` system account and private state paths
 under `/var/lib/rust-irrd`. The default configuration is
@@ -76,19 +82,55 @@ configuration. Package installation and upgrade leave startup and restart
 decisions to the operator. Existing operator configuration is preserved by
 the package manager. The state remains after package removal.
 
-On a new install, edit the config to list the sources to import and make a
-snapshot available to the service account. The following commands use the
-repository's example source. Run them from the repository root.
+### Test a fresh install
+
+Use the unmodified package configuration on a system with systemd and
+an empty database directory. This block imports the same one-route
+`EXAMPLE` fixture as the package tests. No source checkout is needed.
+For an existing registry, follow the [upgrade instructions](../../docs/releases/v0.1.2.md#upgrading)
+instead.
 
 ```sh
-sudo install -m 0600 -o rust-irrd -g rust-irrd \
-  examples/example.rpsl /var/lib/rust-irrd/bootstrap.rpsl
-sudo -u rust-irrd sh -c 'umask 077
-  exec /usr/bin/rust-irrd --config /etc/rust-irrd/irrd.toml \
-    import snapshot --source EXAMPLE --file /var/lib/rust-irrd/bootstrap.rpsl'
-sudo -u rust-irrd /usr/bin/rust-irrd --config /etc/rust-irrd/irrd.toml database verify
+(
+set -eu
+sudo -u rust-irrd sh -eu <<'BOOTSTRAP'
+umask 077
+cd /var/lib/rust-irrd
+if test -e state/irrd.redb; then
+  echo "A registry already exists. Skipping the example import." >&2
+  exit 1
+fi
+config=/etc/rust-irrd/irrd.toml
+/usr/bin/rust-irrd --config "$config" config check
+fixture=$(mktemp state/bootstrap.XXXXXXXX)
+trap 'rm -f -- "$fixture"' EXIT
+cat > "$fixture" <<'RPSL'
+route:          192.0.2.0/24
+descr:          Documentation prefix
+origin:         AS64496
+mnt-by:         EXAMPLE-MNT
+changed:        hostmaster@example.invalid 20260101
+source:         EXAMPLE
+RPSL
+/usr/bin/rust-irrd --config "$config" import snapshot --source EXAMPLE --file "$fixture"
+/usr/bin/rust-irrd --config "$config" database verify
+BOOTSTRAP
 sudo systemctl enable --now rust-irrd.service
+)
 ```
+
+With the `whois` client installed, check the local listener. The first
+response should contain the route object with origin `AS64496`. The second
+should list `192.0.2.0/24`.
+
+```sh
+whois -h 127.0.0.1 -p 4343 '!mroute,192.0.2.0/24AS64496'
+whois -h 127.0.0.1 -p 4343 '!gAS64496'
+```
+
+Before importing your own sources, stop the service, edit the source list
+and run `config check` again. See [source recovery](../../docs/operations/SOURCE_RECOVERY.md)
+for snapshot and serial handling.
 
 ## Licensing
 
@@ -106,13 +148,13 @@ retain their own licences.
 
 ## Package versions and binary ABI
 
-Version `0.1.1` produces Debian `0.1.1-1` and RPM `0.1.1-1`. The matching
-Linux amd64 packages are `rust-irrd_0.1.1-1_amd64.deb` and
-`rust-irrd-0.1.1-1.x86_64.rpm`. On arm64 the package suffixes are
+Version `0.1.2` produces Debian `0.1.2-1` and RPM `0.1.2-1`. The matching
+Linux amd64 packages are `rust-irrd_0.1.2-1_amd64.deb` and
+`rust-irrd-0.1.2-1.x86_64.rpm`. On arm64 the package suffixes are
 `_arm64.deb` and `.aarch64.rpm`.
 
-Semver `0.1.0-beta.1` becomes Debian `0.1.1~beta.1-1` and RPM
-`0.1.1-0.1.beta.1`, sorting below the stable release. The Debian libc dependency
+Semver `0.1.0-beta.1` becomes Debian `0.1.0~beta.1-1` and RPM
+`0.1.0-0.1.beta.1`, sorting below the stable release. The Debian libc dependency
 uses the actual ELF GLIBC symbol requirements, with a supported floor of 2.36.
 A binary built on Debian 13 must not advertise compatibility with Debian 12 when
 it needs newer symbols. The native CI builds inside the Debian 12 baseline.

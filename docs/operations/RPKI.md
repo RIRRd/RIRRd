@@ -1,6 +1,6 @@
 # Optional origin validation and RTR
 
-RPKI support is optional in 0.1.0. Without configuration the server does
+RPKI support is optional in 0.1.2. Without configuration the server does
 no validation, opens no RTR socket and exposes no RPKI HTTP routes.
 Beta.5 predates this interface.
 
@@ -98,7 +98,7 @@ their own publisher instead of the refresh command. Reload intervals are 1 to
 
 Native refresh on Linux locks the cache directory itself. Use a local
 filesystem that supports exclusive directory locks. Stop older validators
-before upgrading. Start the 0.1.0 validator with an empty dedicated cache
+before upgrading. Start the 0.1.2 validator with an empty dedicated cache
 directory. Keep the previous cache and current export for rollback. The worker
 creates its repository subtree after checking the directory is empty.
 Never create a marker manually. Run a separate test refresh and check every
@@ -135,7 +135,13 @@ validation remain mandatory.
   replacing a trust set. Check error logs and the export timestamp after a
   failed refresh. An unchanged successful timestamp can conceal repeated failures.
 - The server retains the last usable snapshot on reload failure. `valid_until`
-  is the next expiry boundary. Shortly before an individual record expires
+  is the next expiry boundary. The separate `max_age_until` Unix timestamp
+  is the latest time the current publication can be used. Monitor
+  `rirrd_rpki_next_expiry_timestamp_seconds` and
+  `rirrd_rpki_max_age_timestamp_seconds` for those two deadlines. The
+  `rirrd_rpki_synced_repositories` and `rirrd_rpki_total_repositories`
+  gauges are absent if the export lacks repository health data.
+  Shortly before an individual record expires
   the daemon prepares a second view containing the surviving records. Allow
   memory for both indexes. Readers switch at the deadline, even if the export
   on disk is damaged. A replacement publication cancels the old prepared view.

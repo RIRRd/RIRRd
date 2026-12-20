@@ -62,11 +62,10 @@
     if (!metadata) return;
     const value = el('lookup').value.trim();
     if (!value) { el('lookup').focus(); return; }
-    queryController?.abort('user');
     el('query-kind').value = 'object';
     el('query-source').value = '';
-    el('query-value').value = /^[0-9]+$/.test(value) ? 'AS' + value : value;
-    updateCommand();
+    el('query-value').value = value;
+    queryChanged();
     location.hash = 'query';
     el('query-form').requestSubmit();
     requestAnimationFrame(() => el('query-value').focus({preventScroll:true}));
@@ -389,11 +388,17 @@
       if (!match || new TextEncoder().encode(value).length > 512 || !classes.includes(match[1].toLowerCase())) throw new Error('Choose a supported object class and key.');
       return '!m' + match[1].toLowerCase() + ',' + match[2];
     }
-    if (!value || value.length > 256 || !/^[a-z0-9][a-z0-9:._/ -]*$/i.test(value)) throw new Error('Enter an ASN, AS-set, IP address, prefix or object key.');
-    if (kind === 'origin') { if (!/^AS\d+$/i.test(value) || Number(value.slice(2)) > 4294967295) throw new Error('Enter an ASN such as ' + sampleASN() + '.'); return (family === '6' ? '!6' : '!g') + value; }
+    const ipv6 = ['object', 'covering', 'more'].includes(kind) && /^(?:[a-f0-9]+:|::)[a-f0-9:.]*(?:\/\d{1,3})?$/i.test(value);
+    if (value.length > 256 || (!ipv6 && !/^[a-z0-9][a-z0-9:._/ -]*$/i.test(value))) throw new Error('Enter an ASN, AS-set, IP address, prefix or object key.');
+    const asn = /^(?:AS)?(\d+)$/i.exec(value);
+    if (kind === 'origin' || (kind === 'object' && asn)) {
+      if (!asn || Number(asn[1]) > 4294967295) throw new Error('Enter an ASN such as ' + sampleASN() + '.');
+      const prefix = kind === 'object' ? '' : family === '6' ? '!6' : '!g';
+      return prefix + 'AS' + Number(asn[1]);
+    }
     if (kind === 'recursive' || kind === 'members') return '!i' + value + (kind === 'recursive' ? ',1' : '');
     if (kind === 'set') return (family === '6' ? '!a6' : '!a4') + value;
-    const isIP = /^(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?$/.test(value) || (value.includes(':') && /^[a-f0-9:]+(?:\/\d{1,3})?$/i.test(value));
+    const isIP = ipv6 || /^(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?$/.test(value);
     if (!isIP) { if (kind !== 'object') throw new Error('Enter an IP address or prefix.'); return value; }
     const prefix = value.includes('/') ? value : value + (value.includes(':') ? '/128' : '/32');
     return (kind === 'more' ? '-M ' : kind === 'covering' || !value.includes('/') ? '-L ' : '-x ') + prefix;
@@ -431,6 +436,22 @@
     el('copy-result').disabled = true; el('download-result').disabled = true;
     text('copy-result', 'Copy results'); text('result-count', '');
     text('result-preview-note', ''); el('result-preview-note').hidden = true;
+  }
+  function finishQuery() {
+    queryController = null;
+    el('query-submit').disabled = !metadata;
+    el('query-cancel').hidden = true;
+    el('query-cancel').disabled = true;
+  }
+  function queryChanged() {
+    // Detach the old request before its abort handler or response can update this scope.
+    const previous = queryController;
+    finishQuery();
+    previous?.abort();
+    clearResult();
+    text('query-result', 'No query submitted.');
+    text('query-status', 'Run the query to see results for this selection.');
+    updateCommand();
   }
   async function receiveResult(response, list, signal) {
     let received = 0, items = 0, inside = false, preview = '', yielded = 0;
@@ -503,6 +524,7 @@
     text('query-status', setQuery ? 'Querying… Large set queries have a two-minute time limit. You can cancel.' : 'Querying… You can cancel.');
     try {
       const q = queryText(), source = el('query-source').value; updateCommand(); const response = await fetch(requestPath(q), {cache: 'no-store', signal: controller.signal});
+      if (queryController !== controller) return;
       if (!response.ok) throw new Error(httpFailure(response.status));
       const list = ['origin', 'set', 'members', 'recursive'].includes(kind);
       const result = await receiveResult(response, list, controller.signal);
@@ -524,14 +546,14 @@
       controller.abort(controller.signal.reason); clearResult(); text('query-result', 'No usable response was returned.');
       text('query-status', controller.signal.reason === 'user' ? 'Query cancelled. No partial result was retained.' : controller.signal.reason === 'timeout' ? 'The query timed out. No partial result was retained; use the equivalent HTTP command or a narrower query.' : error.name === 'AbortError' ? 'The query was interrupted. No partial result was retained.' : error.message);
     }
-    finally { clearTimeout(timeout); if (queryController === controller) { el('query-submit').disabled = false; el('query-cancel').hidden = true; el('query-cancel').disabled = true; } }
+    finally { clearTimeout(timeout); if (queryController === controller) finishQuery(); }
   }
   function task(name, run = false) {
     const origin = name.startsWith('origin'), set = name.startsWith('set');
     el('query-kind').value = origin ? 'origin' : set ? 'set' : name === 'recursive' ? 'recursive' : 'object';
     el('query-family').value = name.endsWith('6') ? '6' : '4';
     el('query-value').value = set || name === 'recursive' ? sampleSet() : sampleASN();
-    el('query-source').value = ''; updateCommand(); location.hash = 'query';
+    el('query-source').value = ''; queryChanged(); location.hash = 'query';
     if (run) el('query-form').requestSubmit(); else el('query-value').focus();
   }
   async function copy(value, button) {
@@ -631,7 +653,7 @@
   window.addEventListener('hashchange', page);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   document.querySelectorAll('[data-task]').forEach(button => button.addEventListener('click', () => task(button.dataset.task)));
-  ['query-value', 'query-kind', 'query-source', 'query-family'].forEach(id => el(id).addEventListener(id === 'query-value' ? 'input' : 'change', updateCommand));
+  ['query-value', 'query-kind', 'query-source', 'query-family'].forEach(id => el(id).addEventListener(id === 'query-value' ? 'input' : 'change', queryChanged));
   function renderRepositoryHealth(health) {
     const details = el('rpki-sync'), rows = el('rpki-sync-rows');
     rows.replaceChildren();
@@ -960,7 +982,7 @@
   el('copy-result').addEventListener('click', copyResult); el('copy-command').addEventListener('click', event => copy(command, event.currentTarget));
   el('download-result').addEventListener('click', downloadResult);
   el('query-cancel').addEventListener('click', () => queryController?.abort('user'));
-  window.addEventListener('pagehide', () => { queryController?.abort('user'); clearResult(); });
+  window.addEventListener('pagehide', queryChanged);
   el('source-search').addEventListener('input', renderSources); el('source-detail').addEventListener('change', renderDetail);
   ['browse-source', 'browse-class'].forEach(id => el(id).addEventListener('change', () => { cursor = null; el('browse-next').disabled = true; el('browse-results').replaceChildren(); text('browse-status', 'Choose Browse to load this selection.'); }));
   el('browse-form').addEventListener('submit', event => { event.preventDefault(); cursor = null; browse(); }); el('browse-next').addEventListener('click', () => browse(true));

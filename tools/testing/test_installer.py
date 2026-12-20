@@ -12,13 +12,16 @@ ROOT=Path(__file__).resolve().parents[2]
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux release installer')
 class Installer(unittest.TestCase):
-    def run_installer(self,arch,format,manifest='valid',version=None):
+    def run_installer(self,arch,format,manifest='valid',version=None,destination=None):
         selected=version or tomllib.loads((ROOT/'Cargo.toml').read_text())['package']['version']
         base,_,beta=selected.partition('-')
         deb_version=f'{base}.{beta}' if beta else base
         rpm_release=f'0.1.{beta}' if beta else '1'
         with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp);bin_dir=root/'bin';bin_dir.mkdir();output=root/'out'
+            root=Path(temp);bin_dir=root/'bin';bin_dir.mkdir()
+            if destination is None:
+                destination = str(root / 'out')
+            output = root / destination
             archive=f'rust-irrd_{deb_version}-1_{"amd64" if arch=="x86_64" else "arm64"}.deb' if format=='deb' else f'rust-irrd-{base}-{rpm_release}.{arch}.rpm'
             content=b'isolated synthetic package';digest=hashlib.sha256(content).hexdigest()
             text=f'{digest}  ./{archive}\n'
@@ -50,9 +53,9 @@ if os.environ['PROOF_FAILURE']=='bad-archive-proof' and name!='SHA256SUMS':sys.e
 """)
             for path in bin_dir.iterdir():path.chmod(0o755)
             env={**os.environ,'PATH':str(bin_dir)+os.pathsep+os.environ['PATH'],'INSTALL_FIXTURE':str(root),'INSTALL_VERSION':selected,'PROOF_FAILURE':manifest}
-            command=['bash',str(ROOT/'tools/install.sh'),'--format',format,'--download-only',str(output)]
+            command=['bash',str(ROOT/'tools/install.sh'),'--format',format,'--download-only',destination]
             if version:command+=['--version',version]
-            result=subprocess.run(command,env=env,text=True,capture_output=True,timeout=10)
+            result=subprocess.run(command,cwd=root,env=env,text=True,capture_output=True,timeout=10)
             if manifest=='valid' and arch in ['x86_64','aarch64']:
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual((output/archive).read_bytes(),content)
@@ -62,7 +65,7 @@ if os.environ['PROOF_FAILURE']=='bad-archive-proof' and name!='SHA256SUMS':sys.e
                     self.assertTrue((output/'provenance.sigstore.json').is_file())
                 else:
                     self.assertFalse((root/'verified').exists())
-                again=subprocess.run(command,env=env,text=True,capture_output=True,timeout=10)
+                again=subprocess.run(command,cwd=root,env=env,text=True,capture_output=True,timeout=10)
                 self.assertNotEqual(again.returncode,0)
             else:
                 self.assertNotEqual(result.returncode,0)
@@ -85,6 +88,22 @@ if os.environ['PROOF_FAILURE']=='bad-archive-proof' and name!='SHA256SUMS':sys.e
                                         env={'PATH': '/nonexistent'}, text=True, capture_output=True, timeout=5)
                 self.assertNotEqual(result.returncode,0)
                 self.assertIn('Select an explicit',result.stderr)
+
+    def test_download_only_rejects_missing_directory_before_external_commands(self):
+        for args in ([], [''], [' \t'], ['--format'], ['-h'], ['--download-only', 'out'],
+                     ['out', '--download-only', '']):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    ['/bin/bash', str(ROOT / 'tools/install.sh'), '--download-only', *args],
+                    env={'PATH': '/nonexistent'}, text=True, capture_output=True, timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Expected a directory' if args else 'Missing option value', result.stderr)
+
+    def test_download_only_relative_directories(self):
+        for destination in ('verified packages/linux', './-packages'):
+            with self.subTest(destination=destination):
+                self.run_installer('x86_64', 'deb', destination=destination)
 
     def test_explicit_older_release(self):self.run_installer('x86_64','deb',version='0.1.0-beta.2')
     def test_checksum_mismatch(self):self.run_installer('x86_64','deb','corrupt')

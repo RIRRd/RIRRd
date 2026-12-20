@@ -1,7 +1,7 @@
 # Private signed package rehearsal
 
 Run this check on a native Linux x86-64 or ARM64 runner with Docker. It
-compares the [published v0.1.0](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.0)
+compares the [published v0.1.1](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.1)
 against the local candidate from `Cargo.toml`. Use a separate run on each architecture.
 The driver chooses `amd64` and `x86_64` or `arm64` and `aarch64` from the host,
 requests the matching Linux image platform and checks both package headers.
@@ -49,17 +49,17 @@ python3 -B deploy/packages/rehearsal/run.py \
   --fedora-image rirrd-rehearsal-fedora:43
 ```
 
-By default the host downloads the public v0.1.0 release metadata, checksum
+By default the host downloads the public v0.1.1 release metadata, checksum
 manifest, `provenance.sigstore.json` and two native packages over HTTPS. Use `--previous-dir DIRECTORY`
 to supply those files offline. Save the response from the
-[release API](https://api.github.com/repos/RIRRd/RIRRd/releases/tags/v0.1.0)
+[release API](https://api.github.com/repos/RIRRd/RIRRd/releases/tags/v0.1.1)
 as `release.json` and preserve the downloaded asset names.
 
-The driver pins SHA-256 for the v0.1.0 manifest and provenance bundle,
+The driver pins SHA-256 for the v0.1.1 manifest and provenance bundle,
 checks the release channel, published filenames and server digests and
 verifies both downloaded archives. The native package workflow also verifies
 the GitHub attestations for the prior manifest and archives against tag
-`v0.1.0` and commit `4373f86f50913e3c8a83ab7318ae6d672ffaba38`
+`v0.1.1` and commit `2e0a9f0e4a521c7791a11a116bf13bbf183a9ccc`
 before entering the offline lab.
 
 The local candidate gets
@@ -81,7 +81,7 @@ the registry after shutdown.
 
 During upgrade the lab preserves a real operator configuration change, the
 service UID/GID and exact offline database bytes. It imports an extra IPv6
-route with the candidate, downgrades to the published v0.1.0 and verifies both
+route with the candidate, downgrades to the published v0.1.1 and verifies both
 registrations with the old binary. Finally it restores the original database
 copy and verifies the original single registration. A passing run exits zero
 and prints a rollback confirmation for each package format.

@@ -1,6 +1,6 @@
 [package]
 name = "rust-irrd"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 description = "A lightweight Rust Internet Routing Registry daemon"
