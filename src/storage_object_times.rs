@@ -2,9 +2,9 @@
 //! RPSL attributes, file mtimes or the time of a query or schema upgrade.
 use super::*;
 
-pub(super) const TABLE: TableDefinition<Identity<'static>, u64> =
+pub(super) const TABLE: TableDefinition<IdentityKey, u64> =
     TableDefinition::new("object_updated_us_v1");
-type ReadTimes = redb::ReadOnlyTable<Identity<'static>, u64>;
+type ReadTimes = redb::ReadOnlyTable<IdentityKey, u64>;
 
 pub(super) fn read(transaction: &ReadTransaction) -> Result<Option<ReadTimes>> {
     match transaction.open_table(TABLE) {
@@ -37,7 +37,7 @@ fn now() -> Result<u64> {
 /// a mirror cursor update or an empty reconciliation cannot create it.
 pub(super) struct Writer<'a> {
     transaction: &'a WriteTransaction,
-    table: Option<Table<'a, Identity<'static>, u64>>,
+    table: Option<Table<'a, IdentityKey, u64>>,
 }
 
 impl<'a> Writer<'a> {
@@ -48,7 +48,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn table(&mut self) -> Result<&mut Table<'a, Identity<'static>, u64>> {
+    fn table(&mut self) -> Result<&mut Table<'a, IdentityKey, u64>> {
         if self.table.is_none() {
             self.table = Some(self.transaction.open_table(TABLE)?);
         }

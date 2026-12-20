@@ -1,6 +1,6 @@
 //! Isolated parser/stream microbenchmark: no database, listener or network access.
 #![allow(dead_code, unused_imports)]
-#[path = "../../../src/import.rs"]
+#[path = "../../../src/import/reader.rs"]
 mod import;
 #[path = "../../../src/rpsl.rs"]
 mod rpsl;

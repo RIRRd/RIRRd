@@ -7,7 +7,7 @@ use std::{
     future::Future,
     net::IpAddr,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -280,7 +280,7 @@ impl ParsedDocuments {
 }
 
 #[derive(Default, Clone)]
-struct ParsedQueries(Arc<Mutex<ParsedDocuments>>);
+struct ParsedQueries(Arc<RwLock<ParsedDocuments>>);
 
 #[derive(Clone, Copy)]
 enum Output {
@@ -1000,19 +1000,32 @@ fn source_names(
 async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<FieldValue<'_>>> {
     let lookup = ctx.data::<Lookup>()?;
     let keys = list_filter(&ctx, "rpslPk")?;
-    let mut filters = Vec::new();
-    for &(argument, field) in INVERSE_FILTERS {
-        if let Some(values) = list_filter(&ctx, argument)? {
-            let mut seen = HashSet::new();
-            let values = values
-                .into_iter()
-                .map(|value| value.to_uppercase())
-                .filter(|value| seen.insert(value.clone()))
-                .collect();
-            filters.push(InverseFilter { field, values });
+    // The exact-key path has no inverse or extended filters to decode.
+    // An explicit limit, trace flag or any other argument (even null)
+    // still goes through the full parser. Both paths share the resolver.
+    let key_only = keys.is_some()
+        && ctx
+            .args
+            .keys()
+            .all(|arg| matches!(arg.as_str(), "rpslPk" | "sources" | "objectClass"));
+    let (filters, options, limit) = if key_only {
+        (Vec::new(), Default::default(), MAX_RECORDS)
+    } else {
+        let mut filters = Vec::new();
+        for &(argument, field) in INVERSE_FILTERS {
+            if let Some(values) = list_filter(&ctx, argument)? {
+                let mut seen = HashSet::new();
+                let values = values
+                    .into_iter()
+                    .map(|value| value.to_uppercase())
+                    .filter(|value| seen.insert(value.clone()))
+                    .collect();
+                filters.push(InverseFilter { field, values });
+            }
         }
-    }
-    let (options, limit) = filters::parse(&ctx, keys.is_some() || !filters.is_empty())?;
+        let (options, limit) = filters::parse(&ctx, keys.is_some() || !filters.is_empty())?;
+        (filters, options, limit)
+    };
     let extended = options.active() || (keys.is_none() && filters.is_empty());
     let classes = list_filter(&ctx, "objectClass")?;
     let sources = source_filter(&ctx, &lookup.sources)?;
@@ -1183,7 +1196,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
         // serialize clients, and contention just skips this optimization.
         let cache = &ctx.data_unchecked::<ParsedQueries>().0;
         let cached = cache
-            .try_lock()
+            .try_read()
             .ok()
             .and_then(|cache| cache.documents.get(shape.key.as_ref()).cloned());
         if let Some(document) = cached.and_then(|template| template.bind(&shape.literals)) {
@@ -1191,7 +1204,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
         }
         let document = next.run(ctx, query, variables).await?;
         if let Some(template) = ParsedTemplate::new(&document, &shape.literals)
-            && let Ok(mut cache) = cache.try_lock()
+            && let Ok(mut cache) = cache.try_write()
         {
             cache.insert(&shape.key, template);
         }
@@ -2963,7 +2976,7 @@ mod tests {
             .await;
         assert!(first.errors.is_empty(), "{:?}", first.errors);
         assert!(first.data.to_string().contains("before"));
-        assert!(cache.0.lock().unwrap().documents.contains_key(query));
+        assert!(cache.0.read().unwrap().documents.contains_key(query));
         let second = schema
             .execute(request(json!(["AS64497"]), json!(["TEST"])))
             .await;
@@ -2999,7 +3012,7 @@ mod tests {
         assert!(!denied.errors.is_empty());
         assert!(!denied.data.to_string().contains("before"));
         assert!(!denied.data.to_string().contains("hidden"));
-        assert_eq!(cache.0.lock().unwrap().documents.len(), 2);
+        assert_eq!(cache.0.read().unwrap().documents.len(), 2);
         let writer = store.clone();
         spawn_blocking(move || {
             writer.replace_source(

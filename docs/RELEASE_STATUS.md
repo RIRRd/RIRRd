@@ -1,6 +1,6 @@
-# RIRRd 0.1.2
+# RIRRd 0.1.3
 
-[Install and verify the release](releases/v0.1.2.md#download-and-verify) or
+[Install and verify the release](releases/v0.1.3.md#download-and-verify) or
 [run a local registry](operations/GETTING_STARTED.md). The MIT licence applies
 to the RIRRd source. Linux packages include the dependency notices.
 

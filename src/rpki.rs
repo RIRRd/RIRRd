@@ -700,18 +700,56 @@ fn lock_cache(path: &Path) -> Result<(File, Option<File>)> {
     Ok((directory, legacy))
 }
 
-// A newly worse network outcome can be transient. Avoid another full
-// validation for persistent outages or when the current view is near expiry.
+#[cfg(any(test, target_os = "linux"))]
+const MIN_RETRY_SECS: u64 = 90;
+
+// A newly worse network outcome can be transient. A single expiring row
+// need not block a retry if the old publication will retain enough coverage.
 #[cfg(any(test, target_os = "linux"))]
 fn retry_budget(
-    remaining: Duration,
-    previous: Option<(u64, i64)>,
+    previous: Option<&Snapshot>,
+    reload_seconds: u32,
     failures: u64,
+    mut clock: impl FnMut() -> (i64, Duration),
 ) -> Option<Duration> {
-    let (baseline, seconds_until_expiry) = previous?;
-    let available = remaining.as_secs().min(300);
-    (failures > baseline && available >= 90 && seconds_until_expiry > available as i64 + 120)
-        .then_some(Duration::from_secs(available))
+    let old = previous?;
+    if failures <= old.unsynced_repositories? {
+        return None;
+    }
+    let (instant, remaining) = clock();
+    let mut available = remaining.as_secs().min(300);
+    if available < MIN_RETRY_SECS || old.expires <= instant {
+        return None;
+    }
+    let deadline = instant.checked_add(available as i64)?;
+    let horizon = deadline.checked_add((i64::from(reload_seconds) + 5).max(120))?;
+    if old.max_age_until <= horizon {
+        return None;
+    }
+    if old.expires <= horizon {
+        // Only project on a regression near a record expiry. Do not publish
+        // this projection or retain it while the validator worker runs.
+        // Count survivors directly. Rebuilding the prefix and origin indexes
+        // for this check would temporarily duplicate the entire publication.
+        let mut totals = vec![0usize; old.anchors.len()];
+        for bucket in old.by_family.iter().flatten() {
+            for row in &bucket.rows {
+                if row.4 > horizon {
+                    totals[row.3 as usize] += 1;
+                }
+            }
+        }
+        let vrps = totals.iter().sum();
+        let counts = old.anchors.iter().cloned().zip(totals).collect();
+        check_coverage(old, vrps, &counts).ok()?;
+        // Projection costs time. Preserve both the worker timeout and the
+        // reserve after the retry, including when the wall clock advances.
+        let (after, remaining) = clock();
+        available = available
+            .min(remaining.as_secs())
+            .min(u64::try_from(deadline.checked_sub(after)?).ok()?);
+    }
+    (available >= MIN_RETRY_SECS).then_some(Duration::from_secs(available))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -730,23 +768,24 @@ fn validate_repositories(cfg: &Config) -> Result<Publication> {
         .cache_dir
         .as_ref()
         .context("missing RPKI cache directory")?;
+    let timeout = Duration::from_secs(cfg.validator_timeout_seconds.into());
     let started = std::time::Instant::now();
-    let run = collector::collect(
-        tal_dir,
-        cache_dir,
-        cfg,
-        Duration::from_secs(cfg.validator_timeout_seconds.into()),
-    )?;
+    let run = collector::collect(tal_dir, cache_dir, cfg, timeout)?;
     let tals = run.counts.len();
     let first_failures = run.repositories.total - run.repositories.synced;
     let mut retry = "not_requested";
-    if cfg.retry_on_sync_regression && first_failures != 0 {
-        let previous = read_snapshot(cfg)
-            .ok()
-            .and_then(|snapshot| Some((snapshot.unsynced_repositories?, snapshot.expires - now())));
-        let remaining = Duration::from_secs(u64::from(cfg.validator_timeout_seconds))
-            .saturating_sub(started.elapsed());
-        if let Some(budget) = retry_budget(remaining, previous, first_failures) {
+    let remaining = || timeout.saturating_sub(started.elapsed());
+    if cfg.retry_on_sync_regression
+        && first_failures != 0
+        && remaining().as_secs() >= MIN_RETRY_SECS
+    {
+        let budget = retry_budget(
+            read_snapshot(cfg).ok().as_ref(),
+            cfg.reload_seconds,
+            first_failures,
+            || (now(), remaining()),
+        );
+        if let Some(budget) = budget {
             retry = "no_improvement";
             // Independent complete publications only. No blending of payloads
             // across validation passes. The normal thresholds still apply.
@@ -848,14 +887,18 @@ fn lock(path: &Path) -> Result<File> {
 
 fn check_replacement(old: &Snapshot, new: &Snapshot) -> Result<()> {
     ensure!(new.built >= old.built, "refusing older RPKI publication");
+    check_coverage(old, new.vrps, &new.counts)
+}
+
+fn check_coverage(old: &Snapshot, vrps: usize, counts: &BTreeMap<String, usize>) -> Result<()> {
     ensure!(
-        new.vrps * 100 >= old.vrps * 80,
+        vrps * 100 >= old.vrps * 80,
         "RPKI publication lost more than 20% of VRPs"
     );
     for (name, count) in &old.counts {
         if !name.is_empty() && name != export::LOCAL {
             ensure!(
-                new.counts.get(name).copied().unwrap_or_default() * 2 >= *count,
+                counts.get(name).copied().unwrap_or_default() * 2 >= *count,
                 "RPKI trust anchor lost more than half of its VRPs"
             );
         }
@@ -1396,23 +1439,96 @@ mod tests {
         Ok(())
     }
 
+    // Two VRPs from a small trust anchor and eight from a large one.
+    fn retry_view(age: u32, expiring: &[usize]) -> Result<Snapshot> {
+        let roas: Vec<_> = (0..10)
+            .map(|i| {
+                json!({
+                    "prefix":format!("192.0.2.{i}/32"), "asn":64496, "maxLength":32,
+                    "ta":if i < 2 { "small" } else { "large" },
+                    "expires":if expiring.contains(&i) { 1100 } else { 2000 }
+                })
+            })
+            .collect();
+        let data = json!({"metadata":{"generated":1000}, "roas":roas}).to_string();
+        let mut old = Snapshot::build(load_export(data.as_bytes(), None, 1001)?, age)?;
+        old.unsynced_repositories = Some(5);
+        Ok(old)
+    }
+
     #[test]
-    fn retry_is_bounded_and_never_hides_lost_repositories() {
-        let remaining = Duration::from_secs(800);
+    fn retry_is_bounded_and_never_hides_lost_repositories() -> Result<()> {
+        let mut old = retry_view(900, &[])?;
+        let clock = || (1000, Duration::from_secs(800));
         assert_eq!(
-            retry_budget(remaining, Some((5, 601)), 6),
+            retry_budget(Some(&old), 60, 6, clock),
             Some(Duration::from_secs(300))
         );
-        assert_eq!(retry_budget(remaining, None, 6), None);
-        assert_eq!(retry_budget(remaining, Some((6, 601)), 6), None);
-        assert_eq!(retry_budget(remaining, Some((5, 420)), 6), None);
+        // Leave at least a full reload cycle plus five seconds for slow readers.
+        assert_eq!(retry_budget(Some(&old), 595, 6, clock), None);
         assert_eq!(
-            retry_budget(Duration::from_secs(89), Some((5, 601)), 6),
+            retry_budget(Some(&old), 594, 6, clock),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(retry_budget(None, 60, 6, clock), None);
+        assert_eq!(retry_budget(Some(&old), 60, 5, clock), None);
+        assert_eq!(retry_budget(Some(&old), 60, 4, clock), None);
+        assert_eq!(
+            retry_budget(Some(&old), 60, 6, || (1000, Duration::from_secs(89))),
             None
         );
+        old.unsynced_repositories = None;
+        assert_eq!(retry_budget(Some(&old), 60, 6, clock), None);
         assert!(!coverage_improved((127, 6), (126, 5)));
         assert!(!coverage_improved((127, 6), (128, 6)));
         assert!(coverage_improved((127, 6), (127, 5)));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_projects_coverage_through_the_reserve() -> Result<()> {
+        let clock = || (1000, Duration::from_secs(800));
+        let budget = |age, expiring: &[usize]| -> Result<_> {
+            Ok(retry_budget(
+                Some(&retry_view(age, expiring)?),
+                60,
+                6,
+                clock,
+            ))
+        };
+        let full = Some(Duration::from_secs(300));
+        assert_eq!(budget(421, &[0])?, full);
+        assert_eq!(budget(421, &[0, 2])?, full); // 80% overall and half of small.
+        assert_eq!(budget(421, &[0, 1])?, None); // All of small lost.
+        assert_eq!(budget(421, &[2, 3, 4])?, None); // 70% overall.
+        assert_eq!(budget(421, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])?, None);
+        assert_eq!(budget(420, &[0])?, None); // Publication ages out at the horizon.
+        let old = retry_view(900, &[0, 1])?;
+        // These rows remain through a 90-second retry but expire in the reserve.
+        assert_eq!(
+            retry_budget(Some(&old), 60, 6, || (1000, Duration::from_secs(90))),
+            None
+        );
+        let old = retry_view(900, &[0])?;
+        assert_eq!(retry_budget(Some(&old), 60, 6, || (1100, clock().1)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_deducts_projection_cost_from_both_deadlines() -> Result<()> {
+        let old = retry_view(900, &[0])?;
+        let budget = |after, remaining| {
+            let mut samples = [(1000, 180), (after, remaining)].into_iter();
+            retry_budget(Some(&old), 60, 6, || {
+                let (instant, seconds) = samples.next().unwrap();
+                (instant, Duration::from_secs(seconds))
+            })
+        };
+        assert_eq!(budget(1001, 170), Some(Duration::from_secs(170)));
+        assert_eq!(budget(1090, 179), Some(Duration::from_secs(90)));
+        assert_eq!(budget(1091, 179), None);
+        assert_eq!(budget(1000, 89), None);
+        Ok(())
     }
 
     #[test]

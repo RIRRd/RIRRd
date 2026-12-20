@@ -1,6 +1,14 @@
 # Changelog
 
-[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.2](https://github.com/RIRRd/RIRRd/compare/v0.1.2...dev)
+[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.3](https://github.com/RIRRd/RIRRd/compare/v0.1.3...dev)
+
+## [0.1.3](docs/releases/v0.1.3.md) · 20 December 2026
+
+- Snapshot imports prepare lookup attributes alongside parsing and batch class counts in the same transaction. Index comparisons preserve existing string ordering without repeatedly decoding keys. The standalone benchmark uses the production reader again.
+- Exact GraphQL lookups skip unused filters and concurrent requests can read cached documents in parallel.
+- Small cached WHOIS set expansions can reply directly when the registry revision matches. Filtered requests and busy caches use the normal query worker.
+- A temporary drop in RPKI repository coverage can trigger a bounded retry even when individual records are expiring. The validator checks how many authorizations will still be valid overall and for each trust anchor.
+- The dashboard shows the next RPKI record expiry separately from the publication age limit and identifies locally verified archive restores.
 
 ## [0.1.2](docs/releases/v0.1.2.md) · 20 December 2026
 

@@ -4,7 +4,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     cmp::Ordering,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::Write,
     net::{Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
@@ -30,7 +30,7 @@ use crate::{
     nrtm4_records::Record as Nrtm4Record,
     nrtm4_state::CommittedState,
     route_policy::RoutePolicy,
-    rpsl::{Object, lookup_attributes},
+    rpsl::{Object, lookup::LookupAttributes, lookup_attributes},
 };
 
 #[path = "storage_accounts.rs"]
@@ -94,27 +94,26 @@ enum Submission<'a> {
 mod queries;
 pub(crate) use queries::{InverseFilter, QueryScanLimit};
 
+#[path = "storage_index_text.rs"]
+mod index_text;
+use index_text::IndexText;
+
 type Identity<'a> = (&'a str, &'a str, &'a str);
-type ExactKey = (&'static str, &'static str);
+type IdentityKey = (IndexText, IndexText, IndexText);
+type ExactKey = (IndexText, IndexText);
 type PrefixKey<'a> = (&'a str, &'a str, u128, u8, u32);
 type RangeCoverKey<'a> = (&'a str, u32, u8, u32, &'a str);
-type InverseKey = (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-);
+type InverseKey = (IndexText, IndexText, IndexText, IndexText, IndexText);
 type JournalKey = (&'static str, u64);
 type JournalValue = (bool, &'static str, &'static str, &'static str);
-type ObjectWriteTable<'txn> = Table<'txn, Identity<'static>, &'static str>;
+type ObjectWriteTable<'txn> = Table<'txn, IdentityKey, &'static str>;
 type AuditValue = (u64, &'static str, &'static str, &'static str);
 
 // Identity is (source, class, key). The exact index maps (source, key) to classes.
-const OBJECTS: TableDefinition<Identity<'static>, &str> = TableDefinition::new("objects_v1");
+const OBJECTS: TableDefinition<IdentityKey, &str> = TableDefinition::new("objects_v1");
 const EXACT: MultimapTableDefinition<ExactKey, &str> = MultimapTableDefinition::new("exact_v1");
 // The origin index maps (source, class, origin) to distinct canonical prefixes.
-const ORIGINS: MultimapTableDefinition<Identity<'static>, &str> =
+const ORIGINS: MultimapTableDefinition<IdentityKey, &str> =
     MultimapTableDefinition::new("origins_v1");
 // Per-source order by network address permits one range scan for all descendants.
 const PREFIXES: TableDefinition<PrefixKey<'static>, ()> = TableDefinition::new("route_prefixes_v1");
@@ -150,7 +149,7 @@ pub struct ReconcileReport {
     pub unchanged: u64,
 }
 
-type ObjectReader = redb::ReadOnlyTable<Identity<'static>, &'static str>;
+type ObjectReader = redb::ReadOnlyTable<IdentityKey, &'static str>;
 
 #[derive(Clone)]
 struct SharedRead {
@@ -200,9 +199,14 @@ impl QueryView {
 
 #[derive(Clone)]
 pub(crate) struct QueryControl {
+    state: Arc<QueryState>,
+}
+
+// The guard, resolver and worker share a single allocation and lifetime.
+struct QueryState {
     deadline: Instant,
-    cancelled: Arc<AtomicBool>,
-    heavy: Arc<std::sync::Mutex<Option<Arc<HeavyQueryLease>>>>,
+    cancelled: AtomicBool,
+    heavy: std::sync::Mutex<Option<Arc<HeavyQueryLease>>>,
 }
 
 thread_local! {
@@ -212,7 +216,7 @@ thread_local! {
 pub(crate) struct CancelQuery(QueryControl);
 impl Drop for CancelQuery {
     fn drop(&mut self) {
-        self.0.cancelled.store(true, AtomicOrdering::Relaxed);
+        self.0.state.cancelled.store(true, AtomicOrdering::Relaxed);
     }
 }
 
@@ -228,9 +232,11 @@ impl std::error::Error for QueryDeadlineExceeded {}
 impl QueryControl {
     pub(crate) fn new(timeout: Duration) -> Self {
         Self {
-            deadline: Instant::now() + timeout,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            heavy: Arc::new(std::sync::Mutex::new(None)),
+            state: Arc::new(QueryState {
+                deadline: Instant::now() + timeout,
+                cancelled: AtomicBool::new(false),
+                heavy: std::sync::Mutex::new(None),
+            }),
         }
     }
 
@@ -275,7 +281,7 @@ pub(crate) fn acquire_heavy_query() -> Result<Arc<HeavyQueryLease>> {
         let active = active.borrow();
         let mut held = active
             .as_ref()
-            .map(|control| control.heavy.lock().expect("query lease"));
+            .map(|control| control.state.heavy.lock().expect("query lease"));
         if let Some(lease) = held.as_ref().and_then(|guard| guard.as_ref()) {
             return Ok(lease.clone());
         }
@@ -299,13 +305,42 @@ pub(crate) fn check_query_deadline() -> Result<()> {
     QUERY_CONTROL.with(|active| {
         if let Some(control) = active.borrow().as_ref() {
             ensure!(
-                !control.cancelled.load(AtomicOrdering::Relaxed)
-                    && Instant::now() < control.deadline,
+                !control.state.cancelled.load(AtomicOrdering::Relaxed)
+                    && Instant::now() < control.state.deadline,
                 QueryDeadlineExceeded
             );
         }
         Ok(())
     })
+}
+
+/// Keep the derived fields paired with their original bytes. Only the
+/// snapshot producer prepares records; other callers extract on the writer.
+pub(crate) struct SnapshotRecord {
+    object: Object,
+    attributes: Option<LookupAttributes>,
+}
+
+impl From<Object> for SnapshotRecord {
+    fn from(object: Object) -> Self {
+        Self {
+            object,
+            attributes: None,
+        }
+    }
+}
+
+impl SnapshotRecord {
+    pub(crate) fn prepare(object: Object) -> Result<Self> {
+        // Large sets can expand into many allocated member values. Never
+        // prepare those concurrently with another large record on the writer.
+        let attributes = if object.text.len() <= 16 * 1024 {
+            Some(object.lookup_attributes().map_err(anyhow::Error::msg)?)
+        } else {
+            None
+        };
+        Ok(Self { object, attributes })
+    }
 }
 
 enum SourceReplacement {
@@ -957,6 +992,14 @@ impl Store {
         self.replace_source_mode(source, objects, SourceReplacement::Mirror)
     }
 
+    pub(crate) fn replace_prepared_source(
+        &self,
+        source: &str,
+        objects: impl IntoIterator<Item = Result<SnapshotRecord>>,
+    ) -> Result<u64> {
+        self.replace_source_mode(source, objects, SourceReplacement::Mirror)
+    }
+
     /// Provision or rebase an authoritative publication, using an empty input
     /// to purge. A serial floor can recover from an older backup without
     /// reusing serials that clients may have seen.
@@ -973,10 +1016,10 @@ impl Store {
         )
     }
 
-    fn replace_source_mode(
+    fn replace_source_mode<T: Into<SnapshotRecord>>(
         &self,
         source: &str,
-        objects: impl IntoIterator<Item = Result<Object>>,
+        objects: impl IntoIterator<Item = Result<T>>,
         mode: SourceReplacement,
     ) -> Result<u64> {
         let source = canonical_source(source)?;
@@ -1022,17 +1065,26 @@ impl Store {
 
             suspension::check_rebase(&write, &source)?;
             clear_source_objects(&mut records, &mut indexes, &source, || true)?;
+            // Only replacement has an insert-only phase. Flush counts before
+            // publishing, in the same transaction as every object and index.
+            let mut counts = HashMap::<String, u64>::new();
             for object in objects {
-                let object = object?;
+                let SnapshotRecord { object, attributes } = object?.into();
                 if matches!(mode, SourceReplacement::Authoritative { .. })
                     && object.class == "key-cert"
                 {
                     key_lifecycle::check_existing(&write, &object)?;
                 }
-                skipped_lookup_values +=
-                    insert_snapshot_object(&mut records, &mut indexes, &source, &object)?;
+                insert_snapshot_record(&mut records, &source, &object)?;
+                skipped_lookup_values += indexes.insert_fields(&object, attributes)?;
+                let pending = counts.entry(object.class).or_default();
+                *pending = pending.checked_add(1).context("object count overflow")?;
+                if counts.len() >= 32 {
+                    indexes.flush_counts(&source, &mut counts)?;
+                }
                 count += 1;
             }
+            indexes.flush_counts(&source, &mut counts)?;
             set_changes = indexes.changes;
         }
         self.commit_source_write(&source, write, set_changes)?;
@@ -2717,12 +2769,12 @@ impl Store {
 pub(crate) struct SetReader {
     visibility: crate::rov_filter::Visibility,
     read: Arc<ReadTransaction>,
-    records: redb::ReadOnlyTable<Identity<'static>, &'static str>,
+    records: redb::ReadOnlyTable<IdentityKey, &'static str>,
     inverse: std::cell::OnceCell<redb::ReadOnlyTable<InverseKey, ()>>,
     origins: std::cell::OnceCell<OriginIndex>,
 }
 
-type OriginIndex = redb::ReadOnlyMultimapTable<Identity<'static>, &'static str>;
+type OriginIndex = redb::ReadOnlyMultimapTable<IdentityKey, &'static str>;
 
 impl SetReader {
     /// Extract a set's lookup fields directly from borrowed storage text. Large
@@ -2940,7 +2992,7 @@ fn write_source_records(
 /// rather than reading every object body to validate a mirror's retained scope.
 /// This reads actual object keys, independently of the cached class counts.
 fn check_source_classes(
-    records: &impl ReadableTable<Identity<'static>, &'static str>,
+    records: &impl ReadableTable<IdentityKey, &'static str>,
     source: &str,
     accepts: impl Fn(&str) -> bool,
     message: &str,
@@ -3130,7 +3182,7 @@ struct WriteIndexes<'txn> {
     updated: object_times::Writer<'txn>,
     changes: crate::sets::cache::Changes,
     exact: MultimapTable<'txn, ExactKey, &'static str>,
-    origins: MultimapTable<'txn, Identity<'static>, &'static str>,
+    origins: MultimapTable<'txn, IdentityKey, &'static str>,
     prefixes: Table<'txn, PrefixKey<'static>, ()>,
     inverse: Table<'txn, InverseKey, ()>,
     inetnum_cover: Table<'txn, RangeCoverKey<'static>, ()>,
@@ -3263,6 +3315,16 @@ impl<'txn> WriteIndexes<'txn> {
     }
 
     fn insert(&mut self, object: &Object) -> Result<usize> {
+        let skipped = self.insert_fields(object, None)?;
+        self.increment_count(&object.source, &object.class, 1)?;
+        Ok(skipped)
+    }
+
+    fn insert_fields(
+        &mut self,
+        object: &Object,
+        prepared: Option<LookupAttributes>,
+    ) -> Result<usize> {
         let source = object.source.as_str();
         let class = object.class.as_str();
         let key = object.key.as_str();
@@ -3299,21 +3361,35 @@ impl<'txn> WriteIndexes<'txn> {
                 );
             }
         }
-        let attributes = object.lookup_attributes().map_err(anyhow::Error::msg)?;
+        let attributes = match prepared {
+            Some(attributes) => attributes,
+            None => object.lookup_attributes().map_err(anyhow::Error::msg)?,
+        };
         for (field, value) in attributes.inverse_entries() {
             self.inverse
                 .insert((source, field, value.as_ref(), class, key), ())?;
         }
+        self.updated.upsert((source, class, key))?;
+        Ok(attributes.skipped_invalid_values)
+    }
+
+    fn flush_counts(&mut self, source: &str, counts: &mut HashMap<String, u64>) -> Result<()> {
+        for (class, amount) in counts.drain() {
+            self.increment_count(source, &class, amount)?;
+        }
+        Ok(())
+    }
+
+    fn increment_count(&mut self, source: &str, class: &str, amount: u64) -> Result<()> {
         let count = self
             .class_counts
             .get((source, class))?
             .map_or(0, |value| value.value());
         self.class_counts.insert(
             (source, class),
-            count.checked_add(1).context("object count overflow")?,
+            count.checked_add(amount).context("object count overflow")?,
         )?;
-        self.updated.upsert((source, class, key))?;
-        Ok(attributes.skipped_invalid_values)
+        Ok(())
     }
 
     fn remove(&mut self, (source, class, key): Identity<'_>, text: &str) -> Result<()> {
@@ -3515,13 +3591,22 @@ fn insert_snapshot_object(
     source: &str,
     object: &Object,
 ) -> Result<usize> {
+    insert_snapshot_record(records, source, object)?;
+    indexes.insert(object)
+}
+
+fn insert_snapshot_record(
+    records: &mut ObjectWriteTable<'_>,
+    source: &str,
+    object: &Object,
+) -> Result<()> {
     let identity = validate_identity(source, object)?;
     let (_, class, key) = identity;
     ensure!(
         records.insert(identity, object.text.as_str())?.is_none(),
         "duplicate {class} object {key} in {source}"
     );
-    indexes.insert(object)
+    Ok(())
 }
 
 fn delete_object(
@@ -3733,7 +3818,7 @@ fn materialize_query_object(
 }
 
 fn read_visible_object(
-    records: &impl ReadableTable<Identity<'static>, &'static str>,
+    records: &impl ReadableTable<IdentityKey, &'static str>,
     source: &str,
     class: &str,
     key: &str,
@@ -3751,7 +3836,7 @@ fn read_visible_object(
 }
 
 pub(crate) fn read_query_object(
-    records: &impl ReadableTable<Identity<'static>, &'static str>,
+    records: &impl ReadableTable<IdentityKey, &'static str>,
     source: &str,
     class: &str,
     key: &str,
@@ -3769,7 +3854,7 @@ pub(crate) fn read_query_object(
 }
 
 fn read_object(
-    records: &impl ReadableTable<Identity<'static>, &'static str>,
+    records: &impl ReadableTable<IdentityKey, &'static str>,
     source: &str,
     class: &str,
     key: &str,
