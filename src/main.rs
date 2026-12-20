@@ -431,6 +431,9 @@ enum ConfigCommand {
 #[derive(Subcommand)]
 enum ImportCommand {
     Snapshot {
+        /// Create a new immutable indexed database for one static source.
+        #[arg(long, conflicts_with_all = ["reconcile","authoritative_restore"])]
+        compact: bool,
         #[arg(long)]
         source: String,
         #[arg(long)]
@@ -535,6 +538,39 @@ fn main() -> Result<()> {
         ensure!(
             !config.rpki_rov_filter || config.rpki.is_some(),
             "rpki_rov_filter requires [rpki] or --rpki-config"
+        );
+    }
+    // Independent tools (notably the RPKI scheduler) may run under a
+    // different account with no access to the registry at all. Account
+    // commands use a separate ACL while the server owns the Windows file
+    // lock. Only actions which actually need a store should open it.
+    let packed = !matches!(
+        &cli.command,
+        Command::Config { .. }
+            | Command::Rpki { .. }
+            | Command::InspectRis(_)
+            | Command::Account { .. }
+            | Command::Source {
+                command: SourceCommand::VerifyNrtm4 { .. }
+                    | SourceCommand::ReconcileSnapshot { .. }
+            }
+    ) && storage::compact::detected(&config.database)?;
+    if packed {
+        ensure!(
+            matches!(
+                &cli.command,
+                Command::Server {
+                    repack_to: None,
+                    ..
+                } | Command::Database {
+                    command: DatabaseCommand::Verify | DatabaseCommand::Count { .. }
+                } | Command::Export {
+                    command: ExportCommand::Snapshot { .. }
+                } | Command::Source {
+                    command: SourceCommand::Status { .. } | SourceCommand::History { .. }
+                }
+            ),
+            "compact database is read-only, use a new file to import a replacement"
         );
     }
     match cli.command {
@@ -683,9 +719,12 @@ fn main() -> Result<()> {
         Command::Database {
             command: DatabaseCommand::Verify,
         } => {
-            let objects =
+            let objects = if packed {
+                storage::compact::verify(&config)?
+            } else {
                 Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?
-                    .verify()?;
+                    .verify()?
+            };
             println!("{}", serde_json::json!({ "objects": objects }));
         }
         Command::Database {
@@ -715,8 +754,11 @@ fn main() -> Result<()> {
         Command::Database {
             command: DatabaseCommand::Count { by_class },
         } => {
-            let store =
-                Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?;
+            let store = if packed {
+                storage::compact::open(&config)?
+            } else {
+                Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?
+            };
             let mut report =
                 serde_json::json!({"objects": store.object_count()?, "integrity_verified": false});
             if by_class {
@@ -757,6 +799,7 @@ fn main() -> Result<()> {
         Command::Import {
             command:
                 ImportCommand::Snapshot {
+                    compact,
                     source,
                     file,
                     authoritative_restore,
@@ -799,6 +842,14 @@ fn main() -> Result<()> {
             };
             let start = Instant::now();
             let records = import::snapshot(&file, config.max_snapshot_bytes)?;
+            if compact {
+                let objects = storage::compact::create(&config, &source, records)?;
+                println!(
+                    "{}",
+                    serde_json::json!({"source":source,"objects":objects,"elapsed_seconds":start.elapsed().as_secs_f64(),"format":"compact-v1"})
+                );
+                return Ok(());
+            }
             let store = if repair_nrtm3_serial.is_some() {
                 Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?
             } else {
@@ -897,10 +948,14 @@ fn main() -> Result<()> {
                 .transpose()?;
             let route_policy = RoutePolicy::load(&config)?;
             let store = Arc::new(
-                Store::open_for_service_with_cache(
-                    &config.database,
-                    config.database_cache_bytes(),
-                )?
+                if packed {
+                    storage::compact::open(&config)?
+                } else {
+                    Store::open_for_service_with_cache(
+                        &config.database,
+                        config.database_cache_bytes(),
+                    )?
+                }
                 .with_suspension(suspension)
                 .with_authoritative_override(operator)
                 .with_accounts(config.accounts.clone(), &config.database)
@@ -935,8 +990,11 @@ fn main() -> Result<()> {
                 },
         } => {
             ensure!(config.sources.contains(&source), "source is not configured");
-            let store =
-                Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?;
+            let store = if packed {
+                storage::compact::open(&config)?
+            } else {
+                Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?
+            };
             let report = if public {
                 let (objects, serial) =
                     export(&file, |output| store.export_public_source(&source, output))?;
@@ -965,7 +1023,7 @@ fn main() -> Result<()> {
         Command::Source {
             command: SourceCommand::Status { source },
         } => {
-            let store = open_source(&config, &source)?;
+            let store = open_source_metadata(&config, &source, packed)?;
             let serial = store.source_serial(&source)?;
             let local_serial = store.source_local_serial(&source)?;
             let nrtm4 = store.nrtm4_state(&source)?.map(|state| {
@@ -981,7 +1039,7 @@ fn main() -> Result<()> {
         Command::Source {
             command: SourceCommand::History { source, limit },
         } => {
-            let store = open_source(&config, &source)?;
+            let store = open_source_metadata(&config, &source, packed)?;
             let history = store.source_history(&source, limit)?;
             println!("{}", serde_json::to_string(&history)?);
         }
@@ -1237,6 +1295,15 @@ fn open_nrtm4_source(config: &Config, source: &str) -> Result<Store> {
         Store::open_for_service_with_cache(&config.database, config.database_cache_bytes())
     } else {
         Store::open_with_cache(&config.database, config.database_cache_bytes())
+    }
+}
+
+fn open_source_metadata(config: &Config, source: &str, packed: bool) -> Result<Store> {
+    if packed {
+        ensure!(config.snapshot_only(source), "source is not configured");
+        storage::compact::open(config)
+    } else {
+        open_source(config, source)
     }
 }
 

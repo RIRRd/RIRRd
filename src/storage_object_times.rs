@@ -4,6 +4,11 @@ use super::*;
 
 pub(super) const TABLE: TableDefinition<IdentityKey, u64> =
     TableDefinition::new("object_updated_us_v1");
+// A streamed replacement publishes every row in one commit. Keep that
+// commit's local timestamp once per source. Later edits override it in TABLE.
+pub(super) const DEFAULTS: TableDefinition<&str, u64> =
+    TableDefinition::new("source_imported_us_v1");
+type Defaults = redb::ReadOnlyTable<&'static str, u64>;
 type ReadTimes = redb::ReadOnlyTable<IdentityKey, u64>;
 
 pub(super) fn read(transaction: &ReadTransaction) -> Result<Option<ReadTimes>> {
@@ -12,6 +17,28 @@ pub(super) fn read(transaction: &ReadTransaction) -> Result<Option<ReadTimes>> {
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+fn defaults(transaction: &ReadTransaction) -> Result<Option<Defaults>> {
+    match transaction.open_table(DEFAULTS) {
+        Ok(table) => Ok(Some(table)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn verify_defaults(transaction: &ReadTransaction) -> Result<()> {
+    if let Some(table) = defaults(transaction)? {
+        for row in table.iter()? {
+            let (source, value) = row?;
+            ensure!(
+                canonical_source(source.value())? == source.value(),
+                "invalid timestamp source"
+            );
+            validate(value.value())?;
+        }
+    }
+    Ok(())
 }
 
 // Python datetime and the GraphQL wire format both end at year 9999.
@@ -23,7 +50,7 @@ pub(super) fn validate(micros: u64) -> Result<()> {
     Ok(())
 }
 
-fn now() -> Result<u64> {
+pub(super) fn now() -> Result<u64> {
     let micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system time before Unix epoch")?
@@ -37,6 +64,7 @@ fn now() -> Result<u64> {
 /// a mirror cursor update or an empty reconciliation cannot create it.
 pub(super) struct Writer<'a> {
     transaction: &'a WriteTransaction,
+    streaming: bool,
     table: Option<Table<'a, IdentityKey, u64>>,
 }
 
@@ -45,6 +73,7 @@ impl<'a> Writer<'a> {
         Self {
             transaction,
             table: None,
+            streaming: false,
         }
     }
 
@@ -55,8 +84,35 @@ impl<'a> Writer<'a> {
         Ok(self.table.as_mut().expect("timestamp table initialized"))
     }
 
+    pub(super) fn begin_replacement(&mut self, source: &str, streaming: bool) -> Result<()> {
+        self.streaming = streaming;
+        if !streaming
+            && self
+                .transaction
+                .list_tables()?
+                .any(|t| t.name() == DEFAULTS.name())
+        {
+            self.transaction.open_table(DEFAULTS)?.remove(source)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_replacement(&self, source: &str, populated: bool) -> Result<()> {
+        if self.streaming {
+            let mut table = self.transaction.open_table(DEFAULTS)?;
+            if populated {
+                table.insert(source, now()?)?;
+            } else {
+                table.remove(source)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn upsert(&mut self, identity: Identity<'_>) -> Result<()> {
-        self.table()?.insert(identity, now()?)?;
+        if !self.streaming {
+            self.table()?.insert(identity, now()?)?;
+        }
         Ok(())
     }
 
@@ -66,35 +122,50 @@ impl<'a> Writer<'a> {
     }
 }
 
-pub(crate) struct Reader(Option<ReadTimes>);
+#[derive(Default)]
+pub(crate) struct Reader {
+    overrides: Option<ReadTimes>,
+    base: Option<(Defaults, Arc<ObjectReader>)>,
+}
 
 impl Store {
-    /// One optional handle per result batch on the query's existing MVCC view.
     pub(crate) fn graphql_times(&self, requested: bool) -> Result<Reader> {
-        let table = if requested {
-            read(self.read_transaction()?.as_ref())?
-        } else {
-            None
+        if !requested {
+            return Ok(Reader::default());
+        }
+        let txn = self.read_transaction()?;
+        let base = match defaults(&txn)? {
+            Some(table) => Some((table, self.object_reader(&txn)?)),
+            None => None,
         };
-        Ok(Reader(table))
+        Ok(Reader {
+            overrides: read(&txn)?,
+            base,
+        })
     }
 }
 
 impl Reader {
     pub(crate) fn updated(&self, object: &Object) -> Result<Option<String>> {
-        let Some(table) = &self.0 else {
-            return Ok(None);
-        };
         check_query_deadline()?;
         let id = (
             object.source.as_str(),
             object.class.as_str(),
             object.key.as_str(),
         );
-        let Some(value) = table.get(id)? else {
-            return Ok(None);
-        };
-        render(value.value()).map(Some)
+        if let Some(table) = &self.overrides
+            && let Some(value) = table.get(id)?
+        {
+            return render(value.value()).map(Some);
+        }
+        // Synthetic or removed objects must not inherit a source timestamp.
+        if let Some((table, objects)) = &self.base
+            && let Some(value) = table.get(id.0)?
+            && objects.get(id)?.is_some()
+        {
+            return render(value.value()).map(Some);
+        }
+        Ok(None)
     }
 }
 
@@ -142,6 +213,60 @@ mod tests {
 
     const FIRST: Identity<'static> = ("TEST", "aut-num", "AS64496");
     const ORIGINAL: u64 = 1_700_000_000_123_400;
+
+    #[test]
+    fn streamed_import_preserves_time_through_edits_repack_and_rebase() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shared.redb");
+        let store = Store::open(&path)?;
+        let first = aut("TEST", 64496, "OLD")?;
+        let second = aut("TEST", 64497, "STABLE")?;
+        let load = || [Ok(first.clone()), Ok(second.clone())].into_iter();
+        crate::import::replace(&store, "TEST", load())?;
+        let base = stamp(&store, &first)?.context("missing import time")?;
+        assert_eq!(stamp(&store, &second)?.as_ref(), Some(&base));
+        assert!(read(&store.db.begin_read()?)?.is_none());
+        assert!(stamp(&store, &aut("TEST", 64498, "ABSENT")?)?.is_none());
+        let pinned = store.graphql_times(true)?;
+        assert!(
+            crate::import::replace(
+                &store,
+                "TEST",
+                load().chain([Err(anyhow::anyhow!("truncated"))])
+            )
+            .is_err()
+        );
+        assert_eq!(stamp(&store, &first)?.as_ref(), Some(&base));
+        let changed = aut("TEST", 64496, "NEW")?;
+        store.reconcile_snapshot("TEST", [Ok(changed.clone()), Ok(second.clone())])?;
+        let edited = stamp(&store, &changed)?.context("missing change time")?;
+        assert_eq!(read(&store.db.begin_read()?)?.unwrap().len()?, 1);
+        assert_eq!(pinned.updated(&first)?.as_ref(), Some(&base));
+        assert_eq!(stamp(&store, &second)?.as_ref(), Some(&base));
+        drop(pinned);
+        let copy = dir.path().join("compact.redb");
+        store.repack(&copy, 4 * 1024 * 1024)?;
+        let packed = Store::open_existing(&copy)?;
+        assert_eq!(stamp(&packed, &changed)?, Some(edited));
+        assert_eq!(stamp(&packed, &second)?, Some(base));
+        store.replace_authoritative_source("TEST", [Ok(first.clone())], None)?;
+        assert!(defaults(&store.db.begin_read()?)?.unwrap().is_empty()?);
+        assert!(stamp(&store, &second)?.is_none());
+        assert!(stamp(&store, &first)?.is_some());
+        assert_eq!(store.verify()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_import_defaults_fail_verification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("malformed.redb"))?;
+        let txn = store.db.begin_write()?;
+        txn.open_table(DEFAULTS)?.insert("TEST", u64::MAX)?;
+        txn.commit()?;
+        assert!(store.verify().is_err());
+        Ok(())
+    }
 
     #[test]
     fn utc_strings_have_python_precision_and_validate_ranges() -> Result<()> {

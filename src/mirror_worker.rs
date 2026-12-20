@@ -649,13 +649,17 @@ mod tests {
         let store = registry(dir.path())?;
         let listener = listener()?;
         let endpoint = listener.local_addr()?;
+        // Each reply fits a fresh two-second deadline, but the pair cannot fit
+        // a shared one. Allow ample time for a loaded runner to stage the
+        // oversized first reply and issue the finite retry before expiry.
+        let reply_delay = Duration::from_millis(1200);
         let peer = thread::spawn(move || -> Result<()> {
             let mut first = request(&listener, "-g TEST:3:10-LAST\n")?;
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(reply_delay);
             first.write_all(&catchup_transcript(10, 13, 40))?;
             drop(first);
             let mut second = request(&listener, "-g TEST:3:10-11\n")?;
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(reply_delay);
             let _ = second.write_all(&catchup_transcript(10, 11, 40));
             Ok(())
         });
@@ -673,7 +677,7 @@ mod tests {
                 "TEST",
                 &config,
                 320,
-                Duration::from_millis(150),
+                Duration::from_secs(2),
                 &shutdown
             )
             .is_err()

@@ -91,9 +91,9 @@ impl Store {
             visibility.require_snapshot()?;
         }
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
-        let inverse = read.open_table(INVERSE)?;
-        let origins = read.open_multimap_table(ORIGINS)?;
+        let records = self.objects_table(&read)?;
+        let inverse = self.inverse_table(&read)?;
+        let origins = self.origins_table(&read)?;
         let work = std::cell::Cell::new(MAX_FILTER_WORK);
         // Visit only index identities. Probes never decode object text, and
         // stop as soon as the current best cardinality has been exceeded.
@@ -256,7 +256,7 @@ impl Store {
             Ok(!nearest && winners.len() == limit)
         };
         if let Some(keys) = keys {
-            let exact = read.open_multimap_table(EXACT)?;
+            let exact = self.exact_table(&read)?;
             let mut unique_keys = HashSet::new();
             'keys: for key in keys {
                 charge_work(&work)?;
@@ -276,7 +276,7 @@ impl Store {
         } else if let Some(driver) = driver {
             visit(driver, &mut consider)?;
         } else {
-            options.candidates(&read, sources, classes, &work, &mut consider)?;
+            options.candidates(self, &read, sources, classes, &work, &mut consider)?;
         }
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         winners

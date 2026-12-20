@@ -38,6 +38,9 @@ mod account_access;
 #[path = "storage_suspension.rs"]
 pub(crate) mod suspension;
 
+#[path = "storage_compact.rs"]
+pub(crate) mod compact;
+use compact::tables::{ObjectLookup, ReadMulti, ReadTable};
 #[path = "storage_maintenance.rs"]
 mod maintenance;
 #[path = "storage_policy.rs"]
@@ -96,14 +99,16 @@ pub(crate) use queries::{InverseFilter, QueryScanLimit};
 
 #[path = "storage_index_text.rs"]
 mod index_text;
-use index_text::IndexText;
+use index_text::{IndexText, TextTuple};
 
 type Identity<'a> = (&'a str, &'a str, &'a str);
-type IdentityKey = (IndexText, IndexText, IndexText);
-type ExactKey = (IndexText, IndexText);
+type IdentityKey = TextTuple<3>;
+type ExactKey = TextTuple<2>;
+type PrefixIndexKey = (IndexText, IndexText, u128, u8, u32);
+type CoverIndexKey = (IndexText, u32, u8, u32, IndexText);
 type PrefixKey<'a> = (&'a str, &'a str, u128, u8, u32);
 type RangeCoverKey<'a> = (&'a str, u32, u8, u32, &'a str);
-type InverseKey = (IndexText, IndexText, IndexText, IndexText, IndexText);
+type InverseKey = TextTuple<5>;
 type JournalKey = (&'static str, u64);
 type JournalValue = (bool, &'static str, &'static str, &'static str);
 type ObjectWriteTable<'txn> = Table<'txn, IdentityKey, &'static str>;
@@ -116,11 +121,10 @@ const EXACT: MultimapTableDefinition<ExactKey, &str> = MultimapTableDefinition::
 const ORIGINS: MultimapTableDefinition<IdentityKey, &str> =
     MultimapTableDefinition::new("origins_v1");
 // Per-source order by network address permits one range scan for all descendants.
-const PREFIXES: TableDefinition<PrefixKey<'static>, ()> = TableDefinition::new("route_prefixes_v1");
+const PREFIXES: TableDefinition<PrefixIndexKey, ()> = TableDefinition::new("route_prefixes_v1");
 // Keyed by source, block network, block length, allocation size minus one and object key.
-const INETNUM_COVER: TableDefinition<RangeCoverKey<'static>, ()> =
-    TableDefinition::new("inetnum_cover_v1");
-const AS_BLOCK_COVER: TableDefinition<RangeCoverKey<'static>, ()> =
+const INETNUM_COVER: TableDefinition<CoverIndexKey, ()> = TableDefinition::new("inetnum_cover_v1");
+const AS_BLOCK_COVER: TableDefinition<CoverIndexKey, ()> =
     TableDefinition::new("as_block_cover_v1");
 // A row is (source, field, normalized value, class, object key).
 const INVERSE: TableDefinition<InverseKey, ()> = TableDefinition::new("inverse_v1");
@@ -149,7 +153,7 @@ pub struct ReconcileReport {
     pub unchanged: u64,
 }
 
-type ObjectReader = redb::ReadOnlyTable<IdentityKey, &'static str>;
+type ObjectReader = ReadTable<IdentityKey, &'static str>;
 
 #[derive(Clone)]
 struct SharedRead {
@@ -345,6 +349,7 @@ impl SnapshotRecord {
 
 enum SourceReplacement {
     Mirror,
+    Stream,
     Authoritative { serial_floor: Option<u64> },
 }
 
@@ -367,6 +372,7 @@ pub struct AuditEntry {
 }
 
 pub struct Store {
+    compact: Option<Arc<compact::Catalog>>,
     pub(crate) mail: std::sync::OnceLock<Arc<crate::mail_intake::Settings>>,
     pub(crate) bgp: std::sync::OnceLock<crate::bgp::BgpView>,
     pub(crate) rpki_configured: bool,
@@ -557,6 +563,7 @@ impl Store {
     pub(crate) fn from_database(db: Database) -> Self {
         Self {
             db,
+            compact: None,
             shared_read: Default::default(),
             query_gate: Arc::new(RwLock::new(())),
             set_cache: Default::default(),
@@ -743,19 +750,19 @@ impl Store {
 
     /// Only share a table with the transaction that opened it. Reads outside
     /// a query scope have independent lifetimes and must not populate a slot.
-    fn object_reader(read: &Arc<ReadTransaction>) -> Result<Arc<ObjectReader>> {
+    fn object_reader(&self, read: &Arc<ReadTransaction>) -> Result<Arc<ObjectReader>> {
         QUERY_VIEW.with(|active| {
             let active = active.borrow();
             let Some(view) = active
                 .as_ref()
                 .filter(|v| Arc::ptr_eq(read, &v.transaction))
             else {
-                return Ok(Arc::new(read.open_table(OBJECTS)?));
+                return Ok(Arc::new(self.objects_table(read)?));
             };
             if let Some(table) = view.objects.get() {
                 return Ok(table.clone());
             }
-            let table = Arc::new(read.open_table(OBJECTS)?);
+            let table = Arc::new(self.objects_table(read)?);
             Ok(view.objects.get_or_init(|| table).clone())
         })
     }
@@ -838,7 +845,7 @@ impl Store {
             visibility.require_snapshot()?;
         }
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
+        let records = self.objects_table(&read)?;
         let upper = format!("{class}\0");
         let lower = after.map_or(std::ops::Bound::Included((source, class, "")), |key| {
             std::ops::Bound::Excluded((source, class, key))
@@ -863,7 +870,7 @@ impl Store {
     }
 
     pub fn object_count(&self) -> Result<u64> {
-        Ok(self.read_transaction()?.open_table(OBJECTS)?.len()?)
+        self.objects_table(self.read_transaction()?.as_ref())?.len()
     }
 
     /// Persist a verified snapshot cursor after a complete no-new-updates reply.
@@ -997,7 +1004,7 @@ impl Store {
         source: &str,
         objects: impl IntoIterator<Item = Result<SnapshotRecord>>,
     ) -> Result<u64> {
-        self.replace_source_mode(source, objects, SourceReplacement::Mirror)
+        self.replace_source_mode(source, objects, SourceReplacement::Stream)
     }
 
     /// Provision or rebase an authoritative publication, using an empty input
@@ -1031,7 +1038,7 @@ impl Store {
         {
             reject_nrtm4_source(&write, &source)?;
             match mode {
-                SourceReplacement::Mirror => {
+                SourceReplacement::Mirror | SourceReplacement::Stream => {
                     reject_authoritative_source(&write, &source)?;
                     write.open_table(SERIALS)?.remove(source.as_str())?;
                     write.open_table(MIRROR_FILTERS)?.remove(source.as_str())?;
@@ -1065,6 +1072,9 @@ impl Store {
 
             suspension::check_rebase(&write, &source)?;
             clear_source_objects(&mut records, &mut indexes, &source, || true)?;
+            indexes
+                .updated
+                .begin_replacement(&source, matches!(mode, SourceReplacement::Stream))?;
             // Only replacement has an insert-only phase. Flush counts before
             // publishing, in the same transaction as every object and index.
             let mut counts = HashMap::<String, u64>::new();
@@ -1085,6 +1095,7 @@ impl Store {
                 count += 1;
             }
             indexes.flush_counts(&source, &mut counts)?;
+            indexes.updated.finish_replacement(&source, count != 0)?;
             set_changes = indexes.changes;
         }
         self.commit_source_write(&source, write, set_changes)?;
@@ -2062,7 +2073,7 @@ impl Store {
             visibility.require_snapshot()?;
         }
         let read = self.read_transaction()?;
-        let records = Self::object_reader(&read)?;
+        let records = self.object_reader(&read)?;
         let mut objects = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         // A single requested class supplies the entire primary key. Preserve
@@ -2089,7 +2100,7 @@ impl Store {
             }
             return Ok(objects);
         }
-        let exact = read.open_multimap_table(EXACT)?;
+        let exact = self.exact_table(&read)?;
         for key in keys {
             for source in sources {
                 for entry in exact.get((source.as_str(), key.as_str()))? {
@@ -2138,8 +2149,8 @@ impl Store {
         let next_value = format!("{value}\0");
         let visibility = self.visibility();
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
-        let inverse = read.open_table(INVERSE)?;
+        let records = self.objects_table(&read)?;
+        let inverse = self.inverse_table(&read)?;
         let mut objects = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
@@ -2172,8 +2183,8 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
-        let origins = read.open_multimap_table(ORIGINS)?;
+        let records = self.objects_table(&read)?;
+        let origins = self.origins_table(&read)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
@@ -2204,7 +2215,7 @@ impl Store {
             visibility.require_snapshot()?;
         }
         let read = self.read_transaction()?;
-        let records = Self::object_reader(&read)?;
+        let records = self.object_reader(&read)?;
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
             if let Some(object) = read_visible_object(
@@ -2225,8 +2236,9 @@ impl Store {
     pub(crate) fn set_reader(&self) -> Result<SetReader> {
         let read = self.read_transaction()?;
         Ok(SetReader {
+            compact: self.compact.clone(),
             visibility: self.visibility(),
-            records: read.open_table(OBJECTS)?,
+            records: self.objects_table(&read)?,
             read,
             inverse: Default::default(),
             origins: Default::default(),
@@ -2250,7 +2262,7 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
+        let records = self.objects_table(&read)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
@@ -2307,10 +2319,10 @@ impl Store {
             visibility.require_snapshot()?;
         }
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
-        let prefixes = routes.then(|| read.open_table(PREFIXES)).transpose()?;
+        let records = self.objects_table(&read)?;
+        let prefixes = routes.then(|| self.prefixes_table(&read)).transpose()?;
         let ranges = (allocations && allocation == "inetnum")
-            .then(|| read.open_table(INETNUM_COVER))
+            .then(|| self.inetnum_table(&read))
             .transpose()?;
         // IPv6 allocations are canonical CIDRs and need no separate range
         // index. Format each possible primary key once across all sources.
@@ -2412,8 +2424,8 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
-        let prefixes = read.open_table(PREFIXES)?;
+        let records = self.objects_table(&read)?;
+        let prefixes = self.prefixes_table(&read)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         let mut collect = |range: RangeInclusive<PrefixKey<'_>>| -> Result<usize> {
@@ -2488,7 +2500,7 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let origins = read.open_multimap_table(ORIGINS)?;
+        let origins = self.origins_table(&read)?;
         // Values are already unique and ordered inside one source. A common
         // single-source query needs neither a hash set nor duplicate strings.
         if let [source] = sources {
@@ -2539,7 +2551,7 @@ impl Store {
         visit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let read = self.read_transaction()?;
-        let origins = read.open_multimap_table(ORIGINS)?;
+        let origins = self.origins_table(&read)?;
         visit_prefixes(&origins, class, origin, sources, &self.visibility(), visit)
     }
 
@@ -2547,7 +2559,7 @@ impl Store {
     pub fn export_source(&self, source: &str, output: impl Write) -> Result<u64> {
         let source = canonical_source(source)?;
         let read = self.read_transaction()?;
-        write_source_records(&read, &source, output, false)
+        write_source_records(self, &read, &source, output, false)
     }
 
     /// Write public RPSL and return the publication serial observed by the
@@ -2560,7 +2572,7 @@ impl Store {
         let source = canonical_source(source)?;
         let read = self.read_transaction()?;
         let serial = publication_serial(&read, &source)?;
-        let count = write_source_records(&read, &source, output, true)?;
+        let count = write_source_records(self, &read, &source, output, true)?;
         Ok((count, serial))
     }
 
@@ -2654,6 +2666,7 @@ impl Store {
         let mut indexed_attributes = 0;
         let mut indexed_inetnum_blocks = 0;
         let mut indexed_as_blocks = 0;
+        object_times::verify_defaults(&read)?;
         // Merge the optional sparse timestamp index in object key order.
         // Older rows have no local write time. Orphaned timestamps are invalid.
         let times = object_times::read(&read)?;
@@ -2767,14 +2780,15 @@ impl Store {
 /// A recursive traversal opens each index at most once, on one snapshot.
 /// Lazy handles avoid opening route or inverse indexes for simple AS sets.
 pub(crate) struct SetReader {
+    compact: Option<Arc<compact::Catalog>>,
     visibility: crate::rov_filter::Visibility,
     read: Arc<ReadTransaction>,
-    records: redb::ReadOnlyTable<IdentityKey, &'static str>,
-    inverse: std::cell::OnceCell<redb::ReadOnlyTable<InverseKey, ()>>,
+    records: ObjectReader,
+    inverse: std::cell::OnceCell<ReadTable<InverseKey, ()>>,
     origins: std::cell::OnceCell<OriginIndex>,
 }
 
-type OriginIndex = redb::ReadOnlyMultimapTable<IdentityKey, &'static str>;
+type OriginIndex = ReadMulti<IdentityKey>;
 
 impl SetReader {
     /// Extract a set's lookup fields directly from borrowed storage text. Large
@@ -2822,7 +2836,10 @@ impl SetReader {
         let inverse = if let Some(table) = self.inverse.get() {
             table
         } else {
-            let table = self.read.open_table(INVERSE)?;
+            let table = match &self.compact {
+                Some(c) => ReadTable::Packed(c.inverse.clone()),
+                None => ReadTable::Native(self.read.open_table(INVERSE)?),
+            };
             self.inverse.get_or_init(|| table)
         };
         let classes: &[&str] = if as_set {
@@ -2890,7 +2907,10 @@ impl SetReader {
         let origins = if let Some(table) = self.origins.get() {
             table
         } else {
-            let table = self.read.open_multimap_table(ORIGINS)?;
+            let table = match &self.compact {
+                Some(c) => ReadMulti::Packed(c.origins.clone()),
+                None => ReadMulti::Native(self.read.open_multimap_table(ORIGINS)?),
+            };
             self.origins.get_or_init(|| table)
         };
         visit_prefixes(origins, class, origin, sources, &self.visibility, visit)
@@ -2961,13 +2981,14 @@ fn verify_mirror_filters(read: &ReadTransaction) -> Result<()> {
 }
 
 fn write_source_records(
+    store: &Store,
     read: &ReadTransaction,
     source: &str,
     mut output: impl Write,
     public: bool,
 ) -> Result<u64> {
     let next_source = format!("{source}\0");
-    let records = read.open_table(OBJECTS)?;
+    let records = store.objects_table(read)?;
     let mut count = 0;
     for entry in records.range((source, "", "")..(next_source.as_str(), "", ""))? {
         let (_, text) = entry?;
@@ -3183,10 +3204,10 @@ struct WriteIndexes<'txn> {
     changes: crate::sets::cache::Changes,
     exact: MultimapTable<'txn, ExactKey, &'static str>,
     origins: MultimapTable<'txn, IdentityKey, &'static str>,
-    prefixes: Table<'txn, PrefixKey<'static>, ()>,
+    prefixes: Table<'txn, PrefixIndexKey, ()>,
     inverse: Table<'txn, InverseKey, ()>,
-    inetnum_cover: Table<'txn, RangeCoverKey<'static>, ()>,
-    as_block_cover: Table<'txn, RangeCoverKey<'static>, ()>,
+    inetnum_cover: Table<'txn, CoverIndexKey, ()>,
+    as_block_cover: Table<'txn, CoverIndexKey, ()>,
     class_counts: Table<'txn, ExactKey, u64>,
 }
 
@@ -3451,7 +3472,7 @@ impl<'txn> WriteIndexes<'txn> {
 }
 
 fn narrowest_cover_key(
-    table: &Table<'_, RangeCoverKey<'static>, ()>,
+    table: &Table<'_, CoverIndexKey, ()>,
     source: &str,
     address: u32,
     query_length: u8,
@@ -3818,7 +3839,7 @@ fn materialize_query_object(
 }
 
 fn read_visible_object(
-    records: &impl ReadableTable<IdentityKey, &'static str>,
+    records: &impl ObjectLookup,
     source: &str,
     class: &str,
     key: &str,
@@ -3826,7 +3847,7 @@ fn read_visible_object(
     visibility: &crate::rov_filter::Visibility,
     fields: ExactFields,
 ) -> Result<Option<Object>> {
-    let Some(text) = records.get((source, class, key))? else {
+    let Some(text) = records.text_at((source, class, key))? else {
         return Ok(None);
     };
     if !visibility.object_at(source, class, key)? {
@@ -3836,7 +3857,7 @@ fn read_visible_object(
 }
 
 pub(crate) fn read_query_object(
-    records: &impl ReadableTable<IdentityKey, &'static str>,
+    records: &impl ObjectLookup,
     source: &str,
     class: &str,
     key: &str,

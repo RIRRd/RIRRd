@@ -1,5 +1,56 @@
 # Synthetic scale comparison
 
+## Local snapshot import and disk use
+
+Use Python 3.11 or newer and a release build. The local benchmark needs no
+server, container or elevated permissions. From the repository root, run
+
+```sh
+cargo build --release --locked
+python3 tools/bench/storage.py --candidate target/release/rust-irrd --trials 3 > "$HOME/rirrd-storage.json"
+```
+
+Add `--before /path/to/previous/rust-irrd` for an earlier writable baseline.
+Use `--scratch /path/to/directory` to select an existing directory on the
+filesystem you want to measure. The default is the system temporary directory.
+
+The script generates one synthetic 100,000-object snapshot, rotates the order
+of the writable database and immutable `--compact` image, and uses a new
+directory for each import. Each run must import and independently verify all
+100,000 objects. Errors stop the comparison with a nonzero exit status.
+Temporary databases are discarded after verification.
+
+The JSON includes binary and fixture hashes, runs and medians. Compare
+`import_seconds` for the CLI timer and `wall_seconds` for the entire import
+process. Verification runs separately. File sizes measure the closed database
+before verification. `logical_bytes` is the file length. `allocated_bytes`
+counts allocated blocks where supported and is null otherwise. Compression
+and shared extents can change the physical space charged by the filesystem.
+The compact image serves one static source and does not accept updates.
+Keep the filesystem, CPU allocation and background load consistent across runs.
+
+### Example measurements
+
+On 20 December 2026, a Linux x86-64 VM ran the command above with a 0.1.3
+baseline and candidate [eb93a07](https://github.com/RIRRd/RIRRd/commit/eb93a07).
+The processes shared four allowed CPUs, a 64 MiB writable cache and the same
+ext4 filesystem. A separate registry was rebuilding in the background.
+These are medians of three rotating trials with the generated fixture.
+Each verification checked all 100,000 objects.
+
+| Mode | Import | Verify | Logical bytes | Allocated bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 0.1.3 writable | 2.595 s | 0.779 s | 135,278,592 | 112,058,368 |
+| Candidate writable | 1.978 s | 0.554 s | 67,907,584 | 63,287,296 |
+| Candidate compact | 0.497 s | 0.497 s | 1,923,542 | 1,925,120 |
+
+The synthetic fixture has many repeated fields and ordered keys. Imports of
+real registries can differ substantially. The [compact format](../../docs/operations/COMPACT_SNAPSHOTS.md)
+trades startup work and resident memory for a smaller file. Use the writable
+rows to compare deployments that need ongoing updates.
+
+## Docker scale tests
+
 This optional, root-only controller uses a **disposable** `rirrd-scale` Docker
 project on the dedicated 24-CPU Linux VM. It deletes that project's PostgreSQL
 volume between imports. Never point it at production data or a shared project.
