@@ -96,14 +96,16 @@ pub(crate) use queries::{InverseFilter, QueryScanLimit};
 
 #[path = "storage_index_text.rs"]
 mod index_text;
-use index_text::IndexText;
+use index_text::{IndexText, TextTuple};
 
 type Identity<'a> = (&'a str, &'a str, &'a str);
-type IdentityKey = (IndexText, IndexText, IndexText);
-type ExactKey = (IndexText, IndexText);
+type IdentityKey = TextTuple<3>;
+type ExactKey = TextTuple<2>;
+type PrefixIndexKey = (IndexText, IndexText, u128, u8, u32);
+type CoverIndexKey = (IndexText, u32, u8, u32, IndexText);
 type PrefixKey<'a> = (&'a str, &'a str, u128, u8, u32);
 type RangeCoverKey<'a> = (&'a str, u32, u8, u32, &'a str);
-type InverseKey = (IndexText, IndexText, IndexText, IndexText, IndexText);
+type InverseKey = TextTuple<5>;
 type JournalKey = (&'static str, u64);
 type JournalValue = (bool, &'static str, &'static str, &'static str);
 type ObjectWriteTable<'txn> = Table<'txn, IdentityKey, &'static str>;
@@ -116,11 +118,10 @@ const EXACT: MultimapTableDefinition<ExactKey, &str> = MultimapTableDefinition::
 const ORIGINS: MultimapTableDefinition<IdentityKey, &str> =
     MultimapTableDefinition::new("origins_v1");
 // Per-source order by network address permits one range scan for all descendants.
-const PREFIXES: TableDefinition<PrefixKey<'static>, ()> = TableDefinition::new("route_prefixes_v1");
+const PREFIXES: TableDefinition<PrefixIndexKey, ()> = TableDefinition::new("route_prefixes_v1");
 // Keyed by source, block network, block length, allocation size minus one and object key.
-const INETNUM_COVER: TableDefinition<RangeCoverKey<'static>, ()> =
-    TableDefinition::new("inetnum_cover_v1");
-const AS_BLOCK_COVER: TableDefinition<RangeCoverKey<'static>, ()> =
+const INETNUM_COVER: TableDefinition<CoverIndexKey, ()> = TableDefinition::new("inetnum_cover_v1");
+const AS_BLOCK_COVER: TableDefinition<CoverIndexKey, ()> =
     TableDefinition::new("as_block_cover_v1");
 // A row is (source, field, normalized value, class, object key).
 const INVERSE: TableDefinition<InverseKey, ()> = TableDefinition::new("inverse_v1");
@@ -345,6 +346,7 @@ impl SnapshotRecord {
 
 enum SourceReplacement {
     Mirror,
+    Stream,
     Authoritative { serial_floor: Option<u64> },
 }
 
@@ -997,7 +999,7 @@ impl Store {
         source: &str,
         objects: impl IntoIterator<Item = Result<SnapshotRecord>>,
     ) -> Result<u64> {
-        self.replace_source_mode(source, objects, SourceReplacement::Mirror)
+        self.replace_source_mode(source, objects, SourceReplacement::Stream)
     }
 
     /// Provision or rebase an authoritative publication, using an empty input
@@ -1031,7 +1033,7 @@ impl Store {
         {
             reject_nrtm4_source(&write, &source)?;
             match mode {
-                SourceReplacement::Mirror => {
+                SourceReplacement::Mirror | SourceReplacement::Stream => {
                     reject_authoritative_source(&write, &source)?;
                     write.open_table(SERIALS)?.remove(source.as_str())?;
                     write.open_table(MIRROR_FILTERS)?.remove(source.as_str())?;
@@ -1065,6 +1067,9 @@ impl Store {
 
             suspension::check_rebase(&write, &source)?;
             clear_source_objects(&mut records, &mut indexes, &source, || true)?;
+            indexes
+                .updated
+                .begin_replacement(&source, matches!(mode, SourceReplacement::Stream))?;
             // Only replacement has an insert-only phase. Flush counts before
             // publishing, in the same transaction as every object and index.
             let mut counts = HashMap::<String, u64>::new();
@@ -1085,6 +1090,7 @@ impl Store {
                 count += 1;
             }
             indexes.flush_counts(&source, &mut counts)?;
+            indexes.updated.finish_replacement(&source, count != 0)?;
             set_changes = indexes.changes;
         }
         self.commit_source_write(&source, write, set_changes)?;
@@ -2654,6 +2660,7 @@ impl Store {
         let mut indexed_attributes = 0;
         let mut indexed_inetnum_blocks = 0;
         let mut indexed_as_blocks = 0;
+        object_times::verify_defaults(&read)?;
         // Merge the optional sparse timestamp index in object key order.
         // Older rows have no local write time. Orphaned timestamps are invalid.
         let times = object_times::read(&read)?;
@@ -3183,10 +3190,10 @@ struct WriteIndexes<'txn> {
     changes: crate::sets::cache::Changes,
     exact: MultimapTable<'txn, ExactKey, &'static str>,
     origins: MultimapTable<'txn, IdentityKey, &'static str>,
-    prefixes: Table<'txn, PrefixKey<'static>, ()>,
+    prefixes: Table<'txn, PrefixIndexKey, ()>,
     inverse: Table<'txn, InverseKey, ()>,
-    inetnum_cover: Table<'txn, RangeCoverKey<'static>, ()>,
-    as_block_cover: Table<'txn, RangeCoverKey<'static>, ()>,
+    inetnum_cover: Table<'txn, CoverIndexKey, ()>,
+    as_block_cover: Table<'txn, CoverIndexKey, ()>,
     class_counts: Table<'txn, ExactKey, u64>,
 }
 
@@ -3451,7 +3458,7 @@ impl<'txn> WriteIndexes<'txn> {
 }
 
 fn narrowest_cover_key(
-    table: &Table<'_, RangeCoverKey<'static>, ()>,
+    table: &Table<'_, CoverIndexKey, ()>,
     source: &str,
     address: u32,
     query_length: u8,

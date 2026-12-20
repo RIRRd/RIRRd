@@ -370,6 +370,7 @@ fn logical_hash_with_cancel(
     table!(
         OBJECTS,
         object_times::TABLE,
+        object_times::DEFAULTS,
         PREFIXES,
         INETNUM_COVER,
         AS_BLOCK_COVER,
@@ -453,6 +454,7 @@ impl Store {
         let normal = [
             OBJECTS.name(),
             object_times::TABLE.name(),
+            object_times::DEFAULTS.name(),
             PREFIXES.name(),
             INETNUM_COVER.name(),
             AS_BLOCK_COVER.name(),
@@ -503,6 +505,7 @@ impl Store {
             copy!(
                 OBJECTS,
                 object_times::TABLE,
+                object_times::DEFAULTS,
                 PREFIXES,
                 INETNUM_COVER,
                 AS_BLOCK_COVER,
