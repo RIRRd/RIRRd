@@ -81,14 +81,79 @@ pub struct Config {
     pub max_connections_per_ip: Option<usize>,
     #[serde(default)]
     pub connection_limit_exempt_ips: HashSet<IpAddr>,
+    /// Per-source NRTMv3 export peers: addresses or CIDR prefixes.
     #[serde(default)]
-    pub nrtm3_serve: HashMap<String, HashSet<IpAddr>>,
+    pub nrtm3_serve: HashMap<String, HashSet<PeerNet>>,
     #[serde(default)]
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
     #[serde(default)]
     pub nrtm4_sync: HashMap<String, Mirror4Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
+}
+
+/// One export peer entry: an address, or a prefix without host bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PeerNet {
+    network: IpAddr,
+    length: u8,
+}
+
+impl PeerNet {
+    fn bits(address: IpAddr) -> (u128, u8) {
+        match address {
+            IpAddr::V4(address) => (u128::from(u32::from(address)), 32),
+            IpAddr::V6(address) => (u128::from(address), 128),
+        }
+    }
+
+    /// `peer` must already be canonical, as every accepted connection is.
+    pub fn contains(&self, peer: IpAddr) -> bool {
+        let ((network, width), (peer, peer_width)) = (Self::bits(self.network), Self::bits(peer));
+        // A zero-length prefix admits its whole family and only that family.
+        width == peer_width && (self.length == 0 || (network ^ peer) >> (width - self.length) == 0)
+    }
+}
+
+impl TryFrom<String> for PeerNet {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let (address, length) = match text.split_once('/') {
+            Some((address, length)) => (address, Some(length)),
+            None => (text.as_str(), None),
+        };
+        let address: IpAddr = address
+            .parse()
+            .map_err(|_| format!("invalid NRTMv3 export peer {text}"))?;
+        let width = Self::bits(address).1;
+        let length = match length {
+            Some(length) => length
+                .parse::<u8>()
+                .ok()
+                .filter(|bits| *bits <= width && !length.starts_with('+'))
+                .ok_or_else(|| format!("invalid NRTMv3 export prefix length in {text}"))?,
+            None => width,
+        };
+        // Peers are compared in canonical form, so an IPv4-mapped entry must be too.
+        let (network, length) = match address.to_canonical() {
+            mapped @ IpAddr::V4(_) if address.is_ipv6() => {
+                if length < 96 {
+                    return Err(format!(
+                        "IPv4-mapped NRTMv3 export prefix {text} is too short"
+                    ));
+                }
+                (mapped, length - 96)
+            }
+            _ => (address, length),
+        };
+        let (bits, width) = Self::bits(network);
+        if length < width && bits << (128 - width + length) != 0 {
+            return Err(format!("NRTMv3 export prefix {text} has host bits set"));
+        }
+        Ok(Self { network, length })
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -375,7 +440,7 @@ impl Config {
                 "scope exemptions must be authoritative sources"
             );
         }
-        for (source, peers) in &mut config.nrtm3_serve {
+        for (source, peers) in &config.nrtm3_serve {
             ensure!(
                 seen.contains(source),
                 "unknown NRTMv3 export source {source}"
@@ -384,10 +449,6 @@ impl Config {
                 (1..=256).contains(&peers.len()),
                 "NRTMv3 export requires 1–256 peers per source"
             );
-            *peers = std::mem::take(peers)
-                .into_iter()
-                .map(|address| address.to_canonical())
-                .collect();
         }
         ensure!(
             config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
@@ -532,6 +593,45 @@ mod tests {
             ),
         )?;
         Config::load(&file)
+    }
+
+    #[test]
+    fn nrtm3_export_peers_accept_addresses_and_prefixes_without_host_bits() -> Result<()> {
+        let net = |text: &str| PeerNet::try_from(text.to_owned());
+        let permits = |text: &str, peer: &str| net(text).unwrap().contains(peer.parse().unwrap());
+        assert!(permits("192.0.2.7", "192.0.2.7"));
+        assert!(!permits("192.0.2.7", "192.0.2.8"));
+        assert!(permits("192.0.2.0/24", "192.0.2.255"));
+        assert!(!permits("192.0.2.0/24", "192.0.3.0"));
+        assert!(permits("2001:db8::/32", "2001:db8:ffff::1"));
+        assert!(!permits("2001:db8::/32", "2001:db9::1"));
+        assert!(permits("2001:db8::1", "2001:db8::1"));
+        // Peers are canonical, so an IPv4-mapped entry is stored as IPv4.
+        assert_eq!(net("::ffff:192.0.2.0/120"), net("192.0.2.0/24"));
+        assert_eq!(net("::ffff:192.0.2.7"), net("192.0.2.7"));
+        // Each family must be opened explicitly.
+        assert!(permits("0.0.0.0/0", "203.0.113.9"));
+        assert!(!permits("0.0.0.0/0", "2001:db8::1"));
+        assert!(permits("::/0", "2001:db8::1"));
+        assert!(!permits("::/0", "203.0.113.9"));
+        for invalid in [
+            "192.0.2.1/24",
+            "2001:db8::1/32",
+            "192.0.2.0/33",
+            "2001:db8::/129",
+            "192.0.2.0/",
+            "192.0.2.0/+24",
+            "::ffff:192.0.2.0/64",
+            "example.net",
+            "",
+        ] {
+            assert!(net(invalid).is_err(), "{invalid}");
+        }
+        let config = load("[nrtm3_serve]\nTEST=['192.0.2.0/24','2001:db8::/48','127.0.0.1']\n")?;
+        assert_eq!(config.nrtm3_serve["TEST"].len(), 3);
+        assert!(load("[nrtm3_serve]\nTEST=['192.0.2.9/24']\n").is_err());
+        assert!(load("[nrtm3_serve]\nTEST=[]\n").is_err());
+        Ok(())
     }
 
     #[test]

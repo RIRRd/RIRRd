@@ -242,12 +242,14 @@ Subsequent updates use the committed serial automatically. Run `rust-irrd source
 
 This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. An upstream that omits serials, such as an IRRd source with synchronised serials or suppressed journal entries, needs `allow_serial_gaps = true` in its `[nrtm3_sync.SOURCE]` table. That profile accepts increasing serials with omissions, keeps every supported class and retains no downstream journal, so the source cannot also appear in `nrtm3_serve`. Changing the setting on an existing mirror requires a fresh snapshot. Remote sync uses plaintext TCP with an explicitly supplied peer IP and port. Use a trusted network or authenticated tunnel for replication traffic.
 
-The registry retains up to 4,096 recently applied operations per source. To serve those records over WHOIS, list the trusted peer addresses for each source:
+The registry retains up to 4,096 recently applied operations per source. To serve those records over WHOIS, list the trusted peer addresses or CIDR prefixes for each source, up to 256 entries:
 
 ```toml
 [nrtm3_serve]
-EXAMPLE = ["127.0.0.1", "::1"]
+EXAMPLE = ["127.0.0.1", "::1", "192.0.2.0/24", "2001:db8::/48"]
 ```
+
+A prefix must not have host bits set. IPv4 and IPv6 are matched separately, so public access needs both `0.0.0.0/0` and `::/0` written out.
 
 Peers can request `-g EXAMPLE:3:42-LAST` or give an explicit end serial. Responses allow at most 1,024 operations and 4 MiB of raw object text per request. Use an explicit range when catching up in chunks. The server checks the source-specific peer list independently of the connection's WHOIS source selection. Journal text uses the same credential redaction as public WHOIS. Snapshot replacement and source purge clear retained journal history.
 

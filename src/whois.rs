@@ -47,7 +47,7 @@ struct Access {
     sources: Arc<[String]>,
     aliases: SourceAliases,
     defaults: Arc<[String]>,
-    nrtm3: HashMap<String, HashSet<IpAddr>>,
+    nrtm3: HashMap<String, HashSet<crate::config::PeerNet>>,
 }
 
 #[derive(Clone)]
@@ -64,7 +64,7 @@ impl Client {
         self.access
             .nrtm3
             .get(source)
-            .is_some_and(|peers| peers.contains(&self.peer))
+            .is_some_and(|peers| peers.iter().any(|net| net.contains(self.peer)))
     }
 }
 
@@ -2582,8 +2582,8 @@ io_timeout_seconds = 2
 max_snapshot_bytes = 4096
 
 [nrtm3_serve]
-OTHER = ["192.0.2.1"]
-TEST = ["127.0.0.1"]
+OTHER = ["192.0.2.1", "2001:db8::/32"]
+TEST = ["127.0.0.0/8"]
 "#,
         )?;
         let config = Config::load(&config_file)?;
