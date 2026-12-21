@@ -15,6 +15,8 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 #[path = "storage_leaf_builder.rs"]
 pub(super) mod builder;
+#[path = "storage_sparse.rs"]
+pub(super) mod sparse;
 
 type Bytes = &'static [u8];
 type Def = TableDefinition<'static, Bytes, Bytes>;
@@ -603,6 +605,7 @@ impl LengthPages {
 type Physical<'a> = redb::Range<'a, Bytes, Bytes>;
 type Slice = (Arc<Run>, Range<usize>);
 pub(crate) struct Cursor<'a> {
+    stream: bool,
     pages: Physical<'a>,
     lengths: Option<&'a Mutex<LengthPages>>,
     kind: u8,
@@ -664,6 +667,10 @@ impl Cursor<'_> {
             };
             let decoded = if let Some(cache) = self.lengths {
                 LengthPages::get(cache, upper.value(), data.value())
+            } else if self.stream {
+                check_query_deadline().and_then(|()| {
+                    decode::<K, false>(self.kind, upper.value(), data.value()).map(Arc::new)
+                })
             } else {
                 page::<K>(self.kind, upper.value(), data.value())
             };
@@ -719,6 +726,7 @@ fn cursor<'a, 'b, K: Key + 'static>(
         last.as_ref().map(Vec::as_slice),
     ))?;
     Ok(Box::new(Cursor {
+        stream: false,
         pages,
         lengths: None,
         kind,
@@ -738,6 +746,7 @@ fn source_rows<K: Key + 'static>(
         .open_table(def(kind))?
         .range(a.as_slice()..b.as_slice())?;
     Ok(Rows::Leaf(Box::new(Cursor {
+        stream: false,
         pages,
         lengths: None,
         kind,
@@ -751,6 +760,7 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
     table: &impl ReadableTable<Bytes, Bytes>,
     kind: u8,
     key: K::SelfType<'_>,
+    hints: Option<&OnceLock<Box<PageHints>>>,
 ) -> Result<Option<Guard<'a, V>>> {
     let raw = K::as_bytes(&key);
     let lower = fence(kind, raw.as_ref(), &[]);
@@ -761,6 +771,13 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
         return Ok(None);
     }
     let run = page::<K>(kind, upper.value(), data.value())?;
+    if kind == TEXT
+        && let Some(hints) = hints
+    {
+        hints
+            .get_or_init(Default::default)
+            .remember(upper.value(), &run);
+    }
     let i = seek::<K>(&run, raw.as_ref(), false);
     Ok(
         (i < run.len() && K::compare(run.key(i), raw.as_ref()).is_eq())
@@ -768,15 +785,15 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
     )
 }
 
-// A hint belongs to a single immutable origin index. Weak pointers keep the
+// A hint belongs to a single immutable table. Weak pointers keep the
 // decoded data subject to the shared page budget. Lookups never queue behind
 // a writer or access redb on the async thread.
 type Hints = std::collections::BTreeMap<Box<[u8]>, std::sync::Weak<Run>>;
 #[derive(Default)]
-struct OriginHints {
+struct PageHints {
     pages: std::sync::RwLock<Hints>,
 }
-impl OriginHints {
+impl PageHints {
     fn remember(&self, upper: &[u8], run: &Arc<Run>) {
         if upper.len() > 256 {
             return;
@@ -794,14 +811,16 @@ impl OriginHints {
         pages.insert(upper.into(), Arc::downgrade(run));
     }
 
+    fn candidate(&self, kind: u8, raw: &[u8]) -> Option<Arc<Run>> {
+        let first = fence(kind, raw, &[]);
+        let pages = self.pages.try_read().ok()?;
+        let bounds = (Bound::Included(first.as_slice()), Bound::Unbounded);
+        pages.range::<[u8], _>(bounds).next()?.1.upgrade()
+    }
+
     fn prefixes(&self, key: Identity<'_>) -> Option<Vec<String>> {
         let raw = IdentityKey::as_bytes(&key);
-        let first = fence(ORIGIN, raw.as_ref(), &[]);
-        let run = {
-            let pages = self.pages.try_read().ok()?;
-            let bounds = (Bound::Included(first.as_slice()), Bound::Unbounded);
-            pages.range::<[u8], _>(bounds).next()?.1.upgrade()?
-        };
+        let run = self.candidate(ORIGIN, raw.as_ref())?;
         let rows = equal_range::<IdentityKey>(&run, raw.as_ref());
         // Require a strictly smaller AND a strictly larger key on the
         // same page. This also proves an empty result between neighbours.
@@ -825,7 +844,8 @@ pub(crate) struct Read {
     table: redb::ReadOnlyTable<Bytes, Bytes>,
     kind: u8,
     lengths: OnceLock<Box<Mutex<LengthPages>>>,
-    origin_hints: OnceLock<Box<OriginHints>>,
+    hints: OnceLock<Box<PageHints>>,
+    points: OnceLock<Box<Mutex<sparse::Points>>>,
 }
 impl Read {
     pub(super) fn open(read: &ReadTransaction, name: &str) -> Result<Self> {
@@ -834,14 +854,15 @@ impl Read {
             table: read.open_table(def(kind))?,
             kind,
             lengths: OnceLock::new(),
-            origin_hints: OnceLock::new(),
+            hints: OnceLock::new(),
+            points: OnceLock::new(),
         })
     }
     pub(super) fn get<'a, K: Key + 'static, V: Value + 'static>(
         &self,
         key: K::SelfType<'_>,
     ) -> Result<Option<Guard<'a, V>>> {
-        get::<K, V>(&self.table, self.kind, key)
+        get::<K, V>(&self.table, self.kind, key, Some(&self.hints))
     }
     pub(super) fn range<'b, K: Key + 'static, V: Value + 'static>(
         &self,
@@ -870,8 +891,22 @@ impl Read {
         rows.lengths = Some(cache);
         Ok(Rows::Leaf(rows))
     }
+    pub(super) fn cached_text(&self, key: Identity<'_>) -> Option<Guard<'static, &'static str>> {
+        if self.kind != TEXT {
+            return None;
+        }
+        let raw = IdentityKey::as_bytes(&key);
+        let run = self.hints.get()?.candidate(TEXT, raw.as_ref())?;
+        let i = seek::<IdentityKey>(&run, raw.as_ref(), false);
+        // The hint directory is sparse. Only an exact identity match proves
+        // anything about this key, including at the edges of a page.
+        (i < run.len()
+            && run.value(i).len() <= 4096
+            && IdentityKey::compare(run.key(i), raw.as_ref()).is_eq())
+        .then(|| Guard::Leaf(run, i, false))
+    }
     pub(super) fn cached_prefixes(&self, key: Identity<'_>) -> Option<Vec<String>> {
-        self.origin_hints.get()?.prefixes(key)
+        self.hints.get()?.prefixes(key)
     }
     pub(super) fn values<K: Key + 'static>(&self, key: K::SelfType<'_>) -> Result<Values<'_>> {
         let raw = K::as_bytes(&key);
@@ -888,7 +923,7 @@ impl Read {
         if !upper.value().starts_with(&first) {
             let run = page::<K>(self.kind, upper.value(), data.value())?;
             if self.kind == ORIGIN {
-                self.origin_hints
+                self.hints
                     .get_or_init(Default::default)
                     .remember(upper.value(), &run);
             }
@@ -1050,7 +1085,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> WriteTable<'a, K, V> {
     pub(super) fn get(&self, k: K::SelfType<'_>) -> Result<Option<Guard<'_, V>>> {
         match self {
             Self::Native(t) => Ok(t.get(k)?.map(Guard::Native)),
-            Self::Leaf(t) => get::<K, V>(&t.pages, t.kind, k),
+            Self::Leaf(t) => get::<K, V>(&t.pages, t.kind, k, None),
         }
     }
     pub(super) fn range<'b>(

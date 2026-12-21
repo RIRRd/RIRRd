@@ -820,6 +820,13 @@ async fn lookup(
     let irrd = query.uses_irrd_framing();
     let control = crate::storage::QueryControl::new(deadline);
     let _cancel = control.cancel_on_drop();
+    if let Query::Object { class, key } = &query
+        && let Some(object) = store.try_cached_first(class, key, &sources)
+    {
+        let response = frame_exact_object(&object, &store);
+        control.run(crate::storage::check_query_deadline).ok()?;
+        return Some((response, permit, control));
+    }
     if let Query::Origin { class, origin } = &query
         && let Some(prefixes) = store.try_cached_origin_prefixes(class, origin, &sources)
     {
@@ -953,9 +960,7 @@ fn execute_inner(
             let Some(object) = store.first(&class, &key, sources)? else {
                 return Ok("D\n".to_owned());
             };
-            Ok(frame_irrd(&normalized_text(query_public_text(
-                &object, store,
-            ))))
+            Ok(frame_exact_object(&object, store))
         }
         Query::Origin { class, origin } => {
             let prefixes =
@@ -1178,6 +1183,10 @@ fn frame_nonempty_values(
 #[cfg(test)]
 fn normalized_public_text(object: &crate::rpsl::Object) -> Cow<'_, str> {
     normalized_text(object.public_text())
+}
+
+fn frame_exact_object(object: &crate::rpsl::Object, store: &Store) -> String {
+    frame_irrd(&normalized_text(query_public_text(object, store)))
 }
 
 fn query_public_text<'a>(object: &'a crate::rpsl::Object, store: &Store) -> Cow<'a, str> {
@@ -1504,6 +1513,62 @@ fn parse_origin(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_exact_lookup_finishes_in_one_poll_and_redacts_the_worker_frame() -> Result<()> {
+        use std::task::{Context, Poll, Waker};
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open_compact(&dir.path().join("test.redb"))?);
+        let input =
+            "mntner: TEST-MNT\nauth: BCRYPT-PW private\n+ secret\nremarks: café\nsource: TEST\n";
+        store.replace_source(
+            "TEST",
+            [crate::rpsl::parse(input).map_err(anyhow::Error::msg)],
+        )?;
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let client = Client {
+            access: Arc::new(Access {
+                sources: sources.clone(),
+                aliases: Default::default(),
+                defaults: sources.clone(),
+                nrtm3: HashMap::new(),
+            }),
+            peer: "127.0.0.1".parse()?,
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+        };
+        let query = || parse_query(b"!mmntner,test-mnt\n").unwrap();
+        let view = store.public_query_view()?;
+        let expected = view.run(|| execute_resolved(query(), &store, &sources, &[], &client))?;
+        let _guard = view.pin_exact_for_test(("TEST", "mntner", "TEST-MNT"))?;
+        assert_eq!(
+            expected,
+            frame_irrd("mntner: TEST-MNT\nremarks: café\nsource: TEST")
+        );
+        let slots = Arc::new(Semaphore::new(1));
+        let mut peers = HashMap::new();
+        let permit = admit(&slots, &mut peers, client.peer, Some(1), 1).unwrap();
+        let mut future = Box::pin(lookup(
+            query(),
+            store,
+            sources,
+            Arc::from([]),
+            client,
+            Duration::from_secs(5),
+            permit,
+        ));
+        // There is no Tokio runtime here. Dispatch to a worker would fail.
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
+            panic!("warm exact lookup suspended")
+        };
+        assert_eq!(response, expected);
+        assert_eq!(slots.available_permits(), 0);
+        drop(permit);
+        assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
 
     #[test]
     fn warm_set_lookup_finishes_in_one_poll_and_keeps_connection_permits() -> Result<()> {
