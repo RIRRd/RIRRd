@@ -5,7 +5,7 @@ use std::{
     error::Error as _,
     net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -164,18 +164,51 @@ pub struct PublicHttp {
     slots: Arc<Semaphore>,
     response_bytes: Arc<Semaphore>,
     deadline: Duration,
-    policy: PublicHttpPolicy,
+    policy: Mutex<PublicHttpPolicy>,
+}
+// The serving instance, so a configuration reload reaches it without
+// threading a channel through every router constructor.
+static LIVE: Mutex<Weak<PublicHttp>> = Mutex::new(Weak::new());
+
+/// Apply reloaded budgets to the serving instance, if public queries are on.
+pub fn reload(policy: PublicHttpPolicy) {
+    if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).upgrade() {
+        live.set_policy(policy);
+    }
 }
 impl PublicHttp {
     pub fn new(deadline: Duration, policy: PublicHttpPolicy) -> Arc<Self> {
-        Arc::new(Self {
+        let state = Arc::new(Self {
             limiter: Mutex::new(Limiter::default()),
             metrics: Mutex::new(Metrics::default()),
             slots: Arc::new(Semaphore::new(policy.max_active)),
             response_bytes: Arc::new(Semaphore::new(policy.max_response_buffer_bytes)),
             deadline,
-            policy,
-        })
+            policy: Mutex::new(policy),
+        });
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&state);
+        state
+    }
+    fn policy(&self) -> PublicHttpPolicy {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Rates and the response limit follow a reload. The two semaphores were
+    /// sized at start, so their budgets stay until a restart.
+    fn set_policy(&self, new: PublicHttpPolicy) {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        if new.max_active != policy.max_active
+            || new.max_response_buffer_bytes != policy.max_response_buffer_bytes
+        {
+            tracing::warn!(
+                "http_public_policy.max_active and max_response_buffer_bytes change at restart"
+            );
+        }
+        *policy = PublicHttpPolicy {
+            rate_per_second: new.rate_per_second,
+            burst: new.burst,
+            max_response_bytes: new.max_response_bytes.min(policy.max_response_buffer_bytes),
+            ..*policy
+        };
     }
     pub(crate) fn write_metrics(&self, out: &mut String) {
         use std::fmt::Write as _;
@@ -218,7 +251,7 @@ impl PublicHttp {
             .route(
                 "/ui/http-stats.json",
                 get(|State(state): State<Arc<Self>>| async move {
-                    Json(state.metrics.lock().unwrap().snapshot(state.policy))
+                    Json(state.metrics.lock().unwrap().snapshot(state.policy()))
                 }),
             )
             .with_state(self.clone());
@@ -423,7 +456,7 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
         .limiter
         .lock()
         .unwrap()
-        .allow(ip.into(), started, state.policy)
+        .allow(ip.into(), started, state.policy())
     {
         return state.response(StatusCode::TOO_MANY_REQUESTS.into_response(), started, id);
     }
@@ -446,7 +479,7 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
     let result = tokio::time::timeout(state.deadline, async {
         let response = next.run(request).await;
         let (parts, body) = response.into_parts();
-        match to_bytes(body, state.policy.max_response_bytes).await {
+        match to_bytes(body, state.policy().max_response_bytes).await {
             Ok(bytes) => (parts, bytes),
             Err(error)
                 if error
@@ -602,6 +635,23 @@ mod tests {
         assert_eq!(limiter.clients.len(), 1);
     }
     #[test]
+    fn reload_applies_rates_and_keeps_startup_sized_budgets() {
+        let state = PublicHttp::new(Duration::from_secs(1), PublicHttpPolicy::default());
+        state.set_policy(PublicHttpPolicy {
+            rate_per_second: 7,
+            burst: 9,
+            max_active: 1,
+            max_response_bytes: 300 * 1024 * 1024,
+            max_response_buffer_bytes: 400 * 1024 * 1024,
+        });
+        let policy = state.policy();
+        assert_eq!((policy.rate_per_second, policy.burst), (7, 9));
+        assert_eq!(policy.max_active, 16);
+        assert_eq!(policy.max_response_buffer_bytes, 256 * 1024 * 1024);
+        assert_eq!(policy.max_response_bytes, 256 * 1024 * 1024);
+        assert_eq!(state.slots.available_permits(), 16);
+    }
+    #[test]
     fn configured_bursts_cannot_refill_early_through_idle_expiry() {
         let policy = PublicHttpPolicy {
             rate_per_second: 1,
@@ -752,10 +802,10 @@ mod tests {
                     .snapshot(PublicHttpPolicy::default())["active"],
                 0
             );
-            let report = state.metrics.lock().unwrap().snapshot(state.policy);
+            let report = state.metrics.lock().unwrap().snapshot(state.policy());
             assert_eq!(report["response_limited"], u64::from(oversized));
             assert_eq!(report["deadline_exceeded"], u64::from(!oversized));
-            assert_eq!(state.slots.available_permits(), state.policy.max_active);
+            assert_eq!(state.slots.available_permits(), state.policy().max_active);
             server.abort();
         }
     }
@@ -848,7 +898,7 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 502")
         );
-        let report = state.metrics.lock().unwrap().snapshot(state.policy);
+        let report = state.metrics.lock().unwrap().snapshot(state.policy());
         assert_eq!(report["response_errors"], 1);
         assert_eq!(report["response_limited"], 0);
         assert_eq!(report["active"], 0);

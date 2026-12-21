@@ -18,6 +18,35 @@ fn default_database_cache_mib() -> usize {
     DEFAULT_DATABASE_CACHE_MIB
 }
 
+fn default_http_max_connections() -> usize {
+    256
+}
+
+fn default_whois_session_seconds() -> u64 {
+    600
+}
+
+/// Top-level keys applied by SIGHUP; a change to any other needs a restart.
+pub const RELOADABLE_KEYS: [&str; 5] = [
+    "max_connections_per_ip",
+    "connection_limit_exempt_ips",
+    "nrtm3_serve",
+    "http_public_policy",
+    "log_level",
+];
+
+/// The validated subset of the configuration which a running server follows.
+#[derive(Clone)]
+pub struct Reloadable {
+    pub connections_per_ip: usize,
+    /// The derived default does not apply to loopback peers.
+    pub per_ip_explicit: bool,
+    pub connection_limit_exempt_ips: HashSet<IpAddr>,
+    pub nrtm3_serve: HashMap<String, HashSet<IpAddr>>,
+    pub http_public_policy: PublicHttpPolicy,
+    pub log_level: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -66,6 +95,9 @@ pub struct Config {
     pub authoritative_scope: Option<ScopeConfig>,
     pub listen: SocketAddr,
     pub http_listen: Option<SocketAddr>,
+    /// Concurrent connections on the loopback HTTP listener.
+    #[serde(default = "default_http_max_connections")]
+    pub http_max_connections: usize,
     /// Public reverse-proxy admission; the native listener remains loopback-only.
     #[serde(default)]
     pub http_public_queries: bool,
@@ -78,7 +110,13 @@ pub struct Config {
     #[serde(default)]
     pub http_authoritative_updates: bool,
     pub max_connections: usize,
+    /// Defaults to a quarter of `max_connections` for non-loopback peers.
     pub max_connections_per_ip: Option<usize>,
+    /// Absolute lifetime of one WHOIS connection, checked between queries.
+    #[serde(default = "default_whois_session_seconds")]
+    pub whois_session_seconds: u64,
+    /// `tracing` filter directives; `RUST_LOG` takes precedence when set.
+    pub log_level: Option<String>,
     #[serde(default)]
     pub connection_limit_exempt_ips: HashSet<IpAddr>,
     #[serde(default)]
@@ -91,7 +129,7 @@ pub struct Config {
     pub max_snapshot_bytes: u64,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PublicHttpPolicy {
     pub rate_per_second: u32,
@@ -222,6 +260,38 @@ impl Config {
             .validate(self.http_sources.as_deref().unwrap_or(&self.sources))
     }
 
+    pub fn reloadable(&self) -> Reloadable {
+        Reloadable {
+            connections_per_ip: self
+                .max_connections_per_ip
+                .unwrap_or((self.max_connections / 4).max(1)),
+            per_ip_explicit: self.max_connections_per_ip.is_some(),
+            connection_limit_exempt_ips: self.connection_limit_exempt_ips.clone(),
+            nrtm3_serve: self.nrtm3_serve.clone(),
+            http_public_policy: self.http_public_policy,
+            log_level: self.log_level.clone(),
+        }
+    }
+
+    /// The file's top-level keys whose values differ between two parses.
+    pub fn changed_keys(old: &toml::Table, new: &toml::Table) -> Vec<String> {
+        let mut keys: Vec<_> = old
+            .keys()
+            .chain(new.keys())
+            .filter(|key| old.get(*key) != new.get(*key))
+            .cloned()
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    pub fn raw(path: &Path) -> Result<toml::Table> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        toml::from_str(&contents).context("invalid configuration")
+    }
+
     pub fn snapshot_only(&self, source: &str) -> bool {
         self.sources.iter().any(|name| name == source)
             && !self.authoritative_sources.contains(source)
@@ -281,6 +351,20 @@ impl Config {
             ensure!(
                 (2..=256).contains(&threads),
                 "max_blocking_threads must be between 2 and 256"
+            );
+        }
+        ensure!(
+            (1..=4096).contains(&config.http_max_connections),
+            "http_max_connections must be between 1 and 4096"
+        );
+        ensure!(
+            (1..=86_400).contains(&config.whois_session_seconds),
+            "whois_session_seconds must be between 1 and 86400"
+        );
+        if let Some(level) = &config.log_level {
+            ensure!(
+                level.len() <= 256 && tracing_subscriber::EnvFilter::try_new(level).is_ok(),
+                "log_level must be valid tracing filter directives of at most 256 bytes"
             );
         }
         if let Some(http) = config.http_listen {
@@ -499,5 +583,42 @@ impl Config {
             config.database = directory.join(&config.database);
         }
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reloadable_subset_derives_the_per_ip_default_and_names_changed_keys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("irrd.toml");
+        let base = "database = \"db.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nio_timeout_seconds = 5\nmax_snapshot_bytes = 4096\n";
+        fs::write(&path, format!("{base}max_connections = 64\n"))?;
+        let old = Config::raw(&path)?;
+        let live = Config::load(&path)?.reloadable();
+        assert_eq!((live.connections_per_ip, live.per_ip_explicit), (16, false));
+        fs::write(
+            &path,
+            format!(
+                "{base}max_connections = 2\nmax_connections_per_ip = 2\nlog_level = \"warn\"\n[nrtm3_serve]\nTEST = [\"::ffff:192.0.2.1\"]\n"
+            ),
+        )?;
+        let live = Config::load(&path)?.reloadable();
+        assert_eq!((live.connections_per_ip, live.per_ip_explicit), (2, true));
+        assert!(live.nrtm3_serve["TEST"].contains(&"192.0.2.1".parse()?));
+        assert_eq!(
+            Config::changed_keys(&old, &Config::raw(&path)?),
+            [
+                "log_level",
+                "max_connections",
+                "max_connections_per_ip",
+                "nrtm3_serve"
+            ]
+        );
+        fs::write(&path, format!("{base}max_connections = 3\n"))?;
+        assert_eq!(Config::load(&path)?.reloadable().connections_per_ip, 1);
+        Ok(())
     }
 }

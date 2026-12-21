@@ -3,7 +3,10 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,7 +24,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::{
@@ -68,6 +71,19 @@ impl Client {
     }
 }
 
+/// Connections refused at accept, by reason; exported on `/metrics`.
+pub(crate) static REJECTED_GLOBAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static REJECTED_PER_IP: AtomicU64 = AtomicU64::new(0);
+
+// One IPv6 /64 is one client, as for the HTTP limiter. Only the limit uses
+// this key; NRTMv3 access lists still match the exact peer address.
+fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
+        ip => ip,
+    }
+}
+
 fn admit(
     slots: &Arc<Semaphore>,
     peers: &mut HashMap<IpAddr, Weak<Semaphore>>,
@@ -75,10 +91,13 @@ fn admit(
     per_ip: Option<usize>,
     capacity: usize,
 ) -> Option<ConnectionPermit> {
-    let global = slots.clone().try_acquire_owned().ok()?;
+    let Ok(global) = slots.clone().try_acquire_owned() else {
+        REJECTED_GLOBAL.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let mut peer = None;
     if let Some(limit) = per_ip {
-        let ip = ip.to_canonical();
+        let ip = limit_key(ip);
         let slots = peers.get(&ip).and_then(Weak::upgrade).unwrap_or_else(|| {
             if peers.len() >= capacity {
                 peers.retain(|_, slots| slots.strong_count() > 0);
@@ -87,7 +106,11 @@ fn admit(
             peers.insert(ip, Arc::downgrade(&slots));
             slots
         });
-        peer = Some(slots.try_acquire_owned().ok()?);
+        let Ok(permit) = slots.try_acquire_owned() else {
+            REJECTED_PER_IP.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        peer = Some(permit);
     }
     Some(ConnectionPermit {
         _global: global,
@@ -433,22 +456,43 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
     }
 }
 
+#[cfg(test)]
 pub async fn serve(
     listener: TcpListener,
     config: &Config,
     store: Arc<Store>,
+    stopped: watch::Receiver<bool>,
+) -> Result<()> {
+    // No reload source: the limits of `config` hold for the listener's life.
+    let (_fixed, live) = watch::channel(Arc::new(config.reloadable()));
+    serve_reloadable(listener, config, store, stopped, live).await
+}
+
+/// As `serve`, following per-IP limits and NRTMv3 access lists published by a
+/// configuration reload. Open sessions keep the settings they started with.
+pub async fn serve_reloadable(
+    listener: TcpListener,
+    config: &Config,
+    store: Arc<Store>,
     mut stopped: watch::Receiver<bool>,
+    mut live: watch::Receiver<Arc<crate::config::Reloadable>>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(config.max_connections));
     let mut peers = HashMap::new();
     let deadline = Duration::from_secs(config.io_timeout_seconds);
+    let session = Duration::from_secs(config.whois_session_seconds);
     let mut clients = JoinSet::new();
-    let access = Arc::new(Access {
-        sources: config.sources.clone().into(),
-        aliases: config.source_aliases.clone(),
-        defaults: query_sources::available(&config.sources, &config.source_aliases).into(),
-        nrtm3: config.nrtm3_serve.clone(),
-    });
+    let mut limits = live.borrow_and_update().clone();
+    let access = |limits: &crate::config::Reloadable| {
+        Arc::new(Access {
+            sources: config.sources.clone().into(),
+            aliases: config.source_aliases.clone(),
+            defaults: query_sources::available(&config.sources, &config.source_aliases).into(),
+            nrtm3: limits.nrtm3_serve.clone(),
+        })
+    };
+    let mut current = access(&limits);
+    let mut reported = None::<Instant>;
 
     tracing::info!(address = %listener.local_addr()?, "WHOIS listening");
     loop {
@@ -462,14 +506,33 @@ pub async fn serve(
             }
             accepted = listener.accept() => {
                 let (socket, address) = accepted?;
+                if live.has_changed().unwrap_or(false) {
+                    limits = live.borrow_and_update().clone();
+                    current = access(&limits);
+                    // New per-IP semaphores take the reloaded limit.
+                    peers.clear();
+                }
                 let ip = address.ip().to_canonical();
-                let peer_limit = config.max_connections_per_ip
-                    .filter(|_| !config.connection_limit_exempt_ips.contains(&ip));
+                // The derived default must not throttle a local proxy or monitor.
+                let peer_limit = (!limits.connection_limit_exempt_ips.contains(&ip)
+                    && (limits.per_ip_explicit || !ip.is_loopback()))
+                    .then_some(limits.connections_per_ip);
                 if let Some(permit) = admit(
                     &slots, &mut peers, ip, peer_limit, config.max_connections,
                 ) {
-                    let client = Client { access: access.clone(), peer: ip, include_invalid:false,include_scope:false,include_suppressed:false };
-                    clients.spawn(handle(socket, store.clone(), client, deadline, permit, stopped.clone()));
+                    let client = Client { access: current.clone(), peer: ip, include_invalid:false,include_scope:false,include_suppressed:false };
+                    clients.spawn(handle(socket, store.clone(), client, deadline, session, permit, stopped.clone()));
+                } else {
+                    // Tell the client why, without waiting on it or a task.
+                    let _ = socket.try_write(b"%% ERROR: Too many connections\n\n\n");
+                    if reported.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+                        reported = Some(Instant::now());
+                        tracing::warn!(
+                            global = REJECTED_GLOBAL.load(Ordering::Relaxed),
+                            per_ip = REJECTED_PER_IP.load(Ordering::Relaxed),
+                            "WHOIS connection limit reached; rejecting connections"
+                        );
+                    }
                 }
             }
         }
@@ -484,6 +547,7 @@ async fn handle(
     store: Arc<Store>,
     mut client: Client,
     deadline: Duration,
+    session: Duration,
     mut permit: ConnectionPermit,
     mut stopped: watch::Receiver<bool>,
 ) {
@@ -503,13 +567,18 @@ async fn handle(
     let mut classes = Vec::new();
     let mut idle = deadline;
     let mut line = Vec::new();
+    // Checked between queries only, so a running lookup still gets its reply.
+    let session_end = Instant::now() + session;
+    // Restarted by a written reply. Reply-less commands such as `!!` cannot
+    // hold the slot by resetting the idle clock.
+    let mut read_by = Instant::now() + idle;
     for _ in 0..MAX_SESSION_QUERIES {
         line.clear();
         let mut bounded = (&mut input).take(MAX_QUERY_BYTES + 1);
         let read = tokio::select! {
             biased;
             _ = stopped.changed() => return,
-            read = timeout(idle, bounded.read_until(b'\n', &mut line)) => read,
+            read = timeout_at(read_by.min(session_end), bounded.read_until(b'\n', &mut line)) => read,
         };
         if !matches!(read, Ok(Ok(n)) if n > 0) {
             return;
@@ -628,6 +697,7 @@ async fn handle(
             return;
         }
         drop(response_control);
+        read_by = Instant::now() + idle;
     }
 }
 
@@ -2350,6 +2420,21 @@ mod tests {
             frame_objects(&[object], true, None),
             "A30\naut-num: AS64496\nsource: TEST\nC\n"
         );
+    }
+
+    #[test]
+    fn peer_limit_groups_an_ipv6_subnet_and_counts_rejections() {
+        let slots = Arc::new(Semaphore::new(4));
+        let mut peers = HashMap::new();
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert_eq!(limit_key(ip("2001:db8:1:2:3::4")), ip("2001:db8:1:2::"));
+        assert_eq!(limit_key(ip("::ffff:192.0.2.1")), ip("192.0.2.1"));
+        let per_ip = REJECTED_PER_IP.load(Ordering::Relaxed);
+        let _held = admit(&slots, &mut peers, ip("2001:db8:1:2::1"), Some(1), 4).unwrap();
+        // Rotating within the /64 does not obtain another slot.
+        assert!(admit(&slots, &mut peers, ip("2001:db8:1:2:ffff::9"), Some(1), 4).is_none());
+        assert!(REJECTED_PER_IP.load(Ordering::Relaxed) > per_ip);
+        assert!(admit(&slots, &mut peers, ip("2001:db8:1:3::1"), Some(1), 4).is_some());
     }
 
     #[test]

@@ -51,7 +51,7 @@ use std::{
     io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -62,7 +62,7 @@ use tokio::{
     sync::{Semaphore, watch},
     task::JoinSet,
 };
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Registry, layer::SubscriberExt, util::SubscriberInitExt};
 use zeroize::Zeroizing;
 
 use crate::{config::Config, route_policy::RoutePolicy, storage::Store};
@@ -468,15 +468,136 @@ enum ImportCommand {
     },
 }
 
+static LOG_FILTER: OnceLock<tracing_subscriber::reload::Handle<EnvFilter, Registry>> =
+    OnceLock::new();
+
+// RUST_LOG, then the validated `log_level` key, then info.
+fn log_filter(level: Option<&str>) -> EnvFilter {
+    EnvFilter::try_from_default_env()
+        .ok()
+        .or_else(|| level.and_then(|level| EnvFilter::try_new(level).ok()))
+        .unwrap_or_else(|| EnvFilter::new("info"))
+}
+
+fn set_log_level(level: Option<&str>) {
+    if let Some(handle) = LOG_FILTER.get() {
+        let _ = handle.reload(log_filter(level));
+    }
+}
+
+fn load_config(path: &Path, rpki_config: Option<&Path>) -> Result<Config> {
+    let mut config = Config::load(path)?;
+    if let Some(path) = rpki_config {
+        ensure!(
+            config.rpki.is_none(),
+            "specify either [rpki] or --rpki-config"
+        );
+        let settings: rpki::Config =
+            toml::from_str(&fs::read_to_string(path)?).context("invalid RPKI settings")?;
+        settings.check(&config.database)?;
+        config.rpki = Some(settings);
+    }
+    ensure!(
+        config.authoritative_rpki_sources.is_empty() || config.rpki.is_some(),
+        "authoritative_rpki_sources requires [rpki] or --rpki-config"
+    );
+    Ok(config)
+}
+
+/// The files a running server reads again on SIGHUP.
+struct ConfigFiles {
+    path: PathBuf,
+    rpki: Option<PathBuf>,
+    /// As parsed at start: later reloads are compared with what is running.
+    started: toml::Table,
+}
+
+impl ConfigFiles {
+    /// Validate the whole file before applying anything. An invalid file, or a
+    /// change outside the reloadable keys, leaves every running setting alone.
+    fn reload(&self, live: &watch::Sender<Arc<config::Reloadable>>) -> Result<()> {
+        let new = Config::raw(&self.path)?;
+        let config = load_config(&self.path, self.rpki.as_deref())?;
+        let restart: Vec<_> = Config::changed_keys(&self.started, &new)
+            .into_iter()
+            .filter(|key| !config::RELOADABLE_KEYS.contains(&key.as_str()))
+            .collect();
+        ensure!(
+            restart.is_empty(),
+            "restart required for changed keys: {}",
+            restart.join(", ")
+        );
+        let next = config.reloadable();
+        set_log_level(next.log_level.as_deref());
+        public_http::reload(next.http_public_policy);
+        live.send_replace(Arc::new(next));
+        Ok(())
+    }
+}
+
+enum Signal {
+    Stop,
+    Reload,
+    Ignored,
+}
+
+struct Signals {
+    #[cfg(unix)]
+    streams: [tokio::signal::unix::Signal; 4],
+}
+
+impl Signals {
+    fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            // HUP and USR1 otherwise keep their default action and kill the
+            // daemon when an operator or logrotate hook follows IRRd habits.
+            Ok(Self {
+                streams: [
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::hangup())?,
+                    signal(SignalKind::user_defined1())?,
+                ],
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+
+    async fn next(&mut self) -> io::Result<Signal> {
+        #[cfg(unix)]
+        {
+            let [terminate, interrupt, hangup, user1] = &mut self.streams;
+            Ok(tokio::select! {
+                _ = terminate.recv() => Signal::Stop,
+                _ = interrupt.recv() => Signal::Stop,
+                _ = hangup.recv() => Signal::Reload,
+                _ = user1.recv() => Signal::Ignored,
+            })
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await.map(|()| Signal::Stop)
+    }
+
+    async fn stop(&mut self) {
+        while !matches!(self.next().await, Ok(Signal::Stop) | Err(_)) {}
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .json()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    let (filter, handle) = tracing_subscriber::reload::Layer::new(log_filter(None));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(std::io::stderr),
         )
         .init();
+    let _ = LOG_FILTER.set(handle);
     #[cfg(target_os = "linux")]
     if let Command::ValidationWorker {
         tal_dir,
@@ -528,21 +649,8 @@ fn main() -> Result<()> {
             }
         };
     }
-    let mut config = Config::load(&cli.config)?;
-    if let Some(path) = cli.rpki_config {
-        ensure!(
-            config.rpki.is_none(),
-            "specify either [rpki] or --rpki-config"
-        );
-        let settings: rpki::Config =
-            toml::from_str(&fs::read_to_string(&path)?).context("invalid RPKI settings")?;
-        settings.check(&config.database)?;
-        config.rpki = Some(settings);
-    }
-    ensure!(
-        config.authoritative_rpki_sources.is_empty() || config.rpki.is_some(),
-        "authoritative_rpki_sources requires [rpki] or --rpki-config"
-    );
+    let mut config = load_config(&cli.config, cli.rpki_config.as_deref())?;
+    set_log_level(config.log_level.as_deref());
     if matches!(cli.command, Command::Config { .. }) {
         ensure!(
             !config.rpki_rov_filter || config.rpki.is_some(),
@@ -1018,12 +1126,17 @@ fn main() -> Result<()> {
             if let Some(threads) = config.max_blocking_threads {
                 runtime.max_blocking_threads(threads);
             }
-            runtime.enable_all().build()?.block_on(serve(
-                config,
-                store,
-                maintenance,
-                *authority,
-            ))?;
+            let files = ConfigFiles {
+                started: Config::raw(&cli.config)?,
+                path: cli.config,
+                rpki: cli.rpki_config,
+            };
+            let runtime = runtime.enable_all().build()?;
+            let result = runtime.block_on(serve(config, store, maintenance, *authority, files));
+            // An implicit drop waits for every blocking job and detached
+            // connection task; the drain inside serve was already bounded.
+            runtime.shutdown_timeout(Duration::from_secs(5));
+            result?;
         }
         Command::Export {
             command:
@@ -1387,7 +1500,10 @@ async fn serve(
     store: Arc<Store>,
     maintenance: Option<(PathBuf, usize)>,
     authority: AuthorityServices,
+    files: ConfigFiles,
 ) -> Result<()> {
+    let mut signals = Signals::new().context("registering signal handlers")?;
+    let (reloaded, live) = watch::channel(Arc::new(config.reloadable()));
     for (source, mirror) in &config.nrtm4_sync {
         mirror_worker::v4::validate_start(&store, source, mirror)?;
     }
@@ -1496,6 +1612,12 @@ async fn serve(
             .then(|| config.authoritative_sources.clone());
         let timeout = Duration::from_secs(config.io_timeout_seconds);
         let mut stopped = stopped.clone();
+        // A request may take one handler deadline to answer; leave margin.
+        let http = runtime::Listener::new(
+            http,
+            config.http_max_connections,
+            timeout * 2 + Duration::from_secs(10),
+        );
         services.spawn(graphql::serve(
             http,
             store,
@@ -1547,41 +1669,58 @@ async fn serve(
             }
         })
     });
-    services.spawn(async move { whois::serve(whois, &config, store, stopped).await });
-    let mut result = tokio::select! {
-        result = shutdown_signal() => result.context("waiting for shutdown"),
-        service = services.join_next() => match service {
-            Some(Ok(Err(error))) => Err(error),
-            Some(Err(error)) => Err(error.into()),
-            _ => Err(anyhow::anyhow!("a listener stopped unexpectedly")),
-        },
+    // At most 20 s, so the packaged TimeoutStopSec=30s is never reached.
+    let drain = Duration::from_secs((config.io_timeout_seconds * 2).min(20));
+    services
+        .spawn(async move { whois::serve_reloadable(whois, &config, store, stopped, live).await });
+    let mut result = loop {
+        tokio::select! {
+            signal = signals.next() => match signal {
+                Ok(Signal::Stop) => break Ok(()),
+                Ok(Signal::Reload) => match files.reload(&reloaded) {
+                    Ok(()) => tracing::info!("configuration reloaded"),
+                    Err(error) => tracing::error!(error = %format!("{error:#}"), "configuration reload rejected; running settings retained"),
+                },
+                // Logs go to stderr; there is no file to reopen.
+                Ok(Signal::Ignored) => tracing::info!("SIGUSR1 ignored"),
+                Err(error) => break Err(error).context("waiting for shutdown"),
+            },
+            service = services.join_next() => break match service {
+                Some(Ok(Err(error))) => Err(error),
+                Some(Err(error)) => Err(error.into()),
+                _ => Err(anyhow::anyhow!("a listener stopped unexpectedly")),
+            },
+        }
     };
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     bgp_cancel.cancel();
     let _ = stop.send(true);
-    while let Some(service) = services.join_next().await {
-        result = result.and_then(|()| service?);
+    let drained = async {
+        let mut outcome = Ok(());
+        while let Some(service) = services.join_next().await {
+            outcome = outcome.and_then(|()| service?);
+        }
+        outcome
+    };
+    let drained = tokio::select! {
+        drained = tokio::time::timeout(drain, drained) => drained.ok(),
+        _ = signals.stop() => None,
+    };
+    if let Some(outcome) = drained {
+        result = result.and(outcome);
+    } else {
+        // A stalled peer or a second signal must not hold the process until
+        // the supervisor kills it. Committed data is already durable.
+        tracing::warn!("shutdown drain cut short; aborting remaining services");
+        services.abort_all();
+        while services.join_next().await.is_some() {}
     }
-    // A blocking database writer must close cleanly before runtime shutdown.
+    // The repack writer must close cleanly before runtime shutdown.
     // Cancellation is checked in scans; engine compaction/fsync must finish.
     if let Some(maintenance) = maintenance {
         let _ = maintenance.await;
     }
     result
-}
-
-async fn shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await
 }
 
 fn export<T>(path: &Path, write_snapshot: impl FnOnce(&mut dyn Write) -> Result<T>) -> Result<T> {

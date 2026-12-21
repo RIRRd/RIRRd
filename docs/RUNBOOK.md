@@ -151,11 +151,33 @@ source list in the desired priority order rather than selecting that source alon
 | `sources` | Ordered allowlist for imports and WHOIS queries, with 1–256 distinct uppercase names. |
 | `listen` | TCP socket address. The example binds IPv4 loopback on port 4343. |
 | `http_listen` | Optional loopback HTTP address for GraphQL and HTTP WHOIS. |
+| `http_max_connections` | Concurrent connections on the HTTP listener, 1–4096; default 256. Further connections wait in the accept queue. A request that stalls for longer than twice `io_timeout_seconds` plus 10 seconds is closed; idle keep-alive connections are not timed. |
 | `max_connections` | Concurrent client limit, 1–4096. |
-| `max_connections_per_ip` | Optional concurrent WHOIS limit per client IP, at most the global limit. |
+| `max_connections_per_ip` | Concurrent WHOIS limit per client, at most the global limit. A client is one IPv4 address or one IPv6 /64. When omitted, the limit is a quarter of `max_connections` (at least 1) and does not apply to loopback peers; an explicit value applies to every peer that is not exempt. A refused connection receives `%% ERROR: Too many connections` and is counted in `rirrd_whois_rejected_total`. |
+| `whois_session_seconds` | Lifetime of one WHOIS connection, 1–86400 seconds; default 600. It is checked between queries, so a running query still gets its reply. Commands without a reply, such as `!!`, do not restart the idle timeout. |
+| `log_level` | Optional `tracing` filter such as `warn` or `info,rust_irrd::whois=debug`; default `info`. The `RUST_LOG` environment variable takes precedence. |
 | `connection_limit_exempt_ips` | Optional list of up to 256 exact IPv4 or IPv6 addresses exempt from the per-IP limit. The global limit still applies. |
 | `io_timeout_seconds` | Deadline per read, lookup or write, 1–300 seconds. |
 | `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. Public object lookups have a separate 2 MiB materialization budget. |
+
+### Signals and reload
+
+`SIGTERM` and `SIGINT` stop accepting and drain open requests for at most twice
+`io_timeout_seconds`, capped at 20 seconds. After that, or on a second signal,
+the remaining connections are aborted. Keep the supervisor's stop timeout above
+25 seconds; the packaged unit uses 30.
+
+`SIGHUP` (`systemctl reload rust-irrd`) reads the configuration file again and
+validates all of it. These keys then apply without a restart:
+`max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
+`http_public_policy` (`rate_per_second`, `burst` and `max_response_bytes`) and
+`log_level`. Open WHOIS sessions keep the limits and access lists they started
+with, for at most `whois_session_seconds`. If the file is invalid, or any other
+key differs from the running configuration, nothing is applied, the daemon
+keeps serving with its current settings and logs the keys that need a restart.
+
+`SIGUSR1` is logged and ignored. Logs are JSON on standard error, so there is no
+file to reopen.
 
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 

@@ -12,6 +12,7 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/rust-irrd
 ExecStartPre=/usr/local/bin/rust-irrd --config /etc/rust-irrd/irrd.toml config check
 ExecStart=/usr/local/bin/rust-irrd --config /etc/rust-irrd/irrd.toml server
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 KillSignal=SIGTERM
