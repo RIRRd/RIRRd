@@ -140,9 +140,15 @@ mod tests {
     }
 
     fn fixture(directory: &std::path::Path, enabled: bool) -> Result<Store> {
-        let store = Store::open(&directory.join("test.redb"))?
-            .with_rpki(true)
-            .with_rpki_filter(enabled);
+        populate(
+            Store::open(&directory.join("test.redb"))?,
+            directory,
+            enabled,
+        )
+    }
+
+    fn populate(store: Store, directory: &std::path::Path, enabled: bool) -> Result<Store> {
+        let store = store.with_rpki(true).with_rpki_filter(enabled);
         let records = [
             "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: DEMO-MNT\nmember-of: RS-ROUTES",
             "route: 192.0.2.0/24\norigin: AS64497\nmnt-by: DEMO-MNT",
@@ -279,6 +285,37 @@ mod tests {
         assert_eq!(store.export_source("TEST", &mut bytes)?, 12);
         assert!(String::from_utf8(bytes)?.contains("route: 192.0.2.0/24\norigin: AS64496"));
         assert_eq!(store.verify()?, 12);
+        Ok(())
+    }
+
+    #[test]
+    fn origin_projection_rechecks_visibility_on_a_warm_reader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let native = fixture(dir.path(), true)?;
+        check_origin_projection(&native, dir.path())?;
+        let compact = Store::open_compact(&dir.path().join("compact.redb"))?;
+        check_origin_projection(&populate(compact, dir.path(), true)?, dir.path())
+    }
+
+    fn check_origin_projection(store: &Store, directory: &std::path::Path) -> Result<()> {
+        let sources = ["TEST".into()];
+        let origins = || store.origins_at_prefix("route", "192.0.2.0/24", &sources, 2);
+        let raw = store.query_view()?;
+        assert_eq!(raw.run(origins)?, ["AS64496", "AS64497"]);
+        let old = store.public_query_view()?;
+        assert_eq!(
+            old.run(|| store.origins_at_prefix("route", "192.0.2.0/24", &sources, 1))?,
+            ["AS64497"]
+        );
+        store.publish_rpki(Some(snapshot(directory, 64496)?));
+        let current = store.public_query_view()?;
+        assert_eq!(current.run(origins)?, ["AS64496"]);
+        store.publish_rpki(None);
+        let missing = store.public_query_view()?;
+        assert!(missing.run(origins).unwrap_err().is::<Unavailable>());
+        assert_eq!(old.run(origins)?, ["AS64497"]);
+        assert_eq!(current.run(origins)?, ["AS64496"]);
+        assert_eq!(raw.run(origins)?, ["AS64496", "AS64497"]);
         Ok(())
     }
 

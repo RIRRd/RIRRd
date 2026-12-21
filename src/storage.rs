@@ -4463,10 +4463,18 @@ mod tests {
         Ok(())
     }
 
+    fn check_writable_stores(check: impl Fn(&Store) -> Result<()>) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        check(&Store::open(&dir.path().join("native.redb"))?)?;
+        check(&Store::open_compact(&dir.path().join("compact.redb"))?)
+    }
+
     #[test]
     fn query_materialization_budget_is_shared_across_sources_and_records() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store::open(&dir.path().join("aggregate.redb"))?;
+        check_writable_stores(check_shared_query_budget)
+    }
+
+    fn check_shared_query_budget(store: &Store) -> Result<()> {
         for source in ["FIRST", "SECOND"] {
             let text = format!(
                 "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: TEST-MNT\nremarks: {}\nsource: {source}\n",
@@ -4518,12 +4526,15 @@ mod tests {
         ] {
             assert!(result.unwrap_err().is::<QueryMaterializationLimit>());
         }
-        assert!(
-            store
-                .origins_at_prefix("route", "192.0.2.0/24", &sources, 17)
-                .unwrap_err()
-                .is::<QueryMaterializationLimit>()
-        );
+        let origins = || store.origins_at_prefix("route", "192.0.2.0/24", &sources, 17);
+        let view = store.query_view()?;
+        for _ in 0..2 {
+            assert!(
+                view.run(origins)
+                    .unwrap_err()
+                    .is::<QueryMaterializationLimit>()
+            );
+        }
         assert_eq!(store.verify()?, 2);
         Ok(())
     }
@@ -6571,8 +6582,10 @@ mod tests {
 
     #[test]
     fn route_lookup_selects_the_exact_prefix_in_source_order() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store::open(&dir.path().join("registry.redb"))?;
+        check_writable_stores(check_route_lookup_order)
+    }
+
+    fn check_route_lookup_order(store: &Store) -> Result<()> {
         let sources = [String::from("TEST2"), String::from("TEST")];
         let first = object("TEST2", "route", "192.0.2.0/24AS64497");
         let second = object("TEST", "route", "192.0.2.0/24AS64496");
@@ -6953,8 +6966,10 @@ mod tests {
 
     #[test]
     fn shared_origin_table_is_pinned_to_the_read_transaction() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store::open(&dir.path().join("registry.redb"))?;
+        check_writable_stores(check_pinned_origin_table)
+    }
+
+    fn check_pinned_origin_table(store: &Store) -> Result<()> {
         let sources = ["TEST".to_owned()];
         let find = || store.origin_prefixes("route", "AS64496", &sources, 8);
         store.replace_source("TEST", [Ok(object("TEST", "route", "192.0.2.0/24AS64496"))])?;
