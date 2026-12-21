@@ -820,6 +820,13 @@ async fn lookup(
     let irrd = query.uses_irrd_framing();
     let control = crate::storage::QueryControl::new(deadline);
     let _cancel = control.cancel_on_drop();
+    if let Query::Origin { class, origin } = &query
+        && let Some(prefixes) = store.try_cached_origin_prefixes(class, origin, &sources)
+    {
+        let response = frame_origin_prefixes(prefixes);
+        control.run(crate::storage::check_query_deadline).ok()?;
+        return Some((response, permit, control));
+    }
     if let Query::Set { name, recursive } = &query {
         let response = control.run(|| {
             let packed = crate::sets::cache::try_public_members(
@@ -953,19 +960,7 @@ fn execute_inner(
         Query::Origin { class, origin } => {
             let prefixes =
                 store.origin_prefixes(class, &origin, sources, crate::sets::MAX_RESULTS + 1)?;
-            if prefixes.is_empty() {
-                return Ok("D\n".to_owned());
-            }
-            if prefixes.len() > crate::sets::MAX_RESULTS
-                || prefixes
-                    .iter()
-                    .map(|prefix| prefix.len() + 1)
-                    .sum::<usize>()
-                    > crate::sets::MAX_RESULT_BYTES
-            {
-                return Ok("F Too many results\n".to_owned());
-            }
-            Ok(frame_values(prefixes))
+            Ok(frame_origin_prefixes(prefixes))
         }
         Query::Route {
             class,
@@ -1137,6 +1132,19 @@ fn frame_irrd(body: &str) -> String {
     frame.push_str(body);
     frame.push_str("\nC\n");
     frame
+}
+
+fn frame_origin_prefixes(prefixes: Vec<String>) -> String {
+    if prefixes.len() > crate::sets::MAX_RESULTS
+        || prefixes
+            .iter()
+            .map(|prefix| prefix.len() + 1)
+            .sum::<usize>()
+            > crate::sets::MAX_RESULT_BYTES
+    {
+        return "F Too many results\n".to_owned();
+    }
+    frame_values(prefixes)
 }
 
 fn frame_values(values: Vec<String>) -> String {

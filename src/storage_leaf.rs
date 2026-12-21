@@ -768,10 +768,64 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
     )
 }
 
+// A hint belongs to a single immutable origin index. Weak pointers keep the
+// decoded data subject to the shared page budget. Lookups never queue behind
+// a writer or access redb on the async thread.
+type Hints = std::collections::BTreeMap<Box<[u8]>, std::sync::Weak<Run>>;
+#[derive(Default)]
+struct OriginHints {
+    pages: std::sync::RwLock<Hints>,
+}
+impl OriginHints {
+    fn remember(&self, upper: &[u8], run: &Arc<Run>) {
+        if upper.len() > 256 {
+            return;
+        }
+        let Ok(mut pages) = self.pages.try_write() else {
+            return;
+        };
+        if let Some(entry) = pages.get_mut(upper) {
+            *entry = Arc::downgrade(run);
+            return;
+        }
+        if pages.len() >= 128 {
+            pages.pop_first();
+        }
+        pages.insert(upper.into(), Arc::downgrade(run));
+    }
+
+    fn prefixes(&self, key: Identity<'_>) -> Option<Vec<String>> {
+        let raw = IdentityKey::as_bytes(&key);
+        let first = fence(ORIGIN, raw.as_ref(), &[]);
+        let run = {
+            let pages = self.pages.try_read().ok()?;
+            let bounds = (Bound::Included(first.as_slice()), Bound::Unbounded);
+            pages.range::<[u8], _>(bounds).next()?.1.upgrade()?
+        };
+        let rows = equal_range::<IdentityKey>(&run, raw.as_ref());
+        // Require a strictly smaller AND a strictly larger key on the
+        // same page. This also proves an empty result between neighbours.
+        // Boundary origins can span more than one page.
+        if rows.start == 0 || rows.end == run.len() || rows.len() > 32 {
+            return None;
+        }
+        let mut prefixes = Vec::with_capacity(rows.len());
+        for i in rows {
+            let value = run.value(i);
+            if value.len() > 64 {
+                return None;
+            }
+            prefixes.push(std::str::from_utf8(value).ok()?.to_ascii_lowercase());
+        }
+        Some(prefixes)
+    }
+}
+
 pub(crate) struct Read {
     table: redb::ReadOnlyTable<Bytes, Bytes>,
     kind: u8,
     lengths: OnceLock<Box<Mutex<LengthPages>>>,
+    origin_hints: OnceLock<Box<OriginHints>>,
 }
 impl Read {
     pub(super) fn open(read: &ReadTransaction, name: &str) -> Result<Self> {
@@ -780,6 +834,7 @@ impl Read {
             table: read.open_table(def(kind))?,
             kind,
             lengths: OnceLock::new(),
+            origin_hints: OnceLock::new(),
         })
     }
     pub(super) fn get<'a, K: Key + 'static, V: Value + 'static>(
@@ -815,6 +870,9 @@ impl Read {
         rows.lengths = Some(cache);
         Ok(Rows::Leaf(rows))
     }
+    pub(super) fn cached_prefixes(&self, key: Identity<'_>) -> Option<Vec<String>> {
+        self.origin_hints.get()?.prefixes(key)
+    }
     pub(super) fn values<K: Key + 'static>(&self, key: K::SelfType<'_>) -> Result<Values<'_>> {
         let raw = K::as_bytes(&key);
         let first = fence(self.kind, raw.as_ref(), &[]);
@@ -829,6 +887,11 @@ impl Read {
         // in the next leaf. Keep the double-ended cursor for that case.
         if !upper.value().starts_with(&first) {
             let run = page::<K>(self.kind, upper.value(), data.value())?;
+            if self.kind == ORIGIN {
+                self.origin_hints
+                    .get_or_init(Default::default)
+                    .remember(upper.value(), &run);
+            }
             let rows = equal_range::<K>(&run, raw.as_ref());
             return Ok(Values::Page(run, rows));
         }

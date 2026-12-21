@@ -94,6 +94,13 @@ Older readers release their entries when outstanding queries finish.
 These budgets exclude allocator overhead, in-flight results and the redb
 cache. Visibility checks still run against each request's snapshot.
 
+For a single source without visibility filters, a short TCP `!g` or `!6`
+lookup can use an origin page that is already in memory. The reader
+keeps at most 128 weak references. A key must fall strictly between the
+first and last keys on the page, so an origin spanning two pages always
+uses the normal lookup. A cache miss, a busy lock or a filtered view
+also uses the normal worker.
+
 When writing a snapshot, the builder uses the previous block's compression
 ratio to estimate how many rows fit below a page allocation boundary.
 Existing blocks need no conversion. Disk savings apply to newly built

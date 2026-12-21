@@ -45,6 +45,9 @@ use compact::tables::{ObjectLookup, ReadMulti, ReadTable};
 mod leaf;
 #[path = "storage_maintenance.rs"]
 mod maintenance;
+#[cfg(test)]
+#[path = "storage_origin_tests.rs"]
+mod origin_tests;
 use leaf::{WriteMulti, WriteTable};
 #[path = "storage_policy.rs"]
 pub(crate) mod policy;
@@ -2718,6 +2721,26 @@ impl Store {
             }
         }
         Ok(prefixes)
+    }
+
+    /// Nonblocking shortcut for a new public TCP request. Borrow the current
+    /// snapshot under the same lock that invalidates it on every commit.
+    /// Filtered requests always go through the visibility-aware worker.
+    pub(crate) fn try_cached_origin_prefixes(
+        &self,
+        class: &str,
+        origin: &str,
+        sources: &[String],
+    ) -> Option<Vec<String>> {
+        let [source] = sources else { return None };
+        if self.rpki_rov_filter || self.query_policy.is_some() {
+            return None;
+        }
+        let slot = self.shared_read.try_read().ok()?;
+        let ReadMulti::Leaf(index) = slot.get()?.tables.origins.get()?.as_ref() else {
+            return None;
+        };
+        index.cached_prefixes((source, class, origin))
     }
 
     /// Visit indexed prefixes without materializing route objects or a second
