@@ -4,7 +4,7 @@ use std::{
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr},
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -21,7 +21,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 use crate::{
@@ -35,6 +35,8 @@ const MAX_ENCODED_HTTP_QUERY_BYTES: usize = MAX_QUERY_BYTES as usize * 3 + 32;
 const MAX_HTTP_LOOKUPS: usize = 8;
 const MAX_RESULTS: usize = 16;
 const MAX_SESSION_QUERIES: usize = 1024;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -433,6 +435,15 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
     }
 }
 
+/// These errors end one incoming connection and leave the listener healthy.
+fn lost_connection(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+    matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted
+    )
+}
+
 pub async fn serve(
     listener: TcpListener,
     config: &Config,
@@ -450,6 +461,7 @@ pub async fn serve(
         nrtm3: config.nrtm3_serve.clone(),
     });
 
+    let mut warned: Option<Instant> = None;
     tracing::info!(address = %listener.local_addr()?, "WHOIS listening");
     loop {
         tokio::select! {
@@ -461,7 +473,22 @@ pub async fn serve(
                 }
             }
             accepted = listener.accept() => {
-                let (socket, address) = accepted?;
+                let (socket, address) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) if lost_connection(&error) => continue,
+                    // Descriptor or memory shortages pass once clients leave.
+                    // Returning here would stop every service in the daemon.
+                    Err(error) => {
+                        if warned.is_none_or(|last| last.elapsed() >= ACCEPT_WARNING_INTERVAL) {
+                            tracing::warn!(%error, "WHOIS accept failed; retrying");
+                            warned = Some(Instant::now());
+                        }
+                        tokio::select! {
+                            _ = stopped.changed() => break,
+                            _ = sleep(ACCEPT_BACKOFF) => continue,
+                        }
+                    }
+                };
                 let ip = address.ip().to_canonical();
                 let peer_limit = config.max_connections_per_ip
                     .filter(|_| !config.connection_limit_exempt_ips.contains(&ip));
@@ -2350,6 +2377,22 @@ mod tests {
             frame_objects(&[object], true, None),
             "A30\naut-num: AS64496\nsource: TEST\nC\n"
         );
+    }
+
+    #[test]
+    fn accept_errors_distinguish_lost_connections_from_resource_shortages() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(lost_connection(&kind.into()));
+        }
+        // EMFILE, ENFILE, ENOBUFS and ENOMEM need a pause before retrying.
+        for code in [24, 23, 105, 12] {
+            assert!(!lost_connection(&Error::from_raw_os_error(code)));
+        }
     }
 
     #[test]
