@@ -58,6 +58,35 @@ deployments that accept updates. The fixture has repeated fields and ordered
 keys, so real registries can differ substantially. See [compact storage](../../docs/operations/COMPACT_SNAPSHOTS.md)
 for operating details.
 
+## Multi-source lookups of unseen keys
+
+`negative_churn.py` needs only release binaries and Python 3.11 or newer. It
+imports a deterministic 21-source, 209,421-object synthetic registry into a
+writable compact database with each binary and serves it on loopback with
+`MALLOC_ARENA_MAX=4`. One client sends pipelined batches of 512 queries, each
+batch on a new persistent session, and validates and hashes every reply.
+
+```sh
+cargo build --release --locked
+python3 tools/bench/negative_churn.py --binary before=/path/to/previous/rust-irrd \
+  --binary candidate=target/release/rust-irrd --trials 3 > "$HOME/rirrd-churn.json"
+```
+
+| Profile | Queries |
+| --- | --- |
+| `reproducer` | Eight batches of new absent ASNs, alternating `!maut-num` and `!g`, with a stored `!maut-num` control every 64 queries |
+| `churn-clustered` | New absent `aut-num`, `route` and `as-set` keys and origins that sort after every stored key of their class |
+| `churn-scattered` | New absent keys that fall between stored keys all over the key space |
+| `repeat-hits` | The same 512 stored keys and origins in every batch |
+| `unseen-hits` | Stored keys and origins that are never repeated |
+
+The JSON gives every batch time, the reply digest and the server's RSS, PSS
+and anonymous memory after the last batch. The script fails if any two runs
+of one profile return different bytes. Sources are queried with the smallest
+registries first, so most hits follow misses in other sources. A session
+accepts 1,024 queries, which bounds the batch size. See the
+[recorded comparison](../../docs/benchmarks/NEGATIVE_CHURN_2026_12_21.md).
+
 ## Docker scale tests
 
 This optional, root-only controller uses a **disposable** `rirrd-scale` Docker
