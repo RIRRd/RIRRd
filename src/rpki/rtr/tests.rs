@@ -19,8 +19,20 @@ fn ipv4(asn: u32) -> Vrp {
     vrp("192.0.2.0/24", 28, asn)
 }
 
-fn valid_until() -> i64 {
-    super::super::now() + 300
+fn valid_until() -> Deadlines {
+    let now = super::super::now();
+    Deadlines {
+        next: now + 300,
+        limit: now + 86400,
+    }
+}
+
+fn expired() -> Deadlines {
+    let now = super::super::now();
+    Deadlines {
+        next: now,
+        limit: now,
+    }
 }
 
 fn current(cache: &Cache) -> Arc<Publication> {
@@ -35,7 +47,7 @@ fn deduplicate_and_bound_differences_including_wraparound() {
     cache.update(rows.clone(), old.clone(), valid_until());
     assert_eq!(current(&cache).rows, [ipv4(1)]);
     assert_eq!(current(&cache).aspas[&5], [1, 2]);
-    cache.update(rows.clone(), old.clone(), valid_until() + 1);
+    cache.update(rows.clone(), old.clone(), valid_until());
     assert_eq!(current(&cache).serial, 0);
     assert!(current(&cache).history.is_empty());
 
@@ -68,7 +80,7 @@ fn fail_closed_when_expired_empty_or_corrupt_and_rotate_sessions_on_recovery() {
     let rows = vec![ipv4(1)];
     cache.update(rows.clone(), Aspas::new(), valid_until());
     let initial = current(&cache);
-    cache.update(rows.clone(), Aspas::new(), super::super::now());
+    cache.update(rows.clone(), Aspas::new(), expired());
     assert!(cache.current.borrow().is_none());
     cache.update(rows.clone(), Aspas::new(), valid_until());
     assert_ne!(initial.seed, current(&cache).seed);
@@ -396,7 +408,10 @@ async fn partial_expiry_waits_for_a_pending_withdrawal_but_never_returns_the_exp
         .update(vec![ipv4(1), ipv4(2)], Aspas::new(), valid_until());
     let session = current(&lab.cache).session(1);
     lab.cache.current.send_modify(|entry| {
-        Arc::get_mut(entry.as_mut().unwrap()).unwrap().expires = super::super::now()
+        Arc::get_mut(entry.as_mut().unwrap())
+            .unwrap()
+            .deadlines
+            .next = super::super::now()
     });
     let mut client = lab.client().await;
     client.write_all(&serial(1, session, 0)).await.unwrap();
@@ -407,4 +422,85 @@ async fn partial_expiry_waits_for_a_pending_withdrawal_but_never_returns_the_exp
     assert_eq!((withdrawal[1], withdrawal[8], withdrawal[19]), (4, 0, 1));
     let end = packet(&mut client).await;
     assert_eq!((end[1], end[11]), (7, 1));
+}
+
+#[test]
+fn direct_withdrawal_matches_a_full_update() {
+    let full = Cache::new(Intervals::default());
+    let direct = Cache::new(Intervals::default());
+    let ip6 = vrp("2001:db8::/32", 48, 12);
+    let start = vec![ipv4(1), ip6, ipv4(2), ipv4(3)];
+    let providers = Aspas::from([(1, vec![2]), (9, vec![4, 5])]);
+    for cache in [&full, &direct] {
+        cache.update(start.clone(), providers.clone(), valid_until());
+    }
+    let steps = [
+        (vec![ipv4(3)], vec![ipv4(1), ipv4(2), ip6], vec![4]),
+        (vec![], vec![ipv4(1), ipv4(2), ip6], vec![4]),
+        (vec![ip6, ipv4(1)], vec![ipv4(2)], vec![4]),
+    ];
+    for (removed, rows, list) in steps {
+        let aspas = Aspas::from([(9, list)]);
+        full.update(rows, aspas.clone(), valid_until());
+        assert!(direct.withdraw(removed, &aspas, valid_until()));
+        let (a, b) = (current(&full), current(&direct));
+        assert_eq!(
+            (a.serial, a.ipv4_end, &a.rows),
+            (b.serial, b.ipv4_end, &b.rows)
+        );
+        assert_eq!(a.aspas, b.aspas);
+        assert_eq!(a.history.len(), b.history.len());
+        for (a, b) in a.history.iter().zip(b.history.iter()) {
+            assert_eq!((&a.prefixes, &a.providers), (&b.prefixes, &b.providers));
+        }
+    }
+    assert_eq!(current(&direct).serial, 2);
+    // A mismatched base must fall back to a complete update.
+    assert!(!direct.withdraw(vec![ipv4(3)], &Aspas::new(), valid_until()));
+    assert!(!direct.withdraw(vec![ipv4(2)], &Aspas::new(), valid_until()));
+    direct.update(vec![], Aspas::new(), valid_until());
+    assert!(!direct.withdraw(vec![], &Aspas::new(), valid_until()));
+}
+
+#[test]
+fn timers_follow_the_publication_age_limit() {
+    let timers = |left| {
+        let t = Intervals::default().remaining(left);
+        (t.refresh, t.retry, t.expire)
+    };
+    assert_eq!(timers(86400), (3600, 600, 7200));
+    assert_eq!(timers(7200), (3600, 600, 7200));
+    assert_eq!(timers(1800), (900, 450, 1800));
+    assert_eq!(timers(600), (300, 150, 600)); // RFC 8210 allows no less.
+    assert_eq!(timers(-5), (300, 150, 600));
+}
+
+#[test]
+fn transfer_time_scales_with_the_response() {
+    let cache = Cache::new(Intervals::default());
+    cache.update(
+        (1..=50_000).map(ipv4).collect(),
+        Aspas::new(),
+        valid_until(),
+    );
+    let view = current(&cache);
+    let limit = |r: wire::Response| r.limit(&view).as_secs();
+    assert_eq!(limit(wire::Response::Unchanged), 60);
+    assert_eq!(limit(wire::Response::Full), 60 + 1_000_000 / 65_536);
+}
+
+#[tokio::test]
+async fn withdrawal_of_the_publication_disconnects_an_idle_router() {
+    let lab = Lab::start().await;
+    lab.cache.update(vec![ipv4(1)], Aspas::new(), valid_until());
+    let mut client = lab.client().await;
+    client.write_all(&reset(1)).await.unwrap();
+    for kind in [3, 4, 7] {
+        assert_eq!(packet(&mut client).await[1], kind);
+    }
+    lab.cache.update(vec![], Aspas::new(), expired());
+    closed(&mut client).await;
+    let mut fresh = lab.client().await;
+    fresh.write_all(&reset(1)).await.unwrap();
+    assert_eq!(&packet(&mut fresh).await[..4], &[1, 10, 0, 2]);
 }

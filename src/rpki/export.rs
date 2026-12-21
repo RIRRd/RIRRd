@@ -11,18 +11,32 @@ use anyhow::{Context, Result, ensure};
 use rpki::{
     resources::{MaxLenPrefix, Prefix as Resource},
     rtr::payload::RouteOrigin,
-    slurm::SlurmFile,
+    slurm::{PrefixFilter, SlurmFile},
 };
 use serde::Deserialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::Aspas;
+use super::{
+    Aspas,
+    health::{Health, Repositories},
+};
 
 pub(super) const LOCAL: &str = "SLURM";
 pub(super) struct RoaExport {
     pub built_unix: Option<i64>,
     pub roas: Vec<Authorization>,
     pub aspa_providers: ProviderLifetimes,
+    // Local policy applied above. Retained to compare publications fairly
+    // after the operator edits the SLURM file.
+    pub filters: Vec<PrefixFilter>,
+    pub filtered: Vec<Authorization>,
+    pub local: usize,
+    pub health: Health,
+}
+
+pub(super) fn dropped(filters: &[PrefixFilter], limit: MaxLenPrefix, asn: u32) -> bool {
+    let origin = RouteOrigin::new(limit, asn.into());
+    filters.iter().any(|filter| filter.drop_origin(origin))
 }
 
 // A provider remains authorized while any assertion for that pair survives.
@@ -49,6 +63,7 @@ pub(super) fn aspa_view(lifetimes: &ProviderLifetimes, instant: i64, expires: &m
     aspas
 }
 
+#[derive(Clone)]
 pub(super) struct Authorization {
     pub limit: MaxLenPrefix,
     pub asn: u32,
@@ -108,6 +123,10 @@ struct Publication {
     roas: Vec<Authorization>,
     #[serde(default)]
     aspas: Vec<ProviderSet>,
+    rirrd_unsynced_repositories: Option<u64>,
+    rirrd_repository_health: Option<Repositories>,
+    rirrd_rejected_points: Option<u64>,
+    rirrd_outside_constraints: Option<u64>,
 }
 
 // Decode one record at a time so a million input strings never coexist
@@ -156,6 +175,10 @@ pub(super) fn load_export(bytes: &[u8], local: Option<&[u8]>, cutoff: i64) -> Re
         metadata,
         roas,
         aspas,
+        rirrd_unsynced_repositories: unsynced,
+        rirrd_repository_health: repositories,
+        rirrd_rejected_points: rejected_points,
+        rirrd_outside_constraints: outside_constraints,
     } = serde_json::from_slice(bytes).context("malformed RPKI export")?;
     let date = metadata
         .buildtime
@@ -180,14 +203,25 @@ pub(super) fn load_export(bytes: &[u8], local: Option<&[u8]>, cutoff: i64) -> Re
         built_unix: metadata.generated.or(date),
         roas,
         aspa_providers: BTreeMap::new(),
+        filters: policy.filters.prefix,
+        filtered: Vec::new(),
+        local: policy.assertions.prefix.len(),
+        health: Health {
+            unsynced,
+            repositories,
+            rejected_points,
+            outside_constraints,
+        },
     };
     out.roas.retain(|row| {
-        row.expires.is_none_or(|end| end >= cutoff)
-            && !policy
-                .filters
-                .prefix
-                .iter()
-                .any(|filter| filter.drop_origin(RouteOrigin::new(row.limit, row.asn.into())))
+        if row.expires.is_some_and(|end| end < cutoff) {
+            return false;
+        }
+        let drop = dropped(&out.filters, row.limit, row.asn);
+        if drop {
+            out.filtered.push(row.clone());
+        }
+        !drop
     });
     for record in aspas {
         let customer = record.customer_asid.asn()?;

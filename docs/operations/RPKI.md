@@ -64,6 +64,7 @@ reload_seconds = 30
 validator_parallel = 4
 validator_timeout_seconds = 1800
 # max_unsynced_repositories = 0
+# expiry_coalesce_seconds = 10
 # slurm = "/etc/rirrd-rpki/slurm.json"
 # rtr_listen = "127.0.0.1:19323"
 ```
@@ -95,7 +96,9 @@ CPU, memory and wall-time limits. It never opens the IRR database. The server
 monitors the local export and optional SLURM v1 file. File-only deployments use
 their own publisher instead of the refresh command. Reload intervals are 1 to
 3,600 seconds and the maximum age is 60 to 86,400 seconds. Default values are
-60 and 86,400 seconds respectively. Refresh is serialized per export and cache.
+60 and 86,400 seconds respectively. Set `expiry_coalesce_seconds` between 0 and
+300 (default 10) to group nearby record expiries. Refresh is serialized per
+export and cache.
 
 Native refresh on Linux locks the cache directory itself. Use a local
 filesystem that supports exclusive directory locks. Stop older validators
@@ -133,9 +136,23 @@ validation remain mandatory.
   and 1 MiB for local SLURM.
 - While there is a current snapshot, refresh rejects older data, a loss of
   more than 20% of total VRPs or more than half of a named trust anchor's
-  VRPs. Investigate the publisher and local filters before intentionally
-  replacing a trust set. Check error logs and the export timestamp after a
+  VRPs. A change to the SLURM file alone never counts as a loss, because both
+  the refresh and the running server compare under the new filters.
+  Investigate the publisher before intentionally replacing a trust set. To
+  publish one such loss, for example after removing a TAL, run
+  `rpki refresh --accept-coverage-loss`. It records the replaced publication
+  in `export.json.accepted-loss` beside the export, where the running server
+  needs read access, and has no effect on later losses. Age, rollback and
+  repository limits still apply.
+  Check error logs and the export timestamp after a
   failed refresh. An unchanged successful timestamp can conceal repeated failures.
+- When several ROAs authorize one payload, the native validator keeps the
+  longest lifetime under a trust anchor allowed to sign it. ASPA providers
+  keep the lifetime of their own objects.
+- The server decodes a rejected file again when the file or the served view
+  changes, and otherwise every five minutes. `rirrd_rpki_reload_failures_total`
+  counts failed attempts. `rirrd_rpki_reload_rejected` is present with a
+  `reason` of `coverage_loss`, `invalid` or `unreadable` until a reload succeeds.
 - The server retains the last usable snapshot on reload failure. `valid_until`
   is the next expiry boundary. The separate `max_age_until` Unix timestamp
   is the latest time the current publication can be used. Monitor
@@ -144,20 +161,33 @@ validation remain mandatory.
   `rirrd_rpki_synced_repositories` and `rirrd_rpki_total_repositories`
   gauges are absent if the export lacks repository health data.
   Shortly before an individual record expires
-  the daemon prepares a second view containing the surviving records. Allow
-  memory for both indexes. Readers switch at the deadline, even if the export
+  the daemon prepares a second view containing the surviving records. It also
+  leaves out records due within the next `expiry_coalesce_seconds`, so a burst
+  of expiries needs one rebuild and one RTR serial. Those records disappear up
+  to that much early, which can change a route's status. Zero removes each one
+  at its exact deadline. Both views share the parts of the index without an
+  expired record. Readers switch at the deadline, even if the export
   on disk is damaged. A replacement publication cancels the old prepared view.
   Preparation never extends the export age limit. If preparation cannot finish
   in time (for example after a clock jump), validation can be unavailable
   during recomputation. Expired records are never used as a fallback.
-  Without a fresh snapshot it withdraws RTR payloads, omits generated WHOIS
-  states and returns unavailable validation. IRR queries continue. Avoid
+  Without a fresh snapshot it closes synchronized RTR sessions, answers new
+  RTR queries with No Data Available, omits generated WHOIS states and returns
+  unavailable validation. IRR queries continue. Avoid
   interpreting stale, unavailable or partial coverage as a routing decision.
 
 ## Diagnose repository failures
 
 Native refreshes record the final outcome for each repository, including trust
 anchors. A failed RRDP transfer followed by successful rsync counts as synced.
+Synced describes transport only. Objects from a synced
+repository can still fail validation, for example with a stale manifest.
+`rejected_points` counts such publication points and `outside_constraints`
+counts payloads outside a trust anchor's constraints. Both appear in the
+status output and as `rirrd_rpki_rejected_points` and
+`rirrd_rpki_outside_constraints`. Some rejected points are normal, so alert
+on an increase. A refresh also logs a warning when the count rises.
+
 The refresh command also reports failed transport attempts in
 `transport_failures`. Those counters include recovered transfers and can
 differ from the final unsynced count.
@@ -283,6 +313,16 @@ RTR is optional. Bind only on an explicit trusted address, restrict access and
 keep the unencrypted transport off the public Internet. The server supplies
 IPv4 and IPv6 VRPs in protocol versions 0, 1 and 2, and ASPAs in version 2.
 Router keys and BGP session management are outside this interface.
+
+A record that expires during a transfer is withdrawn in the next serial. The
+transfer itself can finish until the publication reaches `max_age_until`, with
+60 seconds plus one second for each 64 KiB of data. Four transfers run at
+once. Other routers wait for up to 60 seconds and then receive No Data
+Available on the open connection. In versions 1 and 2 the End of Data timers shrink with the
+remaining publication age. The protocol minimum for Expire is 600 seconds, so a
+router can keep payloads for up to ten minutes past the age limit. Closing the
+session only prompts it to try another cache. Version 0 has no timers and uses
+the router's own settings.
 
 When packaging or updating the validator, export parser or RTR server, review
 the pinned revisions in [Cargo.lock](../../Cargo.lock) and the

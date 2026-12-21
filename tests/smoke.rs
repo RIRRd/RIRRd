@@ -3564,6 +3564,7 @@ max_snapshot_bytes = 65536
         complete.replace("rpki_sources = [\"TEST\"]", "rpki_sources = [\"SECOND\"]"),
         format!("rpki_excluded_sources = [\"TEST\"]\n{complete}"),
         format!("rpki_excluded_sources = [\"OTHER\"]\n{complete}"),
+        format!("{complete}expiry_coalesce_seconds = 301\n"),
     ] {
         fs::write(&cfg, bad).unwrap();
         assert!(

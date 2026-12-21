@@ -6,6 +6,11 @@
 
 - `rpki_excluded_sources` exempts sources from origin validation, like IRRd's `rpki_excluded`. Their routes stay visible and report `not_found`. [Query status](docs/compatibility/RPKI_QUERY_STATUS.md)
 - Native validation keeps the longest permitted lifetime when several ROAs authorize the same payload, and each ASPA provider keeps the lifetime of its own object.
+- A record expiry no longer interrupts RTR transfers. Transfer time scales with the table size, waiting routers get a longer queue and an error report instead of a disconnect, and the End of Data timers follow the publication age limit.
+- Nearby RPKI record expiries share one rebuild and one RTR serial. Set `expiry_coalesce_seconds = 0` to remove each record at its exact deadline.
+- RPKI status and metrics report rejected publication points and payloads outside trust anchor constraints, separately from repository synchronization.
+- A running server accepts SLURM changes that hide many VRPs. Use `rpki refresh --accept-coverage-loss` to publish an intentional loss, such as after removing a trust anchor.
+- The server decodes an RPKI export once per load and no longer repeats a rejected file on every reload interval. New metrics count reload failures and give the reason.
 - Authoritative updates are checked again, rather than rejected, when an unrelated RPKI change arrives during the submission.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026

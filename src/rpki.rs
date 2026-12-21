@@ -6,11 +6,18 @@ use std::{
     io::{Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::network_prefix::Prefix;
+use ::rpki::{
+    resources::{MaxLenPrefix, Prefix as Resource},
+    slurm::PrefixFilter,
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -23,7 +30,7 @@ pub(crate) mod collector;
 mod export;
 mod rtr;
 use export::{RoaExport, load_export};
-use rtr::{Aspas, Cache, Intervals, Vrp};
+use rtr::{Aspas, Cache, Deadlines, Intervals, Vrp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -63,12 +70,21 @@ pub(crate) struct Config {
     pub retry_on_sync_regression: bool,
     #[serde(default = "default_timeout")]
     pub validator_timeout_seconds: u32,
+    /// Drop records this close to an expiry in the same step.
+    #[serde(default = "default_coalesce")]
+    pub expiry_coalesce_seconds: u32,
+    /// One-shot command line acknowledgement, never a standing setting.
+    #[serde(skip)]
+    accept_coverage_loss: bool,
 }
 fn default_age() -> u32 {
     86400
 }
 fn default_reload() -> u32 {
     60
+}
+fn default_coalesce() -> u32 {
+    10
 }
 fn default_parallel() -> usize {
     4
@@ -95,6 +111,10 @@ impl Config {
             (1..=32).contains(&self.validator_parallel)
                 && (60..=7200).contains(&self.validator_timeout_seconds),
             "invalid validator resource limits"
+        );
+        ensure!(
+            self.expiry_coalesce_seconds <= 300,
+            "rpki.expiry_coalesce_seconds must be at most 300"
         );
         ensure!(
             self.tal_dir.is_some() == self.cache_dir.is_some()
@@ -163,6 +183,7 @@ fn parse(config: &Config, bytes: &[u8], slurm: Option<&[u8]>, instant: i64) -> R
         "expired or future-dated RPKI publication"
     );
     ensure!(!data.roas.is_empty(), "refusing empty RPKI publication");
+    data.health.check(config.max_unsynced_repositories)?;
     Ok(data)
 }
 
@@ -236,6 +257,23 @@ fn expiry_delay(end: i64) -> Duration {
     Duration::from_secs(end.max(0) as u64).saturating_sub(instant)
 }
 
+// Identify one immutable view for pagination.
+fn next_revision() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .to_string()
+}
+
+fn vrp(v6: bool, len: u8, (net, asn, max_len): (u128, u32, u8)) -> Vrp {
+    Vrp {
+        prefix: Prefix { net, len, v6 },
+        asn,
+        max_len,
+    }
+}
+
 fn anchor_id(name: &str, index: usize) -> Result<u16> {
     ensure!(
         name.len() <= 255 && !name.chars().any(char::is_control),
@@ -254,8 +292,7 @@ struct PublicationSummary {
     vrps: usize,
     counts: BTreeMap<String, usize>,
     aspas: usize,
-    unsynced_repositories: Option<u64>,
-    repositories: Option<health::Repositories>,
+    health: health::Health,
 }
 impl PublicationSummary {
     fn from_export(export: RoaExport, age: u32) -> Result<Self> {
@@ -275,6 +312,10 @@ impl PublicationSummary {
                 counts.insert(name.to_owned(), 1);
             }
         }
+        // The reader keeps locally filtered rows and applies the same check.
+        for row in &export.filtered {
+            anchor_id(&row.trust_anchor, 0)?;
+        }
         // load_export already filtered expired assertions and merged lifetimes.
         let aspas = export::aspa_view(&export.aspa_providers, i64::MIN, &mut expires).len();
         Ok(Self {
@@ -284,8 +325,7 @@ impl PublicationSummary {
             vrps: export.roas.len(),
             counts,
             aspas,
-            unsynced_repositories: None,
-            repositories: None,
+            health: export.health,
         })
     }
 
@@ -298,9 +338,11 @@ impl PublicationSummary {
             "generated": self.built, "valid_until":self.expires,
             "max_age_until": self.max_age_until,
             "vrps":self.vrps,"aspas":self.aspas,"trust_anchors":self.counts,
-            "unsynced_repositories":self.unsynced_repositories,
-            "repository_health": self.repositories,
-            "degraded":self.unsynced_repositories.map(|n|n!=0)
+            "unsynced_repositories":self.health.unsynced,
+            "repository_health": self.health.repositories,
+            "degraded":self.health.unsynced.map(|n|n!=0),
+            "rejected_points":self.health.rejected_points,
+            "outside_constraints":self.health.outside_constraints
         })
     }
 }
@@ -309,7 +351,8 @@ pub(crate) struct Snapshot {
     built: i64,
     max_age_until: i64,
     expires: i64,
-    by_family: [Vec<Bucket>; 2],
+    // Successive views share every bucket without an expired row.
+    by_family: [Vec<Arc<Bucket>>; 2],
     anchors: Vec<String>,
     counts: BTreeMap<String, usize>,
     aspas: Aspas,
@@ -318,9 +361,17 @@ pub(crate) struct Snapshot {
     origins: Vec<(u32, u8, u8, u32)>,
     revision: String,
     vrps: usize,
-    unsynced_repositories: Option<u64>,
-    repositories: Option<health::Repositories>,
+    policy: Arc<LocalPolicy>,
+    health: health::Health,
 }
+
+// The SLURM result behind a view. Coverage checks need the rows it removed.
+struct LocalPolicy {
+    filters: Vec<PrefixFilter>,
+    filtered: Vec<(MaxLenPrefix, u32, u16, i64)>,
+    assertions: usize,
+}
+
 impl Snapshot {
     fn build(export: RoaExport, age: u32) -> Result<Self> {
         let built = export.built_unix.context("missing RPKI generation time")?;
@@ -330,18 +381,20 @@ impl Snapshot {
         let mut names = Vec::new();
         let mut buckets = BTreeMap::new();
         let vrps = export.roas.len();
+        let mut intern = |name: &Arc<str>| -> Result<u16> {
+            if let Some(id) = anchors.get(name) {
+                return Ok(*id);
+            }
+            let id = anchor_id(name, names.len())?;
+            names.push(name.to_string());
+            anchors.insert(name.clone(), id);
+            Ok(id)
+        };
         for row in export.roas {
             if let Some(end) = row.expires {
                 expires = expires.min(end);
             }
-            let id = if let Some(id) = anchors.get(&row.trust_anchor) {
-                *id
-            } else {
-                let id = anchor_id(&row.trust_anchor, names.len())?;
-                names.push(row.trust_anchor.to_string());
-                anchors.insert(row.trust_anchor.clone(), id);
-                id
-            };
+            let id = intern(&row.trust_anchor)?;
             *counts.entry(id).or_default() += 1;
             let prefix = Prefix::from_address(row.limit.addr(), row.limit.prefix_len());
             buckets
@@ -355,6 +408,15 @@ impl Snapshot {
                     row.expires.unwrap_or(i64::MAX),
                 ));
         }
+        let filtered = export.filtered.into_iter().map(|row| {
+            let end = row.expires.unwrap_or(i64::MAX);
+            Ok((row.limit, row.asn, intern(&row.trust_anchor)?, end))
+        });
+        let policy = LocalPolicy {
+            filtered: filtered.collect::<Result<_>>()?,
+            filters: export.filters,
+            assertions: export.local,
+        };
         // Input has already been filtered at the publication cutoff.
         let aspas = export::aspa_view(&export.aspa_providers, i64::MIN, &mut expires);
         let counts = counts
@@ -371,7 +433,7 @@ impl Snapshot {
                 shift: 0,
             };
             bucket.rebuild_directory(v6);
-            by_family[v6 as usize].push(bucket);
+            by_family[v6 as usize].push(Arc::new(bucket));
         }
         Ok(Self {
             built,
@@ -383,20 +445,15 @@ impl Snapshot {
             aspas,
             aspa_providers: Arc::new(export.aspa_providers),
             origins: Vec::new(),
-            revision: String::new(),
+            revision: next_revision(),
             vrps,
-            unsynced_repositories: None,
-            repositories: None,
+            policy: Arc::new(policy),
+            health: export.health,
         }
         .index_origins())
     }
 
     fn index_origins(mut self) -> Self {
-        self.revision = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .to_string();
         self.origins.reserve(self.vrps);
         for (family, buckets) in self.by_family.iter().enumerate() {
             for (i, bucket) in buckets.iter().enumerate() {
@@ -421,21 +478,38 @@ impl Snapshot {
         if expires <= instant {
             return None;
         }
-        let mut by_family = self.by_family.clone();
+        let mut by_family = [Vec::new(), Vec::new()];
+        // New position of each old bucket and the sorted rows it lost.
+        let mut moved = [Vec::new(), Vec::new()];
         let mut totals = vec![0usize; self.anchors.len()];
-        for (family, buckets) in by_family.iter_mut().enumerate() {
-            for bucket in buckets.iter_mut() {
-                bucket.rows.retain(|row| {
+        for (family, buckets) in self.by_family.iter().enumerate() {
+            for bucket in buckets {
+                let mut lost = Vec::new();
+                for (index, row) in bucket.rows.iter().enumerate() {
                     if row.4 <= instant {
-                        return false;
+                        lost.push(index as u32);
+                    } else {
+                        totals[row.3 as usize] += 1;
+                        expires = expires.min(row.4);
                     }
-                    totals[row.3 as usize] += 1;
-                    expires = expires.min(row.4);
-                    true
-                });
-                bucket.rebuild_directory(family == 1);
+                }
+                let kept: &mut Vec<Arc<Bucket>> = &mut by_family[family];
+                let next = kept.len() as u8;
+                if lost.is_empty() {
+                    kept.push(bucket.clone());
+                } else if lost.len() < bucket.rows.len() {
+                    let mut rows = Vec::with_capacity(bucket.rows.len() - lost.len());
+                    rows.extend(bucket.rows.iter().filter(|row| row.4 > instant));
+                    let mut next = Bucket {
+                        rows,
+                        offsets: Vec::new(),
+                        ..**bucket
+                    };
+                    next.rebuild_directory(family == 1);
+                    kept.push(Arc::new(next));
+                }
+                moved[family].push((next, lost));
             }
-            buckets.retain(|bucket| !bucket.rows.is_empty());
         }
         let vrps = totals.iter().sum();
         if vrps == 0 {
@@ -449,24 +523,107 @@ impl Snapshot {
             .filter(|(_, n)| *n > 0)
             .collect();
         let aspas = export::aspa_view(&self.aspa_providers, instant, &mut expires);
-        Some(
-            Self {
-                built: self.built,
-                max_age_until: self.built + i64::from(max_age),
-                expires,
-                by_family,
-                anchors: self.anchors.clone(),
-                counts,
-                aspas,
-                aspa_providers: Arc::clone(&self.aspa_providers),
-                origins: Vec::new(),
-                revision: String::new(),
-                vrps,
-                unsynced_repositories: self.unsynced_repositories,
-                repositories: self.repositories.clone(),
+        // Removing rows never reorders the survivors, so shift their locators
+        // instead of sorting the whole table again.
+        let mut origins = Vec::with_capacity(vrps);
+        origins.extend(self.origins.iter().filter_map(|&(asn, family, i, j)| {
+            let (next, lost) = &moved[family as usize][i as usize];
+            let before = lost.binary_search(&j).err()?;
+            Some((asn, family, *next, j - before as u32))
+        }));
+        Some(Self {
+            built: self.built,
+            max_age_until: self.built + i64::from(max_age),
+            expires,
+            by_family,
+            anchors: self.anchors.clone(),
+            counts,
+            aspas,
+            aspa_providers: Arc::clone(&self.aspa_providers),
+            origins,
+            revision: next_revision(),
+            vrps,
+            policy: Arc::clone(&self.policy),
+            health: self.health.clone(),
+        })
+    }
+
+    // One rebuild covers every expiry within the window. Never let a planned
+    // early withdrawal empty the view or run into the publication age limit.
+    fn successor(&self, instant: i64, max_age: u32, window: u32) -> Option<Self> {
+        self.surviving(instant + i64::from(window), max_age)
+            .or_else(|| self.surviving(instant, max_age))
+    }
+
+    // Payloads of this view without a surviving duplicate in a later one.
+    fn withdrawn(&self, next: &Self) -> Vec<Vrp> {
+        let key = |row: &(u128, u32, u8, u16, i64)| (row.0, row.1, row.2);
+        let mut values = Vec::new();
+        for (family, buckets) in self.by_family.iter().enumerate() {
+            for bucket in buckets {
+                let kept = next.by_family[family].iter().find(|b| b.len == bucket.len);
+                if kept.is_some_and(|b| Arc::ptr_eq(b, bucket)) {
+                    continue;
+                }
+                let mut kept = kept.iter().flat_map(|b| &b.rows).map(key).peekable();
+                for group in bucket.rows.chunk_by(|a, b| key(a) == key(b)) {
+                    let row = key(&group[0]);
+                    let mut found = false;
+                    while kept.next_if_eq(&row).is_some() {
+                        found = true;
+                    }
+                    if !found {
+                        values.push(vrp(family == 1, bucket.len, row));
+                    }
+                }
             }
-            .index_origins(),
-        )
+        }
+        values
+    }
+
+    fn deadlines(&self) -> Deadlines {
+        Deadlines {
+            next: self.expires,
+            limit: self.max_age_until,
+        }
+    }
+
+    // Coverage of this view had it been loaded under another local policy.
+    // Refresh compares both exports under the current SLURM file as well.
+    fn coverage_under(
+        &self,
+        policy: &LocalPolicy,
+        instant: i64,
+    ) -> (usize, BTreeMap<String, usize>) {
+        let local = |vrps: usize| vrps + policy.assertions - self.policy.assertions;
+        if self.policy.filters == policy.filters {
+            return (local(self.vrps), self.counts.clone());
+        }
+        let mut totals = vec![0usize; self.anchors.len()];
+        let assertion = self.anchors.iter().position(|name| name == export::LOCAL);
+        for (v6, buckets) in self.by_family.iter().enumerate() {
+            for bucket in buckets {
+                for &(net, asn, max_len, ta, _) in &bucket.rows {
+                    let prefix = vrp(v6 == 1, bucket.len, (net, asn, max_len)).prefix;
+                    let limit = Resource::new(prefix.ip_addr(), bucket.len)
+                        .ok()
+                        .and_then(|p| MaxLenPrefix::new(p, Some(max_len)).ok());
+                    // Filters never apply to local assertions.
+                    if assertion == Some(ta.into())
+                        || limit.is_none_or(|l| !export::dropped(&policy.filters, l, asn))
+                    {
+                        totals[ta as usize] += 1;
+                    }
+                }
+            }
+        }
+        for &(limit, asn, ta, end) in &self.policy.filtered {
+            if end > instant && !export::dropped(&policy.filters, limit, asn) {
+                totals[ta as usize] += 1;
+            }
+        }
+        let vrps = local(totals.iter().sum());
+        (vrps, self.anchors.iter().cloned().zip(totals).collect())
     }
 
     // The registry's route index has one row per (prefix, origin). Emit
@@ -638,8 +795,7 @@ impl Snapshot {
             vrps: self.vrps,
             counts: self.counts.clone(),
             aspas: self.aspas.len(),
-            unsynced_repositories: self.unsynced_repositories,
-            repositories: self.repositories.clone(),
+            health: self.health.clone(),
         }
         .report()
     }
@@ -653,15 +809,12 @@ impl Snapshot {
         let mut values = Vec::with_capacity(self.vrps);
         for (index, buckets) in self.by_family.iter().enumerate() {
             for bucket in buckets {
-                values.extend(bucket.rows.iter().map(|&(net, asn, max_len, _, _)| Vrp {
-                    prefix: Prefix {
-                        net,
-                        len: bucket.len,
-                        v6: index == 1,
-                    },
-                    asn,
-                    max_len,
-                }));
+                values.extend(
+                    bucket
+                        .rows
+                        .iter()
+                        .map(|row| vrp(index == 1, bucket.len, (row.0, row.1, row.2))),
+                );
             }
         }
         values
@@ -670,16 +823,13 @@ impl Snapshot {
 
 pub(crate) fn read_snapshot(cfg: &Config) -> Result<Snapshot> {
     let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
-    let health = health::read(&bytes, cfg.max_unsynced_repositories)?;
-    decode_snapshot(cfg, bytes, health)
+    decode_snapshot(cfg, bytes)
 }
 
-fn decode_snapshot(cfg: &Config, bytes: Vec<u8>, health: health::Health) -> Result<Snapshot> {
+fn decode_snapshot(cfg: &Config, bytes: Vec<u8>) -> Result<Snapshot> {
     let export = parse(cfg, &bytes, read_slurm(cfg)?.as_deref(), now())?;
     drop(bytes);
-    let mut snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
-    snapshot.unsynced_repositories = health.unsynced;
-    snapshot.repositories = health.repositories;
+    let snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
     ensure!(snapshot.current(), "RPKI payload expired during loading");
     Ok(snapshot)
 }
@@ -687,7 +837,11 @@ fn decode_snapshot(cfg: &Config, bytes: Vec<u8>, health: health::Health) -> Resu
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
     /// Validate repositories or fetch the configured HTTPS feed, then atomically publish.
-    Refresh,
+    Refresh {
+        /// Publish once despite a large loss of VRPs, such as after removing a trust anchor.
+        #[arg(long)]
+        accept_coverage_loss: bool,
+    },
     /// Inspect a locally validated publication without opening the IRR database.
     Status,
     /// Explain route origin validity against the configured publication.
@@ -695,7 +849,12 @@ pub(crate) enum Command {
 }
 pub(crate) fn execute(cfg: &Config, command: Command) -> Result<()> {
     let result = match command {
-        Command::Refresh => refresh(cfg)?,
+        Command::Refresh {
+            accept_coverage_loss,
+        } => refresh(&Config {
+            accept_coverage_loss,
+            ..cfg.clone()
+        })?,
         Command::Status => {
             let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
             let view = publication_summary(cfg, &bytes, read_slurm(cfg)?.as_deref(), now())?;
@@ -807,7 +966,7 @@ fn retry_snapshot(cfg: &Config, current: &health::Repositories) -> Result<Option
     if !regressed(health.unsynced, health.repositories.as_ref(), current) {
         return Ok(None);
     }
-    decode_snapshot(cfg, bytes, health).map(Some)
+    decode_snapshot(cfg, bytes).map(Some)
 }
 
 // A newly worse network outcome can be transient. A single expiring row
@@ -821,8 +980,8 @@ fn retry_budget(
 ) -> Option<Duration> {
     let old = previous?;
     if !regressed(
-        old.unsynced_repositories,
-        old.repositories.as_ref(),
+        old.health.unsynced,
+        old.health.repositories.as_ref(),
         current,
     ) {
         return None;
@@ -972,8 +1131,10 @@ fn prepare_run(
     ensure!(data.first() == Some(&b'{'), "unexpected validator output");
     // Publish health with the validated payloads in one atomic replacement.
     let header = format!(
-        r#""rirrd_unsynced_repositories":{unsynced},"rirrd_repository_health":{},"#,
-        serde_json::to_string(&repositories)?
+        r#""rirrd_unsynced_repositories":{unsynced},"rirrd_repository_health":{},"rirrd_rejected_points":{},"rirrd_outside_constraints":{},"#,
+        serde_json::to_string(&repositories)?,
+        run.rejected_points,
+        run.outside_constraints
     );
     data.splice(1..1, header.bytes());
     prepare_publication(cfg, data, summary)
@@ -995,9 +1156,34 @@ fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[derive(Debug)]
+struct CoverageLoss(&'static str);
+impl std::fmt::Display for CoverageLoss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for CoverageLoss {}
+
 fn check_replacement(old: &Snapshot, new: &Snapshot) -> Result<()> {
     ensure!(new.built >= old.built, "refusing older RPKI publication");
-    check_coverage(old.vrps, &old.counts, new.vrps, &new.counts)
+    let (vrps, counts) = old.coverage_under(&new.policy, now());
+    check_coverage(vrps, &counts, new.vrps, &new.counts)
+}
+
+// The operator's acknowledgement names the publication it replaced. Keep it
+// beside the export, so a downloaded feed can never supply its own.
+fn accepted_loss_path(cfg: &Config) -> PathBuf {
+    cfg.export.with_extension("json.accepted-loss")
+}
+
+// Views up to the acknowledged publication may lose coverage. Anything built
+// later, including the accepted replacement itself, is protected as usual.
+fn loss_accepted(cfg: &Config, old: i64, new: i64) -> bool {
+    read_bounded(&accepted_loss_path(cfg), 32)
+        .ok()
+        .and_then(|text| std::str::from_utf8(&text).ok()?.trim().parse::<i64>().ok())
+        .is_some_and(|replaced| old <= replaced && new > replaced)
 }
 
 fn check_coverage(
@@ -1008,13 +1194,13 @@ fn check_coverage(
 ) -> Result<()> {
     ensure!(
         vrps * 100 >= previous_vrps * 80,
-        "RPKI publication lost more than 20% of VRPs"
+        CoverageLoss("RPKI publication lost more than 20% of VRPs")
     );
     for (name, count) in previous_counts {
         if !name.is_empty() && name != export::LOCAL {
             ensure!(
                 counts.get(name).copied().unwrap_or_default() * 2 >= *count,
-                "RPKI trust anchor lost more than half of its VRPs"
+                CoverageLoss("RPKI trust anchor lost more than half of its VRPs")
             );
         }
     }
@@ -1025,6 +1211,8 @@ struct Publication {
     data: Vec<u8>,
     summary: Value,
     snapshot: PublicationSummary,
+    // Generation time of a publication whose coverage the operator gave up.
+    accepted: Option<i64>,
 }
 
 fn publication_summary(
@@ -1033,12 +1221,7 @@ fn publication_summary(
     slurm: Option<&[u8]>,
     instant: i64,
 ) -> Result<PublicationSummary> {
-    let candidate = parse(cfg, data, slurm, instant)?;
-    let health = health::read(data, cfg.max_unsynced_repositories)?;
-    let mut new = PublicationSummary::from_export(candidate, cfg.max_age_seconds)?;
-    new.unsynced_repositories = health.unsynced;
-    new.repositories = health.repositories;
-    Ok(new)
+    PublicationSummary::from_export(parse(cfg, data, slurm, instant)?, cfg.max_age_seconds)
 }
 
 fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Publication> {
@@ -1049,6 +1232,7 @@ fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Pu
     let slurm = read_slurm(cfg)?;
     let instant = now();
     let new = publication_summary(cfg, &data, slurm.as_deref(), instant)?;
+    let mut accepted = None;
     if cfg.export.try_exists()? {
         let previous = read_bounded(&cfg.export, MAX_EXPORT)?;
         // Compare survivors under the same policy and cutoff. The previous
@@ -1059,9 +1243,22 @@ fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Pu
             .built_unix
             .context("existing file is not a timestamped RPKI publication")?;
         ensure!(new.built >= prior_time, "refusing older RPKI publication");
+        // Sync health cannot show a CA whose objects no longer validate.
+        if let (Some(before), Some(after)) =
+            (prior.health.rejected_points, new.health.rejected_points)
+            && after > before
+        {
+            tracing::warn!(before, after, "more RPKI publication points rejected");
+        }
         if prior_time > instant - i64::from(cfg.max_age_seconds) {
             let old = PublicationSummary::from_export(prior, cfg.max_age_seconds)?;
-            check_coverage(old.vrps, &old.counts, new.vrps, &new.counts)?;
+            if let Err(error) = check_coverage(old.vrps, &old.counts, new.vrps, &new.counts) {
+                if !cfg.accept_coverage_loss || new.built <= prior_time {
+                    return Err(error);
+                }
+                tracing::warn!(%error, "accepting RPKI coverage loss as requested");
+                accepted = Some(prior_time);
+            }
         }
     }
     ensure!(new.current(), "RPKI publication already expired");
@@ -1069,6 +1266,7 @@ fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Pu
         data,
         summary,
         snapshot: new,
+        accepted,
     })
 }
 
@@ -1083,6 +1281,7 @@ fn refresh(cfg: &Config) -> Result<Value> {
         data,
         summary: mut result,
         snapshot: new,
+        accepted,
     } = if let Some(url) = &cfg.roa_url {
         prepare_publication(cfg, download(url)?, json!({"mode":"https"}))?
     } else {
@@ -1092,6 +1291,15 @@ fn refresh(cfg: &Config) -> Result<Value> {
     file.write_all(&data)?;
     file.as_file().sync_all()?;
     ensure!(new.current(), "RPKI publication expired before replacement");
+    if let Some(replaced) = accepted {
+        // The reader must find the acknowledgement along with the new export.
+        let mut note = tempfile::NamedTempFile::new_in(parent)?;
+        write!(note, "{replaced}")?;
+        note.as_file().sync_all()?;
+        let _ = std::fs::set_permissions(note.path(), cfg.export.metadata()?.permissions());
+        note.persist(accepted_loss_path(cfg))?;
+        result["accepted_coverage_loss"] = replaced.into();
+    }
     file.persist(&cfg.export)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
@@ -1099,7 +1307,7 @@ fn refresh(cfg: &Config) -> Result<Value> {
     Ok(result)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Version(Vec<(SystemTime, u64, u64, u64)>);
 fn version(cfg: &Config) -> Result<Version> {
     let mut files = Vec::new();
@@ -1123,6 +1331,7 @@ fn version(cfg: &Config) -> Result<Version> {
 struct Rotation {
     active: Option<Arc<Snapshot>>,
     prepared: bool,
+    window: u32,
 }
 
 impl Rotation {
@@ -1146,13 +1355,14 @@ impl Rotation {
         let Some(old) = self.active.clone() else {
             return Ok(());
         };
+        let window = self.window;
         if old.current() {
             if self.prepared || old.expires >= old.built + i64::from(age) {
                 return Ok(());
             }
             let parent = old.clone();
             let next = tokio::task::spawn_blocking(move || {
-                parent.surviving(parent.expires, age).map(Arc::new)
+                parent.successor(parent.expires, age, window).map(Arc::new)
             })
             .await?;
             if let Some(next) = next {
@@ -1170,18 +1380,21 @@ impl Rotation {
             loop {
                 let view = next
                     .take()
-                    .or_else(|| old.surviving(now(), age).map(Arc::new));
-                let values = cache.as_ref().and_then(|_| {
-                    view.as_ref()
-                        .map(|s| (s.rtr_values(), s.aspas.clone(), s.expires))
-                });
+                    .or_else(|| old.successor(now(), age, window).map(Arc::new));
+                let withdrawn = cache.as_ref().and(view.as_ref()).map(|s| old.withdrawn(s));
                 if view.as_ref().is_some_and(|s| !s.current()) {
                     continue;
                 }
                 registry.publish_rpki(view.clone());
                 if let Some(cache) = &cache {
-                    let (vrps, aspas, expires) = values.unwrap_or_default();
-                    cache.update(vrps, aspas, expires);
+                    let Some(next) = &view else {
+                        cache.update(Vec::new(), Aspas::new(), Deadlines::default());
+                        return view;
+                    };
+                    let rows = withdrawn.unwrap_or_default();
+                    if !cache.withdraw(rows, &next.aspas, next.deadlines()) {
+                        cache.update(next.rtr_values(), next.aspas.clone(), next.deadlines());
+                    }
                 }
                 return view;
             }
@@ -1190,6 +1403,87 @@ impl Rotation {
         self.prepared = false;
         Ok(())
     }
+}
+
+/// Reload outcomes for metrics. Details stay in the log because an error can
+/// name local paths.
+#[derive(Default)]
+pub(crate) struct Reloads {
+    failures: AtomicU64,
+    rejected: Mutex<Option<&'static str>>,
+}
+
+impl Reloads {
+    pub(crate) fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+    pub(crate) fn rejected(&self) -> Option<&'static str> {
+        *self.rejected.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn record(&self, error: Option<&anyhow::Error>) {
+        let reason = error.map(|error| {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            if error.is::<CoverageLoss>() {
+                "coverage_loss"
+            } else if unreadable(error) {
+                "unreadable"
+            } else {
+                "invalid"
+            }
+        });
+        *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) = reason;
+    }
+}
+
+fn unreadable(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<std::io::Error>())
+}
+
+// Decoding a rejected file again usually repeats the same answer. Only the
+// served view or the clock (for a future-dated file) can change it.
+const REJECTED_RETRY: Duration = Duration::from_secs(300);
+struct Rejected {
+    version: Version,
+    base: Option<Weak<Snapshot>>,
+    retry: Instant,
+}
+
+impl Rejected {
+    fn new(version: Version, active: &Option<Arc<Snapshot>>) -> Self {
+        Self {
+            version,
+            base: active.as_ref().map(Arc::downgrade),
+            retry: Instant::now() + REJECTED_RETRY,
+        }
+    }
+    fn stands(&self, active: &Option<Arc<Snapshot>>) -> bool {
+        Instant::now() < self.retry
+            && match (&self.base, active) {
+                (Some(base), Some(view)) => std::ptr::eq(base.as_ptr(), Arc::as_ptr(view)),
+                (base, view) => base.is_none() && view.is_none(),
+            }
+    }
+}
+
+// The identity is absent if the input is unreadable or still being replaced.
+type Loaded = (Option<Version>, Result<Option<Snapshot>>);
+fn load_changed(cfg: &Config, known: &[Option<Version>]) -> Loaded {
+    let current = match version(cfg) {
+        Ok(current) => Some(current),
+        Err(error) => return (None, Err(error)),
+    };
+    if known.contains(&current) {
+        return (current, Ok(None));
+    }
+    let next = read_snapshot(cfg);
+    if version(cfg).ok() != current {
+        return (
+            None,
+            Err(anyhow::anyhow!("RPKI input changed while loading")),
+        );
+    }
+    let stable = !next.as_ref().is_err_and(unreadable);
+    (current.filter(|_| stable), next.map(Some))
 }
 
 pub(crate) async fn serve(
@@ -1209,27 +1503,20 @@ pub(crate) async fn serve(
         None
     };
     let mut loaded = None;
-    let mut rotation = Rotation::default();
+    let mut rejected: Option<Rejected> = None;
+    let mut rotation = Rotation {
+        window: cfg.expiry_coalesce_seconds,
+        ..Default::default()
+    };
     let reload_seconds = cfg.reload_seconds;
     let age = cfg.max_age_seconds;
     let lead = i64::from(reload_seconds).max(15) + 5;
     loop {
-        let cfg = cfg.clone();
-        let previous = loaded.take();
-        let reload = tokio::task::spawn_blocking(move || -> Result<_> {
-            let current = version(&cfg)?;
-            if previous.as_ref() == Some(&current) {
-                return Ok((current, None));
-            }
-            let next = read_snapshot(&cfg)?;
-            ensure!(
-                version(&cfg)? == current,
-                "RPKI input changed while loading"
-            );
-            Ok((current, Some(next)))
-        });
-        let mut reload = reload;
-        let loaded_snapshot = loop {
+        let refused = rejected.as_ref().filter(|r| r.stands(&rotation.active));
+        let known = [loaded.clone(), refused.map(|r| r.version.clone())];
+        let settings = cfg.clone();
+        let mut reload = tokio::task::spawn_blocking(move || load_changed(&settings, &known));
+        let (identity, loaded_snapshot) = loop {
             let delay = rotation.wake_in(age, lead);
             if delay.is_some_and(|d| d.is_zero()) {
                 rotation.rotate(&store, &rtr, age).await?;
@@ -1245,35 +1532,41 @@ pub(crate) async fn serve(
             }
         };
         let updated = match loaded_snapshot {
-            Ok((identity, Some(snapshot))) => {
+            Ok(Some(snapshot)) => {
+                let settings = cfg.clone();
                 let cache = rtr.clone();
                 let registry = store.clone();
                 let snapshot = Arc::new(snapshot);
                 let published = snapshot.clone();
                 let previous = rotation.active.clone();
                 let result = tokio::task::spawn_blocking(move || -> Result<()> {
-                    let values = cache.as_ref().map(|_| {
-                        (
-                            snapshot.rtr_values(),
-                            snapshot.aspas.clone(),
-                            snapshot.expires,
-                        )
-                    });
                     // A row deadline during reload must not bypass regression
                     // checks while the old publication still has survivors.
                     if let Some(old) = registry
                         .current_rpki()
                         .or_else(|| previous.and_then(|s| s.surviving(now(), age).map(Arc::new)))
                     {
-                        check_replacement(&old, &snapshot)?;
+                        check_replacement(&old, &snapshot).or_else(|error| {
+                            ensure!(
+                                error.is::<CoverageLoss>()
+                                    && loss_accepted(&settings, old.built, snapshot.built),
+                                error
+                            );
+                            tracing::warn!(%error, "RPKI coverage loss accepted by the operator");
+                            Ok(())
+                        })?;
                     }
+                    let values = cache
+                        .as_ref()
+                        .map(|_| (snapshot.rtr_values(), snapshot.aspas.clone()));
                     ensure!(
                         snapshot.current(),
                         "RPKI payloads expired before activation"
                     );
+                    let deadlines = snapshot.deadlines();
                     registry.publish_rpki(Some(snapshot));
-                    if let (Some(cache), Some((vrps, aspas, expires))) = (cache, values) {
-                        cache.update(vrps, aspas, expires);
+                    if let (Some(cache), Some((vrps, aspas))) = (cache, values) {
+                        cache.update(vrps, aspas, deadlines);
                     }
                     Ok(())
                 })
@@ -1281,18 +1574,25 @@ pub(crate) async fn serve(
                 if result.is_ok() {
                     rotation.active = Some(published);
                     rotation.prepared = false;
-                    loaded = Some(identity);
                 }
-                result
+                result.map(|()| true)
             }
-            Ok((identity, None)) => {
-                loaded = Some(identity);
-                Ok(())
-            }
+            // Either the served file or one already refused.
+            Ok(None) => Ok(identity == loaded),
             Err(error) => Err(error),
         };
-        if let Err(error) = updated {
-            tracing::warn!(%error,"RPKI reload deferred");
+        match updated {
+            Ok(true) => {
+                store.rpki_reloads.record(None);
+                rejected = None;
+                loaded = identity;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error,"RPKI reload deferred");
+                store.rpki_reloads.record(Some(&error));
+                rejected = identity.map(|version| Rejected::new(version, &rotation.active));
+            }
         }
         let mut wait = Duration::from_secs(u64::from(reload_seconds));
         if let Some(delay) = rotation.wake_in(age, lead) {
@@ -1522,6 +1822,135 @@ mod tests {
     }
 
     #[test]
+    fn policy_edits_are_compared_under_the_new_filters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let policy = dir.path().join("rules.json");
+        cfg.slurm = Some(policy.clone());
+        let t = now();
+        let rules = |filters: Value, assertions: Value| {
+            let rules = json!({"slurmVersion":1,
+                "validationOutputFilters":{"prefixFilters":filters,"bgpsecFilters":[]},
+                "locallyAddedAssertions":{"prefixAssertions":assertions,"bgpsecAssertions":[]}});
+            std::fs::write(&policy, rules.to_string())
+        };
+        // Four rows of "small" and six of "large", with matching origins.
+        let export = |skip: &[u32]| {
+            let roas: Vec<_> = (0..10)
+                .filter(|n| !skip.contains(n))
+                .map(|n| {
+                    json!({"prefix":format!("192.0.2.{n}/32"),"asn":n+1,"maxLength":32,
+                    "ta":if n < 4 {"small"} else {"large"}})
+                })
+                .collect();
+            json!({"metadata":{"generated":t},"roas":roas})
+        };
+        rules(json!([]), json!([]))?;
+        let plain = install(&cfg, export(&[]))?;
+        let lossy = install(&cfg, export(&[0, 1, 2]))?;
+        assert!(
+            check_replacement(&plain, &lossy)
+                .unwrap_err()
+                .is::<CoverageLoss>()
+        );
+        // The filter hides "small" and two others, and an assertion adds one.
+        rules(
+            json!([{"prefix":"192.0.2.0/30"},{"asn":5},{"asn":6}]),
+            json!([{"prefix":"203.0.113.0/24","asn":1}]),
+        )?;
+        let filtered = install(&cfg, export(&[]))?;
+        assert_eq!((filtered.vrps, plain.vrps), (5, 10));
+        check_replacement(&plain, &filtered)?;
+        check_replacement(&filtered, &plain)?;
+        // Losing hidden rows is irrelevant while the policy still hides them.
+        let hidden = install(&cfg, export(&[0, 1, 2]))?;
+        check_replacement(&plain, &hidden)?;
+        check_replacement(&filtered, &hidden)?;
+        // Real losses still count, whichever way the policy changed.
+        assert!(check_replacement(&filtered, &lossy).is_err());
+        let worse = install(&cfg, export(&[6, 7, 8]))?;
+        assert!(check_replacement(&plain, &worse).is_err());
+        assert!(check_replacement(&filtered, &worse).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_loss_needs_an_explicit_acknowledgement_for_that_publication() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let t = now();
+        let data = |built, second: bool| {
+            let mut data = publication(64496, built);
+            data["roas"][1]["ta"] = "removed".into();
+            if !second {
+                data["roas"].as_array_mut().unwrap().remove(1);
+            }
+            data
+        };
+        let old = install(&cfg, data(t - 10, true))?;
+        let next = data(t, false).to_string().into_bytes();
+        let prepare = |cfg: &Config, data: Vec<u8>| prepare_publication(cfg, data, Value::Null);
+        assert!(prepare(&cfg, next.clone()).is_err());
+        cfg.accept_coverage_loss = true;
+        // Age and rollback protection cannot be waived.
+        let stale = data(t - 11, false).to_string().into_bytes();
+        assert!(prepare(&cfg, stale).is_err());
+        assert_eq!(prepare(&cfg, next.clone())?.accepted, Some(t - 10));
+        let same = data(t, true).to_string().into_bytes();
+        assert_eq!(prepare(&cfg, same)?.accepted, None);
+        std::fs::write(accepted_loss_path(&cfg), (t - 10).to_string())?;
+        assert!(loss_accepted(&cfg, old.built, t));
+        assert!(loss_accepted(&cfg, t - 30, t));
+        assert!(!loss_accepted(&cfg, t, t + 1)); // A later loss is protected again.
+        std::fs::write(accepted_loss_path(&cfg), "all")?;
+        assert!(!loss_accepted(&cfg, old.built, t));
+        Ok(())
+    }
+
+    #[test]
+    fn nearby_expiries_share_one_view_without_emptying_it_or_reaching_the_age_limit() -> Result<()>
+    {
+        let mut data = publication(64496, 100);
+        for (row, end) in [(0, 110), (1, 118), (2, 140)] {
+            data["roas"][row]["expires"] = end.into();
+        }
+        data["aspas"][0]["expires"] = 119.into();
+        let view = Snapshot::build(load_export(data.to_string().as_bytes(), None, 101)?, 60)?;
+        assert_eq!(view.expires, 110);
+        let next = view.successor(110, 60, 10).unwrap();
+        assert_eq!((next.vrps, next.aspas.len(), next.expires), (1, 0, 140));
+        assert_eq!(view.successor(110, 60, 0).unwrap().vrps, 2);
+        // The last row and the final seconds of a publication are kept in full.
+        assert_eq!(next.successor(132, 60, 10).unwrap().vrps, 1);
+        let data = publication(64496, 100);
+        let view = Snapshot::build(load_export(data.to_string().as_bytes(), None, 101)?, 60)?;
+        assert_eq!(view.successor(155, 60, 10).unwrap().vrps, 3);
+        assert!(view.successor(160, 60, 10).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_points_are_reported_apart_from_transport_health() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let mut data = publication(64496, now());
+        assert!(install(&cfg, data.clone())?.report()["rejected_points"].is_null());
+        data["rirrd_unsynced_repositories"] = 0.into();
+        data["rirrd_rejected_points"] = 7.into();
+        data["rirrd_outside_constraints"] = 2.into();
+        let view = install(&cfg, data.clone())?;
+        let next = view.surviving(now(), cfg.max_age_seconds).unwrap();
+        for report in [view.report(), next.report()] {
+            assert_eq!(report["degraded"], false);
+            assert_eq!(report["rejected_points"], 7);
+            assert_eq!(report["outside_constraints"], 2);
+        }
+        let summary = prepare_publication(&cfg, data.to_string().into_bytes(), Value::Null)?;
+        assert_eq!(summary.snapshot.report(), view.report());
+        Ok(())
+    }
+
+    #[test]
     fn retry_checks_publication_before_discarding_original() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut cfg = config(dir.path());
@@ -1545,7 +1974,7 @@ mod tests {
             || prepare_publication(&cfg, first.clone(), Value::Null),
         )?;
         assert_eq!(chosen.snapshot.vrps, 99);
-        assert_eq!(chosen.snapshot.unsynced_repositories, Some(6));
+        assert_eq!(chosen.snapshot.health.unsynced, Some(6));
         assert_eq!(chosen.data, first);
         let better = prefer_retry(prepare_publication(&cfg, data(98, 5), Value::Null), || {
             panic!("accepted retry should skip the first pass")
@@ -1633,8 +2062,8 @@ mod tests {
     #[test]
     fn retry_detects_new_failed_hosts_even_when_others_recovered() -> Result<()> {
         let mut old = retry_view(900, &[])?;
-        old.unsynced_repositories = Some(2);
-        old.repositories = Some(listed(&["a.example", "b.example"]));
+        old.health.unsynced = Some(2);
+        old.health.repositories = Some(listed(&["a.example", "b.example"]));
         let budget = |current: &health::Repositories| {
             retry_budget(Some(&old), 60, current, || (1000, Duration::from_secs(120)))
         };
@@ -1677,7 +2106,7 @@ mod tests {
             .collect();
         let data = json!({"metadata":{"generated":1000}, "roas":roas}).to_string();
         let mut old = Snapshot::build(load_export(data.as_bytes(), None, 1001)?, age)?;
-        old.unsynced_repositories = Some(5);
+        old.health.unsynced = Some(5);
         Ok(old)
     }
 
@@ -1708,7 +2137,7 @@ mod tests {
             )),
             None
         );
-        old.unsynced_repositories = None;
+        old.health.unsynced = None;
         assert_eq!(retry_budget(Some(&old), 60, &unlisted(127, 6), clock), None);
         assert!(!coverage_improved(&unlisted(127, 6), &unlisted(126, 5)));
         assert!(!coverage_improved(&unlisted(127, 6), &unlisted(128, 6)));
@@ -1970,5 +2399,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod serve_tests;
 #[cfg(test)]
 mod workload;
