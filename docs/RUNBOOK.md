@@ -240,7 +240,7 @@ rust-irrd source sync-nrtm3 --source EXAMPLE --base-serial 41 --endpoint 127.0.0
 
 Subsequent updates use the committed serial automatically. Run `rust-irrd source status --source EXAMPLE` to read it. A full snapshot replacement or purge clears the recorded serial.
 
-This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. Filtered streams can legally contain serial gaps and are outside the supported profile. Remote sync uses plaintext TCP with an explicitly supplied peer IP and port. Use a trusted network or authenticated tunnel for replication traffic.
+This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. An upstream that omits serials, such as an IRRd source with synchronised serials or suppressed journal entries, needs `allow_serial_gaps = true` in its `[nrtm3_sync.SOURCE]` table. That profile accepts increasing serials with omissions, keeps every supported class and retains no downstream journal, so the source cannot also appear in `nrtm3_serve`. Changing the setting on an existing mirror requires a fresh snapshot. Remote sync uses plaintext TCP with an explicitly supplied peer IP and port. Use a trusted network or authenticated tunnel for replication traffic.
 
 The registry retains up to 4,096 recently applied operations per source. To serve those records over WHOIS, list the trusted peer addresses for each source:
 

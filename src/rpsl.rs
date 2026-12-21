@@ -323,29 +323,30 @@ fn parse_structural(
     })
 }
 
+pub(crate) const SUPPORTED_CLASSES: [&str; 19] = [
+    "as-block",
+    "as-set",
+    "aut-num",
+    "domain",
+    "filter-set",
+    "inet-rtr",
+    "inet6num",
+    "inetnum",
+    "irt",
+    "key-cert",
+    "mntner",
+    "organisation",
+    "peering-set",
+    "person",
+    "role",
+    "route",
+    "route-set",
+    "route6",
+    "rtr-set",
+];
+
 pub(crate) fn supported_class(name: &str) -> bool {
-    matches!(
-        name,
-        "as-block"
-            | "as-set"
-            | "aut-num"
-            | "domain"
-            | "filter-set"
-            | "inet-rtr"
-            | "inet6num"
-            | "inetnum"
-            | "irt"
-            | "key-cert"
-            | "mntner"
-            | "organisation"
-            | "peering-set"
-            | "person"
-            | "role"
-            | "route"
-            | "route-set"
-            | "route6"
-            | "rtr-set"
-    )
+    SUPPORTED_CLASSES.contains(&name)
 }
 
 fn is_continuation(line: &str) -> bool {

@@ -529,6 +529,7 @@ mod tests {
             base_serial: Some(9),
             encoding: Default::default(),
             object_class_filter: Default::default(),
+            allow_serial_gaps: false,
         };
         let (_stop, shutdown) = watch::channel(false);
         assert_eq!(
@@ -583,6 +584,7 @@ mod tests {
             base_serial: Some(9),
             encoding: Default::default(),
             object_class_filter: Default::default(),
+            allow_serial_gaps: false,
         };
         let (_stop, shutdown) = watch::channel(false);
         let error = sync_once(
@@ -624,6 +626,7 @@ mod tests {
             base_serial: Some(9),
             encoding: Default::default(),
             object_class_filter: ["aut-num".into()].into(),
+            allow_serial_gaps: false,
         };
         let (_stop, shutdown) = watch::channel(false);
         assert_eq!(
@@ -638,6 +641,64 @@ mod tests {
             Some(19)
         );
         assert_eq!(store.source_serial("TEST")?, Some(19));
+        assert_eq!(store.verify()?, 2);
+        peer.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn serial_gaps_stall_the_strict_profile_and_apply_under_the_opt_in() -> Result<()> {
+        // IRRd upstreams with synchronised serials omit numbers; all classes arrive.
+        const GAPPED: &[u8] = b"%START Version: 3 TEST 10-15\n\nADD 10\n\naut-num: AS64497\nsource: TEST\n\nADD 13\n\nmntner: GAP-MNT\nauth: BCRYPT-PW secret-proof\nsource: TEST\n\nDEL 15\n\naut-num: AS64496\nsource: TEST\n\n%END TEST\n";
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            for _ in 0..2 {
+                request(&listener, "-g TEST:3:10-LAST\n")?.write_all(GAPPED)?;
+            }
+            request(&listener, "-g TEST:3:16-LAST\n")?
+                .write_all(b"% Warning: there are no newer updates available\n")?;
+            Ok(())
+        });
+        let mut config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: Default::default(),
+            allow_serial_gaps: false,
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let poll = |config: &MirrorConfig| {
+            sync_once(
+                &store,
+                "TEST",
+                config,
+                4096,
+                Duration::from_secs(3),
+                &shutdown,
+            )
+        };
+        let error = poll(&config).unwrap_err();
+        assert!(error.to_string().contains("is not the expected serial"));
+        assert_eq!(store.source_serial("TEST")?, None);
+
+        // Configuration loading expands the opt-in to every supported class.
+        config.allow_serial_gaps = true;
+        config.object_class_filter = crate::rpsl::SUPPORTED_CLASSES
+            .iter()
+            .map(|class| (*class).to_owned())
+            .collect();
+        assert_eq!(poll(&config)?, Some(15));
+        assert_eq!(poll(&config)?, None);
+        let sources = [String::from("TEST")];
+        assert_eq!(store.exact("AS64497", &sources, 1)?.len(), 1);
+        assert_eq!(store.exact("GAP-MNT", &sources, 1)?.len(), 1);
+        assert!(store.exact("AS64496", &sources, 1)?.is_empty());
+        // A gapped journal is never retained, so it cannot be re-served.
+        assert!(store.nrtm3_journal("TEST", 10, None, 8, 4096).is_err());
         assert_eq!(store.verify()?, 2);
         peer.join().unwrap()?;
         Ok(())
@@ -669,6 +730,7 @@ mod tests {
             base_serial: Some(9),
             encoding: Default::default(),
             object_class_filter: Default::default(),
+            allow_serial_gaps: false,
         };
         let (_stop, shutdown) = watch::channel(false);
         assert!(
@@ -719,6 +781,7 @@ mod tests {
                     interval_seconds: 60,
                     base_serial: Some(9),
                     object_class_filter: Default::default(),
+                    allow_serial_gaps: false,
                 },
                 4096,
                 Duration::from_secs(3),
@@ -781,6 +844,7 @@ mod tests {
                 interval_seconds: 1,
                 base_serial: Some(9),
                 object_class_filter: Default::default(),
+                allow_serial_gaps: false,
             },
             4096,
             Duration::from_secs(3),
@@ -825,6 +889,7 @@ mod tests {
                 base_serial: Some(9),
                 encoding: Default::default(),
                 object_class_filter: Default::default(),
+                allow_serial_gaps: false,
             },
             4096,
             Duration::from_secs(3),
@@ -883,6 +948,7 @@ mod tests {
                 interval_seconds: 1,
                 base_serial: Some(9),
                 object_class_filter: Default::default(),
+                allow_serial_gaps: false,
             },
             4096,
             Duration::from_secs(3),
@@ -935,6 +1001,7 @@ mod tests {
             interval_seconds: 1,
             base_serial: Some(9),
             object_class_filter: [String::from("aut-num")].into(),
+            allow_serial_gaps: false,
         };
         let (stop, shutdown) = watch::channel(false);
         let worker = tokio::spawn(run(
@@ -1019,6 +1086,7 @@ mod tests {
                 base_serial: Some(9),
                 interval_seconds: 1,
                 object_class_filter: Default::default(),
+                allow_serial_gaps: false,
             },
             128,
             Duration::from_secs(3),
@@ -1052,6 +1120,7 @@ mod tests {
             base_serial: Some(9),
             interval_seconds: 60,
             object_class_filter: [String::from("aut-num")].into(),
+            allow_serial_gaps: false,
         };
         assert_eq!(
             sync_once(
@@ -1107,6 +1176,7 @@ mod tests {
                 interval_seconds: 1,
                 base_serial: Some(9),
                 object_class_filter: Default::default(),
+                allow_serial_gaps: false,
             },
             4096,
             Duration::from_secs(3),

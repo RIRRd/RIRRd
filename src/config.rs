@@ -174,6 +174,10 @@ pub struct MirrorConfig {
     /// Retain these classes while consuming every upstream serial.
     #[serde(default)]
     pub object_class_filter: HashSet<String>,
+    /// Accept increasing serials with omissions, as IRRd does. No downstream
+    /// journal is kept, because an omission cannot be told from a lost update.
+    #[serde(default)]
+    pub allow_serial_gaps: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -389,7 +393,7 @@ impl Config {
             config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
             "at most 16 scheduled mirrors are supported"
         );
-        for (source, mirror) in &config.nrtm3_sync {
+        for (source, mirror) in &mut config.nrtm3_sync {
             ensure!(
                 seen.contains(source) && !config.authoritative_sources.contains(source),
                 "scheduled NRTMv3 source must be configured and non-authoritative"
@@ -414,6 +418,17 @@ impl Config {
                 mirror.object_class_filter.is_empty() || !config.nrtm3_serve.contains_key(source),
                 "a filtered NRTMv3 mirror cannot serve a complete upstream journal"
             );
+            ensure!(
+                !mirror.allow_serial_gaps || !config.nrtm3_serve.contains_key(source),
+                "an NRTMv3 mirror that allows serial gaps cannot serve its journal"
+            );
+            if mirror.allow_serial_gaps && mirror.object_class_filter.is_empty() {
+                // The gap-tolerant profile is the filtered one, keeping every class.
+                mirror.object_class_filter = crate::rpsl::SUPPORTED_CLASSES
+                    .iter()
+                    .map(|class| (*class).to_owned())
+                    .collect();
+            }
         }
         ensure!(
             (1..=4096).contains(&config.max_connections),
@@ -499,5 +514,47 @@ impl Config {
             config.database = directory.join(&config.database);
         }
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(extra: &str) -> Result<Config> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("irrd.toml");
+        fs::write(
+            &file,
+            format!(
+                "database='registry.redb'\nsources=['TEST']\nlisten='127.0.0.1:0'\n\
+                 max_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n{extra}"
+            ),
+        )?;
+        Config::load(&file)
+    }
+
+    #[test]
+    fn serial_gaps_are_opt_in_and_never_combined_with_a_served_journal() -> Result<()> {
+        let mirror = "[nrtm3_sync.TEST]\nendpoint='192.0.2.1:43'\ninterval_seconds=60\n";
+        let strict = load(mirror)?;
+        assert!(!strict.nrtm3_sync["TEST"].allow_serial_gaps);
+        assert!(strict.nrtm3_sync["TEST"].object_class_filter.is_empty());
+        // The gap-tolerant profile is the filtered one with every class kept.
+        let gaps = load(&format!("{mirror}allow_serial_gaps=true\n"))?;
+        let classes = &gaps.nrtm3_sync["TEST"].object_class_filter;
+        assert_eq!(classes.len(), crate::rpsl::SUPPORTED_CLASSES.len());
+        assert!(classes.contains("mntner") && classes.contains("route6"));
+        let narrowed = load(&format!(
+            "{mirror}allow_serial_gaps=true\nobject_class_filter=['route']\n"
+        ))?;
+        assert_eq!(narrowed.nrtm3_sync["TEST"].object_class_filter.len(), 1);
+        assert!(
+            load(&format!(
+                "{mirror}allow_serial_gaps=true\n[nrtm3_serve]\nTEST=['127.0.0.1']\n"
+            ))
+            .is_err()
+        );
+        Ok(())
     }
 }
