@@ -37,6 +37,9 @@ const MAX_RESULTS: usize = 16;
 const MAX_SESSION_QUERIES: usize = 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
+const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
+const QUERY_TIMED_OUT: &str = "Query timed out";
+const NO_ENTRIES: &str = "%  No entries found for the selected source(s).\n\n\n";
 const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -290,11 +293,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
         }
         Ok(Ok(Err(error))) => {
             tracing::error!(%error, "HTTP WHOIS lookup failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "An internal error occurred while processing this query.",
-            )
-                .into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR).into_response()
         }
         Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
@@ -325,6 +324,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     };
     if let Some(command) = session_command(prepared) {
         return Ok(match command {
+            SessionCommand::MissingParameter(message) => (StatusCode::BAD_REQUEST, message),
             SessionCommand::ListSources => (StatusCode::OK, sources.join(",")),
             SessionCommand::Persistent
             | SessionCommand::ListExclusions
@@ -410,29 +410,15 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
             error.trim_end_matches('\n').to_owned(),
         ));
     }
-    if response.ends_with("\n\n\n")
-        && response != "%  No entries found for the selected source(s).\n\n\n"
-    {
-        response.truncate(response.len() - 3);
-        return Ok((StatusCode::OK, response));
+    if response == NO_ENTRIES {
+        return Ok((StatusCode::NO_CONTENT, String::new()));
     }
-    match response.as_str() {
-        "% No entries found\r\n" | "%  No entries found for the selected source(s).\n\n\n" => {
-            Ok((StatusCode::NO_CONTENT, String::new()))
-        }
-        "% Too many results\r\n" => Ok((StatusCode::BAD_REQUEST, "Too many results".into())),
-        response => {
-            let body = if let Some(body) = response.strip_suffix("\n\n\n") {
-                body.to_owned()
-            } else {
-                response
-                    .strip_suffix("\r\n\r\n")
-                    .context("invalid internal WHOIS response terminator")?
-                    .replace("\r\n", "\n")
-            };
-            Ok((StatusCode::OK, body))
-        }
-    }
+    ensure!(
+        response.ends_with("\n\n\n"),
+        "invalid internal WHOIS response terminator"
+    );
+    response.truncate(response.len() - 3);
+    Ok((StatusCode::OK, response))
 }
 
 /// These errors end one incoming connection and leave the listener healthy.
@@ -527,11 +513,12 @@ async fn handle(
     let mut physical_sources = access.sources.clone();
     let mut excluded: Arc<[String]> = Arc::new([]);
     let mut persistent = false;
-    let mut classes = Vec::new();
     let mut idle = deadline;
     let mut line = Vec::new();
     for _ in 0..MAX_SESSION_QUERIES {
         line.clear();
+        // Class filters never outlive the line that sets them.
+        let mut classes = Vec::new();
         let mut bounded = (&mut input).take(MAX_QUERY_BYTES + 1);
         let read = tokio::select! {
             biased;
@@ -555,6 +542,7 @@ async fn handle(
         let mut response_control = None;
         let response = match prepared.and_then(session_command) {
             Some(SessionCommand::Quit) => return,
+            Some(SessionCommand::MissingParameter(message)) => error_frame(true, &message),
             Some(SessionCommand::IncludeScope) => {
                 client.include_scope = true;
                 "C\n".to_owned()
@@ -586,7 +574,6 @@ async fn handle(
                     idle = requested.min(deadline);
                     "C\n".to_owned()
                 }
-                None if value.is_empty() => "F Missing parameter for t query\n".to_owned(),
                 None => format!("F Invalid value for timeout: {value}\n"),
             },
             Some(SessionCommand::SelectSources(requested)) => {
@@ -595,14 +582,14 @@ async fn handle(
                         selected = requested.into();
                         "C\n".to_owned()
                     }
-                    None => "F Invalid source selection\n".to_owned(),
+                    None => error_frame(true, "One or more selected sources are unavailable."),
                 }
             }
             None => {
                 if prepared == Some("") && text.is_some_and(|query| query.starts_with('-')) {
-                    "%  No entries found for the selected source(s).\n\n\n".to_owned()
+                    NO_ENTRIES.to_owned()
                 } else if let Some(query) =
-                    prepared.and_then(|line| parse_query_text(line, std::mem::take(&mut classes)))
+                    prepared.and_then(|line| parse_query_text(line, classes))
                 {
                     if matches!(&query, Query::Nrtm3 { source, .. }
                         if !client.permits_nrtm3(source))
@@ -636,13 +623,9 @@ async fn handle(
                         response
                     }
                 } else {
-                    if prepared.is_some_and(|query| query.starts_with('!'))
-                        || line.trim_ascii_start().starts_with(b"!")
-                    {
-                        "F Invalid or unsupported query\n".to_owned()
-                    } else {
-                        "% Invalid or unsupported query\r\n".to_owned()
-                    }
+                    let irrd = prepared.is_some_and(|query| query.starts_with('!'))
+                        || line.trim_ascii_start().starts_with(b"!");
+                    error_frame(irrd, "Invalid or unsupported query")
                 }
             }
         };
@@ -671,9 +654,22 @@ enum SessionCommand<'a> {
     Timeout(&'a str),
     Identify,
     Noop,
+    MissingParameter(String),
 }
 
 fn session_command(command: &str) -> Option<SessionCommand<'_>> {
+    // bgpq4 compares the bare !a reply with this exact text to decide whether
+    // the server can expand sets. IRRd words the other commands differently.
+    let missing = match command.as_bytes() {
+        b"!a" | b"!a4" | b"!a6" => Some("Missing required set name for A query".to_owned()),
+        [b'!', name] if b"tg6ijmnors".contains(name) => {
+            Some(format!("Missing parameter for {} query", char::from(*name)))
+        }
+        _ => None,
+    };
+    if let Some(message) = missing {
+        return Some(SessionCommand::MissingParameter(message));
+    }
     match command {
         "!!" => Some(SessionCommand::Persistent),
         "!fno-rpki-filter" | "!fno-rpki-mode-filter" => Some(SessionCommand::IncludeInvalid),
@@ -681,6 +677,7 @@ fn session_command(command: &str) -> Option<SessionCommand<'_>> {
         "!fno-route-preference-filter" => Some(SessionCommand::IncludeSuppressed),
         "!q" | "!Q" => Some(SessionCommand::Quit),
         "!s-lc" => Some(SessionCommand::ListSources),
+        // IRRd accepts this for old IRRToolSet clients and keeps the selection.
         "!s-*" => Some(SessionCommand::Noop),
         "!e-lc" => Some(SessionCommand::ListExclusions),
         _ if command.starts_with("!e") => command.strip_prefix("!e").map(SessionCommand::Exclude),
@@ -843,7 +840,6 @@ async fn lookup(
     permit: ConnectionPermit,
 ) -> Option<(String, ConnectionPermit, crate::storage::QueryControl)> {
     let nrtm = matches!(&query, Query::Nrtm3 { .. });
-    let discovery = matches!(&query, Query::Nrtm3Sources);
     let irrd = query.uses_irrd_framing();
     let control = crate::storage::QueryControl::new(deadline);
     let _cancel = control.cancel_on_drop();
@@ -898,16 +894,12 @@ async fn lookup(
         Ok(Ok((Ok(response), permit))) => (response, permit),
         Ok(Ok((Err(error), permit))) => {
             tracing::error!(%error, "WHOIS lookup failed");
-            let response = if nrtm {
-                "%% ERROR: Requested NRTMv3 range is unavailable\n\n\n"
-            } else if discovery {
-                "%% ERROR: An internal error occurred while processing this query.\n\n\n"
-            } else if irrd {
-                "F Lookup failed\n"
+            let message = if nrtm {
+                "Requested NRTMv3 range is unavailable"
             } else {
-                "% Lookup failed\r\n"
+                INTERNAL_ERROR
             };
-            (response.to_owned(), permit)
+            (error_frame(irrd, message), permit)
         }
         _ => return None,
     };
@@ -937,35 +929,21 @@ fn execute_resolved(
 ) -> Result<String> {
     let irrd = query.uses_irrd_framing();
     match execute_inner(query, store, sources, excluded, client) {
-        Err(error) if error.is::<crate::rov_filter::Unavailable>() => Ok(if irrd {
-            "F RPKI validation unavailable\n"
-        } else {
-            "%% ERROR: RPKI validation unavailable\n\n\n"
+        Err(error) if error.is::<crate::rov_filter::Unavailable>() => {
+            Ok(error_frame(irrd, "RPKI validation unavailable"))
         }
-        .to_owned()),
-        Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => Ok(if irrd {
-            "F Large query capacity busy; retry later\n"
-        } else {
-            "%% ERROR: Large query capacity busy; retry later\n\n\n"
+        Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => {
+            Ok(error_frame(irrd, "Large query capacity busy; retry later"))
         }
-        .to_owned()),
-        Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => Ok(if irrd {
-            "F Query timed out\n"
-        } else {
-            "%% ERROR: Query timed out\n\n\n"
+        Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => {
+            Ok(error_frame(irrd, QUERY_TIMED_OUT))
         }
-        .to_owned()),
         Err(error)
             if error.is::<crate::sets::LimitExceeded>()
                 || error.is::<crate::storage::QueryMaterializationLimit>()
                 || error.is::<crate::storage::QueryScanLimit>() =>
         {
-            Ok(if irrd {
-                "F Too many results\n"
-            } else {
-                "%% ERROR: Too many results\n\n\n"
-            }
-            .to_owned())
+            Ok(error_frame(irrd, "Too many results"))
         }
         result => result,
     }
@@ -1081,21 +1059,7 @@ fn execute_inner(
                 return Ok(frame_objects(&objects, false, Some(store)));
             }
             let objects = store.exact(&value, sources, MAX_RESULTS + 1)?;
-            if objects.len() > MAX_RESULTS {
-                return Ok("% Too many results\r\n".to_owned());
-            }
-            if objects.is_empty() {
-                return Ok("% No entries found\r\n".to_owned());
-            }
-            let mut response = String::new();
-            for object in objects {
-                for line in query_public_text(&object, store).lines() {
-                    response.push_str(line);
-                    response.push_str("\r\n");
-                }
-                response.push_str("\r\n");
-            }
-            Ok(response)
+            Ok(frame_objects(&objects, false, Some(store)))
         }
     }
 }
@@ -1151,6 +1115,14 @@ fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
     }
     response.push_str("\n\n");
     Ok(response)
+}
+
+fn error_frame(irrd: bool, message: &str) -> String {
+    if irrd {
+        format!("F {message}\n")
+    } else {
+        format!("%% ERROR: {message}\n\n\n")
+    }
 }
 
 fn frame_irrd(body: &str) -> String {
@@ -1259,7 +1231,7 @@ fn normalized_text(text: Cow<'_, str>) -> Cow<'_, str> {
 fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool, store: Option<&Store>) -> String {
     match (objects.len(), irrd) {
         (0, true) => return "D\n".to_owned(),
-        (0, false) => return "%  No entries found for the selected source(s).\n\n\n".to_owned(),
+        (0, false) => return NO_ENTRIES.to_owned(),
         (count, true) if count > MAX_RESULTS => return "F Too many results\n".to_owned(),
         (count, false) if count > MAX_RESULTS => {
             return "%% ERROR: Too many results\n\n\n".to_owned();
@@ -2203,7 +2175,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                "{route}\n\n\n{route}\n\n{allocation}\n\n\n%  No entries found for the selected source(s).\n\n\n{allocation}\n\n\nmntner: TEST-MNT\nsource: TEST\n\n\n%% ERROR: Access denied\n\n\n"
+                "{route}\n\n\n{route}\n\n{allocation}\n\n\n{NO_ENTRIES}{route}\n\n{allocation}\n\n\nmntner: TEST-MNT\nsource: TEST\n\n\n%% ERROR: Access denied\n\n\n"
             )
         );
         stop.send(true)?;
@@ -2380,6 +2352,29 @@ mod tests {
     }
 
     #[test]
+    fn missing_parameters_use_the_reference_error_text() {
+        let message = |command: &str| match session_command(command) {
+            Some(SessionCommand::MissingParameter(message)) => Some(message),
+            _ => None,
+        };
+        for command in ["!a", "!a4", "!a6"] {
+            assert_eq!(
+                message(command).unwrap(),
+                "Missing required set name for A query"
+            );
+        }
+        for name in "tg6ijmnors".chars() {
+            assert_eq!(
+                message(&format!("!{name}")).unwrap(),
+                format!("Missing parameter for {name} query")
+            );
+        }
+        for command in ["!e", "!v", "!!", "!aAS-DEMO", "!gAS1", "!z", "a"] {
+            assert_eq!(message(command), None, "{command}");
+        }
+    }
+
+    #[test]
     fn accept_errors_distinguish_lost_connections_from_resource_shortages() {
         use std::io::{Error, ErrorKind};
         for kind in [
@@ -2521,12 +2516,15 @@ mod tests {
         assert!(response(&mut client).await?.contains("after commit"));
         client
             .get_mut()
-            .write_all(b"!sEMPTY\n!maut-num,AS64496\n!sHIDDEN\n!maut-num,AS64496\n!s-lc\n!q\n")
+            .write_all(
+                b"!sEMPTY\n!maut-num,AS64496\n!sHIDDEN\n!s-*\n!maut-num,AS64496\n!s-lc\n!q\n",
+            )
             .await?;
         for expected in [
             "C\n",
             "D\n",
-            "F Invalid source selection\n",
+            "F One or more selected sources are unavailable.\n",
+            "C\n",
             "D\n",
             "EMPTY\n",
         ] {
@@ -2783,7 +2781,8 @@ TEST = ["127.0.0.1"]
                 "TEST:Y:0-11\nOTHER:N:-\nMISSING:X:Database unknown",
             ),
             ("?q=%21j-*", 200, "TEST:Y:0-11\nOTHER:N:-"),
-            ("?q=%21j", 400, "Invalid or unsupported query"),
+            ("?q=%21j", 400, "Missing parameter for j query"),
+            ("?q=%21a", 400, "Missing required set name for A query"),
             ("?q=%21jTEST%2C", 400, "Invalid or unsupported query"),
             ("?q=%21v%00", 400, "Queries may not contain null bytes"),
             ("?q=%21v%0A%21v", 400, "Invalid or unsupported query"),

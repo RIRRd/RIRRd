@@ -58,13 +58,13 @@ All commands are parsed in `src/whois.rs`. Session commands go through
 | `!r<prefix>,l` | `PrefixMatch::ClosestCovering` | Same local test. Oracle: `tools/differential_whois.py` | not recorded | 16-object limit. |
 | `!r<prefix>,L` | `PrefixMatch::AllCovering` | Same local test. Oracle: `tools/differential_whois.py` | not recorded | 16-object limit. |
 | `!r<prefix>,M` | `PrefixMatch::MoreSpecific` | Same local test. Oracle: `tools/differential_whois.py` | not recorded | 16-object limit makes this unusable for large aggregates. |
-| `!s<sources>`, `!s-lc` | `session_command` (`SelectSources`, `ListSources`), `select_sources` | Local: smoke `source_aliases_preserve_priority_and_obey_transport_scope`; protocols `test_tcp_sessions_keep_source_selection_private`. Oracle: `oracle/compare_query_scope.py`, `oracle/compare_source_aliases.py` | not recorded | `sources_default` as a separate setting: not found. The default is every configured source in order, followed by the configured aliases. |
+| `!s<sources>`, `!s-lc` | `session_command` (`SelectSources`, `ListSources`), `select_sources` | Local: smoke `source_aliases_preserve_priority_and_obey_transport_scope`; protocols `test_tcp_sessions_keep_source_selection_private`. Oracle: `oracle/compare_query_scope.py`, `oracle/compare_source_aliases.py` | not recorded | `sources_default` as a separate setting: not found. The default is every configured source in order, followed by the configured aliases. `!s-*` is a no-op, as in IRRd 4.5.4. |
 | `!e<sets>`, `!e-lc` | `session_command` (`Exclude`, `ListExclusions`), `parse_exclusions` | Oracle: `oracle/compare_query_scope.py` (`tcp_exclusions`). `!e-lc`: not found | not recorded | Add a case for `!e-lc`. |
 | `!v` | `execute_inner` (`Version`) | Local: `src/whois.rs` `parses_one_bounded_line_and_normalises_legacy_route_keys`; protocols `test_large_mirrored_record_is_retained_but_public_queries_fail_with_limits`. Oracle: not found | Compose health check uses `!v`; public node not recorded | Replies `rust-irrd <version>`. Clients that parse `IRRd -- version` need a change. |
 | `!fno-rpki-filter` | `session_command` (`IncludeInvalid`), `src/rov_filter.rs` | Local: smoke `rov_filter_is_connection_scoped_for_diagnostics_and_reloads_without_irr_writes` | not recorded | Filtering is off by default, unlike IRRd in RPKI-aware mode. |
 | `!fno-scope-filter` | `session_command` (`IncludeScope`), `src/storage_policy.rs` | WHOIS command: not found. Policy: `src/storage_policy.rs` `overlapping_preferences_use_pinned_global_sources_and_scope_is_independent` | not recorded | Add a TCP session case. |
 | `!fno-route-preference-filter` | `session_command` (`IncludeSuppressed`), `src/storage_policy.rs` | WHOIS command: not found. Policy: same test as above | not recorded | Add a TCP session case. |
-| `A`/`C`/`D`/`F` framing | `frame_irrd`, `frame_values`, `frame_objects` | Local: protocols `test_tcp_utf8_length_is_bytes`. Oracle: `tools/differential_whois.py` compares framing before content | not recorded | Error text after `F` differs from IRRd. `oracle/compare_query_scope.py` records this as a known difference. |
+| `A`/`C`/`D`/`F` framing | `frame_irrd`, `frame_values`, `frame_objects` | Local: protocols `test_tcp_utf8_length_is_bytes`. Oracle: `tools/differential_whois.py` compares framing before content | not recorded | Missing-parameter and `!s` errors use IRRd's text; `oracle/compare_query_scope.py` compares `!a` and `!i` exactly. Other error text after `F` still differs. |
 
 ## WHOIS: RIPE-style queries and flags
 
@@ -78,18 +78,18 @@ both in `src/whois.rs`.
 | `-t <class>` | not found | not found | not recorded | Class templates are missing. |
 | `-q sources` | `parse_query_text` (`Nrtm3Sources`), `nrtm3_sources` | Local: `src/whois.rs` `advertises_nrtm3_ranges_with_per_peer_acl_and_ripe_framing`. Oracle: not found | not recorded | No oracle case compares the line format with IRRd. |
 | `-g <source>:3:<range>` | `parse_journal_query`, `Store::nrtm3_journal` | See NRTMv3 server below | not recorded | See NRTMv3 server below. |
-| Free text: primary key | `execute_inner` (`Text`), `Store::exact` | Oracle: `oracle/compare_query_scope.py` (`AS-DUPLICATE` over HTTP) | not recorded | On TCP an empty result is `% No entries found` with CRLF, and results use CRLF line ends. IRRd uses LF and `%  No entries found for the selected source(s).` |
+| Free text: primary key | `execute_inner` (`Text`), `Store::exact` | Oracle: `oracle/compare_query_scope.py` (`AS-DUPLICATE` over HTTP) | not recorded | None known. TCP and HTTP replies share the same frame. |
 | Free text: IP or prefix | `execute_inner` (`Text`), `Store::covering_resources` | Local: `src/whois.rs` `ripe_ip_lookups_require_full_containment_and_apply_class_filters_before_limits`. Oracle: `oracle/compare_query_scope.py` (four address forms over HTTP) | not recorded | 16-object limit. |
 | Free text: AS number including `as-block` | Exact key only | not found | not recorded | Containing `as-block` lookup is missing on WHOIS. GraphQL `textSearch` has it. |
 | Free text: `person` or `role` name | not found | not found | not recorded | Name search is missing on WHOIS. GraphQL `textSearch` has it. |
 | `-k` | `ripe_modifiers` | Local: smoke `whois_pipelines_commands_and_keeps_source_selection_per_connection` | not recorded | None known. |
 | `-s <sources>`, `-a` | `ripe_modifiers`, `select_sources` | Local: same smoke test. Oracle: `oracle/compare_query_scope.py` (`-s`). `-a`: local only | not recorded | None known. |
-| `-T <classes>` | `ripe_modifiers`; reset after each query | Local: `src/whois.rs` `ripe_class_selection_applies_once_on_persistent_tcp_and_preserves_acl`. Oracle: `oracle/compare_query_scope.py` (seven `-T` cases) | not recorded | The [issue backlog](IRRD_ISSUE_BACKLOG.md) still says `-T` is absent. |
+| `-T <classes>` | `ripe_modifiers`; reset after each query | Local: `src/whois.rs` `ripe_class_selection_applies_once_on_persistent_tcp_and_preserves_acl`. Oracle: `oracle/compare_query_scope.py` (seven `-T` cases) | not recorded | None known. The filter applies only to its own line. |
 | `-K` | not found | not found | not recorded | Key-fields output is missing. The query is rejected. |
 | `-V <agent>` | `ripe_modifiers`; allows a following `!` query | Local: smoke `whois_pipelines_commands_and_keeps_source_selection_per_connection` | not recorded | The value is discarded. |
 | `-r`, `-F` | `ripe_modifiers`; accepted and ignored | not found | not recorded | Add a case. |
 | `-B` | not found. It is not in the IRRd 4.5 manual | not found | not recorded | Rejected as an invalid query. |
-| Errors | `handle` | Local: smoke `imports_atomically_and_serves_persisted_objects` | not recorded | An unparsed RIPE query returns `% Invalid or unsupported query` with CRLF. IRRd returns `%% ERROR: <message>`. |
+| Errors | `handle` | Local: smoke `imports_atomically_and_serves_persisted_objects` | not recorded | RIPE errors use the `%% ERROR: <message>` frame. The message for an unparsed query differs from IRRd. |
 
 ## GraphQL
 
@@ -226,6 +226,6 @@ more. Each item needs matching oracle cases.
 | 5 | NRTMv3 client parity: host names, automatic full reload, in-daemon snapshot timer | A mirror configuration cannot be translated one to one, and gap recovery is manual | M to L | `src/config.rs`, `src/mirror_worker.rs`, `src/source_fetch.rs`, `src/snapshot_control.rs` |
 | 6 | Submission reports and per-object outcomes | Clients and scripts parse IRRd's per-object messages and expect partial success | M | `src/submission_http.rs`, `src/authoritative.rs`, `src/storage_mail.rs`, `tools/oracle/compare_policy_set_auth.py` |
 | 7 | Authentication carried by existing maintainers: `CRYPT-PW`, `auth: PGPKEY-` without delegation, existing API keys | Without these, every maintainer must act before cutover | L | `src/maintainer_auth.rs`, `src/signed_update.rs`, `src/authoritative.rs`, `src/accounts/admin.rs` |
-| 8 | RIPE-style gaps: `-K`, `-t`, name and `as-block` free text, TCP framing of free-text replies and errors | Standard `whois` clients send these forms | S to M | `src/whois.rs`, `src/rpsl.rs`, `src/authoritative_validation.rs` (templates), `tools/differential_whois.py` |
+| 8 | RIPE-style gaps: `-K`, `-t`, name and `as-block` free text | Standard `whois` clients send these forms | S to M | `src/whois.rs`, `src/rpsl.rs`, `src/authoritative_validation.rs` (templates), `tools/differential_whois.py` |
 | 9 | Event stream endpoints | Consumers of `/v1/event-stream/` have no replacement | L | new module, `src/graphql.rs` (router), `src/storage.rs` (global change order), `Cargo.toml` |
 | 10 | Automated end-to-end authoritative migration rehearsal on a populated IRRd | The individual steps are tested; the whole move and rollback are not | M | `tools/oracle/` (new case), `tools/account_migration.py`, `.github/workflows/upstream-oracle.yml`, [writer migration](WRITER_MIGRATION.md) |

@@ -92,14 +92,14 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 | WHOIS request | Behaviour |
 |---|---|
 | IPv4 or IPv6 address or CIDR | Exact and covering routes and address allocations, including IPv4 ranges that contain the whole query. |
-| `-T <class-list>` | Restrict the next RIPE object search to comma-separated classes before applying the result limit. |
+| `-T <class-list>` | Restrict the RIPE object search on the same line to comma-separated classes before applying the result limit. |
 | Other bare primary keys, `!m<class>,<key>` | Case-insensitive exact keys. `!m` returns the first result in source priority order and accepts legacy space or hyphen separators in route keys. |
 | `!r<prefix>[,o|l|L|M]`, `-x`, `-l`, `-L`, `-M` | Exact routes, exact origins, nearest strict cover, all covers including exact, and strict descendants. |
 | `!g<asn>`, `!6<asn>` | Distinct IPv4 and IPv6 prefixes for an origin. |
 | `!o<maintainer>`, `-i <field> <value>` | Maintainer or supported inverse-attribute lookup. |
 | `!i<set>[,1]`, `!a[4|6]<as-set>` | Direct or recursive members, or originating routes for an AS-set. |
 | `!!`, `-k`, `!q` | Start a persistent connection or close it. Each session has an idle deadline and a 1,024-line budget. Use `!t<seconds>` to set its idle deadline within the configured ceiling. |
-| `!s<source-list>`, `!s-lc`, `!e<set-list>`, `!e-lc` | Select and inspect query sources or recursive set exclusions for the current connection. |
+| `!s<source-list>`, `!s-lc`, `!e<set-list>`, `!e-lc` | Select and inspect query sources or recursive set exclusions for the current connection. `!s-*` and unknown sources leave the selection unchanged. |
 | `-s <source-list>`, `-a`, `-V <client>` | RIPE-style source selection, source reset and client identification. |
 | `-q sources` | List configured sources, retained NRTMv3 journal bounds and whether the peer may mirror each source. |
 | `!v`, `!n<client>` | Report version or acknowledge client identification. |

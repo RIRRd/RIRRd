@@ -5,6 +5,10 @@
 ## Unreleased
 
 - A failed `accept` on the WHOIS port no longer stops the daemon. The listener retries, and the packaged systemd unit raises the open-file limit to 65,536.
+- `!a`, `!g` and other commands without a parameter return IRRd's error text. bgpq4 uses the bare `!a` reply to choose server-side set expansion.
+- Bare WHOIS key lookups and RIPE-style errors use the same LF frame and blank-line terminator as other RIPE replies, so `-k` clients can find the end.
+- Selecting an unknown source with `!s` returns IRRd's error text.
+- A `-T` class filter applies only to its own line.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
 

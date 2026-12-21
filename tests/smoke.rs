@@ -686,9 +686,16 @@ max_snapshot_bytes = 4096
     let (_server, address) = Server::start(&config);
     assert_eq!(
         whois(address, b"as64496\r\n"),
-        "aut-num: AS64496\r\ndescr: Original object\r\nsource: TEST\r\n\r\n"
+        "aut-num: AS64496\ndescr: Original object\nsource: TEST\n\n\n"
     );
-    assert_eq!(whois(address, b"AS64497\r\n"), "% No entries found\r\n");
+    assert_eq!(
+        whois(address, b"AS64497\r\n"),
+        "%  No entries found for the selected source(s).\n\n\n"
+    );
+    assert_eq!(
+        whois(address, b"!!\n!a\n!a6\n!g\n!q\n"),
+        "F Missing required set name for A query\nF Missing required set name for A query\nF Missing parameter for g query\n"
+    );
     let body = "aut-num: AS64496\ndescr: Original object\nsource: TEST\n";
     assert_eq!(
         whois(address, b"!maut-num,AS64496\n"),
@@ -716,11 +723,11 @@ max_snapshot_bytes = 4096
     }
     assert_eq!(
         whois(address, b"TEST-MNT\r\n"),
-        "mntner: TEST-MNT\r\nsource: TEST\r\n\r\n"
+        "mntner: TEST-MNT\nsource: TEST\n\n\n"
     );
     assert_eq!(
         whois(address, b"-i auth AS64496\r\n"),
-        "% Invalid or unsupported query\r\n"
+        "%% ERROR: Invalid or unsupported query\n\n\n"
     );
     assert_eq!(
         whois(address, b"-i origin as64496\r\n"),
@@ -784,7 +791,7 @@ max_snapshot_bytes = 4096
             b"!!\n!s-lc\n!sother,test\n!sMISSING\n!s-lc\n!maut-num,AS64496\n!Q\n"
         ),
         format!(
-            "A11\nTEST,OTHER\nC\nC\nF Invalid source selection\nA11\nOTHER,TEST\nC\nA{}\n{other}C\n",
+            "A11\nTEST,OTHER\nC\nC\nF One or more selected sources are unavailable.\nA11\nOTHER,TEST\nC\nA{}\n{other}C\n",
             other.len()
         )
     );
