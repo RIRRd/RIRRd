@@ -39,7 +39,8 @@ use `server --rpki-rov-filter`. Supply `[rpki]` or `--rpki-config` in either
 case. Ensure a current publication is available first. Filtered route queries
 fail when the validator is unavailable. Review the
 [WHOIS and GraphQL diagnostic overrides](../compatibility/RPKI_QUERY_STATUS.md)
-before enabling this option. Suppression is a result-selection policy, so
+before enabling this option. List sources to exempt from all validation in
+`rpki_excluded_sources`. Suppression is a result-selection policy, so
 authorised diagnostics can still see invalid records.
 
 ## Choose an input

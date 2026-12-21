@@ -1,9 +1,12 @@
 //! Route-origin visibility for public query snapshots only.
 //! One validator and one scan allowance span every alias and set expansion.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -32,14 +35,17 @@ pub(crate) struct Visibility(
 
 struct Filter {
     snapshot: Option<Arc<Snapshot>>,
+    // Always visible, even without a validator view.
+    excluded: Arc<HashSet<String>>,
     checks: AtomicUsize,
 }
 
 impl Visibility {
-    pub fn filtered(snapshot: Option<Arc<Snapshot>>) -> Self {
+    pub fn filtered(snapshot: Option<Arc<Snapshot>>, excluded: Arc<HashSet<String>>) -> Self {
         Self(
             Some(Arc::new(Filter {
                 snapshot,
+                excluded,
                 checks: AtomicUsize::new(0),
             })),
             None,
@@ -63,7 +69,17 @@ impl Visibility {
         {
             return Ok(false);
         }
-        Ok(rov || self.object(class, key)?)
+        if rov {
+            // An explicit status selection still needs every status.
+            if let Some(filter) = &self.0
+                && matches!(class, "route" | "route6")
+                && !filter.excluded.contains(source)
+            {
+                ensure!(filter.snapshot.is_some(), Unavailable);
+            }
+            return Ok(true);
+        }
+        self.object(source, class, key)
     }
     pub fn route_at(&self, source: &str, class: &str, prefix: &str, origin: &str) -> Result<bool> {
         if let Some(filter) = &self.1 {
@@ -72,23 +88,27 @@ impl Visibility {
                 return Ok(false);
             }
         }
-        self.route(prefix, origin)
+        self.route(source, prefix, origin)
     }
     pub fn require_snapshot(&self) -> Result<()> {
-        if let Some(filter) = &self.0 {
+        // With exempt sources the answer depends on each candidate, and any
+        // other source still fails there.
+        if let Some(filter) = &self.0
+            && filter.excluded.is_empty()
+        {
             ensure!(filter.snapshot.is_some(), Unavailable);
         }
         Ok(())
     }
 
-    pub fn route(&self, prefix: &str, origin: &str) -> Result<bool> {
+    fn route(&self, source: &str, prefix: &str, origin: &str) -> Result<bool> {
         let Some(filter) = &self.0 else {
             return Ok(true);
         };
-        filter.permits(prefix, origin.strip_prefix("AS").unwrap_or(origin))
+        filter.permits(source, prefix, origin.strip_prefix("AS").unwrap_or(origin))
     }
 
-    pub fn object(&self, class: &str, key: &str) -> Result<bool> {
+    fn object(&self, source: &str, class: &str, key: &str) -> Result<bool> {
         let Some(filter) = &self.0 else {
             return Ok(true);
         };
@@ -96,13 +116,16 @@ impl Visibility {
             return Ok(true);
         }
         let (prefix, origin) = key.rsplit_once("AS").context("invalid indexed route")?;
-        filter.permits(prefix, origin)
+        filter.permits(source, prefix, origin)
     }
 }
 
 impl Filter {
-    fn permits(&self, prefix: &str, origin: &str) -> Result<bool> {
+    fn permits(&self, source: &str, prefix: &str, origin: &str) -> Result<bool> {
         check_query_deadline()?;
+        if self.excluded.contains(source) {
+            return Ok(true);
+        }
         let validator = self.snapshot.as_ref().ok_or(Unavailable)?;
         // Charge even rejected candidates before deduplication or the output
         // limit. A suppressed run cannot turn a small lookup into a full scan.
@@ -368,22 +391,22 @@ mod tests {
                 .len(),
             1
         );
-        let visibility = Visibility::filtered(store.current_rpki());
+        let visibility = Visibility::filtered(store.current_rpki(), Default::default());
         visibility
             .0
             .as_ref()
             .unwrap()
             .checks
             .store(MAX_ROUTE_CHECKS - 1, Ordering::Relaxed);
-        assert!(!visibility.object("route", BAD)?);
+        assert!(!visibility.object("TEST", "route", BAD)?);
         assert!(
             visibility
                 .clone()
-                .object("route", GOOD)
+                .object("TEST", "route", GOOD)
                 .unwrap_err()
                 .is::<QueryScanLimit>()
         );
-        assert!(visibility.object("person", "AB1-TEST")?);
+        assert!(visibility.object("TEST", "person", "AB1-TEST")?);
         store.publish_rpki(None);
         assert_eq!(
             store
@@ -393,5 +416,63 @@ mod tests {
             1
         );
         Ok(())
+    }
+
+    #[test]
+    fn excluded_sources_are_never_validated_in_queries_or_status() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path(), true)?.with_rpki_excluded(HashSet::from(["LAB".into()]));
+        let copy = "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: DEMO-MNT\nsource: LAB\n";
+        store.replace_source("LAB", [rpsl::parse(copy).map_err(anyhow::Error::msg)])?;
+        let (normal, exempt) = (["TEST".to_owned()], ["LAB".to_owned()]);
+        let both = [normal[0].clone(), exempt[0].clone()];
+        let check = || -> Result<()> {
+            let found = store.first("route", BAD, &both)?.context("exempt route")?;
+            assert_eq!(found.source, "LAB");
+            assert_eq!(
+                store.inverse("mnt-by", "DEMO-MNT", &exempt, 9)?,
+                std::slice::from_ref(&found)
+            );
+            assert_eq!(
+                store.origin_prefixes("route", "AS64496", &exempt, 9)?,
+                ["192.0.2.0/24"]
+            );
+            let status = |source| store.rpki_status(source, "route", BAD);
+            assert_eq!(status("LAB"), Some("not_found"));
+            // The filter argument and the reported status agree.
+            let pick = |state: &str| {
+                let states = [state.to_owned()];
+                store.filtered_objects_rpki(Some(&[BAD.into()]), &exempt, &[], &[], &states, 9)
+            };
+            assert_eq!(pick("not_found")?, [found]);
+            assert!(pick("invalid")?.is_empty());
+            Ok(())
+        };
+        store.public_query_view()?.run(|| {
+            check()?;
+            assert!(store.first("route", BAD, &normal)?.is_none());
+            assert_eq!(store.rpki_status("TEST", "route", BAD), Some("invalid"));
+            anyhow::Ok(())
+        })?;
+        // Only sources which need the validator fail without it.
+        store.publish_rpki(None);
+        store.public_query_view()?.run(|| {
+            assert_eq!(store.first("route", BAD, &exempt)?.unwrap().source, "LAB");
+            let missing = [
+                store.first("route", BAD, &both).unwrap_err(),
+                store
+                    .filtered_objects_rpki(
+                        Some(&[BAD.into()]),
+                        &normal,
+                        &[],
+                        &[],
+                        &["not_found".into()],
+                        9,
+                    )
+                    .unwrap_err(),
+            ];
+            assert!(missing.iter().all(|e| e.is::<Unavailable>()));
+            anyhow::Ok(())
+        })
     }
 }

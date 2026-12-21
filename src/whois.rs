@@ -1191,7 +1191,7 @@ fn frame_exact_object(object: &crate::rpsl::Object, store: &Store) -> String {
 
 fn query_public_text<'a>(object: &'a crate::rpsl::Object, store: &Store) -> Cow<'a, str> {
     let text = object.public_text();
-    let Some(status) = store.rpki_status(&object.class, &object.key) else {
+    let Some(status) = store.rpki_status(&object.source, &object.class, &object.key) else {
         return text;
     };
     let mut text = text.into_owned();
@@ -2244,6 +2244,10 @@ mod tests {
         assert!(body.contains("rpki-ov-state:  valid"));
         let (_, prefixes) = execute_http("!gAS64497", &store, &client)?;
         assert_eq!(prefixes, "192.0.2.0/25"); // Report-only: invalid routes still participate.
+        let store = store.with_rpki_excluded(["TEST".into()].into());
+        let (_, body) = execute_http("!r192.0.2.0/25", &store, &client)?;
+        assert!(body.contains("rpki-ov-state:  not_found # No ROAs found"));
+        let store = store.with_rpki_excluded(HashSet::new());
         store.apply_nrtm3(
             "TEST",
             (1, 1),
@@ -2270,6 +2274,10 @@ mod tests {
         let (_, body) = execute_http("!mroute,192.0.2.0/25AS64497", &store, &client)?;
         assert!(!body.contains("rpki-ov-state"));
         assert!(body.contains("192.0.2.0/25"));
+        // An exemption needs no validator snapshot.
+        let store = store.with_rpki_excluded(["TEST".into()].into());
+        let (_, body) = execute_http("!r192.0.2.0/25", &store, &client)?;
+        assert!(body.contains("rpki-ov-state:  not_found"));
         Ok(())
     }
 

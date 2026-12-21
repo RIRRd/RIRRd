@@ -400,6 +400,7 @@ pub struct Store {
     pub(crate) bgp: std::sync::OnceLock<crate::bgp::BgpView>,
     pub(crate) rpki_configured: bool,
     pub(crate) rpki_rov_filter: bool,
+    pub(crate) rpki_excluded: Arc<HashSet<String>>,
     pub(crate) query_policy: Option<Arc<policy::Policy>>,
     rpki: std::sync::RwLock<crate::rpki::LiveViews>,
     pub(crate) set_cache: crate::sets::cache::Cache,
@@ -604,6 +605,7 @@ impl Store {
             mail: Default::default(),
             rpki_configured: false,
             rpki_rov_filter: false,
+            rpki_excluded: Default::default(),
             query_policy: None,
             legacy_md5_sources: HashSet::new(),
             accounts: None,
@@ -671,7 +673,10 @@ impl Store {
     ) -> Result<QueryView> {
         let mut view = self.query_view()?;
         if self.rpki_rov_filter && !include_invalid {
-            view.visibility = crate::rov_filter::Visibility::filtered(view.rpki.clone());
+            view.visibility = crate::rov_filter::Visibility::filtered(
+                view.rpki.clone(),
+                self.rpki_excluded.clone(),
+            );
             // Set cache revisions track IRR commits but cannot identify
             // concurrent validator publications or expiry.
             view.set_revision = None;
@@ -704,6 +709,12 @@ impl Store {
 
     pub(crate) fn with_rpki_filter(mut self, enabled: bool) -> Self {
         self.rpki_rov_filter = enabled;
+        self
+    }
+
+    /// Sources exempt from origin validation, as IRRd's `rpki_excluded`.
+    pub(crate) fn with_rpki_excluded(mut self, sources: HashSet<String>) -> Self {
+        self.rpki_excluded = Arc::new(sources);
         self
     }
 
@@ -761,9 +772,12 @@ impl Store {
         self.query_rpki()?.status(prefix, asn)
     }
 
-    pub(crate) fn rpki_status(&self, class: &str, key: &str) -> Option<&'static str> {
+    pub(crate) fn rpki_status(&self, source: &str, class: &str, key: &str) -> Option<&'static str> {
         if !matches!(class, "route" | "route6") {
             return None;
+        }
+        if self.rpki_configured && self.rpki_excluded.contains(source) {
+            return Some("not_found");
         }
         let snapshot = self.query_rpki()?;
         let (prefix, asn) = key.rsplit_once("AS")?;

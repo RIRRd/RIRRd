@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- `rpki_excluded_sources` exempts sources from origin validation, like IRRd's `rpki_excluded`. Their routes stay visible and report `not_found`. [Query status](docs/compatibility/RPKI_QUERY_STATUS.md)
 - Authoritative updates are checked again, rather than rejected, when an unrelated RPKI change arrives during the submission.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026

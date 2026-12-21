@@ -26,6 +26,9 @@ pub struct Config {
     pub rpki: Option<crate::rpki::Config>,
     #[serde(default)]
     pub rpki_rov_filter: bool,
+    /// Sources whose routes are never origin validated (IRRd `rpki_excluded`).
+    #[serde(default)]
+    pub rpki_excluded_sources: HashSet<String>,
     pub query_scope: Option<ScopeConfig>,
     #[serde(default)]
     pub route_object_preference: HashMap<String, i32>,
@@ -329,6 +332,19 @@ impl Config {
                 .authoritative_rpki_sources
                 .is_subset(&config.authoritative_sources),
             "authoritative_rpki_sources must be authoritative sources"
+        );
+        ensure!(
+            config
+                .rpki_excluded_sources
+                .iter()
+                .all(|source| seen.contains(source)),
+            "rpki_excluded_sources must be configured in sources"
+        );
+        ensure!(
+            config
+                .rpki_excluded_sources
+                .is_disjoint(&config.authoritative_rpki_sources),
+            "rpki_excluded_sources and authoritative_rpki_sources must not overlap"
         );
         crate::graphql::journal::validate(
             &config.graphql_journal_sources,
