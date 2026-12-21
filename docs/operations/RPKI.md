@@ -343,10 +343,11 @@ policy applies to authenticated CLI and HTTP submissions. It does not
 enable writers, change credentials or apply to restoration or mirroring.
 
 On a selected source each new or modified route or route6 must be valid or
-have no covering ROA. Invalid origin, excessive length, an unavailable or
-expired publication, or a change of the pinned view during staging rejects
-the entire submission before commit. HTTP rejection stays generic. The
-daemon uses its current in-memory view and rechecks it before handing the
+have no covering ROA. Invalid origin, excessive length or an unavailable or
+expired publication rejects the entire submission before commit. If the view
+changes during staging, every submitted route is checked again under the new
+one. HTTP rejection stays generic. The
+daemon uses its current in-memory view and rechecks before handing the
 transaction to storage. The CLI reads the local export once per submission.
 A degraded but fresh publication remains usable within the configured
 `max_unsynced_repositories` threshold. Set that threshold to zero when

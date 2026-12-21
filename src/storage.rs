@@ -387,6 +387,12 @@ pub struct AuditEntry {
     pub action: String,
 }
 
+/// The validator view and routes behind one pending authoritative update.
+struct Admission {
+    view: Arc<crate::rpki::Snapshot>,
+    routes: Vec<(String, String, u32)>,
+}
+
 pub struct Store {
     leaf: bool,
     compact: Option<Arc<compact::Catalog>>,
@@ -1705,7 +1711,7 @@ impl Store {
         &self,
         source: &str,
         object: &Object,
-        admission: &mut Option<Arc<crate::rpki::Snapshot>>,
+        admission: &mut Option<Admission>,
     ) -> Result<()> {
         if let Some((prefix, origin)) = route_index_parts(&object.class, &object.key)? {
             let origin = origin
@@ -1713,22 +1719,36 @@ impl Store {
                 .context("invalid route origin")?
                 .parse()?;
             if admission.is_none() && self.route_policy.requires_rpki(source) {
-                *admission = self.current_rpki();
+                *admission = self.current_rpki().map(|view| Admission {
+                    view,
+                    routes: Vec::new(),
+                });
             }
-            self.route_policy
-                .validate(source, prefix, origin, admission.as_deref())?;
+            let view = admission.as_ref().map(|a| a.view.as_ref());
+            self.route_policy.validate(source, prefix, origin, view)?;
+            if self.route_policy.requires_rpki(source)
+                && let Some(admission) = admission
+            {
+                let route = (source.to_owned(), prefix.to_owned(), origin);
+                admission.routes.push(route);
+            }
         }
         Ok(())
     }
 
-    fn check_admission(&self, admission: Option<Arc<crate::rpki::Snapshot>>) -> Result<()> {
-        // A reload or expiry during hashing or staging invalidates admission.
-        // Do not block publication on a filesystem sync.
-        if let Some(view) = admission {
-            ensure!(
-                self.current_rpki().is_some_and(|v| Arc::ptr_eq(&v, &view)),
-                "authoritative RPKI publication changed during update"
-            );
+    fn check_admission(&self, admission: Option<Admission>) -> Result<()> {
+        // A reload or expiry during hashing or staging may change the verdict
+        // for these routes. Do not block publication on a filesystem sync.
+        if let Some(Admission { view, routes }) = admission {
+            let current = self.current_rpki();
+            if current.as_ref().is_some_and(|v| Arc::ptr_eq(v, &view)) {
+                return Ok(());
+            }
+            for (source, prefix, origin) in routes {
+                self.route_policy
+                    .validate(&source, &prefix, origin, current.as_deref())
+                    .context("authoritative RPKI publication changed during update")?;
+            }
         }
         Ok(())
     }
