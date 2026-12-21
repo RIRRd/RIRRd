@@ -41,6 +41,7 @@ cleanup() {
     if [[ -n $bootstrap ]]; then
         rm -f -- "$bootstrap"
     fi
+    rm -f -- "$pid_file"
 }
 trap cleanup EXIT
 
@@ -74,8 +75,10 @@ else
     ' sh "$binary" "$config" "$pid_file" &
     launcher=$!
 fi
-for attempt in {1..50}; do
+connected=0
+for _ in {1..50}; do
     if { exec 3<>/dev/tcp/127.0.0.1/4343; } 2>/dev/null; then
+        connected=1
         break
     fi
     if (( supervised )); then
@@ -85,6 +88,10 @@ for attempt in {1..50}; do
     fi
     sleep 0.1
 done
+if (( ! connected )); then
+    echo 'WHOIS listener did not accept a connection within five seconds' >&2
+    exit 1
+fi
 printf '!mroute,192.0.2.0/24AS64496\r\n' >&3
 IFS= read -r -t 5 header <&3
 [[ $header =~ ^A([1-9][0-9]{0,5})$ ]]
