@@ -1216,7 +1216,7 @@ pub(crate) async fn serve(
     loop {
         let cfg = cfg.clone();
         let previous = loaded.take();
-        let reload = tokio::task::spawn_blocking(move || -> Result<_> {
+        let reload = crate::runtime::dedicated("rirrd-rpki", move || -> Result<_> {
             let current = version(&cfg)?;
             if previous.as_ref() == Some(&current) {
                 return Ok((current, None));

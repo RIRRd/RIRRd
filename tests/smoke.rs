@@ -2532,6 +2532,15 @@ fn small_host_controls_fail_before_open_and_persist_with_a_small_cache() {
         "worker_threads = 0",
         "worker_threads = 65",
         "max_blocking_threads = 0",
+        "max_blocking_threads = 1",
+        "http_max_connections = 0",
+        "[whois]\nsession_seconds = 0",
+        "[whois]\nsession_seconds = 86401",
+        // The lifetime lives in the [whois] table with the other session budgets.
+        "whois_session_seconds = 600",
+        "log_level = \"info=\"",
+        "log_level = \"inof\"",
+        "log_level = \"info,rust_irrd\"",
         "max_blocking_threads = 257",
         "http_sources = []",
         "http_sources = [\"OTHER\"]",
@@ -2546,7 +2555,7 @@ fn small_host_controls_fail_before_open_and_persist_with_a_small_cache() {
     }
     fs::write(
         &config,
-        format!("{base}database_cache_mib = 1\nworker_threads = 1\nmax_blocking_threads = 1\n"),
+        format!("{base}database_cache_mib = 1\nworker_threads = 1\nmax_blocking_threads = 2\n"),
     )
     .unwrap();
     let fixture = workspace.path().join("fixture.rpsl");

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+### WHOIS
+
 - A failed `accept` on the WHOIS port no longer stops the daemon. The listener retries, and the packaged systemd unit raises the open-file limit to 65,536.
 - `!a`, `!g` and other commands without a parameter return IRRd's error text. bgpq4 uses the bare `!a` reply to choose server-side set expansion.
 - Bare WHOIS key lookups and RIPE-style errors use the same LF frame and blank-line terminator as other RIPE replies, so `-k` clients can find the end.
@@ -11,11 +13,19 @@
 - WHOIS object queries such as `!o`, `!r…,M` and `-i origin` return up to 262,144 objects and 96 MiB instead of failing above 16 objects or 2 MiB. Set `whois.max_objects` and `whois.max_object_bytes` to change the budgets.
 - WHOIS supports `-K` for key fields and set members, `-t <class>` for object templates and `!J` for JSON source status. `-t` replies and a bare `!J` match IRRd's exact output.
 - WHOIS sessions wait 30 seconds for the next line by default and honour `!t` up to 1,000 seconds. `io_timeout_seconds` no longer limits idle time. The new `[whois]` table sets both values.
-- When upgrading, check the WHOIS idle limits. With `io_timeout_seconds` below 30, idle clients now hold connection slots longer: set `max_connections_per_ip` or lower `whois.max_idle_timeout_seconds`. With it above 30, the idle wait drops to 30 seconds: set `whois.idle_timeout_seconds` to keep the old wait. The packaged and example configurations now allow 32 connections per address.
+- When upgrading, check the WHOIS idle limits. With `io_timeout_seconds` below 30, idle clients now hold connection slots longer, within the per-client limit and session lifetime below: set `max_connections_per_ip` or lower `whois.max_idle_timeout_seconds`. With it above 30, the idle wait drops to 30 seconds: set `whois.idle_timeout_seconds` to keep the old wait. The packaged and example configurations set `max_connections_per_ip = 32`.
 - Large WHOIS replies are no longer cut off after `io_timeout_seconds` while the client keeps reading at 64 KiB per second or more on average. Set `whois.min_write_bytes_per_second` to change this rate.
 - Persistent WHOIS sessions serve 1,000,000 lines by default instead of 1,024 and end with an explicit error. Set `whois.max_session_queries` to change this.
 - A WHOIS query that exceeds its deadline always receives `Query timed out` before the connection closes. These timeouts are no longer logged as errors.
 - A `-T` class filter applies only to its own line, as in later IRRd development. This deliberately differs from IRRd 4.5.4, where a line with only `-T` filters the next query.
+- WHOIS connections are limited per client by default: a quarter of `max_connections` for each IPv4 address or IPv6 /64, with loopback exempt unless `max_connections_per_ip` is set. A session reads no further query after `whois.session_seconds` (default 600), pipelined or not; a reply already under way is completed while the client keeps reading without pausing for more than 5 seconds. `!!` no longer restarts the idle timeout, and a refused connection receives `%% ERROR: Too many connections` and is counted in `rirrd_whois_rejected_total`.
+
+### Runtime, signals and reload
+
+- `SIGHUP` no longer stops the daemon. It validates the configuration file and applies `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`, the `http_public_policy` rates and the new `log_level` key, which refuses a mistyped level; an invalid file, a file the daemon could not start with, or a change to any other key, including the `[whois]` table, or to the `--rpki-config` file keeps the running settings. A `SIGHUP` during startup is applied once the daemon serves. `SIGUSR1` is ignored, and the packaged unit gains `ExecReload`. [Signals and reload](docs/RUNBOOK.md#signals-and-reload)
+- Shutdown drains for at most 20 seconds, within which a started mirror apply or snapshot reconciliation may still commit, and a second signal ends it at once. The HTTP listener closes requests that stall while being received or answered, without timing a running handler, and limits connections with the new `http_max_connections` key (default 256).
+- A full public HTTP rate-limit table no longer rejects every new client. Refilled entries are dropped and the remaining new clients share one bounded budget.
+- Online repack, snapshot reconciliation, NRTMv3 mirror polls, RPKI reloads and health probes run on their own threads, so they no longer take query workers. `max_blocking_threads` now sizes query concurrency only and must be at least 2.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
 

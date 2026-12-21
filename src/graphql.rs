@@ -38,7 +38,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use tokio::{net::TcpListener, sync::Semaphore, task::spawn_blocking};
+#[cfg(test)]
+use tokio::net::TcpListener;
+use tokio::{sync::Semaphore, task::spawn_blocking};
 use zeroize::Zeroize;
 
 use crate::{
@@ -2284,7 +2286,7 @@ pub struct HttpServiceConfig {
 }
 
 pub async fn serve(
-    listener: TcpListener,
+    listener: impl axum::serve::Listener<Addr = std::net::SocketAddr>,
     store: Arc<Store>,
     config: HttpServiceConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -2369,9 +2371,12 @@ pub async fn serve(
         listener.local_addr()?.ip(),
         bound_host,
     ));
+    // Outermost: sees every request as soon as its headers are parsed.
+    app = app.layer(middleware::from_fn(crate::runtime::in_flight));
     tracing::info!(address = %listener.local_addr()?, "GraphQL listening");
+    // The no-op tap provides peer addresses for any admission listener.
     axum::serve(
-        listener,
+        axum::serve::ListenerExt::tap_io(listener, |_| ()),
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)

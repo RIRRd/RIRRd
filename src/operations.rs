@@ -68,7 +68,8 @@ impl Monitor {
         let busy = StatusCode::SERVICE_UNAVAILABLE;
         let slot = self.slots.clone().try_acquire_owned().map_err(|_| busy)?;
         let monitor = self.clone();
-        let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        // Off the blocking pool: a probe must not queue behind query workers.
+        let read = crate::runtime::dedicated("rirrd-probe", move || -> anyhow::Result<_> {
             let _slot = slot;
             // One snapshot of the transactionally maintained counters.
             let table = monitor.store.class_counts()?;
@@ -194,6 +195,13 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
         out,
         "# TYPE rirrd_set_cache_misses_total counter\nrirrd_set_cache_misses_total {}",
         cache.misses
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "# TYPE rirrd_whois_rejected_total counter\nrirrd_whois_rejected_total{{reason=\"global\"}} {}\nrirrd_whois_rejected_total{{reason=\"per_ip\"}} {}",
+        crate::whois::REJECTED_GLOBAL.load(std::sync::atomic::Ordering::Relaxed),
+        crate::whois::REJECTED_PER_IP.load(std::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
     let rpki = counts.rpki;

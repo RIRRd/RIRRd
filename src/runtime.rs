@@ -1,0 +1,464 @@
+//! Process-level admission shared by the listeners and maintenance jobs.
+use std::{
+    collections::BTreeMap,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, Bytes, HttpBody},
+    extract::{ConnectInfo, Request},
+    middleware::Next,
+    response::Response,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    time::{Instant, Sleep},
+};
+
+/// Dedicated jobs which have not returned. No task or runtime shutdown waits
+/// for their threads, so `settled` does before the process exits.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Wait for every dedicated job to return, so that a mirror apply or snapshot
+/// reconcile commits or rolls back. False if some still run at `by`.
+pub async fn settled(by: Instant) -> bool {
+    while RUNNING.load(Ordering::Relaxed) > 0 {
+        if Instant::now() >= by {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// Run a long job on its own named thread. The blocking pool sizes query
+/// concurrency; a repack, reconcile or mirror poll must not take its workers.
+/// A panic or a failed thread start closes the channel.
+pub fn dedicated<T: Send + 'static>(
+    name: &str,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> oneshot::Receiver<T> {
+    let (done, result) = oneshot::channel();
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    RUNNING.fetch_add(1, Ordering::Relaxed);
+    // Released when the job returns, panics or its thread fails to start.
+    let running = Running;
+    let started = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _running = running;
+            // Same context as a blocking-pool worker for code that needs a handle.
+            let _context = runtime.as_ref().map(|runtime| runtime.enter());
+            let _ = done.send(job());
+        });
+    if let Err(error) = started {
+        tracing::error!(%error, thread = name, "starting maintenance thread failed");
+    }
+    result
+}
+
+/// What the request handler of a connection tells its I/O deadline.
+#[derive(Default)]
+struct Gate {
+    /// A complete request is with its handler, which has its own deadline or
+    /// must not be cut off (a submission waiting for the writer).
+    busy: AtomicBool,
+    /// Handlers returned; each gives the response a fresh deadline.
+    served: AtomicUsize,
+}
+
+// By peer address, which is what a request knows of its connection. Bounded
+// by the listener's connection cap.
+static GATES: Mutex<BTreeMap<SocketAddr, Arc<Gate>>> = Mutex::new(BTreeMap::new());
+
+fn gates() -> std::sync::MutexGuard<'static, BTreeMap<SocketAddr, Arc<Gate>>> {
+    GATES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Handling(Arc<Gate>);
+
+impl Drop for Handling {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Relaxed);
+        self.0.served.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Marks the connection busy once the request body has been received.
+struct Received {
+    body: Body,
+    gate: Arc<Gate>,
+}
+
+impl HttpBody for Received {
+    type Data = Bytes;
+    type Error = axum::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None)) || (frame.is_ready() && self.body.is_end_stream()) {
+            self.gate.busy.store(true, Ordering::Relaxed);
+        }
+        frame
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Outermost HTTP layer for a `Listener`: the connection deadline covers
+/// receiving a request and writing its response, not the handler in between.
+/// Hyper polls the socket while a handler runs, so an expired deadline would
+/// drop the handler and reset the client, even after a submission was queued.
+pub async fn in_flight(request: Request, next: Next) -> Response {
+    let gate = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .and_then(|ConnectInfo(peer)| gates().get(peer).cloned());
+    // Not accepted by a `Listener`: nothing to pause.
+    let Some(gate) = gate else {
+        return next.run(request).await;
+    };
+    let _handling = Handling(gate.clone());
+    let request = request.map(|body| {
+        if body.is_end_stream() {
+            gate.busy.store(true, Ordering::Relaxed);
+        }
+        Body::new(Received { body, gate })
+    });
+    next.run(request).await
+}
+
+/// Loopback HTTP listener with a connection cap and a request deadline.
+/// Hyper has no timer under `axum::serve`, so a peer holding a partial request
+/// would otherwise pin a task forever and stall graceful shutdown.
+pub struct Listener {
+    tcp: TcpListener,
+    limit: Arc<Semaphore>,
+    deadline: Duration,
+}
+
+impl Listener {
+    pub fn new(tcp: TcpListener, connections: usize, deadline: Duration) -> Self {
+        Self {
+            tcp,
+            limit: Arc::new(Semaphore::new(connections)),
+            deadline,
+        }
+    }
+}
+
+pub struct Connection {
+    tcp: TcpStream,
+    _permit: OwnedSemaphorePermit,
+    deadline: Duration,
+    timer: Pin<Box<Sleep>>,
+    // Armed from the first request byte (or a stalled write) until response
+    // bytes move. Idle keep-alive connections of the proxy are not timed.
+    armed: bool,
+    peer: SocketAddr,
+    gate: Arc<Gate>,
+    served: usize,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut gates = gates();
+        if gates
+            .get(&self.peer)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
+        {
+            gates.remove(&self.peer);
+        }
+    }
+}
+
+impl Connection {
+    fn arm(&mut self) {
+        let deadline = Instant::now() + self.deadline;
+        self.timer.as_mut().reset(deadline);
+        self.armed = true;
+    }
+    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.gate.busy.load(Ordering::Relaxed) {
+            return false;
+        }
+        let served = self.gate.served.load(Ordering::Relaxed);
+        if served != self.served {
+            // The handler may have outlasted the timer; time the response anew.
+            self.served = served;
+            self.arm();
+        }
+        self.armed && self.timer.as_mut().poll(cx).is_ready()
+    }
+}
+
+impl axum::serve::Listener for Listener {
+    type Io = Connection;
+    type Addr = SocketAddr;
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let permit = self
+            .limit
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("HTTP admission semaphore remains open");
+        let (tcp, address) = axum::serve::Listener::accept(&mut self.tcp).await;
+        let gate = Arc::<Gate>::default();
+        gates().insert(address, gate.clone());
+        (
+            Connection {
+                tcp,
+                _permit: permit,
+                deadline: self.deadline,
+                timer: Box::pin(tokio::time::sleep(self.deadline)),
+                armed: true,
+                peer: address,
+                gate,
+                served: 0,
+            },
+            address,
+        )
+    }
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.tcp).poll_read(cx, buf);
+        if !self.armed && read.is_ready() && buf.filled().len() > before {
+            self.arm();
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        let written = Pin::new(&mut self.tcp).poll_write(cx, buf);
+        match written {
+            Poll::Ready(Ok(n)) if n > 0 => self.armed = false,
+            Poll::Pending if !self.armed => {
+                // A consumer which stops reading gets one deadline to resume.
+                self.arm();
+                let _ = self.timer.as_mut().poll(cx);
+            }
+            _ => {}
+        }
+        written
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn dedicated_jobs_do_not_need_a_blocking_pool_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // The only pool worker is busy, as during a long query.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || held.recv());
+            let name = dedicated("rirrd-test", || {
+                // The runtime context is available as on a pool worker.
+                tokio::runtime::Handle::current();
+                std::thread::current().name().map(str::to_owned)
+            });
+            assert_eq!(name.await.unwrap().as_deref(), Some("rirrd-test"));
+            assert!(dedicated("rirrd-test", || panic!("lost")).await.is_err());
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn shutdown_can_wait_for_a_dedicated_job_whose_waiter_is_gone() {
+        let (finished, done) = std::sync::mpsc::channel();
+        // As after the drain aborts a mirror worker in the middle of an apply.
+        drop(dedicated("rirrd-test", move || {
+            std::thread::sleep(Duration::from_millis(300));
+            finished.send(()).unwrap();
+        }));
+        assert!(!settled(Instant::now() + Duration::from_millis(50)).await);
+        assert!(done.try_recv().is_err());
+        assert!(settled(Instant::now() + Duration::from_secs(30)).await);
+        done.try_recv().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_running_handler_is_not_cut_off_but_a_stalled_body_is() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = Listener::new(tcp, 4, Duration::from_millis(200));
+        // Longer than the connection deadline, as a submission waiting for
+        // the database writer.
+        let slow = |_body: Bytes| async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            "done"
+        };
+        let app = axum::Router::new()
+            .route("/", axum::routing::any(slow))
+            .layer(axum::middleware::from_fn(in_flight));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                axum::serve::ListenerExt::tap_io(listener, |_| ()),
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        let get = request(address, b"GET / HTTP/1.1\r\nhost: x\r\n\r\n");
+        let post = request(
+            address,
+            b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 4\r\n\r\nbody",
+        );
+        // The handler is not reached while the body is incomplete.
+        let stalled = request(
+            address,
+            b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 4\r\n\r\nbo",
+        );
+        let started = Instant::now();
+        let ((_get, get), (_post, post), (_stalled, stalled)) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(get, post, stalled)
+            })
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(700));
+        assert!(
+            get.starts_with("HTTP/1.1 200") && get.ends_with("done"),
+            "{get}"
+        );
+        assert!(
+            post.starts_with("HTTP/1.1 200") && post.ends_with("done"),
+            "{post}"
+        );
+        // Closed, or refused once the body read failed at the deadline.
+        assert!(
+            stalled.is_empty() || stalled.starts_with("HTTP/1.1 400"),
+            "{stalled}"
+        );
+        let peer = _get.local_addr().unwrap();
+        assert!(gates().contains_key(&peer));
+        drop((_get, _post, _stalled));
+        while gates().contains_key(&peer) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        server.abort();
+    }
+
+    async fn request(address: SocketAddr, text: &[u8]) -> (TcpStream, String) {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(text).await.unwrap();
+        let mut reply = vec![0; 512];
+        // A connection closed by its deadline reads as empty.
+        let n = client.read(&mut reply).await.unwrap_or(0);
+        (client, String::from_utf8_lossy(&reply[..n]).into_owned())
+    }
+
+    #[tokio::test]
+    async fn partial_requests_expire_and_idle_keep_alive_survives() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = Listener::new(tcp, 2, Duration::from_millis(200));
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: x\r\n\r\n";
+        // Neither a silent peer nor a partial request line keeps its slot.
+        let mut silent = TcpStream::connect(address).await.unwrap();
+        let mut stalled = TcpStream::connect(address).await.unwrap();
+        stalled.write_all(b"GET / HTTP/1.1\r\nhost").await.unwrap();
+        let mut end = [0; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            (silent.read(&mut end).await, stalled.read(&mut end).await)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(closed, (Ok(0) | Err(_), Ok(0) | Err(_))));
+        // A served connection may idle beyond the deadline and be reused.
+        let (mut client, reply) = request(address, GET).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        client.write_all(GET).await.unwrap();
+        let mut reply = vec![0; 512];
+        let n = client.read(&mut reply).await.unwrap();
+        assert!(reply[..n].starts_with(b"HTTP/1.1 200"));
+        // The cap queues a third connection until a slot is released.
+        let (second, _) = request(address, GET).await;
+        let mut third = TcpStream::connect(address).await.unwrap();
+        third.write_all(GET).await.unwrap();
+        let waiting = tokio::time::timeout(Duration::from_millis(100), third.read(&mut end)).await;
+        assert!(waiting.is_err());
+        drop(second);
+        let n = tokio::time::timeout(Duration::from_secs(5), third.read(&mut end))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 1);
+        drop((client, third));
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}

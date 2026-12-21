@@ -10,7 +10,7 @@ The [evaluation profile](../../examples/small-host/irrd.toml) configures:
 | --- | ---: | --- |
 | `database_cache_mib` | 16 | redb cache budget, not total RAM |
 | `worker_threads` | 1 | Tokio runtime workers |
-| `max_blocking_threads` | 4 | Blocking query/import worker cap in the running daemon |
+| `max_blocking_threads` | 4 | Query worker cap in the running daemon (minimum 2); maintenance jobs use their own threads |
 | `max_connections` | 8 | Concurrent WHOIS clients |
 | `max_connections_per_ip` | 8 | Per-IP WHOIS cap, within the global cap |
 | `max_snapshot_bytes` | 16 MiB | Per-input uncompressed size bound |

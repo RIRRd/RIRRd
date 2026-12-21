@@ -5,6 +5,7 @@ listen = "0.0.0.0:4343"
 max_connections = 64
 # Idle sessions keep a slot, so one address may not take them all. Raise this if
 # clients share an address, for example behind a proxy or container gateway.
+# Omitted: 16 here, for every client that is not on loopback.
 max_connections_per_ip = 32
 io_timeout_seconds = 5
 max_snapshot_bytes = 1073741824

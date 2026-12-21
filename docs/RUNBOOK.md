@@ -154,16 +154,19 @@ source list in the desired priority order rather than selecting that source alon
 | `database` | redb file. A relative path is resolved against the TOML file's parent. |
 | `database_cache_mib` | redb cache budget for daemon and offline commands; default 64 MiB, range 1–65536. This is not a total process-memory bound. |
 | `worker_threads` | Optional Tokio runtime worker count, 1–64. Omit to use automatic CPU detection. |
-| `max_blocking_threads` | Optional blocking-worker cap, 1–256. Omit for the runtime default. |
+| `max_blocking_threads` | Optional query-worker cap, 2–256. Omit for the runtime default. Repack, snapshot reconciliation, mirror polls, RPKI reloads and health probes run on their own threads and do not use these workers. |
 | `sources` | Ordered allowlist for imports and WHOIS queries, with 1–256 distinct uppercase names. |
 | `listen` | TCP socket address. The example binds IPv4 loopback on port 4343. |
 | `http_listen` | Optional loopback HTTP address for GraphQL and HTTP WHOIS. |
+| `http_max_connections` | Concurrent connections on the HTTP listener, 1–4096; default 256. Further connections wait in the accept queue. A request that is not received, or a response that is not read, within twice `io_timeout_seconds` plus 10 seconds is closed. The time a handler works on a complete request is not counted, so a submission waiting for the database writer still gets its report; idle keep-alive connections are not timed. |
 | `max_connections` | Concurrent client limit, 1–4096. |
-| `max_connections_per_ip` | Optional concurrent WHOIS limit per client IP, at most the global limit. |
+| `max_connections_per_ip` | Concurrent WHOIS limit per client, at most the global limit. A client is one IPv4 address or one IPv6 /64. When omitted, the limit is a quarter of `max_connections` (at least 1) and does not apply to loopback peers; an explicit value applies to every peer that is not exempt. A refused connection receives `%% ERROR: Too many connections` and is counted in `rirrd_whois_rejected_total`. |
+| `log_level` | Optional `tracing` filter such as `warn` or `info,rust_irrd::whois=debug`; default `info`. A directive without `=` must be a level (`off`, `error`, `warn`, `info`, `debug` or `trace`), so a mistyped level is refused instead of silencing the log. The `RUST_LOG` environment variable takes precedence. |
 | `connection_limit_exempt_ips` | Optional list of up to 256 exact IPv4 or IPv6 addresses exempt from the per-IP limit. The global limit still applies. |
 | `io_timeout_seconds` | Deadline per WHOIS lookup, and the longest pause while a client reads a reply, 1–300 seconds. A complete WHOIS reply may take longer if the client averages at least `whois.min_write_bytes_per_second`. HTTP requests and mirror connections use the same value. |
-| `whois.idle_timeout_seconds` | Wait for the next WHOIS line before closing the connection. Default 30. |
+| `whois.idle_timeout_seconds` | Wait for the next WHOIS line before closing the connection. Default 30. A written reply restarts the wait; commands without a reply, such as `!!`, do not. The wait never extends past `whois.session_seconds`. |
 | `whois.max_idle_timeout_seconds` | Largest idle wait a client can request with `!t`, 1–1000 seconds. Default 1000. Larger requests are accepted and capped. |
+| `whois.session_seconds` | Lifetime of one WHOIS connection, 1–86400 seconds; default 600. No query is read after it, pipelined or not. A query already running still gets its reply. After the lifetime the client may pause for at most 5 seconds while reading it, instead of `io_timeout_seconds`, and the minimum rate below still applies. |
 | `whois.max_session_queries` | Lines served on one persistent WHOIS connection before an explicit error closes it. Default 1,000,000. |
 | `whois.min_write_bytes_per_second` | Slowest average rate at which a client may read one WHOIS reply, 1 KiB–1 GiB. Default 64 KiB. The connection closes once a reply takes `io_timeout_seconds` plus its size divided by this rate. Large set expansions run one at a time, and a slow reader keeps that slot until its reply ends. Raise the rate if this blocks other clients. |
 | `whois.max_objects` | Objects in one TCP or HTTP WHOIS reply, 1–4,000,000. Default 262,144. |
@@ -174,10 +177,42 @@ When upgrading from 0.1.5 or earlier, check the idle limits. `io_timeout_seconds
 used to limit the idle wait as well:
 
 - If it is below 30, an idle WHOIS client now keeps its connection slot longer, up to
-  1,000 seconds with `!t`. Set `max_connections_per_ip` so one address cannot hold
-  every slot, or lower `whois.max_idle_timeout_seconds`.
+  1,000 seconds with `!t` and never past `whois.session_seconds`. One client cannot
+  hold every slot: the per-client limit defaults to a quarter of `max_connections`.
+  Set `max_connections_per_ip` if loopback peers need a limit too, or lower
+  `whois.max_idle_timeout_seconds`.
 - If it is above 30, the idle wait drops to 30 seconds. Set
   `whois.idle_timeout_seconds` to the old value to keep it.
+
+### Signals and reload
+
+`SIGTERM` and `SIGINT` stop accepting and drain open requests for at most twice
+`io_timeout_seconds`, capped at 20 seconds. After that, or on a second signal,
+the remaining connections are aborted. A mirror apply or snapshot
+reconciliation that has started then has until 20 seconds after the first
+signal to commit or roll back. One that is still running is cut off: its batch
+is not committed, is fetched again after the restart, and the database may be
+checked when it is next opened. Keep the supervisor's stop timeout above
+25 seconds; the packaged unit uses 30.
+
+`SIGHUP` (`systemctl reload rust-irrd`) reads the configuration file again and
+validates all of it. These keys then apply without a restart:
+`max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
+`http_public_policy` (`rate_per_second`, `burst` and `max_response_bytes`) and
+`log_level`. Open WHOIS sessions are not closed and keep the access lists they
+started with, for at most `whois.session_seconds`; they count against the
+reloaded per-client limit. If the file is invalid, or any other
+key differs from the running configuration, nothing is applied, the daemon
+keeps serving with its current settings and logs the keys that need a restart.
+The `[whois]` table is one of them: its session budgets are read at startup.
+A changed `--rpki-config` file is reported the same way, as `--rpki-config`.
+The file must also be one the daemon could start with: on a compact database a
+non-empty `nrtm3_serve` is refused. The signal handlers are installed before
+the database is opened, and a `SIGHUP` received during startup is applied once
+the daemon serves.
+
+`SIGUSR1` is logged and ignored. Logs are JSON on standard error, so there is no
+file to reopen.
 
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 

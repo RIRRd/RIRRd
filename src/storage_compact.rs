@@ -378,7 +378,8 @@ fn unpack<K: Key>(frame: Frame<'_>, layout: &[usize], multi: bool, source: &str)
     Ok(run)
 }
 
-fn validate(config: &Config, source: &str) -> Result<()> {
+/// Also applied to a reloaded configuration; `nrtm3_serve` is reloadable.
+pub(crate) fn validate(config: &Config, source: &str) -> Result<()> {
     ensure!(
         config.sources.len() == 1
             && config.snapshot_only(source)

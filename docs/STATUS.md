@@ -99,8 +99,8 @@ GraphQL aliases see the same version. Mirroring and HTTP submissions acquire
 their write-ordering guards asynchronously before scheduling mutations. Started
 workers retain their snapshot or write guard after request cancellation; output
 bodies retain only their memory/admission permits, not the database snapshot.
-Deterministic regressions cover commit visibility, alias coherence and cancellation. Synchronous mirror network fetching can still occupy a blocking
-worker until its timeout; a one-worker pool is not a low-latency mirror profile.
+Deterministic regressions cover commit visibility, alias coherence and cancellation. Mirror fetching and applying,
+repack, snapshot reconciliation and RPKI reloads run on dedicated threads, outside the query worker pool.
 
 Authoritative contact creation now rejects handles already referenced by existing
 objects, even without a deletion tombstone. Atomic deletion can remove an object
