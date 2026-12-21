@@ -99,8 +99,12 @@ pub(super) struct RepoOutcome {
 // Use the final local disposition, never a substring from a publisher or
 // an intermediate delta error followed by a successful snapshot.
 fn rrdp_updated(item: &routinator::metrics::RrdpRepositoryMetrics) -> bool {
-    if !matches!(item.status().into_i16(), 200 | 304)
-        || item.serial.is_none()
+    let notification = item.notify_status.into_i16();
+    let payload = item.payload_status.map(|s| s.into_i16());
+    if !matches!(
+        (notification, payload),
+        (200 | 304, None) | (200, Some(200))
+    ) || item.serial.is_none()
         || item.session.is_none()
     {
         return false;
@@ -501,6 +505,10 @@ mod tests {
         item.notify_status = HttpStatus::Response(304u16.try_into().unwrap());
         assert!(rrdp_updated(&item));
         item.payload_status = Some(HttpStatus::Error);
+        assert!(!rrdp_updated(&item));
+        item.notify_status = HttpStatus::Response(200u16.try_into().unwrap());
+        assert!(!rrdp_updated(&item));
+        item.payload_status = Some(HttpStatus::Response(304u16.try_into().unwrap()));
         assert!(!rrdp_updated(&item));
     }
 
