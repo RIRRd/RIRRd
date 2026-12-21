@@ -252,6 +252,10 @@ pub struct Mirror4Config {
     pub interval_seconds: u64,
     #[serde(default = "default_v4_timeout_seconds")]
     pub timeout_seconds: u64,
+    /// Snapshot and delta files one signed plan may apply. The download byte
+    /// budget and timeout still bound the work.
+    #[serde(default = "default_v4_max_files")]
+    pub max_files: usize,
     /// Path relative to the configuration file. Only used on first trust.
     pub public_key: Option<PathBuf>,
     #[serde(skip)]
@@ -264,6 +268,10 @@ pub struct Mirror4Config {
 
 fn default_v4_timeout_seconds() -> u64 {
     600
+}
+
+fn default_v4_max_files() -> usize {
+    crate::nrtm4_apply::DEFAULT_REMOTE_FILES
 }
 
 #[derive(Deserialize)]
@@ -547,6 +555,10 @@ impl Config {
             ensure!(
                 (1..=3600).contains(&mirror.timeout_seconds),
                 "NRTMv4 download timeout must be between 1 and 3600 seconds"
+            );
+            ensure!(
+                (1..=65_536).contains(&mirror.max_files),
+                "NRTMv4 max_files must be between 1 and 65536"
             );
             crate::nrtm4_remote::parse_notification_uri(&mirror.notification_url)?;
             if let Some(path) = &mirror.public_key {
