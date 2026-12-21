@@ -962,7 +962,10 @@ mod tests {
         flate2::read::GzDecoder::new(&include_bytes!("empty-layout.gz")[..])
             .read_to_end(&mut image)?;
         assert_eq!(
-            format!("{:x}", Sha256::digest(&image)),
+            Sha256::digest(&image)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
             "1e210cfbb6d53c2bdaf39d488abb295890b76f0973ad24060ee6a7ceebf8099d"
         );
         let dir = tempfile::tempdir()?;
