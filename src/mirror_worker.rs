@@ -18,6 +18,14 @@ const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CATCHUP_SERIALS: u64 = 1024;
 const MAX_CATCHUP_RETRIES: usize = 11;
+/// A learned window may grow past the first guess, never past this.
+const MAX_CATCHUP_WINDOW: u64 = 1 << 20;
+/// Each request gets the configured timeout; one cycle gets this many.
+const MAX_CYCLE_TIMEOUTS: u32 = 4;
+/// Batches fetched back to back before the configured interval applies again.
+const MAX_FOLLOWUPS: u32 = 256;
+/// A reply this large was probably clamped by the server; ask again at once.
+const FOLLOWUP_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, serde::Serialize)]
 pub struct Status {
@@ -32,6 +40,58 @@ pub struct Status {
     pub nrtm4_session_id: Option<String>,
     pub consecutive_failures: u32,
     pub next_retry_unix_seconds: Option<u64>,
+    /// Fixed category of the latest failure. The detailed reason, which can
+    /// name a peer or quote its reply, stays in the private log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<&'static str>,
+}
+
+/// Reduce a failure to a fixed public category for the status endpoint.
+pub(crate) fn failure_category(error: &anyhow::Error) -> &'static str {
+    let io = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    let text = format!("{error:#}");
+    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    // Checked first: the quoted peer text must not select another category.
+    if has(&["server error", "range became unavailable"]) {
+        "server-error"
+    } else if has(&["deadline exceeded"])
+        || io.is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        })
+    {
+        "deadline"
+    } else if has(&["byte limit"]) {
+        "oversized"
+    } else if has(&["class filter changed", "outside the mirror class filter"]) {
+        "filter-changed"
+    } else if has(&[
+        "is not the expected serial",
+        "non-contiguous",
+        "unexpected serial",
+        "range starts at",
+        "stream ended at serial",
+        "requested serial range",
+    ]) {
+        "serial-gap"
+    } else if io.is_some() {
+        "transport"
+    } else {
+        "invalid-response"
+    }
+}
+
+/// What an oversized or slow reply taught about the upstream backlog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Catchup {
+    /// Highest serial the peer advertised as available.
+    upper: u64,
+    /// Serials per finite request that last fitted the byte cap.
+    window: u64,
 }
 
 /// Failure delays are independent of peer admission and writer ownership.
@@ -120,9 +180,12 @@ pub async fn run(
         nrtm4_session_id: None,
         consecutive_failures: 0,
         next_retry_unix_seconds: None,
+        last_error: None,
     };
     status.object_class_filter.sort_unstable();
     store.set_mirror_status(source.clone(), status.clone());
+    let mut catchup = None;
+    let mut followups = 0;
     while !stopped(&shutdown) {
         // Several sources can share one upstream server. Queue before taking
         // a blocking worker so peer connection limits do not starve queries.
@@ -137,16 +200,29 @@ pub async fn run(
             let shutdown = shutdown.clone();
             let config = config.clone();
             tokio::task::spawn_blocking(move || {
-                let result = fetch_once(&store, &source, &config, max_bytes, timeout, &shutdown);
-                (result, permit)
+                let mut catchup = catchup;
+                let result = fetch_once(
+                    &store,
+                    &source,
+                    &config,
+                    max_bytes,
+                    timeout,
+                    &mut catchup,
+                    &shutdown,
+                );
+                (result, catchup, permit)
             })
         };
         // Network fetching never holds the query gate. Keep the peer permit
         // through commit so a delayed writer cannot accumulate staged batches.
-        let (prepared, peer_permit) = attempt.await.context("scheduled NRTMv3 fetch failed")?;
+        let (prepared, learned, peer_permit) =
+            attempt.await.context("scheduled NRTMv3 fetch failed")?;
+        catchup = learned;
         if stopped(&shutdown) {
             break;
         }
+        // More is known or likely to be waiting upstream after this batch.
+        let more = matches!(&prepared, Ok(Prepared::Updates { more: true, .. }));
         let result = match prepared {
             Ok(Prepared::Idle) => Ok(None),
             Ok(prepared) => {
@@ -180,6 +256,7 @@ pub async fn run(
                         Prepared::Updates {
                             transcript,
                             initial_base,
+                            ..
                         } => store
                             .apply_nrtm3_filtered_with_guard(
                                 &source,
@@ -202,9 +279,10 @@ pub async fn run(
         if stopped(&shutdown) {
             break;
         }
-        let failed = match result {
+        let failure = match result {
             Ok(serial) => {
                 status.state = "following";
+                status.last_error = None;
                 status.last_success_unix_seconds = Some(timestamp());
                 status.serial = serial
                     .or(store.source_serial(&source)?)
@@ -212,14 +290,24 @@ pub async fn run(
                 if let Some(serial) = serial {
                     tracing::info!(%source, serial, "scheduled NRTMv3 mirror advanced");
                 }
-                false
+                None
             }
-            Err(_) => {
+            Err(error) => {
                 status.state = "error";
-                true
+                status.last_error = Some(failure_category(&error));
+                Some(error)
             }
         };
-        let wait = backoff.delay(failed, interval);
+        let failed = failure.is_some();
+        let mut wait = backoff.delay(failed, interval);
+        // A finite or clamped batch leaves a known backlog: fetch the next one
+        // now. The peer permit is already released and shutdown is rechecked.
+        followups = if more && !failed && followups < MAX_FOLLOWUPS {
+            wait = Duration::ZERO;
+            followups + 1
+        } else {
+            0
+        };
         status.consecutive_failures = backoff.failures;
         status.checked_at_unix_seconds = timestamp();
         status.next_retry_unix_seconds = Some(
@@ -227,8 +315,12 @@ pub async fn run(
                 .checked_at_unix_seconds
                 .saturating_add(wait.as_secs()),
         );
-        if failed {
-            tracing::warn!(%source, failures=backoff.failures, retry_seconds=wait.as_secs_f64(),
+        if let Some(error) = failure {
+            // The chain can name the peer and quote its error line, so it goes
+            // to the private log only; the status keeps the fixed category.
+            tracing::warn!(%source, category = failure_category(&error),
+                reason = %format!("{error:#}"), failures = backoff.failures,
+                retry_seconds = wait.as_secs_f64(),
                 "scheduled NRTMv3 mirror failed; backing off");
         }
         store.set_mirror_status(source.clone(), status.clone());
@@ -247,6 +339,7 @@ enum Prepared {
     Updates {
         transcript: Reader<BufReader<std::fs::File>>,
         initial_base: Option<u64>,
+        more: bool,
     },
 }
 
@@ -256,6 +349,27 @@ fn fetch_once(
     config: &MirrorConfig,
     max_bytes: u64,
     timeout: Duration,
+    catchup: &mut Option<Catchup>,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<Prepared> {
+    let result = fetch_cycle(store, source, config, max_bytes, timeout, catchup, shutdown);
+    // Only a slow or oversized reply says the window was too wide. Any other
+    // failure may mean the range is gone: probe with LAST again next time.
+    if let Err(error) = &result
+        && !matches!(failure_category(error), "deadline" | "oversized")
+    {
+        *catchup = None;
+    }
+    result
+}
+
+fn fetch_cycle(
+    store: &Store,
+    source: &str,
+    config: &MirrorConfig,
+    max_bytes: u64,
+    timeout: Duration,
+    catchup: &mut Option<Catchup>,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<Prepared> {
     if stopped(shutdown) {
@@ -275,13 +389,26 @@ fn fetch_once(
         }
     };
     let start = base.checked_add(1).context("NRTMv3 serial exhausted")?;
+    // Each request has its own deadline, so a slow first reply cannot starve
+    // the narrower retry. The whole cycle stays bounded as well.
     let deadline = Instant::now()
-        .checked_add(timeout)
+        .checked_add(timeout.saturating_mul(MAX_CYCLE_TIMEOUTS))
         .context("NRTMv3 fetch deadline overflow")?;
-    let mut requested_end = None;
+    // After an oversized reply go straight to a finite range that fitted,
+    // instead of downloading and discarding the same LAST reply every poll.
+    let mut window = catchup.map(|state| state.window);
+    let mut upper = catchup.map_or(0, |state| state.upper);
+    let mut requested_end = window
+        .and_then(|window| start.checked_add(window - 1))
+        .filter(|end| *end < upper);
+    if requested_end.is_none() {
+        *catchup = None;
+    }
     let mut retries = 0;
     loop {
-        let remaining_time = deadline.saturating_duration_since(Instant::now());
+        let remaining_time = deadline
+            .saturating_duration_since(Instant::now())
+            .min(timeout);
         ensure!(!remaining_time.is_zero(), "NRTMv3 fetch deadline exceeded");
         let Some(mut response) = nrtm_client::fetch_until(
             config.endpoint,
@@ -307,21 +434,35 @@ fn fetch_once(
         let mut stage = tempfile::tempfile().context("creating private NRTMv3 staging file")?;
         let mut remaining = max_bytes;
         let mut buffer = [0; 16 * 1024];
+        let mut slow = false;
         let oversized = loop {
             if stopped(shutdown) {
                 return Ok(Prepared::Idle);
             }
-            if remaining == 0 {
-                break response.read(&mut buffer[..1])? != 0;
-            }
             let capacity = buffer
                 .len()
-                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-            let bytes = response
-                .read(&mut buffer[..capacity])
-                .context("reading NRTMv3 mirror response")?;
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX))
+                .max(1);
+            let bytes = match response.read(&mut buffer[..capacity]) {
+                Ok(bytes) => bytes,
+                // A reply too slow for one request is narrowed like one too
+                // large, provided its header arrived to bound the retry.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) && remaining < max_bytes =>
+                {
+                    slow = true;
+                    break true;
+                }
+                Err(error) => return Err(error).context("reading NRTMv3 mirror response"),
+            };
             if bytes == 0 {
                 break false;
+            }
+            if remaining == 0 {
+                break true;
             }
             stage
                 .write_all(&buffer[..bytes])
@@ -339,7 +480,13 @@ fn fetch_once(
             config.encoding,
             !config.object_class_filter.is_empty(),
         )
-        .map_err(anyhow::Error::msg)?;
+        .map_err(|error| {
+            if slow {
+                anyhow::anyhow!("NRTMv3 fetch deadline exceeded")
+            } else {
+                anyhow::Error::msg(error)
+            }
+        })?;
         let range = transcript.range();
         ensure!(
             range.0 == start,
@@ -349,21 +496,46 @@ fn fetch_once(
             requested_end.is_none_or(|end| range.1 <= end),
             "NRTMv3 mirror response exceeds the requested serial range"
         );
+        upper = upper.max(range.1);
         if !oversized {
+            let staged = max_bytes - remaining;
+            if let Some(serials) = window.filter(|_| range.1 < upper) {
+                // Widen only when the reply left room for twice as much.
+                let window = if requested_end.is_some() && staged <= max_bytes / 2 {
+                    serials.saturating_mul(2).min(MAX_CATCHUP_WINDOW)
+                } else {
+                    serials
+                };
+                *catchup = Some(Catchup { upper, window });
+            } else {
+                *catchup = None;
+            }
             return Ok(Prepared::Updates {
                 transcript,
                 initial_base,
+                more: range.1 < upper
+                    || range.1 - range.0 >= MAX_CATCHUP_SERIALS - 1
+                    || staged >= FOLLOWUP_BYTES,
             });
         }
         // The oversized body is never applied. Its validated header supplies an
         // available upper bound, then each retry reduces the same starting range.
-        // Every attempt shares one network deadline and one staged-file byte cap.
-        ensure!(
-            retries < MAX_CATCHUP_RETRIES && range.1 > start,
-            "NRTMv3 mirror response exceeds staging byte limit"
-        );
-        let serials = (range.1 - start).div_ceil(2);
-        let serials = serials.min(MAX_CATCHUP_SERIALS);
+        // Every attempt shares one staged-file byte cap and the cycle deadline.
+        if retries >= MAX_CATCHUP_RETRIES || range.1 == start {
+            anyhow::bail!(if slow {
+                "NRTMv3 fetch deadline exceeded"
+            } else {
+                "NRTMv3 mirror response exceeds staging byte limit"
+            });
+        }
+        let serials = (range.1 - start)
+            .div_ceil(2)
+            .min(window.unwrap_or(MAX_CATCHUP_SERIALS));
+        window = Some(serials);
+        *catchup = Some(Catchup {
+            upper,
+            window: serials,
+        });
         requested_end = Some(start + serials - 1);
         retries += 1;
     }
@@ -378,7 +550,22 @@ fn sync_once(
     timeout: Duration,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<Option<u64>> {
-    match fetch_once(store, source, config, max_bytes, timeout, shutdown)? {
+    sync_with(
+        store, source, config, max_bytes, timeout, &mut None, shutdown,
+    )
+}
+
+#[cfg(test)]
+fn sync_with(
+    store: &Store,
+    source: &str,
+    config: &MirrorConfig,
+    max_bytes: u64,
+    timeout: Duration,
+    catchup: &mut Option<Catchup>,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<Option<u64>> {
+    match fetch_once(store, source, config, max_bytes, timeout, catchup, shutdown)? {
         Prepared::Idle => Ok(None),
         Prepared::ConfirmBase(base) => {
             if !stopped(shutdown) {
@@ -389,6 +576,7 @@ fn sync_once(
         Prepared::Updates {
             transcript,
             initial_base,
+            ..
         } => store
             .apply_nrtm3_filtered_if(
                 source,
@@ -647,6 +835,164 @@ mod tests {
     }
 
     #[test]
+    fn finite_catchup_gives_each_request_its_own_deadline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        // Each reply fits a fresh two-second deadline; the pair would not fit
+        // a shared one, which used to fail every catch-up over a slow link.
+        let reply_delay = Duration::from_millis(1200);
+        let peer = thread::spawn(move || -> Result<()> {
+            let mut first = request(&listener, "-g TEST:3:10-LAST\n")?;
+            thread::sleep(reply_delay);
+            first.write_all(&catchup_transcript(10, 13, 40))?;
+            drop(first);
+            let mut second = request(&listener, "-g TEST:3:10-11\n")?;
+            thread::sleep(reply_delay);
+            second.write_all(&catchup_transcript(10, 11, 40))?;
+            Ok(())
+        });
+        let config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: Default::default(),
+            allow_serial_gaps: false,
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        assert_eq!(
+            sync_once(
+                &store,
+                "TEST",
+                &config,
+                320,
+                Duration::from_secs(2),
+                &shutdown
+            )?,
+            Some(11)
+        );
+        assert_eq!(store.verify()?, 3);
+        peer.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn slow_last_reply_is_narrowed_from_its_header_instead_of_failing_forever() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let peer = thread::spawn(move || -> Result<()> {
+            // The header arrives, then the body stalls past the request deadline.
+            let mut first = request(&listener, "-g TEST:3:10-LAST\n")?;
+            first.write_all(b"%START Version: 3 TEST 10-13\n\nADD 10\n\n")?;
+            request(&listener, "-g TEST:3:10-11\n")?.write_all(&catchup_transcript(10, 11, 40))?;
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            drop(first);
+            Ok(())
+        });
+        let config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: Default::default(),
+            allow_serial_gaps: false,
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let mut catchup = None;
+        let result = sync_with(
+            &store,
+            "TEST",
+            &config,
+            4096,
+            Duration::from_millis(700),
+            &mut catchup,
+            &shutdown,
+        );
+        let _ = done.send(());
+        assert_eq!(result?, Some(11));
+        assert_eq!(
+            catchup,
+            Some(Catchup {
+                upper: 13,
+                window: 4
+            })
+        );
+        peer.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn remembered_window_skips_the_oversized_last_probe_and_resets_on_other_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            for (query, last) in [("10-LAST", 29), ("10-19", 19), ("10-14", 14), ("10-11", 11)] {
+                request(&listener, &format!("-g TEST:3:{query}\n"))?
+                    .write_all(&catchup_transcript(10, last, 40))?;
+            }
+            // No second LAST download: the learned window is requested directly.
+            request(&listener, "-g TEST:3:12-13\n")?.write_all(&catchup_transcript(12, 13, 40))?;
+            // Small replies leave room, so the window widens.
+            request(&listener, "-g TEST:3:14-15\n")?.write_all(&catchup_transcript(14, 15, 1))?;
+            request(&listener, "-g TEST:3:16-19\n")?.write_all(b"%ERROR:401: invalid range\n")?;
+            request(&listener, "-g TEST:3:16-LAST\n")?.write_all(&catchup_transcript(16, 16, 1))?;
+            Ok(())
+        });
+        let config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: Default::default(),
+            allow_serial_gaps: false,
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let mut catchup = None;
+        let poll = |catchup: &mut Option<Catchup>| {
+            sync_with(
+                &store,
+                "TEST",
+                &config,
+                320,
+                Duration::from_secs(3),
+                catchup,
+                &shutdown,
+            )
+        };
+        assert_eq!(poll(&mut catchup)?, Some(11));
+        assert_eq!(
+            catchup,
+            Some(Catchup {
+                upper: 29,
+                window: 2
+            })
+        );
+        assert_eq!(poll(&mut catchup)?, Some(13));
+        assert_eq!(poll(&mut catchup)?, Some(15));
+        assert_eq!(
+            catchup,
+            Some(Catchup {
+                upper: 29,
+                window: 4
+            })
+        );
+        let error = poll(&mut catchup).unwrap_err();
+        assert_eq!(failure_category(&error), "server-error");
+        assert!(format!("{error:#}").contains("invalid range"));
+        assert_eq!(catchup, None);
+        assert_eq!(poll(&mut catchup)?, Some(16));
+        peer.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
     fn serial_gaps_stall_the_strict_profile_and_apply_under_the_opt_in() -> Result<()> {
         // IRRd upstreams with synchronised serials omit numbers; all classes arrive.
         const GAPPED: &[u8] = b"%START Version: 3 TEST 10-15\n\nADD 10\n\naut-num: AS64497\nsource: TEST\n\nADD 13\n\nmntner: GAP-MNT\nauth: BCRYPT-PW secret-proof\nsource: TEST\n\nDEL 15\n\naut-num: AS64496\nsource: TEST\n\n%END TEST\n";
@@ -705,48 +1051,86 @@ mod tests {
     }
 
     #[test]
-    fn finite_catchup_uses_the_original_total_network_deadline() -> Result<()> {
+    fn failures_reduce_to_fixed_public_categories() {
+        let io = |kind| anyhow::Error::new(io::Error::new(kind, "peer 192.0.2.1:43"));
+        for (error, category) in [
+            (io(io::ErrorKind::TimedOut), "deadline"),
+            (io(io::ErrorKind::ConnectionRefused), "transport"),
+            (
+                anyhow::anyhow!("NRTMv3 fetch deadline exceeded"),
+                "deadline",
+            ),
+            (
+                anyhow::anyhow!("NRTMv3 mirror response exceeds staging byte limit"),
+                "oversized",
+            ),
+            (
+                anyhow::anyhow!("NRTMv3 serial 12 is not the expected serial 11"),
+                "serial-gap",
+            ),
+            (
+                anyhow::anyhow!("NRTMv3 class filter changed; explicit snapshot reset required"),
+                "filter-changed",
+            ),
+            (
+                anyhow::anyhow!("NRTMv3 response contains a server error: byte limit"),
+                "server-error",
+            ),
+            (
+                anyhow::anyhow!("missing NRTMv3 END trailer"),
+                "invalid-response",
+            ),
+        ] {
+            assert_eq!(failure_category(&error), category);
+        }
+    }
+
+    #[tokio::test]
+    async fn finite_batch_is_followed_at_once_without_waiting_an_interval() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = registry(dir.path())?;
         let listener = listener()?;
         let endpoint = listener.local_addr()?;
-        // Each reply fits a fresh two-second deadline, but the pair cannot fit
-        // a shared one. Allow ample time for a loaded runner to stage the
-        // oversized first reply and issue the finite retry before expiry.
-        let reply_delay = Duration::from_millis(1200);
         let peer = thread::spawn(move || -> Result<()> {
-            let mut first = request(&listener, "-g TEST:3:10-LAST\n")?;
-            thread::sleep(reply_delay);
-            first.write_all(&catchup_transcript(10, 13, 40))?;
-            drop(first);
-            let mut second = request(&listener, "-g TEST:3:10-11\n")?;
-            thread::sleep(reply_delay);
-            let _ = second.write_all(&catchup_transcript(10, 11, 40));
+            request(&listener, "-g TEST:3:10-LAST\n")?
+                .write_all(&catchup_transcript(10, 13, 40))?;
+            request(&listener, "-g TEST:3:10-11\n")?.write_all(&catchup_transcript(10, 11, 40))?;
+            // The interval is a day: only an immediate follow-up reaches here.
+            request(&listener, "-g TEST:3:12-LAST\n")?
+                .write_all(&catchup_transcript(12, 13, 40))?;
             Ok(())
         });
-        let config = MirrorConfig {
-            endpoint,
-            interval_seconds: 60,
-            base_serial: Some(9),
-            encoding: Default::default(),
-            object_class_filter: Default::default(),
-            allow_serial_gaps: false,
-        };
-        let (_stop, shutdown) = watch::channel(false);
-        assert!(
-            sync_once(
-                &store,
-                "TEST",
-                &config,
-                320,
-                Duration::from_secs(2),
-                &shutdown
-            )
-            .is_err()
-        );
-        assert_eq!(store.source_serial("TEST")?, None);
-        assert_eq!(store.verify()?, 1);
+        let (stop, shutdown) = watch::channel(false);
+        let worker = tokio::spawn(run(
+            store.clone(),
+            "TEST".into(),
+            MirrorConfig {
+                endpoint,
+                interval_seconds: 86400,
+                base_serial: Some(9),
+                encoding: Default::default(),
+                object_class_filter: Default::default(),
+                allow_serial_gaps: false,
+            },
+            320,
+            Duration::from_secs(3),
+            Arc::new(Semaphore::new(1)),
+            shutdown,
+        ));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while store.source_serial("TEST")? != Some(13) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let status = store.mirror_status();
+        assert_ne!(status["TEST"].state, "error");
+        assert_eq!(status["TEST"].last_error, None);
+        stop.send(true)?;
+        tokio::time::timeout(Duration::from_secs(3), worker).await???;
         peer.join().unwrap()?;
+        assert_eq!(store.verify()?, 5);
         Ok(())
     }
 
@@ -911,6 +1295,11 @@ mod tests {
         .await?;
         let status = store.mirror_status();
         assert_eq!(status["TEST"].state, "error");
+        assert_eq!(status["TEST"].last_error, Some("server-error"));
+        assert!(
+            !serde_json::to_string(&status["TEST"])?.contains("denied"),
+            "the peer's error text stays out of the public status"
+        );
         assert!(status["TEST"].next_retry_unix_seconds.is_some());
         assert_eq!(slots.available_permits(), 1);
         let gate = store.query_gate().clone().try_write_owned()?;

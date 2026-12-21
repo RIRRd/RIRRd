@@ -336,7 +336,17 @@ impl<R: BufRead> Lines<R> {
         while let Some(line) = self.next()? {
             let body = logical_line(&line);
             match directive(body) {
-                Some(("ERROR", _)) => return Err("NRTMv3 response contains a server error".into()),
+                Some(("ERROR", text)) => {
+                    // Control characters were rejected above. Keep a short
+                    // copy so the log tells access denied from an expired range.
+                    let text: String = text
+                        .trim_start_matches(':')
+                        .trim()
+                        .chars()
+                        .take(160)
+                        .collect();
+                    return Err(format!("NRTMv3 response contains a server error: {text}"));
+                }
                 Some(("START" | "END", _)) => return Ok(Some(line)),
                 _ if body.is_empty() || body.starts_with(['%', '#']) => {}
                 _ => return Ok(Some(line)),

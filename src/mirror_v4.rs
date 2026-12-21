@@ -165,6 +165,7 @@ impl Worker {
             transport_authenticated: true,
             consecutive_failures: 0,
             next_retry_unix_seconds: None,
+            last_error: None,
         };
         store.set_mirror_status(source.clone(), status.clone());
         let worker = Arc::new(self);
