@@ -64,7 +64,7 @@ All commands are parsed in `src/whois.rs`. Session commands go through
 | `!fno-rpki-filter` | `session_command` (`IncludeInvalid`), `src/rov_filter.rs` | Local: smoke `rov_filter_is_connection_scoped_for_diagnostics_and_reloads_without_irr_writes` | not recorded | Filtering is off by default, unlike IRRd in RPKI-aware mode. |
 | `!fno-scope-filter` | `session_command` (`IncludeScope`), `src/storage_policy.rs` | WHOIS command: not found. Policy: `src/storage_policy.rs` `overlapping_preferences_use_pinned_global_sources_and_scope_is_independent` | not recorded | Add a TCP session case. |
 | `!fno-route-preference-filter` | `session_command` (`IncludeSuppressed`), `src/storage_policy.rs` | WHOIS command: not found. Policy: same test as above | not recorded | Add a TCP session case. |
-| `A`/`C`/`D`/`F` framing | `frame_irrd`, `frame_values`, `frame_objects` | Local: protocols `test_tcp_utf8_length_is_bytes`; `src/whois.rs` `missing_parameters_use_the_reference_error_text`. Oracle: `tools/differential_whois.py` compares framing before content | not recorded | Missing-parameter errors use IRRd 4.5.4's text; `oracle/compare_query_scope.py` compares `!a` and `!i` exactly, but has not been rerun since that case was added. Other error text after `F` still differs. |
+| `A`/`C`/`D`/`F` framing | `frame_irrd`, `frame_values`, `frame_objects` | Local: protocols `test_tcp_utf8_length_is_bytes`; `src/whois.rs` `missing_parameters_use_the_reference_error_text`. Oracle: `tools/differential_whois.py` compares framing before content | not recorded | Missing-parameter errors use IRRd 4.5.4's text; `oracle/compare_query_scope.py` compares `!a` and `!i` exactly. Other error text after `F` still differs. |
 
 ## WHOIS: RIPE-style queries and flags
 

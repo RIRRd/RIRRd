@@ -237,7 +237,7 @@ def main():
             'Object attribute padding, comma-list spacing and known auth placeholder omission are normalized.',
             'RIRRd HTTP sources parameter is an extension compared with the equivalent upstream TCP source selection.',
             'GraphQL rootSource input is a RIRRd extension and is excluded from the shared input corpus.',
-            'Malformed requests compare rejection class/status, not upstream error wording.',
+            'Malformed requests compare rejection class/status; only bare !a and !i compare upstream error wording.',
             'No live RPKI, scope or route-preference filtering; no full-parity or production-data claim.',
         ],
         'documented_differences': differences,
