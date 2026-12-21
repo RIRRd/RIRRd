@@ -11,7 +11,7 @@ use redb::{Key, Value};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::ops::{Bound, Range, RangeBounds};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 #[path = "storage_leaf_builder.rs"]
 pub(super) mod builder;
@@ -404,7 +404,8 @@ impl<'a> LeafSink<'a> {
         Ok(())
     }
 }
-fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
+fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
+    ensure!(!LENGTHS || kind == TEXT, "lengths require the object table");
     let source = source_of(upper)?;
     let layout: &[usize] = match kind {
         TEXT | ORIGIN => &[0; 3],
@@ -425,7 +426,8 @@ fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
     let mut raw = buf.as_slice();
     // Most rows share the source and class, which are not repeated in the
     // raw stream. Cap allocation hints separately from the expansion limit.
-    let mut run = Run::with_page_capacity(n.min(16_384), (len + n * 48).min(TARGET + TARGET / 4));
+    let hint = if LENGTHS { n * 56 } else { len + n * 48 };
+    let mut run = Run::with_page_capacity(n.min(16_384), hint.min(TARGET + TARGET / 4));
     let mut key = Vec::new();
     let mut bytes = 0usize;
     let mut val = Vec::new();
@@ -442,7 +444,13 @@ fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
         } else {
             ensure!(val.is_empty(), "invalid compact unit");
         }
-        run.push(&key, &val)?;
+        if LENGTHS {
+            // Validate all text above, retaining just the aggregate budget
+            // charge. TEXT page ordering and fences use only the identity.
+            run.push(&key, &u32::as_bytes(&(val.len() as u32)))?;
+        } else {
+            run.push(&key, &val)?;
+        }
         if i > 0 {
             ensure!(
                 run.compare::<K>(i, multi(kind)).is_lt(),
@@ -520,7 +528,7 @@ fn page<K: Key>(kind: u8, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
     }
     // Do not serialize zstd decompression or row validation behind a lock.
     check_query_deadline()?;
-    let run = Arc::new(decode::<K>(kind, upper, data)?);
+    let run = Arc::new(decode::<K, false>(kind, upper, data)?);
     if run.memory() + upper.len() + data.len() > PAGE_BYTES {
         return Ok(run);
     }
@@ -532,10 +540,71 @@ fn page<K: Key>(kind: u8, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
     };
     Ok(lock().insert(entry))
 }
+
+// Only the owning immutable object table may reuse these projections.
+// One redb snapshot has a unique value per fence, so cache neither a copy
+// of the compressed page nor any visibility or RPKI decisions. The next
+// commit gets a fresh object reader, even if the fences have not changed.
+const LENGTH_BYTES: usize = 6 << 20;
+#[derive(Default)]
+struct LengthPages {
+    runs: std::collections::BTreeMap<Arc<[u8]>, Arc<Run>>,
+    order: VecDeque<Arc<[u8]>>,
+    bytes: usize,
+}
+impl LengthPages {
+    // A cached fence alone cannot prove a hit. An earlier, uncached
+    // page can contain some or all of the requested range. Only use the
+    // shortcut if *both* bounds fall within the validated page.
+    fn covering(cache: &Mutex<Self>, low: &[u8], high: &[u8]) -> Option<Arc<Run>> {
+        let first = fence(TEXT, low, &[]);
+        let run = {
+            let pages = cache.try_lock().ok()?;
+            let bounds = (Bound::Included(first.as_slice()), Bound::Unbounded);
+            pages.runs.range::<[u8], _>(bounds).next()?.1.clone()
+        };
+        if IdentityKey::compare(run.key(0), low).is_gt()
+            || IdentityKey::compare(run.key(run.len() - 1), high).is_lt()
+        {
+            return None;
+        }
+        Some(run)
+    }
+
+    fn get(cache: &Mutex<Self>, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
+        let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = lock().runs.get(upper) {
+            return Ok(hit.clone());
+        }
+        check_query_deadline()?;
+        let run = Arc::new(decode::<IdentityKey, true>(TEXT, upper, data)?);
+        let bytes = run.memory() + upper.len();
+        if bytes > PAGE_BYTES {
+            return Ok(run);
+        }
+        let mut pages = lock();
+        if let Some(hit) = pages.runs.get(upper) {
+            return Ok(hit.clone());
+        }
+        // Hits never reorder the eviction queue.
+        while pages.bytes + bytes > LENGTH_BYTES || pages.runs.len() >= 1024 {
+            let key = pages.order.pop_front().unwrap();
+            let old = pages.runs.remove(&key).unwrap();
+            pages.bytes -= old.memory() + key.len();
+        }
+        let key: Arc<[u8]> = upper.into();
+        pages.bytes += bytes;
+        pages.order.push_back(key.clone());
+        pages.runs.insert(key, run.clone());
+        Ok(run)
+    }
+}
+
 type Physical<'a> = redb::Range<'a, Bytes, Bytes>;
 type Slice = (Arc<Run>, Range<usize>);
 pub(crate) struct Cursor<'a> {
     pages: Physical<'a>,
+    lengths: Option<&'a Mutex<LengthPages>>,
     kind: u8,
     start: Option<(Vec<u8>, bool)>,
     end: Option<(Vec<u8>, bool)>,
@@ -593,7 +662,12 @@ impl Cursor<'_> {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e.into())),
             };
-            let run = match page::<K>(self.kind, upper.value(), data.value()) {
+            let decoded = if let Some(cache) = self.lengths {
+                LengthPages::get(cache, upper.value(), data.value())
+            } else {
+                page::<K>(self.kind, upper.value(), data.value())
+            };
+            let run = match decoded {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -646,6 +720,7 @@ fn cursor<'a, 'b, K: Key + 'static>(
     ))?;
     Ok(Box::new(Cursor {
         pages,
+        lengths: None,
         kind,
         start,
         end,
@@ -664,6 +739,7 @@ fn source_rows<K: Key + 'static>(
         .range(a.as_slice()..b.as_slice())?;
     Ok(Rows::Leaf(Box::new(Cursor {
         pages,
+        lengths: None,
         kind,
         start: None,
         end: None,
@@ -695,6 +771,7 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
 pub(crate) struct Read {
     table: redb::ReadOnlyTable<Bytes, Bytes>,
     kind: u8,
+    lengths: OnceLock<Box<Mutex<LengthPages>>>,
 }
 impl Read {
     pub(super) fn open(read: &ReadTransaction, name: &str) -> Result<Self> {
@@ -702,6 +779,7 @@ impl Read {
         Ok(Self {
             table: read.open_table(def(kind))?,
             kind,
+            lengths: OnceLock::new(),
         })
     }
     pub(super) fn get<'a, K: Key + 'static, V: Value + 'static>(
@@ -715,6 +793,27 @@ impl Read {
         bounds: impl RangeBounds<K::SelfType<'b>> + 'b,
     ) -> Result<Rows<'_, K, V>> {
         Ok(Rows::Leaf(cursor::<K>(&self.table, self.kind, bounds)?))
+    }
+    pub(super) fn object_lengths<'b>(
+        &self,
+        bounds: impl RangeBounds<Identity<'b>> + 'b,
+    ) -> Result<Rows<'_, IdentityKey, u32>> {
+        ensure!(self.kind == TEXT, "lengths require the object table");
+        let cache = self.lengths.get_or_init(Default::default);
+        if let (Bound::Included(low), Bound::Excluded(high)) =
+            (bounds.start_bound(), bounds.end_bound())
+        {
+            let low = IdentityKey::as_bytes(low);
+            let high = IdentityKey::as_bytes(high);
+            if let Some(run) = LengthPages::covering(cache, low.as_ref(), high.as_ref()) {
+                let start = seek::<IdentityKey>(&run, low.as_ref(), false);
+                let end = seek::<IdentityKey>(&run, high.as_ref(), false);
+                return Ok(Rows::Page(run, start..end));
+            }
+        }
+        let mut rows = cursor::<IdentityKey>(&self.table, self.kind, bounds)?;
+        rows.lengths = Some(cache);
+        Ok(Rows::Leaf(rows))
     }
     pub(super) fn values<K: Key + 'static>(&self, key: K::SelfType<'_>) -> Result<Values<'_>> {
         let raw = K::as_bytes(&key);
@@ -1112,6 +1211,90 @@ mod tests {
             &first,
             &shard.lookup(TEXT, b"fence", &[1]).unwrap()
         ));
+    }
+
+    #[test]
+    fn projected_ranges_do_not_skip_uncached_pages() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let id = |n| {
+            (
+                "TEST",
+                "route",
+                match n {
+                    0 => "192.0.2.0/24AS1",
+                    1 => "192.0.2.0/24AS2",
+                    2 => "192.0.2.0/24AS3",
+                    3 => "192.0.2.0/24AS4",
+                    _ => "192.0.2.0/24AS5",
+                },
+            )
+        };
+        let write = db.begin_write()?;
+        for part in [0..2, 2..5] {
+            let mut sink = LeafSink::new(&write, TEXT)?;
+            for i in part {
+                sink.push(IdentityKey::as_bytes(&id(i)).as_ref(), &b"hello"[..=i])?;
+            }
+            sink.finish()?;
+        }
+        write.commit()?;
+        let table = Read::open(&db.begin_read()?, OBJECTS.name())?;
+        let lengths = |low, high| -> Result<Vec<u32>> {
+            table
+                .object_lengths(id(low)..id(high))?
+                .map(|row| Ok(row?.1.value()))
+                .collect()
+        };
+        assert_eq!(lengths(2, 4)?, [3, 4]);
+        let mut hits = table.object_lengths(id(2)..id(4))?;
+        assert!(matches!(hits, Rows::Page(..)));
+        assert_eq!(hits.next_back().unwrap()?.1.value(), 4);
+        assert_eq!(hits.next().unwrap()?.1.value(), 3);
+        assert!(hits.next_back().is_none());
+        assert_eq!(lengths(0, 4)?, [1, 2, 3, 4]);
+        assert_eq!(lengths(1, 4)?, [2, 3, 4]);
+        assert!(lengths(1, 1)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn object_length_pages_are_snapshot_local_and_validate_text() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let id = ("TEST", "route", "192.0.2.0/24AS64496");
+        let raw = IdentityKey::as_bytes(&id);
+        let upper = fence(TEXT, raw.as_ref(), &[]);
+        let publish = |body: &[u8]| -> Result<()> {
+            let w = db.begin_write()?;
+            w.open_table(def(TEXT))?.remove(upper.as_slice())?;
+            let mut sink = LeafSink::new(&w, TEXT)?;
+            sink.push(raw.as_ref(), body)?;
+            sink.finish()?;
+            w.commit()?;
+            Ok(())
+        };
+        let length = |table: &Read| -> Result<u32> {
+            let mut rows = table.object_lengths(id..=id)?;
+            let (identity, n) = rows.next_back().unwrap()?;
+            assert_eq!(identity.value(), id);
+            assert!(rows.next().is_none());
+            Ok(n.value())
+        };
+        publish(b"first")?;
+        let old = Read::open(&db.begin_read()?, OBJECTS.name())?;
+        assert_eq!(length(&old)?, 5);
+        assert_eq!(length(&old)?, 5);
+        let cache = old.lengths.get().unwrap();
+        assert_eq!(cache.lock().unwrap().runs.len(), 1);
+        publish("updated ✓".as_bytes())?;
+        let new = Read::open(&db.begin_read()?, OBJECTS.name())?;
+        assert_eq!(length(&new)? as usize, "updated ✓".len());
+        assert_eq!(length(&old)?, 5);
+        assert_eq!(old.get::<IdentityKey, &str>(id)?.unwrap().value(), "first");
+        publish(b"invalid \xff")?;
+        let bad = Read::open(&db.begin_read()?, OBJECTS.name())?;
+        assert!(length(&bad).is_err());
+        assert!(bad.lengths.get().unwrap().lock().unwrap().runs.is_empty());
+        Ok(())
     }
 
     #[test]

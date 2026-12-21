@@ -126,6 +126,7 @@ impl<K: Key + 'static, V: Value + 'static> ReadTable<K, V> {
 
 pub(crate) enum Rows<'a, K: Key + 'static, V: Value + 'static> {
     Leaf(Box<leaf::Cursor<'a>>),
+    Page(Arc<Run>, Range<usize>),
     Native(redb::Range<'a, K, V>),
     Packed(&'a Run, Range<usize>),
 }
@@ -135,6 +136,13 @@ impl<'a, K: Key + 'static, V: Value + 'static> Iterator for Rows<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         Some(match self {
             Self::Leaf(c) => return c.step::<K, V>(false),
+            Self::Page(run, range) => {
+                let i = range.next()?;
+                Ok((
+                    Guard::Leaf(run.clone(), i, true),
+                    Guard::Leaf(run.clone(), i, false),
+                ))
+            }
             Self::Native(iter) => iter
                 .next()?
                 .map(|(k, v)| (Guard::Native(k), Guard::Native(v)))
@@ -151,6 +159,13 @@ impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Rows<'_, K, V
     fn next_back(&mut self) -> Option<Self::Item> {
         Some(match self {
             Self::Leaf(c) => return c.step::<K, V>(true),
+            Self::Page(run, range) => {
+                let i = range.next_back()?;
+                Ok((
+                    Guard::Leaf(run.clone(), i, true),
+                    Guard::Leaf(run.clone(), i, false),
+                ))
+            }
             Self::Native(iter) => iter
                 .next_back()?
                 .map(|(k, v)| (Guard::Native(k), Guard::Native(v)))

@@ -2352,8 +2352,14 @@ impl Store {
             prefix,
             sources,
             limit,
-            |source, class, key, text, budget| {
-                materialize_query_object(source, class, key, text, budget, ExactFields::Complete)
+            ExactFields::Complete,
+            |(source, class, key), text| {
+                Ok(Object {
+                    source: source.to_owned(),
+                    class: class.to_owned(),
+                    key: key.to_owned(),
+                    text: text.to_owned(),
+                })
             },
         )
     }
@@ -2373,8 +2379,8 @@ impl Store {
             prefix,
             sources,
             limit,
-            |source, class, key, text, budget| {
-                charge_query_object(source, class, key, text, budget)?;
+            ExactFields::Identity,
+            |(_, _, key), _| {
                 Ok(key
                     .strip_prefix(prefix)
                     .context("invalid route key in storage")?
@@ -2389,7 +2395,8 @@ impl Store {
         prefix: &str,
         sources: &[String],
         limit: usize,
-        project: impl Fn(&str, &str, &str, &str, &mut usize) -> Result<T>,
+        fields: ExactFields,
+        project: impl Fn(Identity<'_>, &str) -> Result<T>,
     ) -> Result<Vec<T>> {
         if limit == 0 || sources.is_empty() {
             return Ok(Vec::new());
@@ -2402,25 +2409,35 @@ impl Store {
         let records = self.object_reader(&read)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut push = |id: Identity<'_>, text: &str, bytes: usize| -> Result<bool> {
+            let (source, class, key) = id;
+            if !visibility.object_at(source, class, key)? {
+                return Ok(false);
+            }
+            charge_query_object(source, class, key, bytes, &mut remaining_bytes)?;
+            routes.push(project(id, text)?);
+            Ok(routes.len() == limit)
+        };
         for source in sources {
             check_query_deadline()?;
             let lower = (source.as_str(), class, start.as_str());
             let upper = (source.as_str(), class, end.as_str());
-            for entry in records.range(lower..upper)? {
-                let (identity, text) = entry?;
-                let (source, class, key) = identity.value();
-                if !visibility.object_at(source, class, key)? {
-                    continue;
+            if fields == ExactFields::Identity
+                && let ReadTable::Leaf(table) = records.as_ref()
+            {
+                for entry in table.object_lengths(lower..upper)? {
+                    let (identity, length) = entry?;
+                    if push(identity.value(), "", length.value() as usize)? {
+                        return Ok(routes);
+                    }
                 }
-                routes.push(project(
-                    source,
-                    class,
-                    key,
-                    text.value(),
-                    &mut remaining_bytes,
-                )?);
-                if routes.len() == limit {
-                    return Ok(routes);
+            } else {
+                for entry in records.range(lower..upper)? {
+                    let (identity, text) = entry?;
+                    let text = text.value();
+                    if push(identity.value(), text, text.len())? {
+                        return Ok(routes);
+                    }
                 }
             }
         }
@@ -3999,13 +4016,12 @@ fn charge_query_object(
     source: &str,
     class: &str,
     key: &str,
-    text: &str,
+    text_bytes: usize,
     remaining_bytes: &mut usize,
 ) -> Result<()> {
     // Do not clone any record content until every owned string fits. A failure
     // aborts the whole lookup rather than returning a truncated object list.
-    let bytes = text
-        .len()
+    let bytes = text_bytes
         .checked_add(source.len())
         .and_then(|bytes| bytes.checked_add(class.len()))
         .and_then(|bytes| bytes.checked_add(key.len()))
@@ -4024,7 +4040,7 @@ fn materialize_query_object(
     remaining_bytes: &mut usize,
     fields: ExactFields,
 ) -> Result<Object> {
-    charge_query_object(source, class, key, text, remaining_bytes)?;
+    charge_query_object(source, class, key, text.len(), remaining_bytes)?;
     Ok(Object {
         source: source.to_owned(),
         class: class.to_owned(),
