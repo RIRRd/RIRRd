@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- RPKI refreshes detect newly failing publishers even when the total failure count stays flat. The refresh command reports RRDP and rsync failures separately, and matching now respects case-insensitive RRDP hostnames.
 - Signed RIPE-NONAUTH snapshots and deltas now accept large aut-num objects under the existing RIPE import limit. Authoritative submission limits stay unchanged.
 - Dense snapshot updates prepare compact blocks before locking the registry for writes. Other sources can keep following NRTM during preparation.
 - New and repacked writable compact databases reserve less space for allocation maps. Offline compaction reports the actual closed file size.

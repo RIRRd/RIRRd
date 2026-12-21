@@ -4,11 +4,11 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de};
 use std::fmt;
 
-const MAX_FAILURES: usize = 32;
+pub(super) const MAX_FAILURES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Method {
+pub(super) enum Method {
     Rrdp,
     Rsync,
     Https,
@@ -17,7 +17,7 @@ enum Method {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Category {
+pub(super) enum Category {
     Dns,
     NetworkUnreachable,
     ConnectionRefused,
@@ -43,6 +43,33 @@ pub(super) struct Repositories {
     #[serde(deserialize_with = "read_failures")]
     failures: Vec<Failure>,
     omitted: u64,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Repositories {
+    // Multiple publication points can share a host. Compare multiplicity,
+    // independent of transport, error category and the order of the rows.
+    fn failed_hosts(&self) -> Option<std::collections::BTreeMap<String, usize>> {
+        if self.omitted != 0 {
+            return None;
+        }
+        let mut hosts = std::collections::BTreeMap::new();
+        for row in &self.failures {
+            let name = row.host.as_deref()?.to_ascii_lowercase();
+            *hosts.entry(name).or_default() += 1;
+        }
+        Some(hosts)
+    }
+
+    pub(super) fn newly_failing_host(&self, previous: &Self) -> bool {
+        let (Some(current), Some(old)) = (self.failed_hosts(), previous.failed_hosts()) else {
+            // Missing or truncated identities only support a count comparison.
+            return false;
+        };
+        current
+            .iter()
+            .any(|(name, n)| *n > old.get(name).copied().unwrap_or_default())
+    }
 }
 
 fn read_failures<'de, D: de::Deserializer<'de>>(input: D) -> Result<Vec<Failure>, D::Error> {
@@ -87,7 +114,17 @@ fn valid_host(name: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn category(method: Method, reason: Option<&str>) -> Category {
+pub(super) fn repository_host(uri: &str) -> Option<String> {
+    let uri = uri.parse::<ureq::http::Uri>().ok()?;
+    let name = uri.host()?;
+    if uri.authority()?.as_str().contains('@') || !valid_host(name) {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn category(method: Method, reason: Option<&str>) -> Category {
     let message = reason.unwrap_or_default().to_ascii_lowercase();
     if method == Method::None {
         Category::NotFetched
@@ -134,16 +171,8 @@ impl Repositories {
                 "https" => Method::Https,
                 _ => Method::None,
             };
-            let host = repo.uri.parse::<ureq::http::Uri>().ok().and_then(|uri| {
-                let name = uri.host()?;
-                let authority = uri.authority()?;
-                if authority.as_str().contains('@') || !valid_host(name) {
-                    return None;
-                }
-                Some(name.to_ascii_lowercase())
-            });
             failures.push(Failure {
-                host,
+                host: repository_host(&repo.uri),
                 method,
                 category: category(method, repo.reason.as_deref()),
             });
