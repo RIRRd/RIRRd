@@ -1,6 +1,6 @@
-# RIRRd 0.1.3
+# RIRRd 0.1.4
 
-[Install and verify the release](releases/v0.1.3.md#download-and-verify) or
+[Install and verify the release](releases/v0.1.4.md#download-and-verify) or
 [run a local registry](operations/GETTING_STARTED.md). The MIT licence applies
 to the RIRRd source. Linux packages include the dependency notices.
 
@@ -37,6 +37,11 @@ when moving clients. RIRRd uses its own storage and configuration. Rehearse an
 export, import, journal comparison, account reconciliation and restore with
 your own data before moving a source.
 
-For older packages see the [beta archive](BETA_STATUS.md). Upgrading the native
-validator requires an empty cache directory. Retain the old cache, package,
-configuration and verified snapshot until the new deployment passes checks.
+## Upgrades
+
+Read the [upgrade notes](releases/v0.1.4.md#upgrading) before switching to
+[writable compact storage](operations/COMPACT_SNAPSHOTS.md). Older binaries
+cannot read this layout. Keep the original database and matching package.
+The native validator accepts the 0.1.0 cache format. When migrating from a
+[beta](BETA_STATUS.md), start with an empty cache directory. Retain the old
+cache, export and configuration until the new deployment passes checks.

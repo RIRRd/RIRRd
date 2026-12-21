@@ -236,6 +236,75 @@ fn expiry_delay(end: i64) -> Duration {
     Duration::from_secs(end.max(0) as u64).saturating_sub(instant)
 }
 
+fn anchor_id(name: &str, index: usize) -> Result<u16> {
+    ensure!(
+        name.len() <= 255 && !name.chars().any(char::is_control),
+        "invalid RPKI trust anchor"
+    );
+    u16::try_from(index).context("too many trust anchors")
+}
+
+// Refresh and CLI status need the same counts and expiry cutoff as a reader,
+// but never query a prefix or an origin. Drop decoded rows before loading
+// the previous publication so both large tables never coexist.
+struct PublicationSummary {
+    built: i64,
+    max_age_until: i64,
+    expires: i64,
+    vrps: usize,
+    counts: BTreeMap<String, usize>,
+    aspas: usize,
+    unsynced_repositories: Option<u64>,
+    repositories: Option<health::Repositories>,
+}
+impl PublicationSummary {
+    fn from_export(export: RoaExport, age: u32) -> Result<Self> {
+        let built = export.built_unix.context("missing RPKI generation time")?;
+        let max_age_until = built + i64::from(age);
+        let mut expires = max_age_until;
+        let mut counts = BTreeMap::<String, usize>::new();
+        for row in &export.roas {
+            if let Some(end) = row.expires {
+                expires = expires.min(end);
+            }
+            let name = row.trust_anchor.as_ref();
+            if let Some(count) = counts.get_mut(name) {
+                *count += 1;
+            } else {
+                anchor_id(name, counts.len())?;
+                counts.insert(name.to_owned(), 1);
+            }
+        }
+        // load_export already filtered expired assertions and merged lifetimes.
+        let aspas = export::aspa_view(&export.aspa_providers, i64::MIN, &mut expires).len();
+        Ok(Self {
+            built,
+            max_age_until,
+            expires,
+            vrps: export.roas.len(),
+            counts,
+            aspas,
+            unsynced_repositories: None,
+            repositories: None,
+        })
+    }
+
+    fn current(&self) -> bool {
+        now() < self.expires
+    }
+
+    fn report(&self) -> Value {
+        json!({
+            "generated": self.built, "valid_until":self.expires,
+            "max_age_until": self.max_age_until,
+            "vrps":self.vrps,"aspas":self.aspas,"trust_anchors":self.counts,
+            "unsynced_repositories":self.unsynced_repositories,
+            "repository_health": self.repositories,
+            "degraded":self.unsynced_repositories.map(|n|n!=0)
+        })
+    }
+}
+
 pub(crate) struct Snapshot {
     built: i64,
     max_age_until: i64,
@@ -265,14 +334,10 @@ impl Snapshot {
             if let Some(end) = row.expires {
                 expires = expires.min(end);
             }
-            ensure!(
-                row.trust_anchor.len() <= 255 && !row.trust_anchor.chars().any(char::is_control),
-                "invalid RPKI trust anchor"
-            );
             let id = if let Some(id) = anchors.get(&row.trust_anchor) {
                 *id
             } else {
-                let id = u16::try_from(names.len()).context("too many trust anchors")?;
+                let id = anchor_id(&row.trust_anchor, names.len())?;
                 names.push(row.trust_anchor.to_string());
                 anchors.insert(row.trust_anchor.clone(), id);
                 id
@@ -516,10 +581,16 @@ impl Snapshot {
         let mut matches = 0;
         let mut authorized = false;
         let mut origin_seen = false;
-        for bucket in &self.by_family[prefix.v6 as usize] {
-            if bucket.len > prefix.len {
-                break;
-            }
+        let buckets = &self.by_family[prefix.v6 as usize];
+        let end = buckets.partition_point(|bucket| bucket.len <= prefix.len);
+        let mut candidates = buckets[..end].iter();
+        // Status lookups often match the exact prefix. A mismatch still
+        // needs all less-specifics. Explanations retain their public order.
+        while let Some(bucket) = if evidence.is_none() {
+            candidates.next_back()
+        } else {
+            candidates.next()
+        } {
             let cover = prefix.truncate(bucket.len);
             let start = bucket.first(cover.net);
             for &(_, asn, max_len, anchor, expiry) in bucket.rows[start..]
@@ -560,14 +631,17 @@ impl Snapshot {
             .map(|values| values.binary_search(&provider).is_ok())
     }
     pub(crate) fn report(&self) -> Value {
-        json!({
-            "generated": self.built, "valid_until":self.expires,
-            "max_age_until": self.max_age_until,
-            "vrps":self.vrps,"aspas":self.aspas.len(),"trust_anchors":self.counts,
-            "unsynced_repositories":self.unsynced_repositories,
-            "repository_health": self.repositories,
-            "degraded":self.unsynced_repositories.map(|n|n!=0)
-        })
+        PublicationSummary {
+            built: self.built,
+            max_age_until: self.max_age_until,
+            expires: self.expires,
+            vrps: self.vrps,
+            counts: self.counts.clone(),
+            aspas: self.aspas.len(),
+            unsynced_repositories: self.unsynced_repositories,
+            repositories: self.repositories.clone(),
+        }
+        .report()
     }
     fn explain(&self, prefix: Prefix, origin: u32) -> Value {
         let mut evidence = Vec::new();
@@ -596,8 +670,12 @@ impl Snapshot {
 
 pub(crate) fn read_snapshot(cfg: &Config) -> Result<Snapshot> {
     let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
-    let export = parse(cfg, &bytes, read_slurm(cfg)?.as_deref(), now())?;
     let health = health::read(&bytes, cfg.max_unsynced_repositories)?;
+    decode_snapshot(cfg, bytes, health)
+}
+
+fn decode_snapshot(cfg: &Config, bytes: Vec<u8>, health: health::Health) -> Result<Snapshot> {
+    let export = parse(cfg, &bytes, read_slurm(cfg)?.as_deref(), now())?;
     drop(bytes);
     let mut snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
     snapshot.unsynced_repositories = health.unsynced;
@@ -618,7 +696,12 @@ pub(crate) enum Command {
 pub(crate) fn execute(cfg: &Config, command: Command) -> Result<()> {
     let result = match command {
         Command::Refresh => refresh(cfg)?,
-        Command::Status => read_snapshot(cfg)?.report(),
+        Command::Status => {
+            let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
+            let view = publication_summary(cfg, &bytes, read_slurm(cfg)?.as_deref(), now())?;
+            ensure!(view.current(), "RPKI payload expired during loading");
+            view.report()
+        }
         Command::Validate { prefix, asn } => read_snapshot(cfg)?.explain(
             Prefix::parse(&prefix).context("invalid canonical prefix")?,
             asn,
@@ -703,6 +786,30 @@ fn lock_cache(path: &Path) -> Result<(File, Option<File>)> {
 #[cfg(any(test, target_os = "linux"))]
 const MIN_RETRY_SECS: u64 = 90;
 
+#[cfg(any(test, target_os = "linux"))]
+fn regressed(
+    previous: Option<u64>,
+    prior: Option<&health::Repositories>,
+    current: &health::Repositories,
+) -> bool {
+    let (Some(old), Some(failures)) = (previous, current.total.checked_sub(current.synced)) else {
+        return false;
+    };
+    failures > old || prior.is_some_and(|prev| current.newly_failing_host(prev))
+}
+
+// Stable outages are common. Inspect only repository health first. If a retry
+// might help, validate the very same bytes before projecting coverage.
+#[cfg(any(test, target_os = "linux"))]
+fn retry_snapshot(cfg: &Config, current: &health::Repositories) -> Result<Option<Snapshot>> {
+    let bytes = read_bounded(&cfg.export, MAX_EXPORT)?;
+    let health = health::read(&bytes, cfg.max_unsynced_repositories)?;
+    if !regressed(health.unsynced, health.repositories.as_ref(), current) {
+        return Ok(None);
+    }
+    decode_snapshot(cfg, bytes, health).map(Some)
+}
+
 // A newly worse network outcome can be transient. A single expiring row
 // need not block a retry if the old publication will retain enough coverage.
 #[cfg(any(test, target_os = "linux"))]
@@ -713,13 +820,11 @@ fn retry_budget(
     mut clock: impl FnMut() -> (i64, Duration),
 ) -> Option<Duration> {
     let old = previous?;
-    let failures = current.total.checked_sub(current.synced)?;
-    if failures <= old.unsynced_repositories?
-        && !old
-            .repositories
-            .as_ref()
-            .is_some_and(|prior| current.newly_failing_host(prior))
-    {
+    if !regressed(
+        old.unsynced_repositories,
+        old.repositories.as_ref(),
+        current,
+    ) {
         return None;
     }
     let (instant, remaining) = clock();
@@ -747,7 +852,7 @@ fn retry_budget(
         }
         let vrps = totals.iter().sum();
         let counts = old.anchors.iter().cloned().zip(totals).collect();
-        check_coverage(old, vrps, &counts).ok()?;
+        check_coverage(old.vrps, &old.counts, vrps, &counts).ok()?;
         // Projection costs time. Preserve both the worker timeout and the
         // reserve after the retry, including when the wall clock advances.
         let (after, remaining) = clock();
@@ -787,7 +892,10 @@ fn validate_repositories(cfg: &Config) -> Result<Publication> {
         && remaining().as_secs() >= MIN_RETRY_SECS
     {
         let budget = retry_budget(
-            read_snapshot(cfg).ok().as_ref(),
+            retry_snapshot(cfg, &run.repositories)
+                .ok()
+                .flatten()
+                .as_ref(),
             cfg.reload_seconds,
             &run.repositories,
             || (now(), remaining()),
@@ -889,15 +997,20 @@ fn lock(path: &Path) -> Result<File> {
 
 fn check_replacement(old: &Snapshot, new: &Snapshot) -> Result<()> {
     ensure!(new.built >= old.built, "refusing older RPKI publication");
-    check_coverage(old, new.vrps, &new.counts)
+    check_coverage(old.vrps, &old.counts, new.vrps, &new.counts)
 }
 
-fn check_coverage(old: &Snapshot, vrps: usize, counts: &BTreeMap<String, usize>) -> Result<()> {
+fn check_coverage(
+    previous_vrps: usize,
+    previous_counts: &BTreeMap<String, usize>,
+    vrps: usize,
+    counts: &BTreeMap<String, usize>,
+) -> Result<()> {
     ensure!(
-        vrps * 100 >= old.vrps * 80,
+        vrps * 100 >= previous_vrps * 80,
         "RPKI publication lost more than 20% of VRPs"
     );
-    for (name, count) in &old.counts {
+    for (name, count) in previous_counts {
         if !name.is_empty() && name != export::LOCAL {
             ensure!(
                 counts.get(name).copied().unwrap_or_default() * 2 >= *count,
@@ -911,7 +1024,21 @@ fn check_coverage(old: &Snapshot, vrps: usize, counts: &BTreeMap<String, usize>)
 struct Publication {
     data: Vec<u8>,
     summary: Value,
-    snapshot: Snapshot,
+    snapshot: PublicationSummary,
+}
+
+fn publication_summary(
+    cfg: &Config,
+    data: &[u8],
+    slurm: Option<&[u8]>,
+    instant: i64,
+) -> Result<PublicationSummary> {
+    let candidate = parse(cfg, data, slurm, instant)?;
+    let health = health::read(data, cfg.max_unsynced_repositories)?;
+    let mut new = PublicationSummary::from_export(candidate, cfg.max_age_seconds)?;
+    new.unsynced_repositories = health.unsynced;
+    new.repositories = health.repositories;
+    Ok(new)
 }
 
 fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Publication> {
@@ -921,23 +1048,20 @@ fn prepare_publication(cfg: &Config, data: Vec<u8>, summary: Value) -> Result<Pu
     );
     let slurm = read_slurm(cfg)?;
     let instant = now();
-    let candidate = parse(cfg, &data, slurm.as_deref(), instant)?;
-    let mut new = Snapshot::build(candidate, cfg.max_age_seconds)?;
-    let health = health::read(&data, cfg.max_unsynced_repositories)?;
-    new.unsynced_repositories = health.unsynced;
-    new.repositories = health.repositories;
+    let new = publication_summary(cfg, &data, slurm.as_deref(), instant)?;
     if cfg.export.try_exists()? {
         let previous = read_bounded(&cfg.export, MAX_EXPORT)?;
         // Compare survivors under the same policy and cutoff. The previous
         // export may now have no VRPs, but its timestamp still prevents rollback.
         let prior = load_export(&previous, slurm.as_deref(), instant + 1)?;
+        drop(previous);
         let prior_time = prior
             .built_unix
             .context("existing file is not a timestamped RPKI publication")?;
         ensure!(new.built >= prior_time, "refusing older RPKI publication");
         if prior_time > instant - i64::from(cfg.max_age_seconds) {
-            let old = Snapshot::build(prior, cfg.max_age_seconds)?;
-            check_replacement(&old, &new)?;
+            let old = PublicationSummary::from_export(prior, cfg.max_age_seconds)?;
+            check_coverage(old.vrps, &old.counts, new.vrps, &new.counts)?;
         }
     }
     ensure!(new.current(), "RPKI publication already expired");
@@ -1278,6 +1402,49 @@ mod tests {
     fn install(cfg: &Config, data: Value) -> Result<Snapshot> {
         std::fs::write(&cfg.export, data.to_string())?;
         read_snapshot(cfg)
+    }
+
+    #[test]
+    fn collector_summary_matches_indexed_reader_and_rejects_bad_anchors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        let t = now();
+        let mut data = publication(64496, t);
+        data["roas"][0]["expires"] = (t + 800).into();
+        data["roas"][1]["ta"] = "second".into();
+        data["aspas"] = json!([
+            {"customer":64496,"providers":[0,64497],"expires":t+200},
+            {"customer":64496,"providers":[64497],"expires":t+800}
+        ]);
+        let health = json!({"total":4,"synced":3,"failures":[
+            {"host":"rpki.example.org","method":"rsync","category":"timeout"}
+        ],"omitted":0});
+        data["rirrd_repository_health"] = health.clone();
+        data["rirrd_unsynced_repositories"] = 1.into();
+        let prior = install(&cfg, data.clone())?;
+        let view = prepare_publication(&cfg, serde_json::to_vec(&data)?, Value::Null)?.snapshot;
+        assert_eq!(view.report(), prior.report());
+        assert_eq!(view.expires, t + 200);
+        let prior_health = serde_json::from_value(health.clone())?;
+        assert!(retry_snapshot(&cfg, &prior_health)?.is_none());
+        let mut swapped = health;
+        swapped["failures"][0]["host"] = "other.example.org".into();
+        let swapped = serde_json::from_value(swapped)?;
+        assert_eq!(
+            retry_snapshot(&cfg, &swapped)?.unwrap().report(),
+            prior.report()
+        );
+        cfg.max_unsynced_repositories = Some(0);
+        assert!(retry_snapshot(&cfg, &swapped).is_err());
+        assert!(prepare_publication(&cfg, serde_json::to_vec(&data)?, Value::Null).is_err());
+        cfg.max_unsynced_repositories = None;
+        for invalid in ["x".repeat(256), "broken\nanchor".into()] {
+            data["roas"][1]["ta"] = invalid.into();
+            let bytes = serde_json::to_vec(&data)?;
+            assert!(publication_summary(&cfg, &bytes, None, t).is_err());
+            assert!(Snapshot::build(parse(&cfg, &bytes, None, t)?, cfg.max_age_seconds).is_err());
+        }
+        Ok(())
     }
 
     #[test]

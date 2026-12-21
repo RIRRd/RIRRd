@@ -444,6 +444,7 @@ fn intake_needs_a_private_single_consumer_and_an_authoritative_source() {
     private(&lab.inbox().join(".rirrd-mail.lock"));
     fs2::FileExt::try_lock_exclusive(&lock).unwrap();
     try_start("TEST");
+    fs2::FileExt::unlock(&lock).unwrap();
     drop(lock);
     let (_server, _) = lab.consume(true);
 }

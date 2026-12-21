@@ -22,7 +22,7 @@ Query the [public node](https://irrd.tools/) from your terminal. This returns th
 printf '!gAS3333\n' | nc irrd.tools 43
 ~~~
 
-For a private instance, [verify the Linux packages](docs/releases/v0.1.3.md#download-and-verify)
+For a private instance, [verify the Linux packages](docs/releases/v0.1.4.md#download-and-verify)
 for x86-64 or ARM64, or [run a local example](docs/RUNBOOK.md#local-evaluation) with Rust.
 
 ## Find your way
