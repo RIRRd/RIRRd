@@ -61,7 +61,7 @@ for operating details.
 ## Multi-source lookups of unseen keys
 
 `negative_churn.py` needs only release binaries and Python 3.11 or newer. It
-imports a deterministic 21-source, 209,421-object synthetic registry into a
+imports a deterministic 21-source, 210,421-object synthetic registry into a
 writable compact database with each binary and serves it on loopback with
 `MALLOC_ARENA_MAX=4`. One client sends pipelined batches of 512 queries, each
 batch on a new persistent session, and validates and hashes every reply.
