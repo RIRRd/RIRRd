@@ -2768,6 +2768,10 @@ mod tests {
                 record("person: Demo Name\nnic-hdl: DEMO-TEST\nsource: TEST")?,
                 record("domain: 2.0.192.in-addr.arpa\nsource: TEST")?,
                 record("mntner: DEMO-MNT\nauth: BCRYPT-PW private\nsource: TEST")?,
+                record("mntner: Example-MNT\nauth: BCRYPT-PW private\nsource: TEST")?,
+                record("role: Demo Role\nnic-hdl: Role-Test\nsource: TEST")?,
+                record("inet-rtr: rtr1.example.net\nsource: TEST")?,
+                record("as-set: AS64496:as-Demo\nsource: TEST")?,
             ]
             .map(Ok),
         )?;
@@ -2816,6 +2820,14 @@ mod tests {
             ),
             ("-s TEST -K DEMO-TEST", "nic-hdl: DEMO-TEST".to_owned()),
             ("-K -T mntner DEMO-MNT", "mntner: DEMO-MNT".to_owned()),
+            // IRRd uppercases these names in parsed_data, which -K prints.
+            ("-K -T mntner example-mnt", "mntner: EXAMPLE-MNT".to_owned()),
+            ("-K role-test", "nic-hdl: ROLE-TEST".to_owned()),
+            (
+                "-K -T inet-rtr rtr1.example.net",
+                "inet-rtr: RTR1.EXAMPLE.NET".to_owned(),
+            ),
+            ("-K as64496:as-demo", "as-set: AS64496:AS-DEMO".to_owned()),
             (
                 "-K -T domain 2.0.192.in-addr.arpa",
                 "domain: 2.0.192.in-addr.arpa".to_owned(),
