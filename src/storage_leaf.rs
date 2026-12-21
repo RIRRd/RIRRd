@@ -406,8 +406,15 @@ impl<'a> LeafSink<'a> {
         Ok(())
     }
 }
+#[cfg(test)]
+thread_local! {
+    // Counts this thread's page expansions, independently of machine speed.
+    pub(super) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
     ensure!(!LENGTHS || kind == TEXT, "lengths require the object table");
+    #[cfg(test)]
+    DECODES.with(|n| n.set(n.get() + 1));
     let source = source_of(upper)?;
     let layout: &[usize] = match kind {
         TEXT | ORIGIN => &[0; 3],
@@ -846,6 +853,7 @@ pub(crate) struct Read {
     lengths: OnceLock<Box<Mutex<LengthPages>>>,
     hints: OnceLock<Box<PageHints>>,
     points: OnceLock<Box<Mutex<sparse::Points>>>,
+    absent: OnceLock<Box<sparse::Digests>>,
 }
 impl Read {
     pub(super) fn open(read: &ReadTransaction, name: &str) -> Result<Self> {
@@ -856,6 +864,7 @@ impl Read {
             lengths: OnceLock::new(),
             hints: OnceLock::new(),
             points: OnceLock::new(),
+            absent: OnceLock::new(),
         })
     }
     pub(super) fn get<'a, K: Key + 'static, V: Value + 'static>(

@@ -31,6 +31,81 @@ impl Points {
     }
 }
 
+// A workload of new, absent keys otherwise expands one leaf per source for
+// every lookup. Keep a sorted 32-bit digest of each distinct key of a leaf
+// that this snapshot has already expanded and validated. A digest that is not
+// listed proves the key absent. Anything else expands the leaf again, so a
+// collision costs time, never correctness. The fence identifies one leaf of
+// one immutable table. The next commit starts from an empty reader.
+const DIGEST_PAGES: usize = 4096;
+const DIGEST_BYTES: usize = 2 << 20;
+const DIGEST_PAGE_BYTES: usize = DIGEST_BYTES / 8;
+
+#[derive(Default)]
+struct DigestPages {
+    pages: HashMap<Arc<[u8]>, Box<[u32]>>,
+    order: VecDeque<Arc<[u8]>>,
+    bytes: usize,
+}
+
+impl DigestPages {
+    fn cost(upper: &[u8], keys: usize) -> usize {
+        2 * upper.len() + keys * size_of::<u32>() + 96
+    }
+
+    fn insert(&mut self, upper: &[u8], keys: Box<[u32]>) {
+        let bytes = Self::cost(upper, keys.len());
+        if bytes > DIGEST_PAGE_BYTES || self.pages.contains_key(upper) {
+            return;
+        }
+        // Hits never reorder the eviction queue.
+        while self.bytes + bytes > DIGEST_BYTES || self.pages.len() >= DIGEST_PAGES {
+            let old = self.order.pop_front().unwrap();
+            let keys = self.pages.remove(&old).unwrap();
+            self.bytes -= Self::cost(&old, keys.len());
+        }
+        let upper: Arc<[u8]> = upper.into();
+        self.bytes += bytes;
+        self.order.push_back(upper.clone());
+        self.pages.insert(upper, keys);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Digests {
+    hash: RandomState,
+    pages: std::sync::RwLock<DigestPages>,
+}
+
+impl Digests {
+    fn digest(&self, key: &[u8]) -> u32 {
+        self.hash.hash_one(key) as u32
+    }
+
+    /// Whether the leaf is known, and if so whether it can hold the key.
+    fn find(&self, upper: &[u8], key: &[u8]) -> Option<bool> {
+        let pages = self.pages.read().unwrap_or_else(|e| e.into_inner());
+        let keys = pages.pages.get(upper)?;
+        Some(keys.binary_search(&self.digest(key)).is_ok())
+    }
+
+    // Only a completely decoded and validated leaf reaches this point.
+    fn remember(&self, upper: &[u8], run: &Run) {
+        let mut keys = Vec::with_capacity(run.len());
+        for i in 0..run.len() {
+            if i == 0 || run.key(i) != run.key(i - 1) {
+                keys.push(self.digest(run.key(i)));
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        // Never queue a reader behind another reader's bookkeeping.
+        if let Ok(mut pages) = self.pages.try_write() {
+            pages.insert(upper, keys.into());
+        }
+    }
+}
+
 impl Read {
     fn point(&self, raw: &[u8]) -> Option<Arc<Run>> {
         self.points.get()?.try_lock().ok()?.rows.get(raw).cloned()
@@ -40,6 +115,32 @@ impl Read {
         if let Ok(mut cache) = self.points.get_or_init(Default::default).try_lock() {
             cache.insert(raw, run, limit);
         }
+    }
+
+    /// Expand the only leaf that can hold the first row of this key, unless
+    /// it is provably absent. Also report whether the leaf ends in the key,
+    /// as only then can more of its rows follow in the next leaf.
+    fn leaf<K: Key>(&self, raw: &[u8]) -> Result<Option<(Arc<Run>, bool)>> {
+        let lower = fence(self.kind, raw, &[]);
+        let Some((upper, data)) = self.table.range(lower.as_slice()..)?.next().transpose()? else {
+            return Ok(None);
+        };
+        // A leaf never straddles sources. The fence orders complete fields,
+        // so a class or key boundary inside a source needs no special case.
+        if !same_source(upper.value(), &lower)? {
+            return Ok(None);
+        }
+        let digests = self.absent.get_or_init(Default::default);
+        let known = digests.find(upper.value(), raw);
+        if known == Some(false) {
+            return Ok(None);
+        }
+        check_query_deadline()?;
+        let run = Arc::new(decode::<K, false>(self.kind, upper.value(), data.value())?);
+        if known.is_none() {
+            digests.remember(upper.value(), &run);
+        }
+        Ok(Some((run, upper.value().starts_with(&lower))))
     }
 }
 
@@ -60,15 +161,18 @@ impl ObjectLookup for Objects<'_> {
             return Ok((run.len() != 0).then(|| Guard::Leaf(run, 0, false)));
         }
 
-        let mut rows = cursor::<IdentityKey>(&reader.table, TEXT, id..=id)?;
-        rows.stream = true;
+        // A proven miss is cheap to prove again. Retaining it would only
+        // displace values, which cost an expansion to recover.
+        let Some((page, _)) = reader.leaf::<IdentityKey>(raw)? else {
+            return Ok(None);
+        };
         let mut result = Run::default();
-        if let Some(row) = rows.step::<IdentityKey, &'static str>(false) {
-            let (_, text) = row?;
-            if text.value().len() > 64 * 1024 {
-                return Ok(Some(text));
+        let i = seek::<IdentityKey>(&page, raw, false);
+        if i < page.len() && IdentityKey::compare(page.key(i), raw).is_eq() {
+            if page.value(i).len() > 64 * 1024 {
+                return Ok(Some(Guard::Leaf(page, i, false)));
             }
-            result.push(&[], text.value().as_bytes())?;
+            result.push(&[], page.value(i))?;
         }
         let run = Arc::new(result);
         reader.remember_point(raw, run.clone(), TEXT_BYTES);
@@ -101,14 +205,11 @@ pub(in crate::storage) fn visit_origin(
         return Ok(false);
     }
 
-    let mut rows = cursor::<IdentityKey>(&reader.table, ORIGIN, id..=id)?;
-    rows.stream = true;
     let mut building = (raw.len() <= MAX_KEY).then(Run::default);
-    while let Some(row) = rows.next_value(false) {
-        let value = row?;
-        let prefix = value.value();
+    let mut each = |prefix: &str| -> Result<bool> {
         if visit(prefix)? {
             // Early termination is never evidence of a complete range.
+            building = None;
             return Ok(true);
         }
         if let Some(run) = &mut building {
@@ -118,11 +219,35 @@ pub(in crate::storage) fn visit_origin(
                 run.push(&[], prefix.as_bytes())?;
             }
         }
+        Ok(false)
+    };
+    let mut stopped = false;
+    match reader.leaf::<IdentityKey>(raw)? {
+        None => return Ok(false),
+        Some((page, false)) => {
+            for i in equal_range::<IdentityKey>(&page, raw) {
+                if each(std::str::from_utf8(page.value(i))?)? {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        // The origin reaches the end of its first leaf. Stream every leaf.
+        Some((_, true)) => {
+            let mut rows = cursor::<IdentityKey>(&reader.table, ORIGIN, id..=id)?;
+            rows.stream = true;
+            while let Some(row) = rows.next_value(false) {
+                if each(row?.value())? {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
     }
     if let Some(run) = building {
         reader.remember_point(raw, Arc::new(run), ORIGIN_BYTES);
     }
-    Ok(false)
+    Ok(stopped)
 }
 
 #[cfg(test)]
@@ -142,6 +267,237 @@ mod tests {
         points.insert(b"test", empty, 200);
         assert_eq!(points.rows.len(), 1);
         assert!(points.bytes <= 200);
+    }
+
+    #[test]
+    fn digests_obey_page_and_byte_bounds_in_arrival_order() {
+        let mut pages = DigestPages::default();
+        let fence = |i: usize| i.to_be_bytes();
+        for i in 0..DIGEST_PAGES + 10 {
+            pages.insert(&fence(i), Box::new([i as u32]));
+            pages.insert(&fence(i), Box::new([0, 1]));
+        }
+        assert_eq!(pages.pages.len(), DIGEST_PAGES);
+        assert_eq!(pages.order.len(), DIGEST_PAGES);
+        assert!(!pages.pages.contains_key(&fence(9)[..]));
+        assert_eq!(pages.pages[&fence(10)[..]][..], [10]);
+        let large = || vec![0; DIGEST_PAGE_BYTES / 4 - 64].into_boxed_slice();
+        for i in 0..32 {
+            pages.insert(&[i], large());
+            assert!(pages.bytes <= DIGEST_BYTES);
+        }
+        assert!(pages.pages.len() <= 9 && pages.pages.contains_key(&[31][..]));
+        assert_eq!(pages.pages.len(), pages.order.len());
+        let total = pages
+            .pages
+            .iter()
+            .map(|(k, v)| DigestPages::cost(k, v.len()));
+        assert_eq!(total.sum::<usize>(), pages.bytes);
+        let before = pages.bytes;
+        pages.insert(b"oversized", vec![0; DIGEST_PAGE_BYTES / 4].into());
+        assert!(!pages.pages.contains_key(&b"oversized"[..]));
+        assert_eq!(pages.bytes, before);
+    }
+
+    fn decodes() -> usize {
+        DECODES.with(|n| n.get())
+    }
+
+    fn leaves(db: &Database, kind: u8, pages: &[&[(Identity<'_>, &str)]]) -> Result<()> {
+        let write = db.begin_write()?;
+        for page in pages {
+            let mut sink = LeafSink::new(&write, kind)?;
+            for (id, value) in *page {
+                sink.push(IdentityKey::as_bytes(id).as_ref(), value.as_bytes())?;
+            }
+            sink.finish()?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn absent_keys_follow_encoded_order_across_sources_classes_and_leaves() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let long = "L".repeat(MAX_KEY + 500);
+        let large = "x".repeat(70 * 1024);
+        let stored: &[&[(Identity<'_>, &str)]] = &[
+            &[
+                (("TES", "aut-num", "AS5"), "a"),
+                (("TES", "route", "Z"), "b"),
+            ],
+            &[
+                (("TEST", "aut-num", "AS1"), "c"),
+                (("TEST", "aut-num", "AS3"), "d"),
+                (("TEST", "aut-num", "AS5"), "e"),
+            ],
+            &[
+                (("TEST", "aut-num", "AS7"), "f"),
+                (("TEST", "aut-num", "AS7\0"), "g"),
+                (("TEST", "aut-num", "AS9"), &large),
+                (("TEST", "aut-num", &long), "h"),
+            ],
+            &[
+                (("TEST", "aut-num\0", "AS2"), "i"),
+                (("TEST", "route", ""), "j"),
+                (("TEST", "route", "AS3"), "k"),
+            ],
+            &[(("TEST", "route", "AS4"), "l")],
+        ];
+        leaves(&db, TEXT, stored)?;
+        // A bad page in the next source must fail if read. No miss in TEST
+        // may reach it, even from a key after the last TEST leaf.
+        let bad = IdentityKey::as_bytes(&("TEST2", "route", "Z"));
+        let write = db.begin_write()?;
+        write
+            .open_table(def(TEXT))?
+            .insert(fence(TEXT, bad.as_ref(), &[]).as_slice(), b"".as_slice())?;
+        write.commit()?;
+
+        let longer = format!("{long}L");
+        let mut probes = Vec::new();
+        for source in ["", "A", "TES", "TES\0", "TEST", "TEST1", "TESU"] {
+            for class in ["", "aut-num", "aut-num\0", "aut-nun", "route", "route6"] {
+                for key in [
+                    "", "AS", "AS0", "AS1", "AS1\0", "AS2", "AS3", "AS4", "AS5", "AS6", "AS7",
+                    "AS7\0", "AS7\0\0", "AS7\u{1}", "AS8", "AS9", "AS99", "Z", "ZZ", &long,
+                    &longer,
+                ] {
+                    probes.push((source, class, key));
+                }
+            }
+        }
+        let expected = |id: &Identity<'_>| {
+            let mut all = stored.iter().flat_map(|page| page.iter());
+            all.find(|(stored, _)| stored == id).map(|(_, text)| *text)
+        };
+        assert_eq!(probes.iter().filter_map(expected).count(), 13);
+        let mut random = probes.clone();
+        let mut state = 7usize;
+        for i in (1..random.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            random.swap(i, (state >> 33) % (i + 1));
+        }
+        let reversed = probes.iter().rev().copied().collect::<Vec<_>>();
+        for order in [&probes, &reversed, &random] {
+            let reader = ReadTable::Leaf(Read::open(&db.begin_read()?, OBJECTS.name())?);
+            let objects = Objects(&reader, true);
+            let start = decodes();
+            for id in order {
+                let found = objects.text_at(*id)?;
+                assert_eq!(
+                    found.as_ref().map(|text| text.value()),
+                    expected(id),
+                    "{id:?}"
+                );
+            }
+            // Each of the five leaves is expanded once to learn its keys and
+            // once per stored key. No other miss expands anything.
+            let first = decodes() - start;
+            assert!((13..=18).contains(&first), "{first}");
+            for id in order {
+                let found = objects.text_at(*id)?;
+                assert_eq!(
+                    found.as_ref().map(|text| text.value()),
+                    expected(id),
+                    "{id:?}"
+                );
+            }
+            // Neither the largest value nor the longest key is retained.
+            assert_eq!(decodes() - start, first + 2);
+            let ReadTable::Leaf(read) = &reader else {
+                unreachable!()
+            };
+            assert_eq!(
+                read.absent.get().unwrap().pages.read().unwrap().pages.len(),
+                5
+            );
+            assert!(objects.text_at(("TEST2", "route", "A")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn origins_continue_across_leaves_and_never_cache_interrupted_scans() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        fn id(origin: &str) -> Identity<'_> {
+            ("TEST", "route", origin)
+        }
+        // AS2 ends exactly at a fence, then continues. AS4 fills its leaf.
+        leaves(
+            &db,
+            ORIGIN,
+            &[
+                &[(id("AS1"), "10.0.1.0/24"), (id("AS2"), "10.0.2.0/24")],
+                &[(id("AS2"), "10.0.3.0/24")],
+                &[(id("AS2"), "10.0.4.0/24"), (id("AS4"), "10.0.5.0/24")],
+                &[(id("AS4"), "10.0.6.0/24"), (id("AS4\0"), "10.0.7.0/24")],
+                &[(("TEST", "route6", "AS1"), "2001:db8::/32")],
+                &[(("TEST2", "route", "AS3"), "10.0.8.0/24")],
+            ],
+        )?;
+        let reader = ReadMulti::Leaf(Read::open(&db.begin_read()?, ORIGINS.name())?);
+        let ReadMulti::Leaf(read) = &reader else {
+            unreachable!()
+        };
+        let all = |id: Identity<'_>| -> Result<Vec<String>> {
+            let mut rows = Vec::new();
+            let stopped = visit_origin(&reader, id, |prefix| {
+                rows.push(prefix.to_owned());
+                Ok(false)
+            })?;
+            assert!(!stopped);
+            Ok(rows)
+        };
+        // A cancelled request and a full result buffer both stop early.
+        let control = QueryControl::new(Duration::from_secs(60));
+        let mut cancel = Some(control.cancel_on_drop());
+        let interrupted = control.run(|| {
+            visit_origin(&reader, id("AS2"), |_| {
+                cancel.take();
+                check_query_deadline()?;
+                Ok(false)
+            })
+        });
+        assert!(interrupted.unwrap_err().is::<QueryDeadlineExceeded>());
+        assert!(control.run(|| all(id("AS3"))).is_err());
+        let limited = visit_origin(&reader, id("AS2"), |_| Err(QueryScanLimit.into()));
+        assert!(limited.unwrap_err().is::<QueryScanLimit>());
+        assert!(visit_origin(&reader, id("AS2"), |_| Ok(true))?);
+        assert!(visit_origin(&reader, id("AS4"), |prefix| Ok(
+            prefix == "10.0.6.0/24"
+        ))?);
+        assert!(read.points.get().is_none());
+        for _ in 0..2 {
+            assert_eq!(
+                all(id("AS2"))?,
+                ["10.0.2.0/24", "10.0.3.0/24", "10.0.4.0/24"]
+            );
+            assert_eq!(all(id("AS4"))?, ["10.0.5.0/24", "10.0.6.0/24"]);
+            assert_eq!(all(id("AS4\0"))?, ["10.0.7.0/24"]);
+            assert_eq!(all(id("AS1"))?, ["10.0.1.0/24"]);
+            assert_eq!(all(("TEST", "route6", "AS1"))?, ["2001:db8::/32"]);
+            for origin in ["", "AS0", "AS1\0", "AS3", "AS4\0\0", "AS5"] {
+                assert!(all(id(origin))?.is_empty(), "{origin:?}");
+                assert!(all(("TEST", "route6", origin))?.is_empty() || origin == "AS1");
+                assert!(all(("TEST1", "route", origin))?.is_empty());
+            }
+            assert!(all(("TES", "route", "AS2"))?.is_empty());
+            assert!(all(("TEST", "rout", "AS2"))?.is_empty());
+            assert!(all(("TEST", "route\0", "AS2"))?.is_empty());
+            assert_eq!(all(("TEST2", "route", "AS3"))?, ["10.0.8.0/24"]);
+        }
+        let start = decodes();
+        for i in 0..4000 {
+            assert!(all(id(&format!("AS3{i}")))?.is_empty());
+            assert!(all(("TEST", "route7", &format!("AS{i}")))?.is_empty());
+        }
+        assert_eq!(decodes(), start);
+        let points = read.points.get().unwrap().lock().unwrap();
+        assert!(points.rows.len() <= MAX_KEYS && points.bytes <= ORIGIN_BYTES);
+        Ok(())
     }
 
     #[test]
