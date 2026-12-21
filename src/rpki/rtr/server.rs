@@ -503,8 +503,10 @@ mod tests {
         let now = crate::rpki::now();
         let cache = Cache::new(Intervals::default());
         let limit = now + 7200;
+        // Leave a slow host at least two seconds to admit the query. The
+        // transfer pins this publication, so its deadline must really pass.
         let first = Deadlines {
-            next: now + 1,
+            next: now + 3,
             limit,
         };
         cache.update((1..=5000).map(row).collect(), Default::default(), first);
@@ -512,8 +514,9 @@ mod tests {
         peer.write_all(&[1, 2, 0, 0, 0, 0, 0, 8]).await.unwrap();
         assert_eq!(pdu(&mut peer).await[1], 3);
         // The expiry passes while most of the response is still unsent.
-        sleep(Duration::from_millis(2100)).await;
-        assert!(!cache.current.borrow().as_ref().unwrap().current());
+        while cache.current.borrow().as_ref().unwrap().current() {
+            sleep(Duration::from_millis(50)).await;
+        }
         let next = Deadlines { next: limit, limit };
         assert!(cache.withdraw(vec![row(7)], &Default::default(), next));
         for _ in 0..5000 {
