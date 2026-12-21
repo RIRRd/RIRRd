@@ -26,6 +26,7 @@ use crate::config::PublicHttpPolicy;
 
 const MAX_CLIENTS: usize = 4096;
 const SAMPLES: usize = 512;
+const OVERFLOW_SHARE: f64 = 8.0;
 
 #[derive(Eq, PartialEq, Hash)]
 enum Client {
@@ -42,39 +43,55 @@ impl From<IpAddr> for Client {
 }
 
 #[derive(Default)]
-struct Limiter(HashMap<Client, (f64, Instant)>, Option<Instant>);
+struct Limiter {
+    clients: HashMap<Client, (f64, Instant)>,
+    swept: Option<Instant>,
+    // One shared budget for clients which do not fit in a full table.
+    overflow: Option<(f64, Instant)>,
+}
+fn take(bucket: &mut (f64, Instant), now: Instant, rate: f64, burst: f64) -> bool {
+    let (tokens, previous) = bucket;
+    *tokens = (*tokens + now.saturating_duration_since(*previous).as_secs_f64() * rate).min(burst);
+    *previous = (*previous).max(now);
+    if *tokens < 1.0 {
+        return false;
+    }
+    *tokens -= 1.0;
+    true
+}
 impl Limiter {
     fn allow(&mut self, client: Client, now: Instant, policy: PublicHttpPolicy) -> bool {
-        if !self.0.contains_key(&client) && self.0.len() >= MAX_CLIENTS {
-            if self
-                .1
-                .is_none_or(|swept| now.saturating_duration_since(swept) >= Duration::from_secs(1))
-            {
-                // An expired entry restarts with a full burst. Never expire it
-                // before its previous budget would have naturally refilled.
-                let idle = Duration::from_secs(
-                    u64::from(policy.burst.div_ceil(policy.rate_per_second)).max(60),
+        let (rate, burst) = (f64::from(policy.rate_per_second), f64::from(policy.burst));
+        if !self.clients.contains_key(&client) && self.clients.len() >= MAX_CLIENTS {
+            // Bound the O(table) scan while distinct addresses keep it full.
+            if self.swept.is_none_or(|swept| {
+                now.saturating_duration_since(swept) >= Duration::from_millis(250)
+            }) {
+                // A refilled bucket equals a fresh one, so dropping it grants
+                // nothing early and holding the table costs rate * capacity.
+                self.clients.retain(|_, (tokens, previous)| {
+                    *tokens + now.saturating_duration_since(*previous).as_secs_f64() * rate < burst
+                });
+                self.swept = Some(now);
+            }
+            if self.clients.len() >= MAX_CLIENTS {
+                // Never lock out unseen clients: they share eight budgets and
+                // max_active still bounds the admitted work.
+                let burst = burst * OVERFLOW_SHARE;
+                return take(
+                    self.overflow.get_or_insert((burst, now)),
+                    now,
+                    rate * OVERFLOW_SHARE,
+                    burst,
                 );
-                self.0
-                    .retain(|_, (_, previous)| now.saturating_duration_since(*previous) < idle);
-                self.1 = Some(now);
-            }
-            if self.0.len() >= MAX_CLIENTS {
-                return false;
             }
         }
-        let burst = f64::from(policy.burst);
-        let (tokens, previous) = self.0.entry(client).or_insert((burst, now));
-        *tokens = (*tokens
-            + now.saturating_duration_since(*previous).as_secs_f64()
-                * f64::from(policy.rate_per_second))
-        .min(burst);
-        *previous = (*previous).max(now);
-        if *tokens < 1.0 {
-            return false;
-        }
-        *tokens -= 1.0;
-        true
+        take(
+            self.clients.entry(client).or_insert((burst, now)),
+            now,
+            rate,
+            burst,
+        )
     }
 }
 
@@ -556,28 +573,33 @@ mod tests {
         ));
     }
     #[test]
-    fn client_table_does_not_evict_active_limits_and_expires_idle_entries() {
+    fn full_client_table_shares_an_overflow_budget_and_drops_refilled_entries() {
         let mut limiter = Limiter::default();
+        let policy = PublicHttpPolicy::default();
         let now = Instant::now();
+        let unseen = |n: u32| Client::from(IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + n)));
         for n in 0..MAX_CLIENTS {
             assert!(limiter.allow(
                 IpAddr::V4(std::net::Ipv4Addr::from(n as u32)).into(),
                 now,
-                PublicHttpPolicy::default()
+                policy
             ));
         }
-        assert!(!limiter.allow(
-            "192.0.2.1".parse::<IpAddr>().unwrap().into(),
-            now,
-            PublicHttpPolicy::default()
-        ));
-        assert_eq!(limiter.0.len(), MAX_CLIENTS);
-        assert!(limiter.allow(
-            "192.0.2.1".parse::<IpAddr>().unwrap().into(),
-            now + Duration::from_secs(61),
-            PublicHttpPolicy::default()
-        ));
-        assert_eq!(limiter.0.len(), 1);
+        // Spent buckets are kept; unseen clients are served, within one
+        // bounded shared budget, instead of being locked out.
+        let later = now + Duration::from_millis(450);
+        let shared = (f64::from(policy.burst) * OVERFLOW_SHARE) as u32;
+        assert!(limiter.allow(unseen(0), now, policy));
+        for n in 0..shared {
+            assert!(limiter.allow(unseen(n), later, policy), "{n}");
+        }
+        assert!(!limiter.allow(unseen(0), later, policy));
+        assert_eq!(limiter.clients.len(), MAX_CLIENTS);
+        // Refilled entries leave at the next sweep, at most every 250 ms.
+        limiter.allow(unseen(0), now + Duration::from_millis(550), policy);
+        assert_eq!(limiter.clients.len(), MAX_CLIENTS);
+        assert!(limiter.allow(unseen(0), now + Duration::from_millis(700), policy));
+        assert_eq!(limiter.clients.len(), 1);
     }
     #[test]
     fn configured_bursts_cannot_refill_early_through_idle_expiry() {
@@ -600,7 +622,8 @@ mod tests {
                 policy
             ));
         }
-        assert!(!limiter.allow(
+        // The sweep drops the refilled entries but not the spent one.
+        assert!(limiter.allow(
             "192.0.2.2".parse::<IpAddr>().unwrap().into(),
             now + Duration::from_secs(61),
             policy
@@ -609,7 +632,7 @@ mod tests {
             assert!(limiter.allow(client(), now + Duration::from_secs(61), policy));
         }
         assert!(!limiter.allow(client(), now + Duration::from_secs(61), policy));
-        assert_eq!(limiter.0.len(), MAX_CLIENTS);
+        assert_eq!(limiter.clients.len(), 2);
     }
     #[test]
     fn rejected_requests_never_improve_successful_latency() {
