@@ -1411,6 +1411,20 @@ impl Store {
         read_serial(&read, AUTH_NRTM3_SERIALS, &source)
     }
 
+    /// The sorted class filter a mirror committed together with its cursor.
+    pub(crate) fn mirror_class_filter(&self, source: &str) -> Result<Option<Vec<String>>> {
+        let source = canonical_source(source)?;
+        let read = self.read_transaction()?;
+        let filters = match read.open_table(MIRROR_FILTERS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(filters
+            .get(source.as_str())?
+            .map(|policy| policy.value().split(',').map(str::to_owned).collect()))
+    }
+
     /// Read the committed NRTMv4 trust and session state for a source.
     pub fn nrtm4_state(&self, source: &str) -> Result<Option<CommittedState>> {
         let source = canonical_source(source)?;

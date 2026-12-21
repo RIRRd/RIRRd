@@ -207,6 +207,18 @@ returns `data: null` with an error on RIRRd. IRRd returns a null journal
 field and an error. The backend has no SQL trace, so `sqlTrace: true`
 returns an error. False and omitted values select ordinary execution.
 
+`databaseStatus` without `sources` reports every configured source.
+`objectClassFilter` returns the class filter a mirror committed with its
+cursor, in sorted order, and null without one. `serialLastExport`,
+`nrtm4ServerSessionId`, `nrtm4ServerVersion`,
+`nrtm4ServerLastUpdateNotificationFileUpdate`,
+`nrtm4ServerLastSnapshotVersion`, `rpslDataUpdated` and `lastUpdate` are
+always null: the registry stores no per-source commit time, and exports
+and NRTMv4 publication keep their state outside it. Use the
+[status endpoint](../operations/MONITORING.md) to alert on mirror age. The
+paired run compares `source`, `source_type`, `scopefilterEnabled`,
+`routePreference` and `authoritative` only.
+
 ## Reproduce on Linux
 
 Use Python 3.11 or newer, local Docker Engine with Compose 2.26 or newer
