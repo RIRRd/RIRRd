@@ -1,11 +1,11 @@
 # Development status
 
-[0.1.3](releases/v0.1.3.md) is available for read-only public
+[0.1.4](releases/v0.1.4.md) is available for read-only public
 evaluation and private authority staging. The compatibility suite checks
 official IRRd 4.5.4 (baseline `8e8080dab744a348b7d0e6efcb53f403301dd075`)
 and [4.5.6](compatibility/GRAPHQL_456.md). Full parity and production
 qualification remain incomplete. See the [current public node profile](RELEASE_STATUS.md)
-for the 14 NRTMv3 journals, seven snapshots and reporting policy.
+for the 14 NRTMv3 journals, six scheduled snapshots and one pinned archive.
 
 The implemented profile includes transactional embedded storage, bounded WHOIS,
 HTTP and GraphQL, AS-set traversal, authoritative maintainer checks, NRTMv3
@@ -29,7 +29,7 @@ trusted account proofs and a matched recovery set.
 
 ## Optional RPKI
 
-0.1.3 supports repository validation or trusted JSON export ingestion, optional
+0.1.4 supports repository validation or trusted JSON export ingestion, optional
 SLURM, route status and optional invalid-route suppression, origin/ASPA lookup APIs and an explicitly bound
 RTR listener. Without configuration these features are disabled. A request pins
 one validator generation with its registry view. Invalid routes remain visible

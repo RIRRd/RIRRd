@@ -3,18 +3,18 @@
 RIRRd is a Rust Internet Routing Registry daemon with embedded storage and a bundled
 console. It runs independently of the community service at [irrd.tools](https://irrd.tools/).
 
-Download [0.1.3 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.3).
+Download [0.1.4 for Linux](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.4).
 Review the [release status](../RELEASE_STATUS.md) for the supported profile and
 remaining gaps. The project is MIT licensed.
 
 ## Linux release packages
 
-[0.1.3](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.3)
+[0.1.4](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.4)
 provides x86-64 and ARM64 DEB and RPM packages. Follow the
-[verified download procedure](../releases/v0.1.3.md#download-and-verify)
+[verified download procedure](../releases/v0.1.4.md#download-and-verify)
 before executing `install.sh`. Use GitHub CLI and `provenance.sigstore.json`
 to verify the installer against the release workflow and
-`refs/tags/v0.1.3`. The installer verifies the attestations for
+`refs/tags/v0.1.4`. The installer verifies the attestations for
 `SHA256SUMS` and the selected package, then compares the package SHA-256
 digest. Stop if any check fails. Review the download before using your
 system package manager to install it.
@@ -23,6 +23,10 @@ Older packages through beta.5 have checksums only. A checksum from the same
 download location can detect corruption but cannot authenticate the publisher.
 Beta.5 is IRR-only. Keep a copy of the previous package, settings,
 credentials and a verified backup of the closed database before upgrading.
+
+**Check import scripts before upgrading.** `import snapshot --compact` now
+creates a writable database. For an immutable single-source image, use
+`--compact-read-only`. See the [storage and rollback notes](../releases/v0.1.4.md#upgrading).
 
 ### Download from a trusted source checkout
 
@@ -35,10 +39,10 @@ modified installer. The download directory must be new.
 ~~~sh
 (
 set -eu
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.3^{commit}')"
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'refs/tags/v0.1.4^{commit}')"
 git diff --quiet HEAD -- tools/install.sh
 cd tools
-bash install.sh --version 0.1.3 --download-only "$HOME/rirrd-packages"
+bash install.sh --version 0.1.4 --download-only "$HOME/rirrd-packages"
 )
 ~~~
 
@@ -56,7 +60,7 @@ HTTP on loopback behind your own proxy.
 
 When migrating the [native RPKI validator](RPKI.md#operate-and-monitor)
 from a beta, stop the previous validator and use a new empty cache
-directory. [0.1.3 retains the 0.1.0 cache format](../releases/v0.1.3.md#upgrading).
+directory. [0.1.4 retains the 0.1.0 cache format](../releases/v0.1.4.md#upgrading).
 Keep the old cache and export for rollback.
 
 ## Build and try a local fixture
@@ -66,7 +70,7 @@ and CA certificates. Install the `whois` client for the local test. Build
 from the source checkout.
 
 ```sh
-git clone --branch v0.1.3 --single-branch https://github.com/RIRRd/RIRRd.git
+git clone --branch v0.1.4 --single-branch https://github.com/RIRRd/RIRRd.git
 cd RIRRd
 cargo build --locked --release
 ./target/release/rust-irrd --config examples/irrd.toml config check
@@ -115,5 +119,5 @@ separately from registry freshness. Public WHOIS and GraphQL keep invalid
 registrations visible. The native prefix generator excludes invalid origins.
 
 On your own server, enable [native prefix lists](NATIVE_PREFIX_LISTS.md)
-and [RPKI validation](RPKI.md) explicitly. 0.1.3 supports local validation
+and [RPKI validation](RPKI.md) explicitly. 0.1.4 supports local validation
 or a trusted export. Configure RTR separately for your own clients.
