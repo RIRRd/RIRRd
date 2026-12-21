@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -48,37 +49,77 @@ use crate::{
     storage::{ExactFields, InverseFilter, QueryView, Store},
 };
 
-// HTTP operations already execute on a blocking worker. Reuse that worker for
-// their snapshot, indexed reads and scalar materialization instead of making a
-// round trip through the pool for each stage. Direct Schema users retain the
-// ordinary async-to-blocking handoff, so cold reads never block Tokio workers.
+// Where this thread is polling a GraphQL operation. A small HTTP operation is
+// first polled in place on its I/O task and may only use resident data there.
+// Any other work suspends it, and one blocking worker then runs the rest:
+// snapshot, indexed reads, scalar materialization and encoding. Direct Schema
+// users retain the ordinary async-to-blocking handoff for each stage, so cold
+// reads never block Tokio workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Detached,
+    Resident,
+    Worker,
+}
 thread_local! {
-    static GRAPHQL_WORKER: Cell<bool> = const { Cell::new(false) };
+    static STAGE: Cell<Stage> = const { Cell::new(Stage::Detached) };
 }
 
-struct GraphqlWorker(bool);
-impl GraphqlWorker {
-    fn enter() -> Self {
-        Self(GRAPHQL_WORKER.replace(true))
+struct StageScope(Stage);
+impl StageScope {
+    fn enter(stage: Stage) -> Self {
+        Self(STAGE.replace(stage))
     }
 }
-impl Drop for GraphqlWorker {
+impl Drop for StageScope {
     fn drop(&mut self) {
-        GRAPHQL_WORKER.set(self.0);
+        STAGE.set(self.0);
     }
+}
+
+/// Suspend an operation until it leaves the I/O task. Take permits only after
+/// this, or sibling aliases would hold one each while waiting for the worker.
+async fn leave_io_task() {
+    std::future::poll_fn(|context| {
+        if STAGE.get() == Stage::Resident {
+            // Joined siblings are polled again only after a wake.
+            context.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await
 }
 
 async fn query_work<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> std::result::Result<T, tokio::task::JoinError> {
-    if GRAPHQL_WORKER.get() {
+    leave_io_task().await;
+    if STAGE.get() == Stage::Worker {
         Ok(work())
     } else {
         spawn_blocking(work).await
     }
 }
 
+/// Bound the parsing and validation done on an I/O task. Named fragments can
+/// repeat a selection many times and introspection can visit the whole schema.
+fn starts_on_io_task(request: &Request) -> bool {
+    let query = request.query.as_str();
+    query.len() <= MAX_IO_TASK_QUERY_BYTES
+        && query.match_indices("...").all(|(at, dots)| {
+            // Inline fragments appear once, where they are written.
+            let next = query[at + dots.len()..].trim_ascii_start();
+            next.starts_with('{') || next.starts_with("on ")
+        })
+        && query
+            .match_indices("__")
+            .all(|(at, _)| query[at..].starts_with("__typename"))
+}
+
 const MAX_HTTP_BYTES: usize = 16 * 1024;
+const MAX_IO_TASK_QUERY_BYTES: usize = 1024;
 const MAX_HTTP_REQUESTS: usize = 8;
 const MAX_LOOKUPS: usize = 8;
 const MAX_RECORDS: usize = 8;
@@ -587,19 +628,35 @@ impl Lookup {
         control: Option<crate::storage::QueryControl>,
         work: impl FnOnce(&Store) -> Result<T> + Send + 'static,
     ) -> async_graphql::Result<T> {
+        leave_io_task().await;
+        self.run_from(false, view, control, work).await
+    }
+
+    /// `resident` promises that `work` neither reads the database nor blocks.
+    async fn run_from<T: Send + 'static>(
+        &self,
+        resident: bool,
+        view: QueryView,
+        control: Option<crate::storage::QueryControl>,
+        work: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> async_graphql::Result<T> {
         let permit = Arc::clone(&self.slots)
             .try_acquire_owned()
             .map_err(|_| query_error(QueryFailure::Capacity, "Too many concurrent lookups."))?;
         let store = Arc::clone(&self.store);
         let control =
             control.unwrap_or_else(|| crate::storage::QueryControl::new(Duration::from_secs(30)));
-        query_work(move || {
+        let work = move || {
             let _permit = permit;
             // Keep the same MVCC snapshot through nested store reads, including
             // when an HTTP deadline drops the future before its worker exits.
             view.run(|| control.run(|| work(&store)))
-        })
-        .await
+        };
+        if resident {
+            Ok(work())
+        } else {
+            query_work(work).await
+        }
         .context("GraphQL lookup worker failed")
         .and_then(|result| result)
         .map_err(|error| {
@@ -1071,13 +1128,39 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     } else {
         references::copies(&ctx)
     };
+    let view = ctx.data::<QueryView>()?.clone();
+    let classes = classes.unwrap_or_default();
+    // Everything else the closure below does for these rows is in memory:
+    // no timestamps, journal, inverse index or visibility policy.
+    let resident = if STAGE.get() == Stage::Resident
+        && filters.is_empty()
+        && !extended
+        && !updated
+        && journal.is_none()
+    {
+        lookup.store.resident_objects(
+            &view,
+            keys.as_deref().unwrap_or_default(),
+            &sources,
+            &classes,
+            limit,
+            fields,
+        )
+    } else {
+        None
+    };
+    if resident.is_none() {
+        leave_io_task().await;
+    }
     let (records, histories) = lookup
-        .run(
-            ctx.data::<QueryView>()?.clone(),
+        .run_from(
+            resident.is_some(),
+            view,
             ctx.data_opt::<crate::storage::QueryControl>().cloned(),
             move |store| {
-                let classes = classes.unwrap_or_default();
-                let records = if extended {
+                let records = if let Some(records) = resident {
+                    records
+                } else if extended {
                     store.graphql_objects(
                         keys.as_deref(),
                         &sources,
@@ -1246,15 +1329,25 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .get(&std::any::TypeId::of::<Lookup>())
             .and_then(|value| value.downcast_ref::<Lookup>())
             .unwrap_or_else(|| ctx.data_unchecked::<Lookup>());
-        let store = lookup.store.clone();
-        let view = query_work(move || store.public_query_view())
-            .await
-            .context("GraphQL snapshot worker failed")
-            .and_then(|result| result)
-            .map_err(|error| {
-                tracing::error!(%error, "GraphQL snapshot failed");
-                async_graphql::ServerError::new("Lookup failed.", None)
-            })?;
+        let resident = if STAGE.get() == Stage::Resident {
+            lookup.store.resident_query_view()
+        } else {
+            None
+        };
+        let view = match resident {
+            Some(view) => view,
+            None => {
+                let store = lookup.store.clone();
+                query_work(move || store.public_query_view())
+                    .await
+                    .context("GraphQL snapshot worker failed")
+                    .and_then(|result| result)
+                    .map_err(|error| {
+                        tracing::error!(%error, "GraphQL snapshot failed");
+                        async_graphql::ServerError::new("Lookup failed.", None)
+                    })?
+            }
+        };
         next.run(ctx, request.data(self.0.clone()).data(view)).await
     }
 
@@ -2218,18 +2311,37 @@ async fn execute(
     access: Option<Extension<journal::Access>>,
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
+    let resident = starts_on_io_task(&request);
+    // The request extension already owns a fresh result budget.
+    let request = if let Some(Extension(access)) = access {
+        request.data(access)
+    } else {
+        request
+    }
+    .data(control);
+    // Encode in the same place as execution. A large JSON response comes from
+    // a lookup that already moved to the worker and never stalls an I/O task.
+    let mut operation = Box::pin(async move { graphql_response(schema.execute(request).await) });
+    if resident {
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _stage = StageScope::enter(Stage::Resident);
+            // Suspending is the only signal needed, so drop its wakes.
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            operation.as_mut().poll(&mut context)
+        }));
+        match first {
+            Ok(Poll::Ready(response)) => return response,
+            Ok(Poll::Pending) => {}
+            Err(_) => {
+                tracing::error!("GraphQL operation panicked");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    }
     let runtime = tokio::runtime::Handle::current();
     match spawn_blocking(move || {
-        let _worker = GraphqlWorker::enter();
-        // The request extension already owns a fresh result budget. Encode on
-        // this same worker so a large JSON response never stalls an I/O task.
-        let request = if let Some(Extension(access)) = access {
-            request.data(access)
-        } else {
-            request
-        };
-        let response = runtime.block_on(schema.execute(request.data(control)));
-        graphql_response(response)
+        let _stage = StageScope::enter(Stage::Worker);
+        runtime.block_on(operation)
     })
     .await
     {
@@ -2388,23 +2500,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graphql_worker_scope_restores_nested_and_unwound_state() {
-        assert!(!GRAPHQL_WORKER.get());
+    fn stage_scope_restores_nested_and_unwound_state() {
+        assert_eq!(STAGE.get(), Stage::Detached);
         {
-            let _outer = GraphqlWorker::enter();
-            assert!(GRAPHQL_WORKER.get());
+            let _outer = StageScope::enter(Stage::Resident);
+            assert_eq!(STAGE.get(), Stage::Resident);
             {
-                let _inner = GraphqlWorker::enter();
-                assert!(GRAPHQL_WORKER.get());
+                let _inner = StageScope::enter(Stage::Worker);
+                assert_eq!(STAGE.get(), Stage::Worker);
             }
-            assert!(GRAPHQL_WORKER.get());
+            assert_eq!(STAGE.get(), Stage::Resident);
         }
-        assert!(!GRAPHQL_WORKER.get());
+        assert_eq!(STAGE.get(), Stage::Detached);
         let _ = std::panic::catch_unwind(|| {
-            let _worker = GraphqlWorker::enter();
+            let _stage = StageScope::enter(Stage::Worker);
             panic!("synthetic worker panic");
         });
-        assert!(!GRAPHQL_WORKER.get());
+        assert_eq!(STAGE.get(), Stage::Detached);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2440,7 +2552,193 @@ mod tests {
                 serde_json::to_value(ordinary)?
             );
         }
-        assert!(!GRAPHQL_WORKER.get());
+        assert_eq!(STAGE.get(), Stage::Detached);
+        Ok(())
+    }
+
+    #[test]
+    fn only_small_plain_queries_start_on_an_io_task() {
+        let starts = |query: &str| starts_on_io_task(&Request::new(query));
+        let exact = r#"{rpslObjects(rpslPk:["AS64496"]){__typename rpslPk}}"#;
+        assert!(starts(exact));
+        assert!(starts(&format!("{exact:1024}")));
+        assert!(starts(
+            "{rpslObjects{__typename ... on RPSLRoute{origin} ...{source}}}"
+        ));
+        assert!(!starts(&format!("{exact:1025}")));
+        for query in [
+            "{__schema{queryType{name}}}",
+            "{__type(name:\"Query\"){name}}",
+            "{...a} fragment a on Query{__typename}",
+            "{... once} fragment once on Query{__typename}",
+        ] {
+            assert!(!starts(query), "{query}");
+        }
+    }
+
+    async fn http(schema: &Schema, query: &str) -> Result<(StatusCode, JsonValue)> {
+        let response = execute(
+            State(schema.clone()),
+            Extension(crate::storage::QueryControl::new(Duration::from_secs(20))),
+            None,
+            Json(Request::new(query)),
+        )
+        .await
+        .into_response();
+        assert_eq!(STAGE.get(), Stage::Detached);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        Ok((status, serde_json::from_slice(&body).unwrap_or_default()))
+    }
+
+    fn compact_schema() -> Result<(tempfile::TempDir, Arc<Store>, Schema)> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open_compact(
+            &directory.path().join("registry.redb"),
+        )?);
+        store.replace_source("TEST", numbered("GEN-0"))?;
+        let schema = make_schema(store.clone(), vec!["TEST".into()], HashSet::new())?;
+        Ok((directory, store, schema))
+    }
+
+    fn numbered(name: &str) -> Vec<Result<Object>> {
+        (64496..64512)
+            .map(|asn| {
+                let text = format!("aut-num: AS{asn}\nas-name: {name}\nsource: TEST\n");
+                crate::rpsl::parse(&text).map_err(anyhow::Error::msg)
+            })
+            .collect()
+    }
+
+    const EXACT_TEXT: &str =
+        r#"{rpslObjects(rpslPk:["AS64496"],objectClass:["aut-num"]){rpslPk objectText}}"#;
+
+    #[test]
+    fn resident_lookups_need_no_blocking_worker_and_follow_commits() -> Result<()> {
+        let (_directory, store, schema) = compact_schema()?;
+        // The only blocking thread is under this test's control.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            for name in ["GEN-0", "GEN-1"] {
+                if name == "GEN-1" {
+                    store.replace_source("TEST", numbered(name))?;
+                    // A commit drops the shared snapshot until a worker reads.
+                    assert!(store.resident_query_view().is_none());
+                }
+                let (_, cold) = http(&schema, EXACT_TEXT).await?;
+                let text = cold["data"]["rpslObjects"][0]["objectText"].as_str();
+                assert!(text.context("missing object")?.contains(name));
+                let view = store.public_query_view()?;
+                let _page = view.pin_exact_for_test(("TEST", "aut-num", "AS64496"))?;
+                let (release, hold) = std::sync::mpsc::channel::<()>();
+                let (entered, ready) = oneshot::channel();
+                let busy = spawn_blocking(move || {
+                    let _ = entered.send(());
+                    let _ = hold.recv();
+                });
+                ready.await?;
+                let wait = Duration::from_secs(10);
+                let warm = tokio::time::timeout(wait, http(&schema, EXACT_TEXT)).await??;
+                assert_eq!(warm, (StatusCode::OK, cold));
+                // A miss proves nothing in memory and must wait for the worker.
+                let missing =
+                    r#"{rpslObjects(rpslPk:["AS64999"],objectClass:["aut-num"]){rpslPk}}"#;
+                let mut miss = std::pin::pin!(http(&schema, missing));
+                let wait = Duration::from_millis(100);
+                assert!(tokio::time::timeout(wait, &mut miss).await.is_err());
+                release.send(())?;
+                assert_eq!(miss.await?.1, json!({"data":{"rpslObjects":[]}}));
+                busy.await?;
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aliases_that_leave_the_io_task_match_direct_execution() -> Result<()> {
+        let (_directory, store, schema) = compact_schema()?;
+        let warm = r#"rpslObjects(rpslPk:["AS64496","as64497","AS64496"],objectClass:["aut-num"]){rpslPk ... on RPSLAutNum{asName}}"#;
+        // More siblings than lookup permits: none may hold one while suspended.
+        let cold: String = (0..MAX_LOOKUPS + 2)
+            .map(|i| format!("c{i}:databaseStatus{{source}} "))
+            .collect();
+        let queries = [
+            format!("{{{warm}}}"),
+            format!("{{a:{warm} b:rpslObjects(rpslPk:[\"AS64496\"]){{source}} {warm}}}"),
+            format!("{{{cold}}}"),
+            "{rpslObjects(rpslPk:[\"AS64496\"],objectClass:[\"aut-num\"]){nope}}".into(),
+            "{malformed".into(),
+        ];
+        for query in &queries {
+            let direct = serde_json::to_value(schema.execute(query.as_str()).await)?;
+            let view = store.public_query_view()?;
+            view.run(|| store.first("aut-num", "AS64496", &["TEST".into()]))?;
+            let _page = view.pin_exact_for_test(("TEST", "aut-num", "AS64496"))?;
+            let expected = !query.contains("nope") && !query.contains("malformed");
+            assert_eq!(direct["errors"].is_null(), expected, "{direct}");
+            assert_eq!(http(&schema, query).await?, (StatusCode::OK, direct));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_never_mix_generations() -> Result<()> {
+        let (_directory, store, schema) = compact_schema()?;
+        let query = r#"{a:rpslObjects(rpslPk:["AS64496"],objectClass:["aut-num"]){... on RPSLAutNum{asName}}
+            b:rpslObjects(rpslPk:["AS64511"],objectClass:["aut-num"]){... on RPSLAutNum{asName}}}"#;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (schema, stop) = (schema.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let mut last = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        let (_, reply) = http(&schema, query).await?;
+                        let [a, b] = ["a", "b"].map(|alias| &reply["data"][alias][0]["asName"]);
+                        assert_eq!(a, b);
+                        let number = a.as_str().context("missing name")?;
+                        let number = number.trim_start_matches("GEN-").parse::<u32>()?;
+                        // A finished commit is visible to every later request.
+                        assert!(number >= last);
+                        last = number;
+                    }
+                    Ok::<_, anyhow::Error>(last)
+                })
+            })
+            .collect();
+        spawn_blocking(move || -> Result<()> {
+            for generation in 1..=20 {
+                store.replace_source("TEST", numbered(&format!("GEN-{generation}")))?;
+            }
+            Ok(())
+        })
+        .await??;
+        let (_, reply) = http(&schema, query).await?;
+        assert_eq!(reply["data"]["a"][0]["asName"], "GEN-20");
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_on_an_io_task_is_an_internal_error() -> Result<()> {
+        let field = Field::new("fail", TypeRef::named(TypeRef::INT), |_| {
+            FieldFuture::new(async {
+                assert_ne!(STAGE.get(), Stage::Resident, "synthetic resolver panic");
+                Ok(None::<FieldValue<'_>>)
+            })
+        });
+        let schema = Schema::build("Query", None, None)
+            .register(GraphqlObject::new("Query").field(field))
+            .finish()?;
+        let (status, _) = http(&schema, "{fail}").await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use super::{Identity, QueryView, Store, compact::tables::Guard, policy};
+use super::{ExactFields, Identity, QueryView, Store, compact::tables::Guard, policy};
 use anyhow::{Context, Result};
 
 impl QueryView {
@@ -106,5 +106,80 @@ fn cached_exact_defers_large_records_and_route_annotations() -> Result<()> {
         let _guard = view.pin_exact_for_test(("TEST", class, key))?;
         assert_eq!(store.try_cached_first(class, key, &sources), None);
     }
+    Ok(())
+}
+
+#[test]
+fn resident_rows_match_the_worker_for_their_own_view() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open_compact(&dir.path().join("registry.redb"))?;
+    let record = |asn: u32, size: usize| {
+        crate::rpsl::parse(&format!(
+            "aut-num: AS{asn}\n{}source: TEST\n",
+            "remarks: a repeated attribute\n".repeat(size)
+        ))
+        .map_err(anyhow::Error::msg)
+    };
+    let records = || (64496..64504).map(|asn| record(asn, 100));
+    store.replace_source("TEST", records())?;
+    assert!(store.resident_query_view().is_none());
+    let old = store.public_query_view()?;
+    let names = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+    let (sources, classes) = (names(&["TEST"]), names(&["aut-num"]));
+    let resident = |view: &QueryView, keys: &[&str], limit, fields| {
+        store.resident_objects(view, &names(keys), &sources, &classes, limit, fields)
+    };
+    let worker = |view: &QueryView, keys: &[&str], limit, fields| {
+        view.run(|| store.exact_object_fields(&names(keys), &sources, &classes, limit, fields))
+    };
+    let keys = ["as64497", "AS64496", "AS64497", "AS64499"];
+    assert!(resident(&old, &keys, 8, ExactFields::Complete).is_none());
+    worker(&old, &keys, 8, ExactFields::Complete)?;
+    let _page = old.pin_exact_for_test(("TEST", "aut-num", "AS64496"))?;
+    for fields in [ExactFields::Complete, ExactFields::Identity] {
+        for limit in [1, 2, 8] {
+            assert_eq!(
+                resident(&old, &keys, limit, fields),
+                Some(worker(&old, &keys, limit, fields)?)
+            );
+        }
+    }
+    // One unknown key, or more text than an I/O task may copy, is not partial.
+    assert!(resident(&old, &["AS64496", "AS1"], 8, ExactFields::Identity).is_none());
+    let all: Vec<_> = (64496..64504).map(|asn| format!("AS{asn}")).collect();
+    let all: Vec<_> = all.iter().map(String::as_str).collect();
+    assert!(resident(&old, &all, 8, ExactFields::Complete).is_none());
+    for (sources, classes) in [
+        (names(&["TEST", "OTHER"]), classes.clone()),
+        (sources.clone(), names(&["aut-num", "as-set"])),
+        (sources.clone(), Vec::new()),
+    ] {
+        let keys = names(&["AS64496"]);
+        let rows =
+            store.resident_objects(&old, &keys, &sources, &classes, 8, ExactFields::Identity);
+        assert!(rows.is_none());
+    }
+    // A commit leaves the old view answering for itself only.
+    let before = resident(&old, &["AS64496"], 8, ExactFields::Complete);
+    store.replace_source("TEST", (64496..64504).map(|asn| record(asn, 1)))?;
+    assert!(store.resident_query_view().is_none());
+    let new = store.public_query_view()?;
+    assert!(resident(&new, &["AS64496"], 8, ExactFields::Complete).is_none());
+    let after = worker(&new, &["AS64496"], 8, ExactFields::Complete)?;
+    let _new_page = new.pin_exact_for_test(("TEST", "aut-num", "AS64496"))?;
+    assert_eq!(
+        resident(&new, &["AS64496"], 8, ExactFields::Complete).as_ref(),
+        Some(&after)
+    );
+    assert_eq!(
+        resident(&old, &["AS64496"], 8, ExactFields::Complete),
+        before
+    );
+    assert_ne!(before, Some(after));
+    let filtered = store.with_rpki_filter(true);
+    let (keys, fields) = (names(&["AS64496"]), ExactFields::Identity);
+    assert!(filtered.resident_query_view().is_none());
+    let rows = filtered.resident_objects(&new, &keys, &sources, &classes, 8, fields);
+    assert!(rows.is_none());
     Ok(())
 }
