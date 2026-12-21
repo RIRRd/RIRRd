@@ -14,7 +14,7 @@
 - Large WHOIS replies are no longer cut off after `io_timeout_seconds` while the client keeps reading at 64 KiB per second or more on average. Set `whois.min_write_bytes_per_second` to change this rate.
 - Persistent WHOIS sessions serve 1,000,000 lines by default instead of 1,024 and end with an explicit error. Set `whois.max_session_queries` to change this.
 - A WHOIS query that exceeds its deadline always receives `Query timed out` before the connection closes. These timeouts are no longer logged as errors.
-- A `-T` class filter applies only to its own line.
+- A `-T` class filter applies only to its own line, as in later IRRd development. This deliberately differs from IRRd 4.5.4, where a line with only `-T` filters the next query.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
 

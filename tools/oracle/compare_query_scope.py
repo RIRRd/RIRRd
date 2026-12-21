@@ -44,6 +44,22 @@ def tcp(address, sources, query, exclude=None):
     return frame(bytes(raw[len(expected):]))
 
 
+def ripe_session(address, lines):
+    """Return each RIPE reply on one -k connection; two empty lines end a reply."""
+    with socket.create_connection(address, timeout=10) as connection:
+        connection.settimeout(10)
+        connection.sendall(('\n'.join([*lines, '!q'])+'\n').encode())
+        raw = bytearray()
+        while chunk := connection.recv(8192):
+            raw.extend(chunk)
+            if len(raw) > LIMIT:
+                raise ValueError('Oracle reply exceeds fixture response limit')
+    replies = bytes(raw).split(b'\n\n\n')
+    if len(replies) != len(lines)+1 or replies.pop():
+        raise ValueError('Unexpected RIPE framing: '+repr(raw))
+    return replies
+
+
 def http(base, path, document=None):
     data = json.dumps(document if isinstance(document, dict) else {'query': document}).encode() if document else None
     request = Request(base.rstrip('/')+path, data=data,
@@ -224,6 +240,16 @@ def main():
         checked['documented_input_bound_differences'] += 1
         differences.append({'query': document, 'scope': 'RIRRd rejects out-of-bounds input accepted by upstream',
                             'reference_data': reference['data']})
+
+    # IRRd 4.5.4 keeps a flags-only -T for the next query; RIRRd follows #1145.
+    lines = ['-k -s '+SOURCES[0]+' -T inetnum', '192.0.2.0/24']
+    classes = [sorted(row.split(':', 1)[0] for row in object_text(ripe_session(address, lines)[1]))
+               for address in [args.reference_tcp, args.candidate_tcp]]
+    if classes != [['inetnum'], ['inetnum', 'route']]:
+        raise AssertionError(('Flags-only -T behavior changed', classes))
+    checked['documented_class_filter_differences'] += 1
+    differences.append({'query': lines, 'scope': 'A flags-only -T filters the next query only in IRRd 4.5.4',
+                        'reference_classes': classes[0], 'candidate_classes': classes[1]})
 
     report = {
         'oracle': pin.LABEL,

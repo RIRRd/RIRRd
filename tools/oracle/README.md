@@ -186,7 +186,8 @@ The [source comparison contract](../../docs/compatibility/QUERY_SOURCE_PARITY.md
 records the original 325 assertions, fixture hashes, formatting allowances and
 known differences. The current corpus adds 40 HTTP checks for bare IPv4 and
 IPv6 addresses, CIDRs and `-T` filters across the four source selections. Two
-of the 365 assertions check RIRRd's stricter input bounds. CI uploads the JSON
+of the 365 assertions check RIRRd's stricter input bounds. A later check asserts that
+a line with only `-T` filters the next query in IRRd 4.5.4 but not in RIRRd. CI uploads the JSON
 report. This corpus covers source selection and query results. Large queries
 have separate tests.
 

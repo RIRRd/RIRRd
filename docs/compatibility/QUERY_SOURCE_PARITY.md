@@ -156,6 +156,9 @@ database and configuration in CI.
 - Malformed queries compare rejection behavior and HTTP status, not error prose.
   RIRRd rejects GraphQL ASN `4294967296` and negative recursion depth; the pinned
   upstream accepts them. These two cases are asserted and reported as differences.
+- On a persistent connection, a line with only `-T <class>` filters the next query
+  in IRRd 4.5.4. RIRRd applies the filter only to its own line, following upstream
+  change #1145. The comparison asserts both answers and reports the difference.
 - The extended large-query corpus records invalid GraphQL scalar child selections
   separately: upstream returns HTTP 400, while RIRRd returns HTTP 200 with GraphQL
   errors. Both reject the request with no data. Shared directive cases use Boolean
