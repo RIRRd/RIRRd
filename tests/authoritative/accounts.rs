@@ -124,6 +124,7 @@ fn registry(path: &Path) -> PathBuf {
     config
 }
 
+#[track_caller]
 fn token_submit(address: SocketAddr, token: &str, objects: &[&str], delete: bool, result: &str) {
     let body = json!({"objects":objects.iter().map(|o|json!({"object_text":o})).collect::<Vec<_>>(),"api_keys":[token]});
     let report = http(
@@ -133,7 +134,11 @@ fn token_submit(address: SocketAddr, token: &str, objects: &[&str], delete: bool
         body,
     );
     assert!(!report.to_string().contains(token));
-    assert_eq!(report["summary"][result], objects.len(), "{report}");
+    assert_eq!(
+        report["summary"][result],
+        objects.len(),
+        "{result}: {report}"
+    );
 }
 
 fn now() -> u64 {
@@ -186,7 +191,11 @@ fn authoritative_operator_bootstrap_and_rotation_invalidate_same_text_account_li
             for secret in [password, token, "BCRYPT-PW", "$2"] {
                 assert!(!report.to_string().contains(secret));
             }
-            assert_eq!(report["summary"][result], objects.len(), "{report}");
+            assert_eq!(
+                report["summary"][result],
+                objects.len(),
+                "{result}: {report}"
+            );
         };
         // No preexisting record in OTHER. The mutually referencing owner
         // and contact must enter in one transaction, in either input order.
@@ -436,6 +445,9 @@ fn exercise_account_invalidation(convert: bool) {
             .unwrap();
         fs2::FileExt::try_lock_exclusive(&lock).unwrap();
         token_submit(address, &token, &[CONTACT], false, "failed");
+        // A concurrent process spawn can briefly inherit a descriptor until
+        // exec. Release this test's lock before asking the server to write.
+        fs2::FileExt::unlock(&lock).unwrap();
         drop(lock);
         token_submit(address, &token, &[CONTACT], false, "successful_create");
     }
