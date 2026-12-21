@@ -149,6 +149,53 @@ fn expiry_reindexes_both_families_and_preserves_evidence() -> Result<()> {
 }
 
 #[test]
+fn status_checks_specifics_first_and_agrees_with_ordered_evidence() -> Result<()> {
+    for (broad, middle, exact, child, max, outside) in [
+        (
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "10.1.2.0/24",
+            "10.1.2.0/25",
+            24,
+            "11.0.0.0/8",
+        ),
+        (
+            "2001:db8::/32",
+            "2001:db8:100::/40",
+            "2001:db8:123::/48",
+            "2001:db8:123::/49",
+            48,
+            "2001:db9::/32",
+        ),
+    ] {
+        let roas = [(broad, 64496), (middle, 0), (exact, 64497)]
+            .map(|(prefix, asn)| json!({"prefix":prefix,"maxLength":max,"asn":asn,"ta":"test"}));
+        let bytes = serde_json::to_vec(&json!({"metadata":{"generated":1},"roas":roas}))?;
+        let view = Snapshot::build(load_export(&bytes, None, 1)?, 300)?;
+        for (key, asn, state, reason, visited, total) in [
+            (exact, 64497, "valid", "authorized", 1, 3),
+            (exact, 64496, "valid", "authorized", 3, 3),
+            (exact, 0, "invalid", "invalid_asn", 3, 3),
+            (middle, 64497, "invalid", "invalid_asn", 2, 2),
+            (child, 64497, "invalid", "invalid_length", 3, 3),
+            (outside, 64497, "not_found", "no_covering_roa", 0, 0),
+        ] {
+            let p = Prefix::parse(key).unwrap();
+            let mut evidence = Vec::new();
+            let full = view.evaluate(p, asn, Some(&mut evidence));
+            assert_eq!(full, (state, reason, total));
+            assert_eq!(view.evaluate(p, asn, None), (state, reason, visited));
+            let order: Vec<_> = evidence
+                .iter()
+                .map(|row| row["prefix"].as_str().unwrap())
+                .collect();
+            assert_eq!(order, [broad, middle, exact][..total]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn escaped_strings_share_names_and_bad_tail_fails() -> Result<()> {
     let bytes = br#"{"metadata":{"generated":1},"roas":[
       {"prefix":"::\/0","ta":"t\u0061","asn":"AS0","maxLength":128},
