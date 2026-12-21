@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.99.1-bookworm AS build
+FROM docker.io/library/rust:1.99.1-bookworm@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b AS build
 WORKDIR /build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake python3 \
@@ -13,7 +13,7 @@ COPY tools/release/license-notices.py ./tools/release/
 RUN cargo build --locked --release \
     && python3 tools/release/license-notices.py --target "$(rustc -vV | sed -n 's/^host: //p')" --output /build/THIRD_PARTY_LICENSES.txt
 
-FROM docker.io/library/debian:12.15-slim
+FROM docker.io/library/debian:12.15-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates rsync \
     && rm -rf /var/lib/apt/lists/* \

@@ -21,7 +21,7 @@ For real data, set the ordered source names in `deploy/irrd.toml` and mount each
 
 `docker compose -f deploy/compose.yaml stop` sends SIGTERM and allows up to 30 seconds for shutdown. The named volume persists across container replacement. The health check sends WHOIS `!v` and validates the reply framing. Use the offline `database verify` command to check index consistency.
 
-The build uses the official Rust `1.99.1-bookworm` and Debian `12.15-slim` tags. Build with the checked-in Cargo lockfile. [Rust image](https://hub.docker.com/_/rust) · [Debian image](https://hub.docker.com/_/debian)
+The build uses the official Rust `1.99.1-bookworm` and Debian `12.15-slim` images at the same digests as the [native package workflow](../.github/workflows/native-packages.yml). Update the tag and digest together in both files. Build with the checked-in Cargo lockfile. [Rust image](https://hub.docker.com/_/rust) · [Debian image](https://hub.docker.com/_/debian)
 
 ## Native Linux with systemd
 
@@ -52,4 +52,4 @@ Use `journalctl -u rust-irrd.service` to inspect service logs. If you enable Gra
 
 ## Validation status
 
-`docker compose -f deploy/compose.yaml config --quiet` and the daemon's `config check` passed on the Windows development host. The configured Docker Desktop Linux engine pipe was unavailable. Image build, container startup, volume permissions, health checks, signal handling and native systemd startup need runtime validation on a Linux or Docker-enabled host.
+The [deployment smoke workflow](../.github/workflows/deployment-smoke.yml) builds the image on a hosted Linux runner, imports the example snapshot, waits for the Compose health check, sends a WHOIS query, stops the service and runs `database verify`. The [native package workflow](../.github/workflows/native-packages.yml) starts the packaged copy of this unit under systemd on Ubuntu 24.04 x86-64 and ARM64. Neither workflow covers the manual `/usr/local/bin` installation above, production-size data or the RPKI collector under the unit's sandbox. Check those on your own host before relying on them.
