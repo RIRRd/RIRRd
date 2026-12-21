@@ -802,12 +802,14 @@ fn main() -> Result<()> {
             command: DatabaseCommand::Compact { yes },
         } => {
             ensure!(yes, "database compact requires --yes");
+            let before = fs::metadata(&config.database)?.len();
             let mut store = Store::open_for_service_with_cache(
                 &config.database,
                 config.database_cache_bytes(),
             )?;
-            let before = fs::metadata(&config.database)?.len();
             let compacted = store.compact()?;
+            // Closing redb can write allocator state and resize the file.
+            drop(store);
             let after = fs::metadata(&config.database)?.len();
             println!(
                 "{}",
@@ -872,23 +874,14 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             // Publish the first compact import only after the transaction commits.
-            // Reopening the staging path requires a shareable handle on Windows.
             let stage = if compact && !config.database.try_exists()? {
                 backup::require_absent(&config.database)?;
-                let directory = config
-                    .database
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                Some(
-                    tempfile::NamedTempFile::new_in(directory)
-                        .context("creating compact registry staging file")?,
-                )
+                Some(backup::stage_for(&config.database)?)
             } else {
                 None
             };
             let store = if let Some(file) = &stage {
-                Store::open_compact_with_cache(file.path(), config.database_cache_bytes())?
+                Store::create_compact(file.as_file().try_clone()?, config.database_cache_bytes())?
             } else if compact || repair_nrtm3_serial.is_some() {
                 let store = Store::open_existing_with_cache(
                     &config.database,

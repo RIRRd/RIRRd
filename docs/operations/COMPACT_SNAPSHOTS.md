@@ -101,6 +101,27 @@ apparent length separately since redb reserves room for future writes.
 See the [benchmark instructions](../../tools/bench/README.md) and
 [small-host guide](SMALL_HOSTS.md).
 
+## File size and upgrades
+
+New writable compact files use 256 MiB allocation regions. Each region grows
+as needed. Smaller allocator maps reduce the overhead of a small registry.
+The database still reserves some free pages and can temporarily grow during
+a transaction. Measure the closed file after a clean shutdown. The
+`database compact --yes` report includes the final allocator write on close.
+
+Existing writable files keep their original region size. To change it, use
+`database repack --file /path/to/new.redb` on a closed copy. The command
+verifies the rebuilt file, including a comparison of the logical contents.
+Check source serials and the matching account files before a cutover.
+Repacking copies all data and requires free space for a second file.
+
+The initial file is a compressed empty redb database with no application
+tables. The offline [generator](../../tools/storage/generate_empty_layout.py)
+uses the pinned redb version to set the region size and checks the exact
+uncompressed digest. Run it on Linux with the locked dependencies cached.
+Only the generator enables the region setter. Normal builds use the standard
+redb backend, locking, transactions and recovery.
+
 ## Serve a read-only image
 
 Use a fresh database path in a configuration with only one static source.

@@ -66,29 +66,64 @@ pub(super) fn detected(read: &ReadTransaction) -> Result<bool> {
 fn writable(write: &WriteTransaction) -> Result<bool> {
     Ok(write.list_tables()?.any(|t| t.name() == FORMAT.name()))
 }
+// The empty image sets a 256 MiB allocation region instead of redb's
+// multi-GiB default. This bounds the space for each allocator map. All
+// subsequent growth and recovery use the ordinary redb file backend.
+// See tools/storage/generate_empty_layout.py for the reproducible input.
+pub(super) fn empty_compact_database(file: std::fs::File, cache_bytes: usize) -> Result<Database> {
+    use redb::{StorageBackend, backends::FileBackend};
+    use std::io::Read;
+
+    // Lock the staging handle before checking its length. Never apply an
+    // image to a nonempty file or reopen a path between the check and write.
+    let backend = FileBackend::new(file)?;
+    ensure!(
+        backend.len()? == 0,
+        "compact creation requires an empty file"
+    );
+    const SIZE: usize = 217_088;
+    let mut image = Vec::with_capacity(SIZE);
+    flate2::read::GzDecoder::new(&include_bytes!("empty-layout.gz")[..])
+        .take(SIZE as u64 + 1)
+        .read_to_end(&mut image)?;
+    ensure!(
+        image.len() == SIZE,
+        "invalid compact database template length"
+    );
+    backend.set_len(SIZE as u64)?;
+    backend.write(0, &image)?;
+    backend.sync_data(false)?;
+    let db = Database::builder()
+        .set_cache_size(cache_bytes)
+        .create_with_backend(backend)?;
+    let read = db.begin_read()?;
+    ensure!(
+        read.list_tables()?.next().is_none() && read.list_multimap_tables()?.next().is_none(),
+        "compact database template is not empty"
+    );
+    Ok(db)
+}
+
 impl Store {
     pub fn is_compact(&self) -> bool {
         self.leaf
     }
+    #[cfg(test)]
     pub fn open_compact(path: &Path) -> Result<Self> {
-        Self::open_compact_with_cache(
-            path,
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Self::create_compact(
+            file,
             crate::config::DEFAULT_DATABASE_CACHE_MIB * 1024 * 1024,
         )
     }
-    pub fn open_compact_with_cache(path: &Path, cache_bytes: usize) -> Result<Self> {
-        ensure!(
-            !path.try_exists()? || path.metadata()?.len() == 0,
-            "compact creation requires an empty file"
-        );
-        let db = Database::builder()
-            .set_cache_size(cache_bytes)
-            .create(path)?;
+
+    pub fn create_compact(file: std::fs::File, cache_bytes: usize) -> Result<Self> {
+        let db = empty_compact_database(file, cache_bytes)?;
         let w = db.begin_write()?;
-        ensure!(
-            w.list_tables()?.next().is_none() && w.list_multimap_tables()?.next().is_none(),
-            "database already initialized"
-        );
         w.open_table(CLASS_COUNTS)?;
         w.open_table(SERIALS)?;
         w.open_table(MIRROR_FILTERS)?;
@@ -918,6 +953,34 @@ pub(super) fn verify(read: &ReadTransaction, cancel: Option<&AtomicBool>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_layout_is_pinned_and_never_overwrites_data() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut image = Vec::new();
+        flate2::read::GzDecoder::new(&include_bytes!("empty-layout.gz")[..])
+            .read_to_end(&mut image)?;
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&image)),
+            "1e210cfbb6d53c2bdaf39d488abb295890b76f0973ad24060ee6a7ceebf8099d"
+        );
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("layout.redb");
+        drop(Store::open_compact(&path)?);
+        let original = std::fs::read(&path)?;
+        assert!(original.len() < 1024 * 1024);
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        assert!(Store::create_compact(file, 1024 * 1024).is_err());
+        assert_eq!(std::fs::read(&path)?, original);
+        let reopened = Store::open_existing_with_cache(&path, 1024 * 1024)?;
+        assert!(reopened.is_compact());
+        assert_eq!(reopened.verify()?, 0);
+        Ok(())
+    }
 
     #[test]
     fn short_and_binary_fields_round_trip_and_reject_bad_prefixes() -> Result<()> {

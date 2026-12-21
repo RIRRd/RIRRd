@@ -1302,13 +1302,20 @@ TEST = ["127.0.0.1"]
             .status
             .success()
     );
+    let path = workspace.path().join("test.redb");
+    let before = fs::metadata(&path).unwrap().len();
     let compacted = successful(
         cli(&config)
             .args(["database", "compact", "--yes"])
             .output()
             .unwrap(),
     );
-    assert!(serde_json::from_slice::<Value>(&compacted).unwrap()["file_bytes_after"].is_u64());
+    let compacted: Value = serde_json::from_slice(&compacted).unwrap();
+    assert_eq!(compacted["file_bytes_before"], before);
+    assert_eq!(
+        compacted["file_bytes_after"],
+        fs::metadata(path).unwrap().len()
+    );
     assert_eq!(status(), 44);
 
     let (_server, address) = Server::start(&config);
