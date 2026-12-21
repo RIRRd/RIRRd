@@ -308,3 +308,27 @@ async fn protected_identities_scope_constraints_and_suspension_survive_override(
     assert_eq!(history(&owner)?, cycle);
     Ok(())
 }
+
+#[tokio::test]
+async fn override_delete_accepts_fetched_text_with_generated_attributes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = http(Arc::new(fixture(&dir.path().join("registry"))?))?;
+    let owner = maintainer(&bcrypt::hash("new maintainer password", 4)?);
+    let extra = CONTACT.replace("CT1-TEST", "CT2-TEST");
+    let route = "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: EXAMPLE-MNT\nsource: TEST\n";
+    let created = [owner.as_str(), CONTACT, extra.as_str(), route];
+    transaction(&state, &created, SECRET, false, "successful_create").await?;
+    // WHOIS output carries both generated lines; the delete must not trip on them.
+    let stamp = "last-modified: 2026-01-01T00:00:00Z\n";
+    let fetched = [
+        format!("{extra}{stamp}"),
+        format!("{route}{stamp}rpki-ov-state: not_found\n"),
+    ];
+    // Only a route has the generated RPKI attribute.
+    let unknown = format!("{extra}rpki-ov-state: not_found\n");
+    transaction(&state, &[&unknown], SECRET, true, "failed").await?;
+    let fetched = [fetched[0].as_str(), fetched[1].as_str()];
+    transaction(&state, &fetched, SECRET, true, "successful_delete").await?;
+    assert_eq!(state.store.verify()?, 2);
+    Ok(())
+}

@@ -1805,11 +1805,11 @@ impl Store {
                     (vec![change], Credentials::Signature(verified))
                 }
             };
-            // Signatures were verified over the submitted bytes above.
+            // Signatures were verified over the submitted bytes above. Deletes
+            // are stripped too: an operator delete is schema-validated.
             for change in &mut changes {
-                if let Change::Upsert(object) = change {
-                    crate::authoritative_validation::strip_generated(object);
-                }
+                let (Change::Upsert(object) | Change::Delete(object)) = change;
+                crate::authoritative_validation::strip_generated(object);
             }
             let deleted_identities: HashSet<_> = changes
                 .iter()

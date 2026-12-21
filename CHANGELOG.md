@@ -5,7 +5,7 @@
 ## Unreleased
 
 - GraphQL journal queries keep working after an operator override or a suspension on the same source. Suspension and reactivation entries report the origin `suspension`. [Journal access](docs/operations/GRAPHQL_JOURNAL.md)
-- Authoritative submissions drop a supplied `last-modified` line, and `rpki-ov-state` on routes, instead of rejecting the object. An object fetched from WHOIS can be edited and sent back.
+- Authoritative submissions drop a supplied `last-modified` line, and `rpki-ov-state` on routes, instead of rejecting the object. An object fetched from WHOIS can be edited and sent back, or deleted as fetched with the operator override.
 - HTTP submissions accept folded free text that begins with `delete:`, `api-key:` or `suspension:`. Continuations that begin with `password:` or `override:` are still refused.
 - `/v1/submit/` reports name every object with its primary key, a fixed error category and a create, modify or delete type, and return the public text of accepted objects. Unparsable objects and mixed sources get a report instead of HTTP 400. Batches stay atomic. [Report format](docs/operations/AUTHORITY.md#http-submission-reports)
 - Routes accept `inject`, `aggr-bndry`, `aggr-mtd`, `export-comps`, `components`, `geoidx` and `roa-uri` as opaque text. A test compares every class schema with the pinned IRRd attribute table.
