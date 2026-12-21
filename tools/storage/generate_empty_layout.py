@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = ROOT / "src" / "empty-layout.gz"
-EXPECTED = "1e210cfbb6d53c2bdaf39d488abb295890b76f0973ad24060ee6a7ceebf8099d"
+EXPECTED = "b3ae3219fb58a89ea5572977f30899c55539a20436199001a8e8b5a2f149bcde"
 
 # The region setter in redb 2.6 is only public in its test/fuzz configuration.
 # Isolate that build completely from the production binary and its Cargo target.
@@ -29,8 +29,12 @@ redb = "=2.6.3"
     let path = "empty";
     assert!(!std::path::Path::new(path).exists());
     drop(redb::Database::builder().set_region_size(256 << 20).create(path)?);
-    let mut db = redb::Database::open(path)?;
-    db.compact()?;
+    // Reopening lets redb release additional unused trailing pages.
+    // This is a one-time operation on the empty template only.
+    for _ in 0..2 {
+        let mut db = redb::Database::open(path)?;
+        db.compact()?;
+    }
     Ok(())
 }
 ''')

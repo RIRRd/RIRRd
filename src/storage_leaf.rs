@@ -4,11 +4,14 @@
 use super::*;
 use compact::{
     Run, checked_key, common, get_size, put_size,
-    tables::{Guard, Rows, seek},
+    tables::{Guard, Rows, Values, equal_range, seek},
     take,
 };
 use redb::{Key, Value};
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 use std::ops::{Bound, Range, RangeBounds};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 #[path = "storage_leaf_builder.rs"]
 pub(super) mod builder;
@@ -107,7 +110,7 @@ pub(super) fn empty_compact_database(file: std::fs::File, cache_bytes: usize) ->
         backend.len()? == 0,
         "compact creation requires an empty file"
     );
-    const SIZE: usize = 217_088;
+    const SIZE: usize = 204_800;
     let mut image = Vec::with_capacity(SIZE);
     flate2::read::GzDecoder::new(&include_bytes!("empty-layout.gz")[..])
         .take(SIZE as u64 + 1)
@@ -231,6 +234,11 @@ fn source_of(key: &[u8]) -> Result<&str> {
     );
     Ok(std::str::from_utf8(&key[..end])?)
 }
+// Compare the complete, terminated source field. A query may use a NUL
+// sentinel in an upper bound, so parse only the stored fence as a source.
+fn same_source(upper: &[u8], key: &[u8]) -> Result<bool> {
+    Ok(key.starts_with(&upper[..source_of(upper)?.len() + 2]))
+}
 fn limits(source: &str) -> (Vec<u8>, Vec<u8>) {
     let mut first = Vec::new();
     field(&mut first, source);
@@ -321,9 +329,9 @@ impl Encoder {
         pages: &mut Pages<'_>,
         kind: u8,
         compressor: &mut zstd::bulk::Compressor<'_>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         if self.count == 0 {
-            return Ok(());
+            return Ok(0);
         }
         let key = fence(kind, &self.last, &self.end_value);
         let mut payload = Vec::with_capacity(self.raw.len() / 3 + 32);
@@ -339,13 +347,33 @@ impl Encoder {
         self.end_value.clear();
         self.count = 0;
         self.bytes = 0;
-        Ok(())
+        // A redb leaf holding one variable-length pair uses a four-byte
+        // header and two four-byte offsets. This is only a sizing hint.
+        Ok(12 + key.len() + payload.len())
     }
+}
+
+// A block just over an allocation boundary can occupy twice as many
+// pages. Use the preceding block's compression ratio to aim a little
+// below a nearby power of two. Never split a record or change the wire
+// format. A single oversized row is a poor predictor for its neighbours.
+fn next_leaf_target(logical: usize, stored: usize) -> usize {
+    if logical == 0 || stored == 0 || logical > TARGET + TARGET / 4 {
+        return TARGET;
+    }
+    let scaled = (stored as u64 * TARGET as u64 / logical as u64).max(1);
+    let mut bucket = (scaled * 100 / 82).next_power_of_two().max(8192);
+    if bucket > 8192 && bucket * 10 > scaled * 18 {
+        bucket /= 2;
+    }
+    let goal = logical as u64 * bucket * 82 / 100 / stored as u64;
+    goal.clamp(72 << 10, 192 << 10) as usize
 }
 
 struct LeafSink<'a> {
     pages: Pages<'a>,
     kind: u8,
+    target: usize,
     encoder: Encoder,
     compressor: zstd::bulk::Compressor<'static>,
 }
@@ -354,24 +382,30 @@ impl<'a> LeafSink<'a> {
         Ok(Self {
             pages: write.open_table(def(kind))?,
             kind,
+            target: TARGET,
             encoder: Encoder::default(),
-            compressor: zstd::bulk::Compressor::new(5)?,
+            compressor: zstd::bulk::Compressor::new(4)?,
         })
     }
     fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.encoder.push(self.kind, key, value)?;
-        if self.encoder.bytes >= TARGET {
-            self.encoder
+        let logical = self.encoder.bytes;
+        if logical >= self.target {
+            let stored = self
+                .encoder
                 .flush(&mut self.pages, self.kind, &mut self.compressor)?;
+            self.target = next_leaf_target(logical, stored);
         }
         Ok(())
     }
     fn finish(mut self) -> Result<()> {
         self.encoder
-            .flush(&mut self.pages, self.kind, &mut self.compressor)
+            .flush(&mut self.pages, self.kind, &mut self.compressor)?;
+        Ok(())
     }
 }
-fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
+fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
+    ensure!(!LENGTHS || kind == TEXT, "lengths require the object table");
     let source = source_of(upper)?;
     let layout: &[usize] = match kind {
         TEXT | ORIGIN => &[0; 3],
@@ -390,7 +424,10 @@ fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
     let buf = zstd::bulk::decompress(data, len)?;
     ensure!(buf.len() == len, "short compact page");
     let mut raw = buf.as_slice();
-    let mut run = Run::default();
+    // Most rows share the source and class, which are not repeated in the
+    // raw stream. Cap allocation hints separately from the expansion limit.
+    let hint = if LENGTHS { n * 56 } else { len + n * 48 };
+    let mut run = Run::with_page_capacity(n.min(16_384), hint.min(TARGET + TARGET / 4));
     let mut key = Vec::new();
     let mut bytes = 0usize;
     let mut val = Vec::new();
@@ -407,7 +444,13 @@ fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
         } else {
             ensure!(val.is_empty(), "invalid compact unit");
         }
-        run.push(&key, &val)?;
+        if LENGTHS {
+            // Validate all text above, retaining just the aggregate budget
+            // charge. TEXT page ordering and fences use only the identity.
+            run.push(&key, &u32::as_bytes(&(val.len() as u32)))?;
+        } else {
+            run.push(&key, &val)?;
+        }
         if i > 0 {
             ensure!(
                 run.compare::<K>(i, multi(kind)).is_lt(),
@@ -422,46 +465,146 @@ fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
     Ok(run)
 }
 
-// Cache keys include the exact stored bytes. Transactions from different
-// files and old pinned readers can never observe a newer version of a row.
+// Reuse decoded pages across blocking workers. An eight-entry per-thread
+// cache thrashes even for a repeated lookup across 21 sources. The hash
+// selects a shard only. A hit requires the entire fence and stored bytes,
+// so old readers and unrelated databases cannot observe a different row.
+const SHARDS: usize = 4;
+const SHARD_BYTES: usize = (16 << 20) / SHARDS;
+const PAGE_BYTES: usize = 2 << 20;
 struct Cached {
     kind: u8,
-    upper: Vec<u8>,
-    data: Vec<u8>,
+    upper: Box<[u8]>,
+    data: Box<[u8]>,
     run: Arc<Run>,
 }
-thread_local! {
-    static CACHE:RefCell<std::collections::VecDeque<Cached>>=const{ RefCell::new(std::collections::VecDeque::new()) };
+impl Cached {
+    fn bytes(&self) -> usize {
+        self.run.memory()
+            + self.upper.len()
+            + self.data.len()
+            + size_of::<Self>()
+            + size_of::<Run>()
+    }
+}
+#[derive(Default)]
+struct Shard {
+    entries: VecDeque<Cached>,
+    bytes: usize,
+}
+impl Shard {
+    fn lookup(&mut self, kind: u8, upper: &[u8], data: &[u8]) -> Option<Arc<Run>> {
+        let i = self
+            .entries
+            .iter()
+            .position(|p| p.kind == kind && p.upper.as_ref() == upper && p.data.as_ref() == data)?;
+        if i != 0 {
+            let hit = self.entries.remove(i).unwrap();
+            self.entries.push_front(hit);
+        }
+        Some(self.entries[0].run.clone())
+    }
+    fn insert(&mut self, entry: Cached) -> Arc<Run> {
+        // A concurrent miss may already have filled the slot.
+        if let Some(hit) = self.lookup(entry.kind, &entry.upper, &entry.data) {
+            return hit;
+        }
+        let bytes = entry.bytes();
+        while self.bytes + bytes > SHARD_BYTES || self.entries.len() >= 128 {
+            self.bytes -= self.entries.pop_back().unwrap().bytes();
+        }
+        self.bytes += bytes;
+        self.entries.push_front(entry);
+        self.entries[0].run.clone()
+    }
 }
 fn page<K: Key>(kind: u8, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
-    CACHE.with_borrow_mut(|c| {
-        if let Some(i) = c
-            .iter()
-            .position(|p| p.kind == kind && p.upper == upper && p.data == data)
+    static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    static CACHE: LazyLock<[Mutex<Shard>; SHARDS]> = LazyLock::new(Default::default);
+    let i = HASH.hash_one((kind, upper)) as usize % SHARDS;
+    let lock = || CACHE[i].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = lock().lookup(kind, upper, data) {
+        return Ok(hit);
+    }
+    // Do not serialize zstd decompression or row validation behind a lock.
+    check_query_deadline()?;
+    let run = Arc::new(decode::<K, false>(kind, upper, data)?);
+    if run.memory() + upper.len() + data.len() > PAGE_BYTES {
+        return Ok(run);
+    }
+    let entry = Cached {
+        kind,
+        upper: upper.into(),
+        data: data.into(),
+        run,
+    };
+    Ok(lock().insert(entry))
+}
+
+// Only the owning immutable object table may reuse these projections.
+// One redb snapshot has a unique value per fence, so cache neither a copy
+// of the compressed page nor any visibility or RPKI decisions. The next
+// commit gets a fresh object reader, even if the fences have not changed.
+const LENGTH_BYTES: usize = 6 << 20;
+#[derive(Default)]
+struct LengthPages {
+    runs: std::collections::BTreeMap<Arc<[u8]>, Arc<Run>>,
+    order: VecDeque<Arc<[u8]>>,
+    bytes: usize,
+}
+impl LengthPages {
+    // A cached fence alone cannot prove a hit. An earlier, uncached
+    // page can contain some or all of the requested range. Only use the
+    // shortcut if *both* bounds fall within the validated page.
+    fn covering(cache: &Mutex<Self>, low: &[u8], high: &[u8]) -> Option<Arc<Run>> {
+        let first = fence(TEXT, low, &[]);
+        let run = {
+            let pages = cache.try_lock().ok()?;
+            let bounds = (Bound::Included(first.as_slice()), Bound::Unbounded);
+            pages.runs.range::<[u8], _>(bounds).next()?.1.clone()
+        };
+        if IdentityKey::compare(run.key(0), low).is_gt()
+            || IdentityKey::compare(run.key(run.len() - 1), high).is_lt()
         {
-            let hit = c.remove(i).unwrap();
-            let run = hit.run.clone();
-            c.push_front(hit);
-            return Ok(run);
+            return None;
+        }
+        Some(run)
+    }
+
+    fn get(cache: &Mutex<Self>, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
+        let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = lock().runs.get(upper) {
+            return Ok(hit.clone());
         }
         check_query_deadline()?;
-        let run = Arc::new(decode::<K>(kind, upper, data)?);
-        if run.memory() + upper.len() + data.len() <= 2 << 20 {
-            c.push_front(Cached {
-                kind,
-                upper: upper.to_vec(),
-                data: data.to_vec(),
-                run: run.clone(),
-            });
-            c.truncate(8);
+        let run = Arc::new(decode::<IdentityKey, true>(TEXT, upper, data)?);
+        let bytes = run.memory() + upper.len();
+        if bytes > PAGE_BYTES {
+            return Ok(run);
         }
+        let mut pages = lock();
+        if let Some(hit) = pages.runs.get(upper) {
+            return Ok(hit.clone());
+        }
+        // Hits never reorder the eviction queue.
+        while pages.bytes + bytes > LENGTH_BYTES || pages.runs.len() >= 1024 {
+            let key = pages.order.pop_front().unwrap();
+            let old = pages.runs.remove(&key).unwrap();
+            pages.bytes -= old.memory() + key.len();
+        }
+        let key: Arc<[u8]> = upper.into();
+        pages.bytes += bytes;
+        pages.order.push_back(key.clone());
+        pages.runs.insert(key, run.clone());
         Ok(run)
-    })
+    }
 }
+
 type Physical<'a> = redb::Range<'a, Bytes, Bytes>;
 type Slice = (Arc<Run>, Range<usize>);
 pub(crate) struct Cursor<'a> {
     pages: Physical<'a>,
+    lengths: Option<&'a Mutex<LengthPages>>,
     kind: u8,
     start: Option<(Vec<u8>, bool)>,
     end: Option<(Vec<u8>, bool)>,
@@ -519,7 +662,12 @@ impl Cursor<'_> {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e.into())),
             };
-            let run = match page::<K>(self.kind, upper.value(), data.value()) {
+            let decoded = if let Some(cache) = self.lengths {
+                LengthPages::get(cache, upper.value(), data.value())
+            } else {
+                page::<K>(self.kind, upper.value(), data.value())
+            };
+            let run = match decoded {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -554,20 +702,25 @@ fn cursor<'a, 'b, K: Key + 'static>(
     // trimmed after decoding. A UTF-8 multimap value always sorts below FF.
     let last = if let Some((k, inclusive)) = &end {
         let key = fence(kind, k, if *inclusive { &[255] } else { &[] });
-        table
-            .range(key.as_slice()..)?
-            .next()
-            .transpose()?
-            .map(|(k, _)| k.value().to_vec())
+        match table.range(key.as_slice()..)?.next().transpose()? {
+            Some((upper, _)) if same_source(upper.value(), &key)? => {
+                Bound::Included(upper.value().to_vec())
+            }
+            // A leaf never straddles sources. A missing key at the end
+            // of one source cannot require decoding its neighbour.
+            Some((upper, _)) => Bound::Excluded(upper.value().to_vec()),
+            None => Bound::Unbounded,
+        }
     } else {
-        None
+        Bound::Unbounded
     };
     let pages = table.range::<&[u8]>((
         first.as_deref().map_or(Bound::Unbounded, Bound::Included),
-        last.as_deref().map_or(Bound::Unbounded, Bound::Included),
+        last.as_ref().map(Vec::as_slice),
     ))?;
     Ok(Box::new(Cursor {
         pages,
+        lengths: None,
         kind,
         start,
         end,
@@ -586,6 +739,7 @@ fn source_rows<K: Key + 'static>(
         .range(a.as_slice()..b.as_slice())?;
     Ok(Rows::Leaf(Box::new(Cursor {
         pages,
+        lengths: None,
         kind,
         start: None,
         end: None,
@@ -603,6 +757,9 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
     let Some((upper, data)) = table.range(lower.as_slice()..)?.next().transpose()? else {
         return Ok(None);
     };
+    if !same_source(upper.value(), &lower)? {
+        return Ok(None);
+    }
     let run = page::<K>(kind, upper.value(), data.value())?;
     let i = seek::<K>(&run, raw.as_ref(), false);
     Ok(
@@ -611,9 +768,64 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
     )
 }
 
+// A hint belongs to a single immutable origin index. Weak pointers keep the
+// decoded data subject to the shared page budget. Lookups never queue behind
+// a writer or access redb on the async thread.
+type Hints = std::collections::BTreeMap<Box<[u8]>, std::sync::Weak<Run>>;
+#[derive(Default)]
+struct OriginHints {
+    pages: std::sync::RwLock<Hints>,
+}
+impl OriginHints {
+    fn remember(&self, upper: &[u8], run: &Arc<Run>) {
+        if upper.len() > 256 {
+            return;
+        }
+        let Ok(mut pages) = self.pages.try_write() else {
+            return;
+        };
+        if let Some(entry) = pages.get_mut(upper) {
+            *entry = Arc::downgrade(run);
+            return;
+        }
+        if pages.len() >= 128 {
+            pages.pop_first();
+        }
+        pages.insert(upper.into(), Arc::downgrade(run));
+    }
+
+    fn prefixes(&self, key: Identity<'_>) -> Option<Vec<String>> {
+        let raw = IdentityKey::as_bytes(&key);
+        let first = fence(ORIGIN, raw.as_ref(), &[]);
+        let run = {
+            let pages = self.pages.try_read().ok()?;
+            let bounds = (Bound::Included(first.as_slice()), Bound::Unbounded);
+            pages.range::<[u8], _>(bounds).next()?.1.upgrade()?
+        };
+        let rows = equal_range::<IdentityKey>(&run, raw.as_ref());
+        // Require a strictly smaller AND a strictly larger key on the
+        // same page. This also proves an empty result between neighbours.
+        // Boundary origins can span more than one page.
+        if rows.start == 0 || rows.end == run.len() || rows.len() > 32 {
+            return None;
+        }
+        let mut prefixes = Vec::with_capacity(rows.len());
+        for i in rows {
+            let value = run.value(i);
+            if value.len() > 64 {
+                return None;
+            }
+            prefixes.push(std::str::from_utf8(value).ok()?.to_ascii_lowercase());
+        }
+        Some(prefixes)
+    }
+}
+
 pub(crate) struct Read {
     table: redb::ReadOnlyTable<Bytes, Bytes>,
     kind: u8,
+    lengths: OnceLock<Box<Mutex<LengthPages>>>,
+    origin_hints: OnceLock<Box<OriginHints>>,
 }
 impl Read {
     pub(super) fn open(read: &ReadTransaction, name: &str) -> Result<Self> {
@@ -621,6 +833,8 @@ impl Read {
         Ok(Self {
             table: read.open_table(def(kind))?,
             kind,
+            lengths: OnceLock::new(),
+            origin_hints: OnceLock::new(),
         })
     }
     pub(super) fn get<'a, K: Key + 'static, V: Value + 'static>(
@@ -635,14 +849,55 @@ impl Read {
     ) -> Result<Rows<'_, K, V>> {
         Ok(Rows::Leaf(cursor::<K>(&self.table, self.kind, bounds)?))
     }
-    pub(super) fn values<K: Key + 'static>(
+    pub(super) fn object_lengths<'b>(
         &self,
-        key: K::SelfType<'_>,
-    ) -> Result<compact::tables::Values<'_>> {
+        bounds: impl RangeBounds<Identity<'b>> + 'b,
+    ) -> Result<Rows<'_, IdentityKey, u32>> {
+        ensure!(self.kind == TEXT, "lengths require the object table");
+        let cache = self.lengths.get_or_init(Default::default);
+        if let (Bound::Included(low), Bound::Excluded(high)) =
+            (bounds.start_bound(), bounds.end_bound())
+        {
+            let low = IdentityKey::as_bytes(low);
+            let high = IdentityKey::as_bytes(high);
+            if let Some(run) = LengthPages::covering(cache, low.as_ref(), high.as_ref()) {
+                let start = seek::<IdentityKey>(&run, low.as_ref(), false);
+                let end = seek::<IdentityKey>(&run, high.as_ref(), false);
+                return Ok(Rows::Page(run, start..end));
+            }
+        }
+        let mut rows = cursor::<IdentityKey>(&self.table, self.kind, bounds)?;
+        rows.lengths = Some(cache);
+        Ok(Rows::Leaf(rows))
+    }
+    pub(super) fn cached_prefixes(&self, key: Identity<'_>) -> Option<Vec<String>> {
+        self.origin_hints.get()?.prefixes(key)
+    }
+    pub(super) fn values<K: Key + 'static>(&self, key: K::SelfType<'_>) -> Result<Values<'_>> {
         let raw = K::as_bytes(&key);
+        let first = fence(self.kind, raw.as_ref(), &[]);
+        let Some((upper, data)) = self.table.range(first.as_slice()..)?.next().transpose()? else {
+            return Ok(Values::Empty);
+        };
+        if !same_source(upper.value(), &first)? {
+            return Ok(Values::Empty);
+        }
+        // A fence contains the complete terminated key followed by the
+        // value. Only a leaf ending in this very key can have more matches
+        // in the next leaf. Keep the double-ended cursor for that case.
+        if !upper.value().starts_with(&first) {
+            let run = page::<K>(self.kind, upper.value(), data.value())?;
+            if self.kind == ORIGIN {
+                self.origin_hints
+                    .get_or_init(Default::default)
+                    .remember(upper.value(), &run);
+            }
+            let rows = equal_range::<K>(&run, raw.as_ref());
+            return Ok(Values::Page(run, rows));
+        }
         let lower = K::from_bytes(raw.as_ref());
         let upper = K::from_bytes(raw.as_ref());
-        Ok(compact::tables::Values::Leaf(cursor::<K>(
+        Ok(Values::Leaf(cursor::<K>(
             &self.table,
             self.kind,
             lower..=upper,
@@ -981,6 +1236,206 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_target_allows_for_allocation_rounding_and_outliers() {
+        assert_eq!(next_leaf_target(0, 0), TARGET);
+        assert_eq!(next_leaf_target(TARGET * 2, 1000), TARGET);
+        assert_eq!(next_leaf_target(TARGET, 512), 192 << 10);
+        for logical in [72 << 10, TARGET, 192 << 10] {
+            for stored in [1, 4096, 8193, 16384, 32000, 100000] {
+                let next = next_leaf_target(logical, stored);
+                assert!((72 << 10..=192 << 10).contains(&next));
+            }
+        }
+        assert!(next_leaf_target(TARGET, 16 * 1024 + 1) < TARGET);
+    }
+
+    #[test]
+    fn shared_pages_check_fence_payload_and_kind_and_evict_by_bytes() {
+        let mut shard = Shard::default();
+        let entry = |byte| Cached {
+            kind: TEXT,
+            upper: b"fence".as_slice().into(),
+            data: Box::new([byte]),
+            run: Arc::new(Run::with_page_capacity(1, SHARD_BYTES / 3)),
+        };
+        let first = shard.insert(entry(1));
+        assert!(shard.lookup(ORIGIN, b"fence", &[1]).is_none());
+        assert!(shard.lookup(TEXT, b"other", &[1]).is_none());
+        assert!(shard.lookup(TEXT, b"fence", &[2]).is_none());
+        shard.insert(entry(2));
+        // A second worker finishing a decode reuses the existing entry.
+        assert!(Arc::ptr_eq(&first, &shard.insert(entry(1))));
+        assert_eq!(shard.entries.len(), 2);
+        shard.insert(entry(3));
+        assert!(shard.bytes <= SHARD_BYTES);
+        assert_eq!(shard.entries.len(), 2);
+        assert!(shard.lookup(TEXT, b"fence", &[2]).is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &shard.lookup(TEXT, b"fence", &[1]).unwrap()
+        ));
+    }
+
+    #[test]
+    fn projected_ranges_do_not_skip_uncached_pages() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let id = |n| {
+            (
+                "TEST",
+                "route",
+                match n {
+                    0 => "192.0.2.0/24AS1",
+                    1 => "192.0.2.0/24AS2",
+                    2 => "192.0.2.0/24AS3",
+                    3 => "192.0.2.0/24AS4",
+                    _ => "192.0.2.0/24AS5",
+                },
+            )
+        };
+        let write = db.begin_write()?;
+        for part in [0..2, 2..5] {
+            let mut sink = LeafSink::new(&write, TEXT)?;
+            for i in part {
+                sink.push(IdentityKey::as_bytes(&id(i)).as_ref(), &b"hello"[..=i])?;
+            }
+            sink.finish()?;
+        }
+        write.commit()?;
+        let table = Read::open(&db.begin_read()?, OBJECTS.name())?;
+        let lengths = |low, high| -> Result<Vec<u32>> {
+            table
+                .object_lengths(id(low)..id(high))?
+                .map(|row| Ok(row?.1.value()))
+                .collect()
+        };
+        assert_eq!(lengths(2, 4)?, [3, 4]);
+        let mut hits = table.object_lengths(id(2)..id(4))?;
+        assert!(matches!(hits, Rows::Page(..)));
+        assert_eq!(hits.next_back().unwrap()?.1.value(), 4);
+        assert_eq!(hits.next().unwrap()?.1.value(), 3);
+        assert!(hits.next_back().is_none());
+        assert_eq!(lengths(0, 4)?, [1, 2, 3, 4]);
+        assert_eq!(lengths(1, 4)?, [2, 3, 4]);
+        assert!(lengths(1, 1)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn object_length_pages_are_snapshot_local_and_validate_text() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let id = ("TEST", "route", "192.0.2.0/24AS64496");
+        let raw = IdentityKey::as_bytes(&id);
+        let upper = fence(TEXT, raw.as_ref(), &[]);
+        let publish = |body: &[u8]| -> Result<()> {
+            let w = db.begin_write()?;
+            w.open_table(def(TEXT))?.remove(upper.as_slice())?;
+            let mut sink = LeafSink::new(&w, TEXT)?;
+            sink.push(raw.as_ref(), body)?;
+            sink.finish()?;
+            w.commit()?;
+            Ok(())
+        };
+        let length = |table: &Read| -> Result<u32> {
+            let mut rows = table.object_lengths(id..=id)?;
+            let (identity, n) = rows.next_back().unwrap()?;
+            assert_eq!(identity.value(), id);
+            assert!(rows.next().is_none());
+            Ok(n.value())
+        };
+        publish(b"first")?;
+        let old = Read::open(&db.begin_read()?, OBJECTS.name())?;
+        assert_eq!(length(&old)?, 5);
+        assert_eq!(length(&old)?, 5);
+        let cache = old.lengths.get().unwrap();
+        assert_eq!(cache.lock().unwrap().runs.len(), 1);
+        publish("updated ✓".as_bytes())?;
+        let new = Read::open(&db.begin_read()?, OBJECTS.name())?;
+        assert_eq!(length(&new)? as usize, "updated ✓".len());
+        assert_eq!(length(&old)?, 5);
+        assert_eq!(old.get::<IdentityKey, &str>(id)?.unwrap().value(), "first");
+        publish(b"invalid \xff")?;
+        let bad = Read::open(&db.begin_read()?, OBJECTS.name())?;
+        assert!(length(&bad).is_err());
+        assert!(bad.lengths.get().unwrap().lock().unwrap().runs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_boundaries_avoid_decoding_unrelated_leaves() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let w = db.begin_write()?;
+        let mut exact = LeafSink::new(&w, EXACT_IDX)?;
+        for (key, class) in [
+            ("A", "person"),
+            ("A", "role"),
+            ("A\0", "aut-num"),
+            ("Z", "role"),
+        ] {
+            exact.push(
+                ExactKey::as_bytes(&("TEST", key)).as_ref(),
+                class.as_bytes(),
+            )?;
+        }
+        exact.finish()?;
+        // A bad page in TEST2 must fail if read, but a miss in TEST must
+        // not touch it. This includes the NUL sentinel for whole sources.
+        let bad = fence(
+            EXACT_IDX,
+            ExactKey::as_bytes(&("TEST2", "Z")).as_ref(),
+            b"role",
+        );
+        w.open_table(def(EXACT_IDX))?
+            .insert(bad.as_slice(), b"".as_slice())?;
+        let bad = fence(
+            TEXT,
+            IdentityKey::as_bytes(&("TEST2", "role", "Z")).as_ref(),
+            &[],
+        );
+        w.open_table(def(TEXT))?
+            .insert(bad.as_slice(), b"".as_slice())?;
+        w.commit()?;
+        let r = db.begin_read()?;
+        let exact = Read::open(&r, EXACT.name())?;
+        let mut both = exact.values::<ExactKey>(("TEST", "A"))?;
+        assert_eq!(both.size_hint(), (2, Some(2)));
+        assert_eq!(both.next_back().unwrap()?.value(), "role");
+        assert_eq!(both.next().unwrap()?.value(), "person");
+        assert!(both.next().is_none() && both.next_back().is_none());
+        assert_eq!(
+            exact
+                .values::<ExactKey>(("TEST", "A\0"))?
+                .next()
+                .unwrap()?
+                .value(),
+            "aut-num"
+        );
+        assert!(exact.values::<ExactKey>(("TEST", "B"))?.next().is_none());
+        assert!(
+            exact
+                .values::<ExactKey>(("TEST", "ZZ"))?
+                .next_back()
+                .is_none()
+        );
+        let mut last = exact.values::<ExactKey>(("TEST", "Z"))?;
+        assert_eq!(last.next_back().unwrap()?.value(), "role");
+        assert!(last.next().is_none());
+        let objects = Read::open(&r, OBJECTS.name())?;
+        assert!(
+            objects
+                .get::<IdentityKey, &str>(("TEST", "role", "Z"))?
+                .is_none()
+        );
+        assert!(
+            objects
+                .get::<IdentityKey, &str>(("TEST2", "role", "Z"))
+                .is_err()
+        );
+        let mut rows = objects.range::<IdentityKey, &str>(("TEST", "", "")..("TEST\0", "", ""))?;
+        assert!(rows.next_back().is_none() && rows.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn empty_layout_is_pinned_and_never_overwrites_data() -> Result<()> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
@@ -992,7 +1447,7 @@ mod tests {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>(),
-            "1e210cfbb6d53c2bdaf39d488abb295890b76f0973ad24060ee6a7ceebf8099d"
+            "b3ae3219fb58a89ea5572977f30899c55539a20436199001a8e8b5a2f149bcde"
         );
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("layout.redb");

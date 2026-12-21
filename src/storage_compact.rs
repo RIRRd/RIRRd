@@ -42,6 +42,12 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    pub(in crate::storage) fn with_page_capacity(n_slots: usize, data_bytes: usize) -> Self {
+        Self {
+            arena: Vec::with_capacity(data_bytes),
+            slots: Vec::with_capacity(n_slots),
+        }
+    }
     pub(in crate::storage) fn len(&self) -> usize {
         self.slots.len()
     }
@@ -57,6 +63,31 @@ impl Run {
     pub(in crate::storage) fn memory(&self) -> usize {
         self.arena.capacity() + self.slots.capacity() * size_of::<Slot>()
     }
+
+    // Writable snapshot sorts hold several runs at the same time. Grow each
+    // vector independently in size classes, as in the read-only builder.
+    // Reserving just before the first append in a new class avoids doubling
+    // a nearly full buffer for the last few rows of a large source.
+    pub(in crate::storage) fn push_for_sort(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let end = self.arena.len() + key.len() + value.len();
+        let rows = self.slots.len() + 1;
+        if end > self.arena.capacity() || rows > self.slots.capacity() {
+            ensure!(
+                end <= LIMIT && rows <= LIMIT / size_of::<Slot>(),
+                "compact table too large"
+            );
+            if end > self.arena.capacity() {
+                let bytes = end.next_multiple_of((end.next_power_of_two() / 8).max(256));
+                self.arena.try_reserve_exact(bytes - self.arena.len())?;
+            }
+            if rows > self.slots.capacity() {
+                let slots = rows.next_multiple_of((rows.next_power_of_two() / 8).max(16));
+                self.slots.try_reserve_exact(slots - self.slots.len())?;
+            }
+        }
+        self.push(key, value)
+    }
+
     pub(in crate::storage) fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         let start = self.arena.len();
         let split = start + key.len();

@@ -45,6 +45,9 @@ use compact::tables::{ObjectLookup, ReadMulti, ReadTable};
 mod leaf;
 #[path = "storage_maintenance.rs"]
 mod maintenance;
+#[cfg(test)]
+#[path = "storage_origin_tests.rs"]
+mod origin_tests;
 use leaf::{WriteMulti, WriteTable};
 #[path = "storage_policy.rs"]
 pub(crate) mod policy;
@@ -157,11 +160,18 @@ pub struct ReconcileReport {
 }
 
 type ObjectReader = ReadTable<IdentityKey, &'static str>;
+type OriginIndex = ReadMulti<IdentityKey>;
+
+#[derive(Default)]
+struct QueryTables {
+    objects: std::sync::OnceLock<Arc<ObjectReader>>,
+    origins: std::sync::OnceLock<Arc<OriginIndex>>,
+}
 
 #[derive(Clone)]
 struct SharedRead {
     transaction: Arc<ReadTransaction>,
-    objects: Arc<std::sync::OnceLock<Arc<ObjectReader>>>,
+    tables: Arc<QueryTables>,
 }
 
 /// One immutable redb snapshot for an entire logical query. It is registry
@@ -172,7 +182,7 @@ struct SharedRead {
 pub(crate) struct QueryView {
     visibility: crate::rov_filter::Visibility,
     rpki: Option<Arc<crate::rpki::Snapshot>>,
-    objects: Arc<std::sync::OnceLock<Arc<ObjectReader>>>,
+    tables: Arc<QueryTables>,
     set_revision: Option<crate::sets::cache::Revision>,
     registry: Arc<RwLock<()>>,
     transaction: Arc<ReadTransaction>,
@@ -606,7 +616,7 @@ impl Store {
         }
         let read = SharedRead {
             transaction: Arc::new(self.db.begin_read()?),
-            objects: Default::default(),
+            tables: Default::default(),
         };
         Ok(match slot {
             Some(slot) => slot.get_or_init(|| read).clone(),
@@ -632,7 +642,7 @@ impl Store {
             rpki: self.current_rpki(),
             registry: self.query_gate.clone(),
             transaction: transaction.transaction,
-            objects: transaction.objects,
+            tables: transaction.tables,
             set_revision,
             #[cfg(test)]
             lifetime: Arc::new(()),
@@ -763,21 +773,35 @@ impl Store {
 
     /// Only share a table with the transaction that opened it. Reads outside
     /// a query scope have independent lifetimes and must not populate a slot.
-    fn object_reader(&self, read: &Arc<ReadTransaction>) -> Result<Arc<ObjectReader>> {
+    fn query_table<T>(
+        &self,
+        read: &Arc<ReadTransaction>,
+        slot: impl FnOnce(&QueryTables) -> &std::sync::OnceLock<Arc<T>>,
+        open: impl FnOnce(&Self, &ReadTransaction) -> Result<T>,
+    ) -> Result<Arc<T>> {
         QUERY_VIEW.with(|active| {
             let active = active.borrow();
             let Some(view) = active
                 .as_ref()
                 .filter(|v| Arc::ptr_eq(read, &v.transaction))
             else {
-                return Ok(Arc::new(self.objects_table(read)?));
+                return Ok(Arc::new(open(self, read)?));
             };
-            if let Some(table) = view.objects.get() {
+            let slot = slot(&view.tables);
+            if let Some(table) = slot.get() {
                 return Ok(table.clone());
             }
-            let table = Arc::new(self.objects_table(read)?);
-            Ok(view.objects.get_or_init(|| table).clone())
+            let table = Arc::new(open(self, read)?);
+            Ok(slot.get_or_init(|| table).clone())
         })
+    }
+
+    fn object_reader(&self, read: &Arc<ReadTransaction>) -> Result<Arc<ObjectReader>> {
+        self.query_table(read, |t| &t.objects, Self::objects_table)
+    }
+
+    fn origin_reader(&self, read: &Arc<ReadTransaction>) -> Result<Arc<OriginIndex>> {
+        self.query_table(read, |t| &t.origins, Self::origins_table)
     }
 
     fn read_transaction(&self) -> Result<Arc<ReadTransaction>> {
@@ -2276,8 +2300,8 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let records = self.objects_table(&read)?;
-        let origins = self.origins_table(&read)?;
+        let records = self.object_reader(&read)?;
+        let origins = self.origin_reader(&read)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
@@ -2288,9 +2312,14 @@ impl Store {
                         continue;
                     }
                     let key = format!("{}{origin}", prefix.value());
-                    let route =
-                        read_query_object(&records, source, class, &key, &mut remaining_bytes)?
-                            .context("route origin index points to a missing route")?;
+                    let route = read_query_object(
+                        records.as_ref(),
+                        source,
+                        class,
+                        &key,
+                        &mut remaining_bytes,
+                    )?
+                    .context("route origin index points to a missing route")?;
                     routes.push(route);
                     if routes.len() == limit {
                         return Ok(routes);
@@ -2347,6 +2376,57 @@ impl Store {
         sources: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        self.map_routes_at_prefix(
+            class,
+            prefix,
+            sources,
+            limit,
+            ExactFields::Complete,
+            |(source, class, key), text| {
+                Ok(Object {
+                    source: source.to_owned(),
+                    class: class.to_owned(),
+                    key: key.to_owned(),
+                    text: text.to_owned(),
+                })
+            },
+        )
+    }
+
+    /// The IRRd origin-only command returns ASNs in the exact object order,
+    /// including duplicates across sources. Charge the same complete record
+    /// budget without copying text into temporary objects.
+    pub(crate) fn origins_at_prefix(
+        &self,
+        class: &str,
+        prefix: &str,
+        sources: &[String],
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.map_routes_at_prefix(
+            class,
+            prefix,
+            sources,
+            limit,
+            ExactFields::Identity,
+            |(_, _, key), _| {
+                Ok(key
+                    .strip_prefix(prefix)
+                    .context("invalid route key in storage")?
+                    .to_owned())
+            },
+        )
+    }
+
+    fn map_routes_at_prefix<T>(
+        &self,
+        class: &str,
+        prefix: &str,
+        sources: &[String],
+        limit: usize,
+        fields: ExactFields,
+        project: impl Fn(Identity<'_>, &str) -> Result<T>,
+    ) -> Result<Vec<T>> {
         if limit == 0 || sources.is_empty() {
             return Ok(Vec::new());
         }
@@ -2355,28 +2435,38 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let records = self.objects_table(&read)?;
+        let records = self.object_reader(&read)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut push = |id: Identity<'_>, text: &str, bytes: usize| -> Result<bool> {
+            let (source, class, key) = id;
+            if !visibility.object_at(source, class, key)? {
+                return Ok(false);
+            }
+            charge_query_object(source, class, key, bytes, &mut remaining_bytes)?;
+            routes.push(project(id, text)?);
+            Ok(routes.len() == limit)
+        };
         for source in sources {
+            check_query_deadline()?;
             let lower = (source.as_str(), class, start.as_str());
             let upper = (source.as_str(), class, end.as_str());
-            for entry in records.range(lower..upper)? {
-                let (identity, text) = entry?;
-                let (source, class, key) = identity.value();
-                if !visibility.object_at(source, class, key)? {
-                    continue;
+            if fields == ExactFields::Identity
+                && let ReadTable::Leaf(table) = records.as_ref()
+            {
+                for entry in table.object_lengths(lower..upper)? {
+                    let (identity, length) = entry?;
+                    if push(identity.value(), "", length.value() as usize)? {
+                        return Ok(routes);
+                    }
                 }
-                routes.push(materialize_query_object(
-                    source,
-                    class,
-                    key,
-                    text.value(),
-                    &mut remaining_bytes,
-                    ExactFields::Complete,
-                )?);
-                if routes.len() == limit {
-                    return Ok(routes);
+            } else {
+                for entry in records.range(lower..upper)? {
+                    let (identity, text) = entry?;
+                    let text = text.value();
+                    if push(identity.value(), text, text.len())? {
+                        return Ok(routes);
+                    }
                 }
             }
         }
@@ -2593,7 +2683,7 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let origins = self.origins_table(&read)?;
+        let origins = self.origin_reader(&read)?;
         // Values are already unique and ordered inside one source. A common
         // single-source query needs neither a hash set nor duplicate strings.
         if let [source] = sources {
@@ -2633,6 +2723,26 @@ impl Store {
         Ok(prefixes)
     }
 
+    /// Nonblocking shortcut for a new public TCP request. Borrow the current
+    /// snapshot under the same lock that invalidates it on every commit.
+    /// Filtered requests always go through the visibility-aware worker.
+    pub(crate) fn try_cached_origin_prefixes(
+        &self,
+        class: &str,
+        origin: &str,
+        sources: &[String],
+    ) -> Option<Vec<String>> {
+        let [source] = sources else { return None };
+        if self.rpki_rov_filter || self.query_policy.is_some() {
+            return None;
+        }
+        let slot = self.shared_read.try_read().ok()?;
+        let ReadMulti::Leaf(index) = slot.get()?.tables.origins.get()?.as_ref() else {
+            return None;
+        };
+        index.cached_prefixes((source, class, origin))
+    }
+
     /// Visit indexed prefixes without materializing route objects or a second
     /// per-origin result collection. The caller charges every visited row and
     /// can stop the complete expansion by returning its budget error.
@@ -2644,7 +2754,7 @@ impl Store {
         visit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let read = self.read_transaction()?;
-        let origins = self.origins_table(&read)?;
+        let origins = self.origin_reader(&read)?;
         visit_prefixes(&origins, class, origin, sources, &self.visibility(), visit)
     }
 
@@ -2892,8 +3002,6 @@ pub(crate) struct SetReader {
     inverse: std::cell::OnceCell<ReadTable<InverseKey, ()>>,
     origins: std::cell::OnceCell<OriginIndex>,
 }
-
-type OriginIndex = ReadMulti<IdentityKey>;
 
 impl SetReader {
     /// Extract a set's lookup fields directly from borrowed storage text. Large
@@ -3951,6 +4059,26 @@ impl std::fmt::Display for QueryMaterializationLimit {
 
 impl std::error::Error for QueryMaterializationLimit {}
 
+fn charge_query_object(
+    source: &str,
+    class: &str,
+    key: &str,
+    text_bytes: usize,
+    remaining_bytes: &mut usize,
+) -> Result<()> {
+    // Do not clone any record content until every owned string fits. A failure
+    // aborts the whole lookup rather than returning a truncated object list.
+    let bytes = text_bytes
+        .checked_add(source.len())
+        .and_then(|bytes| bytes.checked_add(class.len()))
+        .and_then(|bytes| bytes.checked_add(key.len()))
+        .ok_or(QueryMaterializationLimit)?;
+    *remaining_bytes = remaining_bytes
+        .checked_sub(bytes)
+        .ok_or(QueryMaterializationLimit)?;
+    Ok(())
+}
+
 fn materialize_query_object(
     source: &str,
     class: &str,
@@ -3959,17 +4087,7 @@ fn materialize_query_object(
     remaining_bytes: &mut usize,
     fields: ExactFields,
 ) -> Result<Object> {
-    // Do not clone any record content until every owned string fits. A failure
-    // aborts the whole lookup rather than returning a truncated object list.
-    let bytes = text
-        .len()
-        .checked_add(source.len())
-        .and_then(|bytes| bytes.checked_add(class.len()))
-        .and_then(|bytes| bytes.checked_add(key.len()))
-        .ok_or(QueryMaterializationLimit)?;
-    *remaining_bytes = remaining_bytes
-        .checked_sub(bytes)
-        .ok_or(QueryMaterializationLimit)?;
+    charge_query_object(source, class, key, text.len(), remaining_bytes)?;
     Ok(Object {
         source: source.to_owned(),
         class: class.to_owned(),
@@ -4368,10 +4486,18 @@ mod tests {
         Ok(())
     }
 
+    fn check_writable_stores(check: impl Fn(&Store) -> Result<()>) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        check(&Store::open(&dir.path().join("native.redb"))?)?;
+        check(&Store::open_compact(&dir.path().join("compact.redb"))?)
+    }
+
     #[test]
     fn query_materialization_budget_is_shared_across_sources_and_records() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store::open(&dir.path().join("aggregate.redb"))?;
+        check_writable_stores(check_shared_query_budget)
+    }
+
+    fn check_shared_query_budget(store: &Store) -> Result<()> {
         for source in ["FIRST", "SECOND"] {
             let text = format!(
                 "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: TEST-MNT\nremarks: {}\nsource: {source}\n",
@@ -4422,6 +4548,15 @@ mod tests {
             ),
         ] {
             assert!(result.unwrap_err().is::<QueryMaterializationLimit>());
+        }
+        let origins = || store.origins_at_prefix("route", "192.0.2.0/24", &sources, 17);
+        let view = store.query_view()?;
+        for _ in 0..2 {
+            assert!(
+                view.run(origins)
+                    .unwrap_err()
+                    .is::<QueryMaterializationLimit>()
+            );
         }
         assert_eq!(store.verify()?, 2);
         Ok(())
@@ -6470,8 +6605,10 @@ mod tests {
 
     #[test]
     fn route_lookup_selects_the_exact_prefix_in_source_order() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store::open(&dir.path().join("registry.redb"))?;
+        check_writable_stores(check_route_lookup_order)
+    }
+
+    fn check_route_lookup_order(store: &Store) -> Result<()> {
         let sources = [String::from("TEST2"), String::from("TEST")];
         let first = object("TEST2", "route", "192.0.2.0/24AS64497");
         let second = object("TEST", "route", "192.0.2.0/24AS64496");
@@ -6489,6 +6626,18 @@ mod tests {
             ],
         )?;
         let expected = [first, second, third];
+        assert_eq!(
+            store.origins_at_prefix("route", "192.0.2.0/24", &sources, 8)?,
+            ["AS64497", "AS64496", "AS64498"]
+        );
+        assert_eq!(
+            store.origins_at_prefix("route", "192.0.2.0/24", &sources, 2)?,
+            ["AS64497", "AS64496"]
+        );
+        assert_eq!(
+            store.origins_at_prefix("route6", "2001:DB8::/32", &sources, 8)?,
+            ["AS64496"]
+        );
         assert_eq!(
             store.routes_at_prefix("route", "192.0.2.0/24", &sources, 8)?,
             expected
@@ -6827,14 +6976,42 @@ mod tests {
             new.run(|| store.first("person", "ONE", &sources))?
                 .is_some()
         );
-        let reader = new.objects.get().unwrap().clone();
+        let reader = new.tables.objects.get().unwrap().clone();
         assert_eq!(new.run(count)?, 1);
-        assert!(Arc::ptr_eq(&reader, new.objects.get().unwrap()));
+        assert!(Arc::ptr_eq(&reader, new.tables.objects.get().unwrap()));
         assert!(
             old.run(|| store.first("person", "ONE", &sources))?
                 .is_none()
         );
         assert_eq!(old.run(count)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_origin_table_is_pinned_to_the_read_transaction() -> Result<()> {
+        check_writable_stores(check_pinned_origin_table)
+    }
+
+    fn check_pinned_origin_table(store: &Store) -> Result<()> {
+        let sources = ["TEST".to_owned()];
+        let find = || store.origin_prefixes("route", "AS64496", &sources, 8);
+        store.replace_source("TEST", [Ok(object("TEST", "route", "192.0.2.0/24AS64496"))])?;
+        let before = store.query_view()?;
+        assert_eq!(before.run(find)?, ["192.0.2.0/24"]);
+        let same = store.query_view()?;
+        assert_eq!(same.run(find)?, ["192.0.2.0/24"]);
+        assert!(Arc::ptr_eq(
+            before.tables.origins.get().unwrap(),
+            same.tables.origins.get().unwrap()
+        ));
+        store.replace_source("TEST", [Ok(object("TEST", "route", "192.0.2.0/24AS64497"))])?;
+        let after = store.query_view()?;
+        assert!(after.run(find)?.is_empty());
+        assert_eq!(before.run(find)?, ["192.0.2.0/24"]);
+        assert!(!Arc::ptr_eq(
+            before.tables.origins.get().unwrap(),
+            after.tables.origins.get().unwrap()
+        ));
         Ok(())
     }
 
