@@ -21,6 +21,8 @@ const MAX_VERSION: u8 = 2;
 const FRAME_LIMIT: Duration = Duration::from_secs(10);
 const NOTIFY_INTERVAL: Duration = Duration::from_secs(60);
 const PARALLEL_TRANSFERS: usize = 4;
+// Every router asks at once after a restart. Queue well past one transfer.
+const SLOT_LIMIT: Duration = Duration::from_secs(60);
 
 // Share admission across all listeners, including IPv4-mapped IPv6 peers.
 #[derive(Default)]
@@ -34,6 +36,7 @@ struct Admission {
     max_per_ip: usize,
     counts: Mutex<Counts>,
     transfers: Semaphore,
+    queue: Duration,
 }
 
 struct Client(Arc<Admission>, IpAddr);
@@ -58,6 +61,7 @@ impl Admission {
             max_per_ip,
             counts: Mutex::default(),
             transfers: Semaphore::new(PARALLEL_TRANSFERS),
+            queue: SLOT_LIMIT,
         })
     }
 
@@ -195,6 +199,11 @@ impl Session {
             let (Some(version), Some((session, serial))) = (self.version, self.seen) else {
                 continue;
             };
+            // Routers may keep the data until its Expire timer. Dropping the
+            // transport only lets them fail over to another cache promptly.
+            if views.borrow().is_none() {
+                return Err(io::Error::other("RTR publication withdrawn"));
+            }
             if self.next_notify.is_some_and(|at| at > Instant::now()) {
                 continue;
             }
@@ -302,9 +311,12 @@ impl Session {
 
         // Acquire a slot before pinning a publication. Slow clients cannot
         // retain arbitrarily many generations of a large validation set.
-        let _slot = timeout(FRAME_LIMIT, admission.transfers.acquire())
-            .await?
-            .map_err(|_| io::Error::other("RTR server stopping"))?;
+        let Ok(slot) = timeout(admission.queue, admission.transfers.acquire()).await else {
+            // Not fatal in RFC 8210: the router keeps its data and retries.
+            wire::write(output, &wire::error(version, 2, &[], "Cache busy")).await?;
+            return Ok(true);
+        };
+        let _slot = slot.map_err(|_| io::Error::other("RTR server stopping"))?;
         let snapshot = views.borrow_and_update().clone();
         let Some(view) = snapshot.filter(|v| v.current()) else {
             wire::write(output, &wire::error(version, 2, &[], "No data available")).await?;
@@ -411,7 +423,10 @@ mod tests {
                 max_len: 24,
             }],
             Default::default(),
-            i64::MAX,
+            super::super::Deadlines {
+                next: i64::MAX,
+                limit: i64::MAX,
+            },
         );
         let (mut peer, socket) = duplex(8);
         let (input, output) = split(socket);
@@ -440,5 +455,108 @@ mod tests {
             .unwrap();
         assert_eq!(admission.transfers.available_permits(), PARALLEL_TRANSFERS);
         assert_eq!(admission.counts.lock().unwrap().total, 0);
+    }
+
+    type Peer = tokio::io::DuplexStream;
+    fn start(admission: &Arc<Admission>, cache: &Cache) -> Peer {
+        let (peer, socket) = duplex(64);
+        let (input, output) = split(socket);
+        let client = admission.acquire("192.0.2.1".parse().unwrap()).unwrap();
+        tokio::spawn(connection(
+            input,
+            output,
+            cache.current.subscribe(),
+            cache.intervals,
+            client,
+            CancellationToken::new(),
+        ));
+        peer
+    }
+
+    async fn pdu(peer: &mut Peer) -> Vec<u8> {
+        timeout(Duration::from_secs(5), async {
+            let mut data = vec![0; 8];
+            peer.read_exact(&mut data).await.unwrap();
+            data.resize(
+                u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize,
+                0,
+            );
+            peer.read_exact(&mut data[8..]).await.unwrap();
+            data
+        })
+        .await
+        .unwrap()
+    }
+
+    fn row(asn: u32) -> super::super::Vrp {
+        super::super::Vrp {
+            prefix: crate::network_prefix::Prefix::parse("192.0.2.0/24").unwrap(),
+            asn,
+            max_len: 24,
+        }
+    }
+
+    #[tokio::test]
+    async fn row_expiry_during_a_transfer_becomes_the_next_serial() {
+        use super::super::Deadlines;
+        use tokio::io::AsyncWriteExt;
+        let now = crate::rpki::now();
+        let cache = Cache::new(Intervals::default());
+        let limit = now + 7200;
+        // Leave a slow host at least two seconds to admit the query. The
+        // transfer pins this publication, so its deadline must really pass.
+        let first = Deadlines {
+            next: now + 3,
+            limit,
+        };
+        cache.update((1..=5000).map(row).collect(), Default::default(), first);
+        let mut peer = start(&Admission::new(4, 4), &cache);
+        peer.write_all(&[1, 2, 0, 0, 0, 0, 0, 8]).await.unwrap();
+        assert_eq!(pdu(&mut peer).await[1], 3);
+        // The expiry passes while most of the response is still unsent.
+        while cache.current.borrow().as_ref().unwrap().current() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        let next = Deadlines { next: limit, limit };
+        assert!(cache.withdraw(vec![row(7)], &Default::default(), next));
+        for _ in 0..5000 {
+            assert_eq!(pdu(&mut peer).await[1], 4);
+        }
+        let end = pdu(&mut peer).await;
+        assert_eq!((end[1], end[11]), (7, 0));
+        let notify = pdu(&mut peer).await;
+        assert_eq!((notify[1], notify[11]), (0, 1));
+        let [_, _, a, b, ..] = notify[..] else {
+            unreachable!()
+        };
+        let query = [1, 1, a, b, 0, 0, 0, 12, 0, 0, 0, 0];
+        peer.write_all(&query).await.unwrap();
+        assert_eq!(pdu(&mut peer).await[1], 3);
+        let withdrawal = pdu(&mut peer).await;
+        assert_eq!((withdrawal[8], withdrawal[19]), (0, 7));
+        let end = pdu(&mut peer).await;
+        assert_eq!((end[1], end[11]), (7, 1));
+    }
+
+    #[tokio::test]
+    async fn busy_cache_reports_an_error_and_serves_the_same_connection_later() {
+        use tokio::io::AsyncWriteExt;
+        let cache = Cache::new(Intervals::default());
+        let limit = i64::MAX;
+        let forever = super::super::Deadlines { next: limit, limit };
+        cache.update(vec![row(1)], Default::default(), forever);
+        let mut admission = Admission::new(4, 4);
+        Arc::get_mut(&mut admission).unwrap().queue = Duration::from_millis(50);
+        let slots = admission.transfers.acquire_many(PARALLEL_TRANSFERS as u32);
+        let slots = slots.await.unwrap();
+        let mut peer = start(&admission, &cache);
+        let query = [1, 2, 0, 0, 0, 0, 0, 8];
+        peer.write_all(&query).await.unwrap();
+        assert_eq!(&pdu(&mut peer).await[..4], &[1, 10, 0, 2]);
+        drop(slots);
+        peer.write_all(&query).await.unwrap();
+        for kind in [3, 4, 7] {
+            assert_eq!(pdu(&mut peer).await[1], kind);
+        }
     }
 }

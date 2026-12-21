@@ -37,6 +37,28 @@ impl Default for Intervals {
     }
 }
 
+impl Intervals {
+    // RFC 8210 section 6: Expire is at least 600 s and longer than Refresh and
+    // Retry. Shorten all three so a router drops the data with its publication.
+    fn remaining(self, seconds: i64) -> Self {
+        let expire = seconds.clamp(600, i64::from(self.expire)) as u32;
+        Self {
+            refresh: self.refresh.min(expire / 2),
+            retry: self.retry.min(expire / 4),
+            expire,
+        }
+    }
+}
+
+/// One row can expire long before the publication reaches its age limit.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Deadlines {
+    /// No query may start on this view from here on.
+    pub next: i64,
+    /// No transfer may continue from here on.
+    pub limit: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Vrp {
     pub prefix: Prefix,
@@ -118,24 +140,40 @@ impl Patch {
                 return None;
             }
         }
-        for (customer, prior) in &old.aspas {
+        changes.replace_providers(&old.aspas, aspas)
+    }
+
+    // Expiry only removes rows, so the complete sorted sets need no diff.
+    fn withdrawal(old: &Publication, removed: &[Vrp], aspas: &Aspas) -> Option<Self> {
+        if removed.len() > MAX_KEYS {
+            return None;
+        }
+        Self {
+            prefixes: removed.iter().map(|v| (*v, false)).collect(),
+            ..Default::default()
+        }
+        .replace_providers(&old.aspas, aspas)
+    }
+
+    fn replace_providers(mut self, old: &Aspas, aspas: &Aspas) -> Option<Self> {
+        for (customer, prior) in old {
             if aspas.get(customer) != Some(prior) {
-                changes.provider_count += prior.len();
-                if changes.provider_count > MAX_OLD_PROVIDERS || changes.keys() >= MAX_KEYS {
+                self.provider_count += prior.len();
+                if self.provider_count > MAX_OLD_PROVIDERS || self.keys() >= MAX_KEYS {
                     return None;
                 }
-                changes.providers.insert(*customer, Some(prior.clone()));
+                self.providers.insert(*customer, Some(prior.clone()));
             }
         }
         for customer in aspas.keys() {
-            if !old.aspas.contains_key(customer) {
-                if changes.keys() >= MAX_KEYS {
+            if !old.contains_key(customer) {
+                if self.keys() >= MAX_KEYS {
                     return None;
                 }
-                changes.providers.insert(*customer, None);
+                self.providers.insert(*customer, None);
             }
         }
-        Some(changes)
+        Some(self)
     }
 
     // Fold consecutive changes once at publication time. Each prefix can
@@ -163,7 +201,7 @@ impl Patch {
 struct Publication {
     seed: u16,
     serial: u32,
-    expires: i64,
+    deadlines: Deadlines,
     rows: Vec<Vrp>,
     ipv4_end: usize,
     aspas: Aspas,
@@ -173,19 +211,25 @@ struct Publication {
 
 impl Publication {
     fn current(&self) -> bool {
-        self.expires > super::now()
+        self.deadlines.next > super::now()
+    }
+
+    // An individual row expiry is an ordinary later serial. Only the age
+    // limit invalidates a transfer which is already under way.
+    fn usable(&self) -> bool {
+        self.deadlines.limit > super::now()
     }
 
     fn session(&self, version: u8) -> u16 {
         self.seed.wrapping_add(u16::from(version))
     }
 
-    fn difference(&self, rows: &[Vrp], aspas: &Aspas) -> (u32, Arc<Vec<Patch>>) {
-        if self.rows == rows && self.aspas == *aspas {
+    fn difference(&self, latest: Option<Patch>, aspas: &Aspas) -> (u32, Arc<Vec<Patch>>) {
+        if latest.as_ref().is_some_and(|patch| patch.keys() == 0) {
             return (self.serial, self.history.clone());
         }
         let serial = self.serial.wrapping_add(1);
-        let Some(latest) = Patch::between(self, rows, aspas) else {
+        let Some(latest) = latest else {
             return (serial, Arc::default());
         };
         let mut keys = latest.keys();
@@ -224,9 +268,9 @@ impl Cache {
         })
     }
 
-    pub(super) fn update(&self, mut rows: Vec<Vrp>, mut aspas: Aspas, expires: i64) {
+    pub(super) fn update(&self, mut rows: Vec<Vrp>, mut aspas: Aspas, deadlines: Deadlines) {
         let mut seed = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if rows.is_empty() || expires <= super::now() {
+        if rows.is_empty() || deadlines.limit <= super::now() {
             self.current.send_replace(None);
             return;
         }
@@ -252,7 +296,7 @@ impl Cache {
         let ipv4_end = rows.partition_point(|v| !v.prefix.v6);
         let previous = self.current.borrow().clone();
         let (session, serial, history) = if let Some(old) = previous {
-            let (serial, history) = old.difference(&rows, &aspas);
+            let (serial, history) = old.difference(Patch::between(&old, &rows, &aspas), &aspas);
             (old.seed, serial, history)
         } else {
             let next = if let Some(last) = *seed {
@@ -271,11 +315,48 @@ impl Cache {
         self.current.send_replace(Some(Arc::new(Publication {
             seed: session,
             serial,
-            expires,
+            deadlines,
             rows,
             ipv4_end,
             aspas,
             history,
         })));
+    }
+
+    /// Advance to a view which only lost records. `aspas` comes from
+    /// `aspa_view` and is already canonical. False needs a full update.
+    pub(super) fn withdraw(
+        &self,
+        mut removed: Vec<Vrp>,
+        aspas: &Aspas,
+        deadlines: Deadlines,
+    ) -> bool {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(old) = self.current.borrow().clone() else {
+            return false;
+        };
+        removed.sort_unstable();
+        let mut gone = removed.iter().peekable();
+        let rows: Vec<_> = old
+            .rows
+            .iter()
+            .filter(|row| gone.next_if_eq(row).is_none())
+            .copied()
+            .collect();
+        // Any leftover means the caller compared against another publication.
+        if gone.next().is_some() || rows.is_empty() || deadlines.limit <= super::now() {
+            return false;
+        }
+        let (serial, history) = old.difference(Patch::withdrawal(&old, &removed, aspas), aspas);
+        self.current.send_replace(Some(Arc::new(Publication {
+            seed: old.seed,
+            serial,
+            deadlines,
+            ipv4_end: rows.partition_point(|v| !v.prefix.v6),
+            rows,
+            aspas: aspas.clone(),
+            history,
+        })));
+        true
     }
 }

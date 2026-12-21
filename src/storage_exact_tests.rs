@@ -108,3 +108,50 @@ fn cached_exact_defers_large_records_and_route_annotations() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn pending_routes_are_checked_again_under_a_replaced_validator_view() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = toml::from_str(
+        r#"
+        database = "registry.redb"
+        sources = ["TEST"]
+        authoritative_rpki_sources = ["TEST"]
+        listen = "127.0.0.1:0"
+        max_connections = 8
+        io_timeout_seconds = 2
+        max_snapshot_bytes = 4194304
+    "#,
+    )?;
+    let policy = crate::route_policy::RoutePolicy::load(&config)?;
+    let store = Store::open(&dir.path().join("registry.redb"))?.with_route_policy(policy);
+    let feed = dir.path().join("vrps.json");
+    let cfg: crate::rpki::Config = toml::from_str(&format!("export = {feed:?}"))?;
+    let publish = |asn: u32, other: u32| -> Result<()> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let roas = [("192.0.2.0/24", asn), ("203.0.113.0/24", other)].map(|(prefix, asn)| {
+            serde_json::json!({"prefix":prefix,"asn":asn,"maxLength":24,"ta":"test"})
+        });
+        let data = serde_json::json!({"metadata":{"generated":now.as_secs()},"roas":roas});
+        std::fs::write(&feed, data.to_string())?;
+        store.publish_rpki(Some(crate::rpki::read_snapshot(&cfg)?.into()));
+        Ok(())
+    };
+    let route = crate::rpsl::parse("route: 192.0.2.0/24\norigin: AS64496\nsource: TEST\n")
+        .map_err(anyhow::Error::msg)?;
+    let admit = || -> Result<_> {
+        let mut pending = None;
+        store.admit_route("TEST", &route, &mut pending)?;
+        Ok(pending)
+    };
+    assert!(admit().is_err());
+    publish(64496, 64496)?;
+    let (unrelated, conflicting, missing) = (admit()?, admit()?, admit()?);
+    publish(64496, 64497)?;
+    store.check_admission(unrelated)?;
+    publish(64497, 64497)?;
+    assert!(store.check_admission(conflicting).is_err());
+    store.publish_rpki(None);
+    assert!(store.check_admission(missing).is_err());
+    store.check_admission(None)
+}

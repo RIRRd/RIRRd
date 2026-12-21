@@ -413,6 +413,12 @@ pub struct AuditEntry {
     pub action: String,
 }
 
+/// The validator view and routes behind one pending authoritative update.
+struct Admission {
+    view: Arc<crate::rpki::Snapshot>,
+    routes: Vec<(String, String, u32)>,
+}
+
 pub struct Store {
     leaf: bool,
     compact: Option<Arc<compact::Catalog>>,
@@ -420,6 +426,8 @@ pub struct Store {
     pub(crate) bgp: std::sync::OnceLock<crate::bgp::BgpView>,
     pub(crate) rpki_configured: bool,
     pub(crate) rpki_rov_filter: bool,
+    pub(crate) rpki_excluded: Arc<HashSet<String>>,
+    pub(crate) rpki_reloads: crate::rpki::Reloads,
     pub(crate) query_policy: Option<Arc<policy::Policy>>,
     rpki: std::sync::RwLock<crate::rpki::LiveViews>,
     pub(crate) set_cache: crate::sets::cache::Cache,
@@ -624,6 +632,8 @@ impl Store {
             mail: Default::default(),
             rpki_configured: false,
             rpki_rov_filter: false,
+            rpki_excluded: Default::default(),
+            rpki_reloads: Default::default(),
             query_policy: None,
             legacy_md5_sources: HashSet::new(),
             accounts: None,
@@ -691,7 +701,10 @@ impl Store {
     ) -> Result<QueryView> {
         let mut view = self.query_view()?;
         if self.rpki_rov_filter && !include_invalid {
-            view.visibility = crate::rov_filter::Visibility::filtered(view.rpki.clone());
+            view.visibility = crate::rov_filter::Visibility::filtered(
+                view.rpki.clone(),
+                self.rpki_excluded.clone(),
+            );
             // Set cache revisions track IRR commits but cannot identify
             // concurrent validator publications or expiry.
             view.set_revision = None;
@@ -724,6 +737,12 @@ impl Store {
 
     pub(crate) fn with_rpki_filter(mut self, enabled: bool) -> Self {
         self.rpki_rov_filter = enabled;
+        self
+    }
+
+    /// Sources exempt from origin validation, as IRRd's `rpki_excluded`.
+    pub(crate) fn with_rpki_excluded(mut self, sources: HashSet<String>) -> Self {
+        self.rpki_excluded = Arc::new(sources);
         self
     }
 
@@ -781,9 +800,12 @@ impl Store {
         self.query_rpki()?.status(prefix, asn)
     }
 
-    pub(crate) fn rpki_status(&self, class: &str, key: &str) -> Option<&'static str> {
+    pub(crate) fn rpki_status(&self, source: &str, class: &str, key: &str) -> Option<&'static str> {
         if !matches!(class, "route" | "route6") {
             return None;
+        }
+        if self.rpki_configured && self.rpki_excluded.contains(source) {
+            return Some("not_found");
         }
         let snapshot = self.query_rpki()?;
         let (prefix, asn) = key.rsplit_once("AS")?;
@@ -1731,7 +1753,7 @@ impl Store {
         &self,
         source: &str,
         object: &Object,
-        admission: &mut Option<Arc<crate::rpki::Snapshot>>,
+        admission: &mut Option<Admission>,
     ) -> Result<()> {
         if let Some((prefix, origin)) = route_index_parts(&object.class, &object.key)? {
             let origin = origin
@@ -1739,22 +1761,36 @@ impl Store {
                 .context("invalid route origin")?
                 .parse()?;
             if admission.is_none() && self.route_policy.requires_rpki(source) {
-                *admission = self.current_rpki();
+                *admission = self.current_rpki().map(|view| Admission {
+                    view,
+                    routes: Vec::new(),
+                });
             }
-            self.route_policy
-                .validate(source, prefix, origin, admission.as_deref())?;
+            let view = admission.as_ref().map(|a| a.view.as_ref());
+            self.route_policy.validate(source, prefix, origin, view)?;
+            if self.route_policy.requires_rpki(source)
+                && let Some(admission) = admission
+            {
+                let route = (source.to_owned(), prefix.to_owned(), origin);
+                admission.routes.push(route);
+            }
         }
         Ok(())
     }
 
-    fn check_admission(&self, admission: Option<Arc<crate::rpki::Snapshot>>) -> Result<()> {
-        // A reload or expiry during hashing or staging invalidates admission.
-        // Do not block publication on a filesystem sync.
-        if let Some(view) = admission {
-            ensure!(
-                self.current_rpki().is_some_and(|v| Arc::ptr_eq(&v, &view)),
-                "authoritative RPKI publication changed during update"
-            );
+    fn check_admission(&self, admission: Option<Admission>) -> Result<()> {
+        // A reload or expiry during hashing or staging may change the verdict
+        // for these routes. Do not block publication on a filesystem sync.
+        if let Some(Admission { view, routes }) = admission {
+            let current = self.current_rpki();
+            if current.as_ref().is_some_and(|v| Arc::ptr_eq(v, &view)) {
+                return Ok(());
+            }
+            for (source, prefix, origin) in routes {
+                self.route_policy
+                    .validate(&source, &prefix, origin, current.as_deref())
+                    .context("authoritative RPKI publication changed during update")?;
+            }
         }
         Ok(())
     }

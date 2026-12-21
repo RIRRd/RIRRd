@@ -195,35 +195,46 @@ impl Repositories {
 
 // Unknown fields are ignored by standard JSON export consumers. Keep the
 // count and the new details optional for older or third-party exports.
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(super) struct Health {
     #[serde(rename = "rirrd_unsynced_repositories")]
     pub(super) unsynced: Option<u64>,
     #[serde(rename = "rirrd_repository_health")]
     pub(super) repositories: Option<Repositories>,
+    // Validation outcomes. A repository can sync and still have its points
+    // rejected, for example over a stale manifest.
+    #[serde(rename = "rirrd_rejected_points")]
+    pub(super) rejected_points: Option<u64>,
+    #[serde(rename = "rirrd_outside_constraints")]
+    pub(super) outside_constraints: Option<u64>,
 }
 
+impl Health {
+    pub(super) fn check(&self, limit: Option<u64>) -> Result<()> {
+        if let Some(repos) = &self.repositories {
+            let count = self.unsynced.context("missing repository failure total")?;
+            ensure!(
+                repos.total.checked_sub(repos.synced) == Some(count)
+                    && count.checked_sub(repos.omitted) == Some(repos.failures.len() as u64),
+                "inconsistent RPKI repository health"
+            );
+        }
+        if let Some(limit) = limit {
+            let actual = self.unsynced.context("missing native repository health")?;
+            ensure!(
+                actual <= limit,
+                "{actual} unsynced repositories exceed limit {limit}"
+            );
+        }
+        Ok(())
+    }
+}
+
+// Skips every payload. Loading a publication decodes both in one pass.
+#[cfg(any(test, target_os = "linux"))]
 pub(super) fn read(bytes: &[u8], limit: Option<u64>) -> Result<Health> {
     let health: Health = serde_json::from_slice(bytes)?;
-    if let Some(repos) = &health.repositories {
-        let count = health
-            .unsynced
-            .context("missing repository failure total")?;
-        ensure!(
-            repos.total.checked_sub(repos.synced) == Some(count)
-                && count.checked_sub(repos.omitted) == Some(repos.failures.len() as u64),
-            "inconsistent RPKI repository health"
-        );
-    }
-    if let Some(limit) = limit {
-        let actual = health
-            .unsynced
-            .context("missing native repository health")?;
-        ensure!(
-            actual <= limit,
-            "{actual} unsynced repositories exceed limit {limit}"
-        );
-    }
+    health.check(limit)?;
     Ok(health)
 }
 

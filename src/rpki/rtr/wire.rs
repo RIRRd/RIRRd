@@ -13,6 +13,9 @@ use tokio::{
 
 const CHUNK: usize = 32 * 1024;
 const WRITE_LIMIT: Duration = Duration::from_secs(10);
+// Few transfer slots exist, so a slow peer must still sustain a minimum rate.
+const TRANSFER_BASE: Duration = Duration::from_secs(60);
+const MIN_RATE: usize = 64 * 1024;
 pub(super) const MAX_PROVIDERS: usize = (65_535 - 12) / 4;
 
 fn header(bytes: &mut Vec<u8>, version: u8, kind: u8, field: u16, len: u32) {
@@ -73,6 +76,29 @@ pub(super) enum Response<'a> {
     Unchanged,
 }
 
+impl Response<'_> {
+    pub(super) fn limit(&self, view: &Publication) -> Duration {
+        let bytes = match self {
+            Self::Full => {
+                let ipv6 = view.rows.len() - view.ipv4_end;
+                view.ipv4_end * 20
+                    + ipv6 * 32
+                    + view.aspas.values().map(|p| 12 + 4 * p.len()).sum::<usize>()
+            }
+            Self::Delta(patch) => {
+                patch.prefixes.len() * 32
+                    + patch
+                        .providers
+                        .keys()
+                        .map(|c| 12 + 4 * view.aspas.get(c).map_or(0, Vec::len))
+                        .sum::<usize>()
+            }
+            Self::Unchanged => 0,
+        };
+        TRANSFER_BASE + Duration::from_secs((bytes / MIN_RATE) as u64)
+    }
+}
+
 pub(super) struct Transfer<'a> {
     pub version: u8,
     pub intervals: Intervals,
@@ -87,8 +113,8 @@ impl Transfer<'_> {
         bytes: &mut Vec<u8>,
     ) -> io::Result<()> {
         // A reader can complete a pinned serial while newer serials become
-        // available, but cannot complete an expired or invalidated session.
-        if !self.view.current()
+        // available, but cannot outlive the age limit or an invalidated session.
+        if !self.view.usable()
             || !self
                 .views
                 .borrow()
@@ -110,12 +136,10 @@ impl Transfer<'_> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let left = Duration::from_secs(self.view.expires.max(0) as u64).saturating_sub(now);
-        timeout(
-            left.min(Duration::from_secs(60)),
-            self.stream(out, response),
-        )
-        .await?
+        let limit = self.view.deadlines.limit.max(0) as u64;
+        let left = Duration::from_secs(limit).saturating_sub(now);
+        let left = left.min(response.limit(self.view));
+        timeout(left, self.stream(out, response)).await?
     }
 
     async fn stream(
@@ -189,9 +213,11 @@ impl Transfer<'_> {
         );
         bytes.extend(view.serial.to_be_bytes());
         if version > 0 {
-            bytes.extend(self.intervals.refresh.to_be_bytes());
-            bytes.extend(self.intervals.retry.to_be_bytes());
-            bytes.extend(self.intervals.expire.to_be_bytes());
+            let left = view.deadlines.limit.saturating_sub(crate::rpki::now());
+            let timers = self.intervals.remaining(left);
+            bytes.extend(timers.refresh.to_be_bytes());
+            bytes.extend(timers.retry.to_be_bytes());
+            bytes.extend(timers.expire.to_be_bytes());
         }
         self.flush(out, &mut bytes).await
     }

@@ -207,6 +207,20 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
     let rpki = counts.rpki;
     gauge!("rpki_configured", u8::from(m.store.rpki_configured));
     gauge!("rpki_available", u8::from(rpki.is_some()));
+    let reloads = &m.store.rpki_reloads;
+    writeln!(
+        out,
+        "# TYPE rirrd_rpki_reload_failures_total counter\nrirrd_rpki_reload_failures_total {}",
+        reloads.failures()
+    )
+    .unwrap();
+    if let Some(reason) = reloads.rejected() {
+        writeln!(
+            out,
+            "# TYPE rirrd_rpki_reload_rejected gauge\nrirrd_rpki_reload_rejected{{reason=\"{reason}\"}} 1"
+        )
+        .unwrap();
+    }
     if let Some(snapshot) = rpki {
         let report = snapshot.report();
         gauge!("rpki_vrps", report["vrps"]);
@@ -223,6 +237,12 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
         }
         if let Some(n) = report["unsynced_repositories"].as_u64() {
             gauge!("rpki_unsynced_repositories", n);
+        }
+        if let Some(n) = report["rejected_points"].as_u64() {
+            gauge!("rpki_rejected_points", n);
+        }
+        if let Some(n) = report["outside_constraints"].as_u64() {
+            gauge!("rpki_outside_constraints", n);
         }
     }
     if let Some(http) = &m.http {

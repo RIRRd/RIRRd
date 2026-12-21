@@ -195,7 +195,7 @@ remote_as=64497
         stalled = False
         try:
             registry.config.write_text(registry.config.read_text() +
-                '\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed))+'\n')
+                '\n[rpki]\nreload_seconds=1\nexpiry_coalesce_seconds=0\nexport='+json.dumps(str(feed))+'\n')
             start = int(time.time())
             rows = [dict(asn=64496, prefix=f'192.0.{n}.0/24', ta='test', maxLength=24,
                          expires=start+t) for n,t in enumerate((6,7,120))]

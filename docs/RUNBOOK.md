@@ -419,7 +419,8 @@ Configure `[authoritative_scope]` with `prefixes`, `asns` or both to reject over
 The old authoritative ROA-file admission settings are unsupported.
 [Optional RPKI validation](operations/RPKI.md) leaves stored objects
 and default query visibility unchanged. To enforce origin checks on route
-writes, explicitly select sources with `authoritative_rpki_sources`.
+writes, explicitly select sources with `authoritative_rpki_sources`. List
+sources to exempt from origin validation in `rpki_excluded_sources`.
 
 The submission applies atomically. Run `source history --source EXAMPLE` offline to read recent committed identities and actions. The history omits passwords, hashes and object bodies.
 

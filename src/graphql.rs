@@ -1111,9 +1111,11 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                     .into_iter()
                     .map(|record| {
                         let status = match fields {
-                            ExactFields::Complete => {
-                                store.graphql_rpki_status(&record.class, &record.key)
-                            }
+                            ExactFields::Complete => store.graphql_rpki_status(
+                                &record.source,
+                                &record.class,
+                                &record.key,
+                            ),
                             ExactFields::Identity => None,
                         };
                         let preference = if fields == ExactFields::Complete
@@ -1942,8 +1944,9 @@ async fn database_status(
                                 .query_policy
                                 .as_ref()
                                 .and_then(|p| p.priority(&source)),
+                            rpki_rov_filter: store.rpki_rov_filter
+                                && !store.rpki_excluded.contains(&source),
                             source,
-                            rpki_rov_filter: store.rpki_rov_filter,
                             alias: None,
                             authoritative,
                             serial,
@@ -2856,6 +2859,45 @@ mod tests {
                 })
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn excluded_sources_report_not_found_and_no_rov_filter() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("excluded.redb"))?
+            .with_rpki(true)
+            .with_rpki_filter(true)
+            .with_rpki_excluded(["LAB".into()].into());
+        for source in ["TEST", "LAB"] {
+            let text = format!("route: 192.0.2.0/24\norigin: AS64496\nsource: {source}\n");
+            let route = crate::rpsl::parse(&text).map_err(anyhow::Error::msg);
+            store.replace_source(source, [route])?;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        store.publish_rpki(Some(validator_snapshot(directory.path(), 64497, now)?));
+        let sources = vec!["TEST".into(), "LAB".into()];
+        let schema = schema_builder(Arc::new(store), sources, HashSet::new()).finish()?;
+        let query = r#"{
+            visible: rpslObjects(rpslPk:["192.0.2.0/24AS64496"]){source ... on RPSLRoute{rpkiStatus}}
+            invalid: rpslObjects(rpslPk:["192.0.2.0/24AS64496"], rpkiStatus:[invalid]){source}
+            unknown: rpslObjects(rpslPk:["192.0.2.0/24AS64496"], rpkiStatus:[not_found]){source}
+            databaseStatus{source rpkiRovFilter}
+        }"#;
+        let response = schema.execute(query).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json()?,
+            json!({
+                "visible":[{"source":"LAB","rpkiStatus":"not_found"}],
+                "invalid":[{"source":"TEST"}],
+                "unknown":[{"source":"LAB"}],
+                "databaseStatus":[{"source":"TEST","rpkiRovFilter":true},
+                    {"source":"LAB","rpkiRovFilter":false}]
+            })
+        );
         Ok(())
     }
 

@@ -1447,7 +1447,7 @@ fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -
                     .class_filters
                     .get(source)
                     .map(|classes| classes.iter().map(String::as_str).collect()),
-                rpki_rov_filter: store.rpki_rov_filter,
+                rpki_rov_filter: store.rpki_rov_filter && !store.rpki_excluded.contains(source),
                 scopefilter_enabled: policy.is_some_and(|policy| policy.scope_enabled(source)),
                 route_preference: policy.and_then(|policy| policy.priority(source)),
                 local_journal_kept: journal.is_some()
@@ -1654,7 +1654,7 @@ fn frame_exact_object(object: &crate::rpsl::Object, store: &Store) -> String {
 
 fn query_public_text<'a>(object: &'a crate::rpsl::Object, store: &Store) -> Cow<'a, str> {
     let text = object.public_text();
-    let Some(status) = store.rpki_status(&object.class, &object.key) else {
+    let Some(status) = store.rpki_status(&object.source, &object.class, &object.key) else {
         return text;
     };
     let mut text = text.into_owned();
@@ -2792,6 +2792,10 @@ mod tests {
         assert!(body.contains("rpki-ov-state:  valid"));
         let (_, prefixes) = execute_http("!gAS64497", &store, &client)?;
         assert_eq!(prefixes, "192.0.2.0/25"); // Report-only: invalid routes still participate.
+        let store = store.with_rpki_excluded(["TEST".into()].into());
+        let (_, body) = execute_http("!r192.0.2.0/25", &store, &client)?;
+        assert!(body.contains("rpki-ov-state:  not_found # No ROAs found"));
+        let store = store.with_rpki_excluded(HashSet::new());
         store.apply_nrtm3(
             "TEST",
             (1, 1),
@@ -2819,6 +2823,10 @@ mod tests {
         let (_, body) = execute_http("!mroute,192.0.2.0/25AS64497", &store, &client)?;
         assert!(!body.contains("rpki-ov-state"));
         assert!(body.contains("192.0.2.0/25"));
+        // An exemption needs no validator snapshot.
+        let store = store.with_rpki_excluded(["TEST".into()].into());
+        let (_, body) = execute_http("!r192.0.2.0/25", &store, &client)?;
+        assert!(body.contains("rpki-ov-state:  not_found"));
         Ok(())
     }
 
@@ -3065,6 +3073,33 @@ mod tests {
         let unnamed = "{\n    \"\": {\n        \"error\": \"Unknown source\"\n    }\n}";
         assert_eq!(query("!J")?, (StatusCode::OK, unnamed.into()));
         assert_eq!(query("!jTEST,")?.0, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[test]
+    fn json_status_reports_no_rov_filter_for_an_excluded_source() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("excluded.redb"))?
+            .with_rpki_filter(true)
+            .with_rpki_excluded(["LAB".into()].into());
+        let sources = vec!["TEST".to_owned(), "LAB".to_owned()];
+        let client = Client {
+            access: Arc::new(Access {
+                defaults: sources.clone().into(),
+                sources: sources.into(),
+                aliases: SourceAliases::new(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let (_, status) = execute_http("!JTEST,LAB", &store, &client)?;
+        let status: serde_json::Value = serde_json::from_str(&status)?;
+        assert_eq!(status["TEST"]["rpki_rov_filter"], true);
+        assert_eq!(status["LAB"]["rpki_rov_filter"], false);
         Ok(())
     }
 

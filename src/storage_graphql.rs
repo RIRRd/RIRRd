@@ -82,11 +82,16 @@ pub(crate) fn asn_range(class: &str, key: &str) -> Option<(u32, u32)> {
 impl Store {
     /// An unconfigured validator reports the ordinary IRRd default for an
     /// IRR route. A configured but expired validator has no usable verdict.
-    pub(crate) fn graphql_rpki_status(&self, class: &str, key: &str) -> Option<&'static str> {
+    pub(crate) fn graphql_rpki_status(
+        &self,
+        source: &str,
+        class: &str,
+        key: &str,
+    ) -> Option<&'static str> {
         if !matches!(class, "route" | "route6") || !self.rpki_configured {
             return Some("not_found");
         }
-        self.rpki_status(class, key)
+        self.rpki_status(source, class, key)
     }
 
     pub(crate) fn route_preference_status(
@@ -272,7 +277,7 @@ impl Filters {
         }
         if let Some(allowed) = &self.rpki
             && !store
-                .graphql_rpki_status(class, key)
+                .graphql_rpki_status(source, class, key)
                 .is_some_and(|status| allowed.iter().any(|s| s == status))
         {
             return Ok(false);

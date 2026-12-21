@@ -3578,6 +3578,9 @@ max_snapshot_bytes = 65536
     for bad in [
         config.to_owned(),
         complete.replace("rpki_sources = [\"TEST\"]", "rpki_sources = [\"SECOND\"]"),
+        format!("rpki_excluded_sources = [\"TEST\"]\n{complete}"),
+        format!("rpki_excluded_sources = [\"OTHER\"]\n{complete}"),
+        format!("{complete}expiry_coalesce_seconds = 301\n"),
     ] {
         fs::write(&cfg, bad).unwrap();
         assert!(
@@ -3588,6 +3591,7 @@ max_snapshot_bytes = 65536
                 .success()
         );
     }
+    let complete = format!("rpki_excluded_sources = [\"SECOND\"]\n{complete}");
     fs::write(&cfg, complete).unwrap();
     let hash = bcrypt::hash_with_salt("test credential", 4, [4; 16]).unwrap();
     fs::write(&file,format!("mntner: ROOT-MNT\nadmin-c: ADMIN-TEST\nupd-to: noc@example.com\nauth: BCRYPT-PW {hash}\nmnt-by: ROOT-MNT\nsource: TEST\n\ninetnum: 192.0.2.0 - 192.0.2.255\nmnt-by: ROOT-MNT\nsource: TEST\n\ninet6num: 2001:db8::/32\nmnt-by: ROOT-MNT\nsource: TEST\n\naut-num: AS64496\nmnt-by: ROOT-MNT\nsource: TEST\n")).unwrap();

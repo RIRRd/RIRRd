@@ -110,6 +110,14 @@ fn expiry_reindexes_both_families_and_preserves_evidence() -> Result<()> {
     let next = view.surviving(110, 100).unwrap();
     assert_eq!(next.vrps, 1200);
     assert_eq!(next.counts["test"], 1200);
+    // Shifted locators and the direct delta match a complete rebuild.
+    let rebuilt = Snapshot::build(load_export(&bytes, None, 111)?, 100)?;
+    assert_eq!(next.origins, rebuilt.origins);
+    assert_eq!(next.rtr_values(), rebuilt.rtr_values());
+    let gone: std::collections::BTreeSet<_> = view.withdrawn(&next).into_iter().collect();
+    let mut kept = view.rtr_values();
+    kept.retain(|v| !gone.contains(v));
+    assert_eq!((gone.len(), kept), (1200, next.rtr_values()));
     for i in 0..1200u32 {
         for key in [
             format!("10.{}.{}.128/25", i / 256, i % 256),
@@ -211,5 +219,25 @@ fn escaped_strings_share_names_and_bad_tail_fails() -> Result<()> {
     let mut bad: Value = serde_json::from_slice(bytes)?;
     bad["roas"][1]["maxLength"] = json!(33);
     assert!(load_export(&serde_json::to_vec(&bad)?, None, 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn withdrawals_ignore_payloads_with_a_surviving_duplicate() -> Result<()> {
+    let row = |prefix: &str, ta: &str, end: i64| json!({"prefix":prefix,"asn":1,"maxLength":32,"ta":ta,"expires":end});
+    let data = json!({"metadata":{"generated":100},"roas":[
+        row("192.0.2.0/24", "a", 110), row("192.0.2.0/24", "b", 150),
+        row("198.51.100.0/24", "a", 110), row("198.51.100.0/24", "b", 110),
+        row("10.0.0.0/8", "a", 110), row("172.16.0.0/12", "a", 150)]});
+    let view = Snapshot::build(load_export(data.to_string().as_bytes(), None, 101)?, 100)?;
+    let next = view.surviving(110, 100).unwrap();
+    let gone: Vec<_> = view
+        .withdrawn(&next)
+        .iter()
+        .map(|v| v.prefix.to_string())
+        .collect();
+    assert_eq!(gone, ["10.0.0.0/8", "198.51.100.0/24"]);
+    // Untouched prefix lengths are shared, not copied.
+    assert!(Arc::ptr_eq(&view.by_family[0][1], &next.by_family[0][0]));
     Ok(())
 }
