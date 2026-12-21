@@ -161,7 +161,8 @@ pub async fn run(
                 let source = source.clone();
                 let config = config.clone();
                 let shutdown = shutdown.clone();
-                // Once applying starts, wait for commit/rollback on shutdown.
+                // Once applying starts, shutdown waits for commit/rollback:
+                // through this task while it drains, then `runtime::settled`.
                 crate::runtime::dedicated("rirrd-nrtm3", move || {
                     if stopped(&shutdown) {
                         return Ok(None);

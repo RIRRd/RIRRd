@@ -151,7 +151,7 @@ source list in the desired priority order rather than selecting that source alon
 | `sources` | Ordered allowlist for imports and WHOIS queries, with 1–256 distinct uppercase names. |
 | `listen` | TCP socket address. The example binds IPv4 loopback on port 4343. |
 | `http_listen` | Optional loopback HTTP address for GraphQL and HTTP WHOIS. |
-| `http_max_connections` | Concurrent connections on the HTTP listener, 1–4096; default 256. Further connections wait in the accept queue. A request that stalls for longer than twice `io_timeout_seconds` plus 10 seconds is closed; idle keep-alive connections are not timed. |
+| `http_max_connections` | Concurrent connections on the HTTP listener, 1–4096; default 256. Further connections wait in the accept queue. A request that is not received, or a response that is not read, within twice `io_timeout_seconds` plus 10 seconds is closed. The time a handler works on a complete request is not counted, so a submission waiting for the database writer still gets its report; idle keep-alive connections are not timed. |
 | `max_connections` | Concurrent client limit, 1–4096. |
 | `max_connections_per_ip` | Concurrent WHOIS limit per client, at most the global limit. A client is one IPv4 address or one IPv6 /64. When omitted, the limit is a quarter of `max_connections` (at least 1) and does not apply to loopback peers; an explicit value applies to every peer that is not exempt. A refused connection receives `%% ERROR: Too many connections` and is counted in `rirrd_whois_rejected_total`. |
 | `whois_session_seconds` | Lifetime of one WHOIS connection, 1–86400 seconds; default 600. No query is read after it, pipelined or not; a query already running still gets its reply, which must be written within 5 seconds of the lifetime. Commands without a reply, such as `!!`, do not restart the idle timeout. |
@@ -164,7 +164,11 @@ source list in the desired priority order rather than selecting that source alon
 
 `SIGTERM` and `SIGINT` stop accepting and drain open requests for at most twice
 `io_timeout_seconds`, capped at 20 seconds. After that, or on a second signal,
-the remaining connections are aborted. Keep the supervisor's stop timeout above
+the remaining connections are aborted. A mirror apply or snapshot
+reconciliation that has started then has until 20 seconds after the first
+signal to commit or roll back. One that is still running is cut off: its batch
+is not committed, is fetched again after the restart, and the database may be
+checked when it is next opened. Keep the supervisor's stop timeout above
 25 seconds; the packaged unit uses 30.
 
 `SIGHUP` (`systemctl reload rust-irrd`) reads the configuration file again and

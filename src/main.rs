@@ -1741,6 +1741,9 @@ async fn serve(
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     bgp_cancel.cancel();
     let _ = stop.send(true);
+    // Fixed, unlike the drain: a commit does not get faster with io_timeout.
+    let settle_by = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut forced = false;
     let drained = async {
         let mut outcome = Ok(());
         while let Some(service) = services.join_next().await {
@@ -1750,7 +1753,10 @@ async fn serve(
     };
     let drained = tokio::select! {
         drained = tokio::time::timeout(drain, drained) => drained.ok(),
-        _ = signals.stop() => None,
+        _ = signals.stop() => {
+            forced = true;
+            None
+        }
     };
     if let Some(outcome) = drained {
         result = result.and(outcome);
@@ -1760,6 +1766,17 @@ async fn serve(
         tracing::warn!("shutdown drain cut short; aborting remaining services");
         services.abort_all();
         while services.join_next().await.is_some() {}
+    }
+    // A mirror apply or snapshot reconcile runs on its own thread, which the
+    // abort above and runtime shutdown do not wait for. Let it commit or roll
+    // back rather than exit with its write transaction open.
+    let settled = forced
+        || tokio::select! {
+            settled = runtime::settled(settle_by) => settled,
+            _ = signals.stop() => true,
+        };
+    if !settled {
+        tracing::warn!("a maintenance job is still running; exiting without its commit");
     }
     // The repack writer must close cleanly before runtime shutdown.
     // Cancellation is checked in scans; engine compaction/fsync must finish.

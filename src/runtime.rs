@@ -25,6 +25,30 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
+/// Dedicated jobs which have not returned. No task or runtime shutdown waits
+/// for their threads, so `settled` does before the process exits.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Wait for every dedicated job to return, so that a mirror apply or snapshot
+/// reconcile commits or rolls back. False if some still run at `by`.
+pub async fn settled(by: Instant) -> bool {
+    while RUNNING.load(Ordering::Relaxed) > 0 {
+        if Instant::now() >= by {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
 /// Run a long job on its own named thread. The blocking pool sizes query
 /// concurrency; a repack, reconcile or mirror poll must not take its workers.
 /// A panic or a failed thread start closes the channel.
@@ -34,9 +58,13 @@ pub fn dedicated<T: Send + 'static>(
 ) -> oneshot::Receiver<T> {
     let (done, result) = oneshot::channel();
     let runtime = tokio::runtime::Handle::try_current().ok();
+    RUNNING.fetch_add(1, Ordering::Relaxed);
+    // Released when the job returns, panics or its thread fails to start.
+    let running = Running;
     let started = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            let _running = running;
             // Same context as a blocking-pool worker for code that needs a handle.
             let _context = runtime.as_ref().map(|runtime| runtime.enter());
             let _ = done.send(job());
@@ -292,6 +320,20 @@ mod tests {
             release.send(()).unwrap();
             busy.await.unwrap().unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn shutdown_can_wait_for_a_dedicated_job_whose_waiter_is_gone() {
+        let (finished, done) = std::sync::mpsc::channel();
+        // As after the drain aborts a mirror worker in the middle of an apply.
+        drop(dedicated("rirrd-test", move || {
+            std::thread::sleep(Duration::from_millis(300));
+            finished.send(()).unwrap();
+        }));
+        assert!(!settled(Instant::now() + Duration::from_millis(50)).await);
+        assert!(done.try_recv().is_err());
+        assert!(settled(Instant::now() + Duration::from_secs(30)).await);
+        done.try_recv().unwrap();
     }
 
     #[tokio::test]
