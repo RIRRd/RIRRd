@@ -96,6 +96,97 @@ impl Drop for Comparison<'_> {
 struct PreparedDiff {
     spool: Database,
     report: ReconcileReport,
+    // Present when the spool also contains a complete set of compressed
+    // tables for this source. Value counts malformed lookup attributes.
+    bulk_skipped: Option<usize>,
+}
+
+// Repeated point edits decompress and recompress a leaf for each index of
+// each changed object. For dense changes, sort and compress once, outside
+// the registry writer gate. Reuse the original read view and the private
+// spool so unchanged text does not need a second uncompressed copy.
+fn stage_compact_source(
+    read: &ReadTransaction,
+    spool: &Database,
+    source: &str,
+    expected: u64,
+    should_continue: &mut impl FnMut() -> bool,
+) -> Result<usize> {
+    let diff = spool.begin_read()?;
+    let seen = diff.open_table(SEEN)?;
+    let puts = diff.open_table(PUTS)?;
+    let previous = leaf::read_table(read, OBJECTS)?;
+    let rows = seen.iter()?.map(|entry| -> Result<SnapshotRecord> {
+        ensure!(should_continue(), "snapshot reconciliation cancelled");
+        let (key, _) = entry?;
+        let (class, key) = key.value();
+        let text = match puts.get((class, key))? {
+            Some(text) => text.value().to_owned(),
+            None => previous
+                .get((source, class, key))?
+                .context("missing unchanged snapshot object")?
+                .value()
+                .to_owned(),
+        };
+        Ok(Object {
+            source: source.into(),
+            class: class.into(),
+            key: key.into(),
+            text,
+        }
+        .into())
+    });
+    let mut staged = spool.begin_write()?;
+    staged.set_durability(Durability::None);
+    let (count, skipped) = leaf::builder::build(&staged, source, rows)?;
+    ensure!(count == expected, "incomplete staged snapshot");
+    ensure!(should_continue(), "snapshot reconciliation cancelled");
+    staged.commit()?;
+    Ok(skipped)
+}
+
+fn publish_compact_source(
+    write: &WriteTransaction,
+    diff: &ReadTransaction,
+    source: &str,
+    report: &ReconcileReport,
+    should_continue: &mut impl FnMut() -> bool,
+) -> Result<crate::sets::cache::Changes> {
+    leaf::replace_pages(write, diff, source, should_continue)?;
+    let mut counts = write.open_table(CLASS_COUNTS)?;
+    let upper = format!("{source}\0");
+    counts.retain_in((source, "")..(upper.as_str(), ""), |_, _| false)?;
+    for entry in diff.open_table(CLASS_COUNTS)?.iter()? {
+        let (key, count) = entry?;
+        ensure!(key.value().0 == source, "unexpected staged count source");
+        counts.insert(key.value(), count.value())?;
+    }
+    let mut updated = object_times::Writer::new(write);
+    if report.unchanged == 0 {
+        // All remaining objects changed, including any with old overrides.
+        updated.clear_source(source)?;
+        updated.begin_replacement(source, true)?;
+        updated.finish_replacement(source, true)?;
+    } else {
+        // Retain both explicit timestamps and inherited source defaults for
+        // unchanged objects, including unknown timestamps on legacy data.
+        for entry in diff.open_table(PUTS)?.iter()? {
+            ensure!(should_continue(), "snapshot reconciliation cancelled");
+            let (key, _) = entry?;
+            let (class, key) = key.value();
+            updated.upsert((source, class, key))?;
+        }
+        for entry in diff.open_table(DELETES)?.iter()? {
+            ensure!(should_continue(), "snapshot reconciliation cancelled");
+            let (key, _) = entry?;
+            let (class, key) = key.value();
+            updated.remove((source, class, key))?;
+        }
+    }
+    let mut changes = crate::sets::cache::Changes::default();
+    changes.touch("as-set");
+    changes.touch("route");
+    Ok(changes)
 }
 
 impl Store {
@@ -228,11 +319,11 @@ impl Store {
         let mut report = ReconcileReport::default();
         let mut identity_bytes = 0_u64;
         let mut changed_bytes = 0_u64;
+        let read = comparison
+            .read
+            .take()
+            .context("snapshot comparison already consumed")?;
         {
-            let read = comparison
-                .read
-                .take()
-                .context("snapshot comparison already consumed")?;
             ensure!(
                 read.open_table(NRTM4_STATE)?.get(source)?.is_none(),
                 "source has committed NRTMv4 state"
@@ -340,10 +431,31 @@ impl Store {
                     "same-serial repair requires an existing nonempty mirror"
                 );
             }
-        } // Release the old MVCC read view before waiting for writer ordering.
+        }
         ensure!(should_continue(), "snapshot reconciliation cancelled");
         staged.commit()?;
-        Ok(PreparedDiff { spool, report })
+        let changes = report.inserted + report.modified + report.deleted;
+        let bulk_skipped = if self.leaf
+            && matches!(mode, ReconcileMode::SnapshotOnly)
+            && changes >= 512
+            && changes * 3 >= report.objects + report.deleted
+        {
+            Some(stage_compact_source(
+                &read,
+                &spool,
+                source,
+                report.objects,
+                should_continue,
+            )?)
+        } else {
+            None
+        };
+        // Release the old MVCC view before waiting for writer ordering.
+        Ok(PreparedDiff {
+            spool,
+            report,
+            bulk_skipped,
+        })
     }
 
     fn commit_snapshot_diff(
@@ -369,7 +481,11 @@ impl Store {
             );
         }
         let source = comparison.source.as_str();
-        let PreparedDiff { spool, report } = prepared;
+        let PreparedDiff {
+            spool,
+            report,
+            bulk_skipped,
+        } = prepared;
         if report.inserted + report.modified + report.deleted == 0 {
             return Ok(report);
         }
@@ -399,6 +515,11 @@ impl Store {
                     .is_none(),
                 "snapshot reconciliation cannot retain a downstream journal"
             );
+        }
+        if let Some(skipped) = bulk_skipped {
+            skipped_lookup_values = skipped;
+            set_changes = publish_compact_source(&write, &diff, source, &report, should_continue)?;
+        } else {
             let mut records = super::WriteTable::open(&write, OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             for entry in diff.open_table(PUTS)?.iter()? {
@@ -451,6 +572,157 @@ mod tests {
         store.replace_source("TEST", old.iter().cloned().map(Ok))?;
         store.replace_source("OTHER", [Ok(parse("aut-num: AS64496\nsource: OTHER\n"))])?;
         Ok(old)
+    }
+
+    fn bulk_objects(label: &str) -> Vec<Object> {
+        (64512..65032)
+            .map(|asn| {
+                parse(&format!(
+                    "aut-num: AS{asn}\nas-name: {label}\nsource: TEST\n"
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dense_compact_reconciliation_preserves_unchanged_times_and_neighbor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.redb");
+        let store = Store::open_compact(&path)?;
+        let mut old = bulk_objects("OLD");
+        old.push(parse(
+            "route: 192.0.2.0/24\norigin: AS64512\nsource: TEST\n",
+        ));
+        store.replace_source("TEST", old.iter().cloned().map(Ok))?;
+        store.replace_source("TEST2", [Ok(parse("aut-num: AS64512\nsource: TEST2\n"))])?;
+        let classes = ["aut-num".into()].into();
+        store.confirm_mirror_base("TEST2", 1234, &classes)?;
+        let write = store.db.begin_write()?;
+        write
+            .open_table(object_times::DEFAULTS)?
+            .insert("TEST", 10)?;
+        for i in [1, 2, 520] {
+            let obj = &old[i];
+            write
+                .open_table(object_times::TABLE)?
+                .insert(("TEST", obj.class.as_str(), obj.key.as_str()), 20)?;
+        }
+        write.commit()?;
+        let mut next = bulk_objects("NEXT");
+        next[..2].clone_from_slice(&old[..2]);
+        next.push(parse(
+            "route6: 2001:db8::/32\norigin: AS64513\nsource: TEST\n",
+        ));
+        let mut comparison = store.register_comparison("TEST")?;
+        let prepared = store.prepare_snapshot_diff(
+            &mut comparison,
+            next.iter().rev().cloned().map(Ok),
+            ReconcileMode::SnapshotOnly,
+            &mut || true,
+        )?;
+        assert_eq!(prepared.bulk_skipped, Some(0));
+        let report = store.commit_snapshot_diff(
+            &comparison,
+            prepared,
+            ReconcileMode::SnapshotOnly,
+            &mut || true,
+        )?;
+        drop(comparison);
+        assert_eq!(
+            report,
+            ReconcileReport {
+                objects: 521,
+                inserted: 1,
+                modified: 518,
+                deleted: 1,
+                unchanged: 2
+            }
+        );
+        assert_eq!(store.verify()?, 522);
+        assert_eq!(store.class_counts()?["TEST"]["route6"], 1);
+        assert!(!store.class_counts()?["TEST"].contains_key("route"));
+        let times = store.graphql_times(true)?;
+        assert_eq!(
+            times.updated(&old[0])?,
+            Some("1970-01-01 00:00:00.000010+00:00".into())
+        );
+        assert_eq!(
+            times.updated(&old[1])?,
+            Some("1970-01-01 00:00:00.000020+00:00".into())
+        );
+        assert!(times.updated(&old[2])?.unwrap() > times.updated(&old[1])?.unwrap());
+        assert!(times.updated(&old[520])?.is_none());
+        drop(times);
+        let fresh = bulk_objects("FRESH");
+        let report = store.reconcile_snapshot("TEST", fresh.iter().cloned().map(Ok))?;
+        assert_eq!(report.modified, 520);
+        assert_eq!(report.deleted, 1);
+        let overrides = store.db.begin_read()?.open_table(object_times::TABLE)?;
+        assert_eq!(overrides.len()?, 0);
+        drop(overrides);
+        drop(store);
+        let store = Store::open_existing(&path)?;
+        assert_eq!(store.verify()?, 521);
+        assert_eq!(store.source_serial("TEST2")?, Some(1234));
+        let times = store.graphql_times(true)?;
+        assert!(times.updated(&fresh[0])?.is_some());
+        assert_eq!(times.updated(&fresh[0])?, times.updated(&fresh[1])?);
+        assert_eq!(
+            store.first("aut-num", "AS64512", &["TEST".into()])?,
+            Some(fresh[0].clone())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dense_compact_reconciliation_rolls_back_cancellation_and_rejects_new_cursor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_compact(&dir.path().join("registry.redb"))?;
+        let old = bulk_objects("OLD");
+        store.replace_source("TEST", old.iter().cloned().map(Ok))?;
+        for cancel in [true, false] {
+            let mut comparison = store.register_comparison("TEST")?;
+            let prepared = store.prepare_snapshot_diff(
+                &mut comparison,
+                bulk_objects("NEXT").into_iter().map(Ok),
+                ReconcileMode::SnapshotOnly,
+                &mut || true,
+            )?;
+            assert_eq!(prepared.bulk_skipped, Some(0));
+            if !cancel {
+                store.confirm_mirror_base("TEST", 1234, &["aut-num".into()].into())?;
+            }
+            let mut checks = 0;
+            let err = store
+                .commit_snapshot_diff(
+                    &comparison,
+                    prepared,
+                    ReconcileMode::SnapshotOnly,
+                    &mut || {
+                        checks += 1;
+                        // Stop after removing the old object pages, before publishing.
+                        !cancel || checks < 3
+                    },
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains(if cancel {
+                "cancelled"
+            } else {
+                "source changed"
+            }));
+            assert_eq!(store.source_serial("TEST")?, (!cancel).then_some(1234));
+            assert_eq!(store.verify()?, 520);
+            assert_eq!(
+                store.first("aut-num", "AS64512", &["TEST".into()])?,
+                Some(old[0].clone())
+            );
+        }
+        assert!(
+            store
+                .reconcile_snapshot("TEST", bulk_objects("NEW").into_iter().map(Ok))
+                .is_err()
+        );
+        Ok(())
     }
 
     fn repair_fixture(store: &Store) -> Result<(Vec<Object>, HashSet<String>)> {

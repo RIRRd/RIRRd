@@ -41,6 +41,32 @@ pub(super) fn definitions() -> [Def; 7] {
     ]
     .map(TableDefinition::new)
 }
+/// Replace only the selected source's compressed pages. The temporary
+/// tables must contain exactly one source prepared by the leaf builder.
+pub(super) fn replace_pages(
+    write: &WriteTransaction,
+    staged: &ReadTransaction,
+    source: &str,
+    should_continue: &mut impl FnMut() -> bool,
+) -> Result<()> {
+    let (first, after) = limits(source);
+    for def in definitions() {
+        ensure!(should_continue(), "snapshot reconciliation cancelled");
+        let mut active = write.open_table(def)?;
+        active.retain_in(first.as_slice()..after.as_slice(), |_, _| false)?;
+        for row in staged.open_table(def)?.iter()? {
+            ensure!(should_continue(), "snapshot reconciliation cancelled");
+            let (key, value) = row?;
+            ensure!(
+                source_of(key.value())? == source,
+                "unexpected staged page source"
+            );
+            active.insert(key.value(), value.value())?;
+        }
+    }
+    Ok(())
+}
+
 fn def(kind: u8) -> Def {
     definitions()[kind as usize]
 }
