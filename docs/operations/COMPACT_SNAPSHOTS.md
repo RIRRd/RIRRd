@@ -86,6 +86,19 @@ the journal, timestamps and serials in the same redb transaction. Readers
 retain their pinned view. Frequent random updates can cost more CPU than
 the standard storage layout.
 
+The process shares a 16 MiB cache of decoded compact blocks across query
+workers. Hits require matching stored bytes and upper keys. For `!r…,o`
+origin queries, each active object reader can retain up to 6 MiB of keys
+and text lengths from validated blocks. A commit publishes a new reader.
+Older readers release their entries when outstanding queries finish.
+These budgets exclude allocator overhead, in-flight results and the redb
+cache. Visibility checks still run against each request's snapshot.
+
+When writing a snapshot, the builder uses the previous block's compression
+ratio to estimate how many rows fit below a page allocation boundary.
+Existing blocks need no conversion. Disk savings apply to newly built
+blocks and depend on the mix of objects and attributes.
+
 Imports, conversions and verification sort one source at a time. The seven
 sort buffers have a combined 448 MiB target before spilling. Allocator
 capacity, merge buffers, compression, parsing, worker caches and the redb
