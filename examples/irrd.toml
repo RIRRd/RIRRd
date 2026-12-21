@@ -4,3 +4,9 @@ listen = "127.0.0.1:4343"
 max_connections = 64
 io_timeout_seconds = 5
 max_snapshot_bytes = 1073741824
+
+# Optional WHOIS session limits. The values shown are the defaults.
+# [whois]
+# idle_timeout_seconds = 30
+# max_idle_timeout_seconds = 1000
+# max_session_queries = 1000000

@@ -17,7 +17,7 @@ use axum::{
 };
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use crate::{
-    config::Config,
+    config::{Config, WhoisConfig},
     query_sources::{self, SourceAliases},
     storage::{PrefixMatch, Store},
 };
@@ -34,7 +34,11 @@ const MAX_QUERY_BYTES: u64 = 512;
 const MAX_ENCODED_HTTP_QUERY_BYTES: usize = MAX_QUERY_BYTES as usize * 3 + 32;
 const MAX_HTTP_LOOKUPS: usize = 8;
 const MAX_RESULTS: usize = 16;
-const MAX_SESSION_QUERIES: usize = 1024;
+/// Let a worker that notices its own deadline answer before the waiter gives up.
+const DEADLINE_GRACE: Duration = Duration::from_millis(250);
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
+/// Slowest average reader served in full. A reply can hold the large-query lease.
+const MIN_WRITE_BYTES_PER_SECOND: usize = 1024 * 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
@@ -482,7 +486,7 @@ pub async fn serve(
                     &slots, &mut peers, ip, peer_limit, config.max_connections,
                 ) {
                     let client = Client { access: access.clone(), peer: ip, include_invalid:false,include_scope:false,include_suppressed:false };
-                    clients.spawn(handle(socket, store.clone(), client, deadline, permit, stopped.clone()));
+                    clients.spawn(handle(socket, store.clone(), client, config.whois, deadline, permit, stopped.clone()));
                 }
             }
         }
@@ -496,6 +500,7 @@ async fn handle(
     socket: TcpStream,
     store: Arc<Store>,
     mut client: Client,
+    limits: WhoisConfig,
     deadline: Duration,
     mut permit: ConnectionPermit,
     mut stopped: watch::Receiver<bool>,
@@ -513,9 +518,11 @@ async fn handle(
     let mut physical_sources = access.sources.clone();
     let mut excluded: Arc<[String]> = Arc::new([]);
     let mut persistent = false;
-    let mut idle = deadline;
+    let mut idle = Duration::from_secs(limits.idle_timeout_seconds);
+    let max_idle = Duration::from_secs(limits.max_idle_timeout_seconds);
+    let mut remaining = limits.max_session_queries;
     let mut line = Vec::new();
-    for _ in 0..MAX_SESSION_QUERIES {
+    loop {
         line.clear();
         // Class filters never outlive the line that sets them.
         let mut classes = Vec::new();
@@ -528,6 +535,15 @@ async fn handle(
         if !matches!(read, Ok(Ok(n)) if n > 0) {
             return;
         }
+        if remaining == 0 {
+            let error = error_frame(
+                line.trim_ascii_start().starts_with(b"!"),
+                "Session query limit reached; reconnect to continue",
+            );
+            write_response(&mut write, error.as_bytes(), deadline, &mut stopped).await;
+            return;
+        }
+        remaining -= 1;
         let text = query_line(&line);
         let prepared = text.and_then(|query| {
             ripe_modifiers(
@@ -571,7 +587,7 @@ async fn handle(
             Some(SessionCommand::Identify | SessionCommand::Noop) => "C\n".to_owned(),
             Some(SessionCommand::Timeout(value)) => match parse_timeout(value) {
                 Some(requested) => {
-                    idle = requested.min(deadline);
+                    idle = requested.min(max_idle);
                     "C\n".to_owned()
                 }
                 None => format!("F Invalid value for timeout: {value}\n"),
@@ -605,7 +621,7 @@ async fn handle(
                             physical_sources = sources.into();
                             expanded_selection = selected.clone();
                         }
-                        let Some((response, returned_permit, control)) = lookup(
+                        match lookup(
                             query,
                             store.clone(),
                             physical_sources.clone(),
@@ -615,12 +631,24 @@ async fn handle(
                             permit,
                         )
                         .await
-                        else {
-                            return;
-                        };
-                        permit = returned_permit;
-                        response_control = Some(control);
-                        response
+                        {
+                            Ok((response, returned_permit, control)) => {
+                                permit = returned_permit;
+                                response_control = Some(control);
+                                response
+                            }
+                            // The worker kept the permit, so the session ends.
+                            Err(error) => {
+                                write_response(
+                                    &mut write,
+                                    error.as_bytes(),
+                                    deadline,
+                                    &mut stopped,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
                     }
                 } else {
                     let irrd = prepared.is_some_and(|query| query.starts_with('!'))
@@ -629,15 +657,45 @@ async fn handle(
                 }
             }
         };
-        if !matches!(
-            timeout(deadline, write.write_all(response.as_bytes())).await,
-            Ok(Ok(()))
-        ) || !persistent
+        if !write_response(&mut write, response.as_bytes(), deadline, &mut stopped).await
+            || !persistent
             || line.len() as u64 > MAX_QUERY_BYTES
         {
             return;
         }
         drop(response_control);
+    }
+}
+
+/// Bound each chunk by the stall timeout and the whole reply by a minimum rate,
+/// so a slow but healthy reader still receives every byte its header promised.
+/// Returns false when the session must end.
+async fn write_response(
+    output: &mut (impl AsyncWrite + Unpin),
+    response: &[u8],
+    stall: Duration,
+    stopped: &mut watch::Receiver<bool>,
+) -> bool {
+    let write = async {
+        for chunk in response.chunks(WRITE_CHUNK_BYTES) {
+            if !matches!(timeout(stall, output.write_all(chunk)).await, Ok(Ok(()))) {
+                return false;
+            }
+        }
+        true
+    };
+    let ceiling =
+        stall + Duration::from_secs_f64(response.len() as f64 / MIN_WRITE_BYTES_PER_SECOND as f64);
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        complete = &mut write => complete,
+        _ = sleep(ceiling) => false,
+        _ = stopped.changed() => {
+            // Shutdown waits one stall interval, not for the whole ceiling.
+            let _ = timeout(stall, write).await;
+            false
+        }
     }
 }
 
@@ -830,6 +888,8 @@ async fn with_selected_view<T: Send + 'static>(
     .await?
 }
 
+/// An error carries the final reply for a session whose worker still owns the
+/// connection permit; the caller closes the connection after sending it.
 async fn lookup(
     query: Query,
     store: Arc<Store>,
@@ -838,24 +898,26 @@ async fn lookup(
     client: Client,
     deadline: Duration,
     permit: ConnectionPermit,
-) -> Option<(String, ConnectionPermit, crate::storage::QueryControl)> {
+) -> Result<(String, ConnectionPermit, crate::storage::QueryControl), String> {
     let nrtm = matches!(&query, Query::Nrtm3 { .. });
     let irrd = query.uses_irrd_framing();
     let control = crate::storage::QueryControl::new(deadline);
     let _cancel = control.cancel_on_drop();
+    let in_time = |response| match control.run(crate::storage::check_query_deadline) {
+        Ok(()) => response,
+        Err(_) => error_frame(irrd, QUERY_TIMED_OUT),
+    };
     if let Query::Object { class, key } = &query
         && let Some(object) = store.try_cached_first(class, key, &sources)
     {
-        let response = frame_exact_object(&object, &store);
-        control.run(crate::storage::check_query_deadline).ok()?;
-        return Some((response, permit, control));
+        let response = in_time(frame_exact_object(&object, &store));
+        return Ok((response, permit, control));
     }
     if let Query::Origin { class, origin } = &query
         && let Some(prefixes) = store.try_cached_origin_prefixes(class, origin, &sources)
     {
-        let response = frame_origin_prefixes(prefixes);
-        control.run(crate::storage::check_query_deadline).ok()?;
-        return Some((response, permit, control));
+        let response = in_time(frame_origin_prefixes(prefixes));
+        return Ok((response, permit, control));
     }
     if let Query::Set { name, recursive } = &query {
         let response = control.run(|| {
@@ -868,8 +930,8 @@ async fn lookup(
             Ok(framed)
         });
         match response {
-            Ok(Some(response)) => return Some((response, permit, control)),
-            Err(_) => return Some(("F Query timed out\n".into(), permit, control)),
+            Ok(Some(response)) => return Ok((response, permit, control)),
+            Err(_) => return Ok((error_frame(irrd, QUERY_TIMED_OUT), permit, control)),
             Ok(None) => {}
         }
     }
@@ -890,20 +952,27 @@ async fn lookup(
             worker_control.run(|| execute_resolved(query, store, &sources, &excluded, &client));
         (result, permit)
     });
-    let response = match timeout(deadline, lookup).await {
+    let (response, permit) = match timeout(deadline + DEADLINE_GRACE, lookup).await {
         Ok(Ok((Ok(response), permit))) => (response, permit),
         Ok(Ok((Err(error), permit))) => {
             tracing::error!(%error, "WHOIS lookup failed");
-            let message = if nrtm {
+            // A queued worker can start after its deadline has already passed.
+            let message = if error.is::<crate::storage::QueryDeadlineExceeded>() {
+                QUERY_TIMED_OUT
+            } else if nrtm {
                 "Requested NRTMv3 range is unavailable"
             } else {
                 INTERNAL_ERROR
             };
             (error_frame(irrd, message), permit)
         }
-        _ => return None,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "WHOIS worker failed");
+            return Err(error_frame(irrd, INTERNAL_ERROR));
+        }
+        Err(_) => return Err(error_frame(irrd, QUERY_TIMED_OUT)),
     };
-    Some((response.0, response.1, control))
+    Ok((response, permit, control))
 }
 
 fn execute(
@@ -1559,7 +1628,7 @@ mod tests {
         ));
         // There is no Tokio runtime here. Dispatch to a worker would fail.
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Some((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
+        let Poll::Ready(Ok((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
             panic!("warm exact lookup suspended")
         };
         assert_eq!(response, expected);
@@ -1610,7 +1679,7 @@ mod tests {
         ));
         // No runtime is installed. A blocking-pool dispatch would fail here.
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Some((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
+        let Poll::Ready(Ok((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
             panic!("warm lookup suspended")
         };
         assert_eq!(response, expected);
@@ -2537,7 +2606,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_timeout_command_changes_only_the_sessions_idle_read_ceiling() -> Result<()> {
+    async fn tcp_timeout_command_is_separate_from_the_query_deadline_and_other_sessions()
+    -> Result<()> {
         let directory = tempfile::tempdir()?;
         let config_file = directory.path().join("irrd.toml");
         std::fs::write(
@@ -2547,8 +2617,12 @@ database = "registry.redb"
 sources = ["TEST"]
 listen = "127.0.0.1:0"
 max_connections = 4
-io_timeout_seconds = 3
+io_timeout_seconds = 1
 max_snapshot_bytes = 4096
+
+[whois]
+idle_timeout_seconds = 3
+max_idle_timeout_seconds = 4
 "#,
         )?;
         let config = Config::load(&config_file)?;
@@ -2592,6 +2666,8 @@ max_snapshot_bytes = 4096
             timeout(Duration::from_millis(2500), short.read_line(&mut line)).await??,
             0
         );
+        // Idle for longer than io_timeout_seconds, but within the !t request.
+        sleep(Duration::from_millis(1500)).await;
         capped.get_mut().write_all(b"!s-lc\n").await?;
         let mut frame = [0; 10];
         timeout(Duration::from_secs(2), capped.read_exact(&mut frame)).await??;
@@ -2604,6 +2680,130 @@ max_snapshot_bytes = 4096
         let _ = stop.send(true);
         timeout(Duration::from_secs(3), server).await???;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_query_limit_ends_with_an_explicit_error() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        std::fs::write(
+            &file,
+            "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n[whois]\nmax_session_queries=1500\n",
+        )?;
+        let config = Config::load(&file)?;
+        let store = Arc::new(Store::open(&config.database)?);
+        let listener = TcpListener::bind(config.listen).await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let server = tokio::spawn(async move { serve(listener, &config, store, stopped).await });
+        let mut socket = TcpStream::connect(address).await?;
+        let mut queries = "!!\n".to_owned();
+        queries.push_str(&"!nclient\n".repeat(1500));
+        socket.write_all(queries.as_bytes()).await?;
+        let mut body = String::new();
+        timeout(Duration::from_secs(10), socket.read_to_string(&mut body)).await??;
+        assert_eq!(
+            body,
+            format!(
+                "{}F Session query limit reached; reconnect to continue\n",
+                "C\n".repeat(1499)
+            )
+        );
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replies_outlast_the_stall_timeout_only_while_the_reader_makes_progress() {
+        let stall = Duration::from_millis(400);
+        let (_stop, stopped) = watch::channel(false);
+        let body = vec![b'x'; 40 * WRITE_CHUNK_BYTES];
+        let (mut writer, mut reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+        let slow = tokio::spawn(async move {
+            let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+            for _ in 0..40 {
+                sleep(Duration::from_millis(20)).await;
+                reader.read_exact(&mut chunk).await.unwrap();
+            }
+        });
+        // Forty chunks take at least 800 ms, longer than one stall interval.
+        assert!(write_response(&mut writer, &body, stall, &mut stopped.clone()).await);
+        slow.await.unwrap();
+        let (mut writer, _reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+        let started = Instant::now();
+        assert!(!write_response(&mut writer, &body, stall, &mut stopped.clone()).await);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn abandoned_workers_still_send_the_timeout_error_without_a_permit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("timeout.redb"))?);
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let slots = Arc::new(Semaphore::new(1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            for (line, expected) in [
+                (
+                    b"!iAS-DEMO
+"
+                    .as_slice(),
+                    "F Query timed out
+",
+                ),
+                (
+                    b"AS-DEMO
+",
+                    "%% ERROR: Query timed out
+
+
+",
+                ),
+            ] {
+                // Occupy the only worker, so the lookup cannot see its deadline.
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let busy = tokio::task::spawn_blocking(move || released.recv());
+                let client = Client {
+                    access: Arc::new(Access {
+                        sources: sources.clone(),
+                        aliases: Default::default(),
+                        defaults: sources.clone(),
+                        nrtm3: HashMap::new(),
+                    }),
+                    peer: "127.0.0.1".parse()?,
+                    include_invalid: false,
+                    include_scope: false,
+                    include_suppressed: false,
+                };
+                let permit = admit(&slots, &mut HashMap::new(), client.peer, None, 1).unwrap();
+                let reply = lookup(
+                    parse_query(line).unwrap(),
+                    store.clone(),
+                    sources.clone(),
+                    Arc::from([]),
+                    client,
+                    Duration::from_millis(50),
+                    permit,
+                )
+                .await;
+                assert_eq!(reply.err().as_deref(), Some(expected));
+                assert_eq!(slots.available_permits(), 0);
+                release.send(())?;
+                busy.await??;
+                // The queued worker still runs, then returns the slot.
+                timeout(Duration::from_secs(3), async {
+                    while slots.available_permits() == 0 {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
     }
 
     #[tokio::test]

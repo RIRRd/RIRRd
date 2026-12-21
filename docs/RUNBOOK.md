@@ -98,7 +98,7 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 | `!g<asn>`, `!6<asn>` | Distinct IPv4 and IPv6 prefixes for an origin. |
 | `!o<maintainer>`, `-i <field> <value>` | Maintainer or supported inverse-attribute lookup. |
 | `!i<set>[,1]`, `!a[4|6]<as-set>` | Direct or recursive members, or originating routes for an AS-set. |
-| `!!`, `-k`, `!q` | Start a persistent connection or close it. Each session has an idle deadline and a 1,024-line budget. Use `!t<seconds>` to set its idle deadline within the configured ceiling. |
+| `!!`, `-k`, `!q` | Start a persistent connection or close it. Each session has a 30-second idle deadline by default. Use `!t<seconds>` to set it from 1 to 1,000 seconds, up to the configured ceiling. |
 | `!s<source-list>`, `!s-lc`, `!e<set-list>`, `!e-lc` | Select and inspect query sources or recursive set exclusions for the current connection. `!s-*` and unknown sources leave the selection unchanged. |
 | `-s <source-list>`, `-a`, `-V <client>` | RIPE-style source selection, source reset and client identification. |
 | `-q sources` | List configured sources, retained NRTMv3 journal bounds and whether the peer may mirror each source. |
@@ -154,7 +154,10 @@ source list in the desired priority order rather than selecting that source alon
 | `max_connections` | Concurrent client limit, 1–4096. |
 | `max_connections_per_ip` | Optional concurrent WHOIS limit per client IP, at most the global limit. |
 | `connection_limit_exempt_ips` | Optional list of up to 256 exact IPv4 or IPv6 addresses exempt from the per-IP limit. The global limit still applies. |
-| `io_timeout_seconds` | Deadline per read, lookup or write, 1–300 seconds. |
+| `io_timeout_seconds` | Deadline per WHOIS lookup, and the longest pause while a client reads a reply, 1–300 seconds. A complete WHOIS reply may take longer if the client averages at least 1 MiB per second. HTTP requests and mirror connections use the same value. |
+| `whois.idle_timeout_seconds` | Wait for the next WHOIS line before closing the connection. Default 30. |
+| `whois.max_idle_timeout_seconds` | Largest idle wait a client can request with `!t`, 1–1000 seconds. Default 1000. Larger requests are accepted and capped. |
+| `whois.max_session_queries` | Lines served on one persistent WHOIS connection before an explicit error closes it. Default 1,000,000. |
 | `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. Public object lookups have a separate 2 MiB materialization budget. |
 
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
