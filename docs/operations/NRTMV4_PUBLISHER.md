@@ -82,8 +82,9 @@ resuming. A new session still requires an authorized signer.
 
 - The publisher streams public records and strips sensitive attributes using
   the shared public renderer. It publishes the complete registered source,
-  independently of query-time ROV filters. The existing NRTMv4 parser's 64 KiB
-  object limit and `max_snapshot_bytes` apply to published records and files.
+  independently of query-time ROV filters. Published records use the
+  [NRTMv4 reader's source limits](../RUNBOOK.md#nrtmv4-verification-and-mirroring).
+  The file budget is `max_snapshot_bytes`.
 - A lagging snapshot refreshes after four hours by default. Set
   `--snapshot-interval-seconds` between 3600 and 86400 or request
   `--refresh-snapshot`. A fresh bootstrap has at most 63 deltas after its

@@ -12,14 +12,14 @@ use crate::nrtm4::is_uuid_v4;
 use crate::rpsl::{MAX_OBJECT_BYTES, Object, parse};
 
 const RS: u8 = 0x1e;
-// Bound encoded and decoded size independently. The RIPE feed includes
-// multi-megabyte AS sets in its signed snapshot and deltas.
+// Bound encoded and decoded size independently. RIPE publishes multi-megabyte
+// AS sets and RIPE-NONAUTH publishes comparably large aut-num objects.
 const MAX_RECORD_BYTES: usize = 6 * MAX_OBJECT_BYTES + 4096;
 const MAX_RIPE_RECORD_BYTES: usize = crate::rpsl::MAX_SNAPSHOT_OBJECT_BYTES + 4096;
 // Headers stay allocated while all the verified readers are staged.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub(crate) fn payload_limit(source: &str) -> usize {
-    if source == "RIPE" {
+    if matches!(source, "RIPE" | "RIPE-NONAUTH") {
         MAX_RIPE_RECORD_BYTES
     } else {
         MAX_RECORD_BYTES
@@ -284,10 +284,10 @@ fn decode<T: DeserializeOwned>(data: &str) -> Result<T> {
 }
 
 pub(crate) fn parse_object(text: &str, source: &str) -> Result<Object> {
-    let object = if source == "RIPE" {
-        crate::rpsl::parse_filtered_mirror(text)
-    } else {
-        parse(text)
+    let object = match source {
+        "RIPE" => crate::rpsl::parse_filtered_mirror(text),
+        "RIPE-NONAUTH" => crate::rpsl::parse_snapshot(text),
+        _ => parse(text),
     }
     .map_err(anyhow::Error::msg)?;
     ensure!(object.source == source, "NRTMv4 object source mismatch");
@@ -490,6 +490,51 @@ mod tests {
         );
         assert!(parse_object(&object, "RIPE").is_ok());
         assert!(parse_object(&object.replace("RIPE", "TEST"), "TEST").is_err());
+    }
+
+    #[test]
+    fn ripe_nonauth_large_aut_num_uses_snapshot_limits_without_ripe_extensions() -> Result<()> {
+        const SOURCE: &str = "RIPE-NONAUTH";
+        let object = format!(
+            "aut-num: AS64496\nremarks: {}\nsource: {SOURCE}\n",
+            "x".repeat(MAX_RECORD_BYTES)
+        );
+        for (name, kind, row) in [
+            ("snapshot", FileKind::Snapshot, json!({"object": object})),
+            (
+                "delta",
+                FileKind::Delta,
+                json!({"action": "add_modify", "object": object}),
+            ),
+        ] {
+            let mut head = header(name);
+            head["source"] = json!(SOURCE);
+            let bytes = sequence(&[head, row]);
+            let records = Reader::new(
+                bytes.as_slice(),
+                kind,
+                SOURCE,
+                SESSION,
+                5,
+                bytes.len() as u64,
+            )?
+            .collect::<Result<Vec<_>>>()?;
+            assert!(matches!(
+                (kind, &records[..]),
+                (FileKind::Snapshot, [Record::Snapshot(o)]) | (FileKind::Delta, [Record::AddModify(o)])
+                    if o.key == "AS64496" && o.source == SOURCE
+            ));
+        }
+        assert!(parse(&object).is_err());
+        assert!(parse_object(&object.replace(SOURCE, "TEST"), "TEST").is_err());
+        assert!(parse_object(&object.replace(SOURCE, "RIPE"), SOURCE).is_err());
+        assert!(parse_object("poem: Demo\nsource: RIPE-NONAUTH\n", SOURCE).is_err());
+        let too_large = format!(
+            "aut-num: AS64496\nremarks: {}\nsource: {SOURCE}\n",
+            "x".repeat(crate::rpsl::MAX_SNAPSHOT_OBJECT_BYTES)
+        );
+        assert!(parse_object(&too_large, SOURCE).is_err());
+        Ok(())
     }
 
     #[test]

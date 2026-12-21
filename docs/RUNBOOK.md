@@ -278,6 +278,17 @@ rust-irrd source verify-nrtm4 --source EXAMPLE \
 
 Use `--delta updates.json.gz --delta-version 42` to select a signed delta reference. Verification follows the pinned IRRd 4.5.4 profile and checks the signed metadata, timestamp, source, session, version, SHA-256 hash and JSON Text Sequence framing.
 
+The signed RIPE and RIPE-NONAUTH feeds can carry RPSL objects up to 8 MiB,
+including large RIPE-NONAUTH `aut-num` records. Other NRTMv4 sources and
+authoritative submissions retain the 64 KiB object limit. Only RIPE permits
+the filtered `poem` and `poetic-form` extensions.
+
+Use a separate database when comparing a signed feed with an NRTMv3 mirror.
+[NRTMv4 versions and NRTMv3 serials are independent](https://www.rfc-editor.org/rfc/rfc10063.html#section-2).
+RIPE-NONAUTH can replace `descr` and `remarks` values with `Dummified` in
+the signed feed. A difference alone cannot establish a bad NRTMv3 update.
+Keep the matching UTF-8 dump and its published serial for NRTMv3 verification.
+
 To mirror from local files, stop the daemon and use `source apply-nrtm4`. Supply `--public-key` on the first application only. Repeat `--file` in the order required by the signed plan, starting with the snapshot if the plan requires one, then deltas in ascending version order:
 
 ```sh
