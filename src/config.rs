@@ -286,12 +286,6 @@ impl Config {
         keys
     }
 
-    pub fn raw(path: &Path) -> Result<toml::Table> {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
-        toml::from_str(&contents).context("invalid configuration")
-    }
-
     pub fn snapshot_only(&self, source: &str) -> bool {
         self.sources.iter().any(|name| name == source)
             && !self.authoritative_sources.contains(source)
@@ -299,10 +293,18 @@ impl Config {
             && !self.nrtm4_sync.contains_key(source)
     }
 
+    #[cfg(test)]
     pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::load_with_table(path)?.0)
+    }
+
+    /// As `load`, with the same file contents as a table, for comparing a
+    /// reload with the configuration that is running.
+    pub fn load_with_table(path: &Path) -> Result<(Self, toml::Table)> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
         let mut config: Self = toml::from_str(&contents).context("invalid configuration")?;
+        let table = toml::from_str(&contents).context("invalid configuration")?;
         config.http_public_policy.validate()?;
         crate::storage::policy::Policy::load(&config)?;
         if let Some(bgp) = &config.bgp {
@@ -594,7 +596,7 @@ impl Config {
         if config.database.is_relative() {
             config.database = directory.join(&config.database);
         }
-        Ok(config)
+        Ok((config, table))
     }
 }
 
@@ -608,8 +610,8 @@ mod tests {
         let path = dir.path().join("irrd.toml");
         let base = "database = \"db.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nio_timeout_seconds = 5\nmax_snapshot_bytes = 4096\n";
         fs::write(&path, format!("{base}max_connections = 64\n"))?;
-        let old = Config::raw(&path)?;
-        let live = Config::load(&path)?.reloadable();
+        let (live, old) = Config::load_with_table(&path)?;
+        let live = live.reloadable();
         assert_eq!((live.connections_per_ip, live.per_ip_explicit), (16, false));
         fs::write(
             &path,
@@ -621,7 +623,7 @@ mod tests {
         assert_eq!((live.connections_per_ip, live.per_ip_explicit), (2, true));
         assert!(live.nrtm3_serve["TEST"].contains(&"192.0.2.1".parse()?));
         assert_eq!(
-            Config::changed_keys(&old, &Config::raw(&path)?),
+            Config::changed_keys(&old, &Config::load_with_table(&path)?.1),
             [
                 "log_level",
                 "max_connections",

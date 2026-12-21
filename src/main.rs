@@ -485,43 +485,61 @@ fn set_log_level(level: Option<&str>) {
     }
 }
 
-fn load_config(path: &Path, rpki_config: Option<&Path>) -> Result<Config> {
-    let mut config = Config::load(path)?;
+/// The file contents one validated configuration was built from.
+struct Parsed {
+    main: toml::Table,
+    rpki: Option<toml::Table>,
+}
+
+fn load_config(path: &Path, rpki_config: Option<&Path>) -> Result<(Config, Parsed)> {
+    let (mut config, main) = Config::load_with_table(path)?;
+    let mut rpki = None;
     if let Some(path) = rpki_config {
         ensure!(
             config.rpki.is_none(),
             "specify either [rpki] or --rpki-config"
         );
-        let settings: rpki::Config =
-            toml::from_str(&fs::read_to_string(path)?).context("invalid RPKI settings")?;
+        let contents = fs::read_to_string(path)?;
+        let settings: rpki::Config = toml::from_str(&contents).context("invalid RPKI settings")?;
         settings.check(&config.database)?;
         config.rpki = Some(settings);
+        rpki = Some(toml::from_str(&contents).context("invalid RPKI settings")?);
     }
     ensure!(
         config.authoritative_rpki_sources.is_empty() || config.rpki.is_some(),
         "authoritative_rpki_sources requires [rpki] or --rpki-config"
     );
-    Ok(config)
+    Ok((config, Parsed { main, rpki }))
 }
 
 /// The files a running server reads again on SIGHUP.
 struct ConfigFiles {
     path: PathBuf,
     rpki: Option<PathBuf>,
-    /// As parsed at start: later reloads are compared with what is running.
-    started: toml::Table,
+    /// The contents the running configuration was loaded from: later reloads
+    /// are compared with what is running, not with a later read of the files.
+    started: Parsed,
+    /// A compact database restricts some reloadable keys as well.
+    compact: bool,
 }
 
 impl ConfigFiles {
     /// Validate the whole file before applying anything. An invalid file, or a
     /// change outside the reloadable keys, leaves every running setting alone.
     fn reload(&self, live: &watch::Sender<Arc<config::Reloadable>>) -> Result<()> {
-        let new = Config::raw(&self.path)?;
-        let config = load_config(&self.path, self.rpki.as_deref())?;
-        let restart: Vec<_> = Config::changed_keys(&self.started, &new)
+        let (config, new) = load_config(&self.path, self.rpki.as_deref())?;
+        // Startup checks which depend on the store: a file accepted here must
+        // also start the daemon.
+        if self.compact {
+            storage::compact::validate(&config, &config.sources[0])?;
+        }
+        let mut restart: Vec<_> = Config::changed_keys(&self.started.main, &new.main)
             .into_iter()
             .filter(|key| !config::RELOADABLE_KEYS.contains(&key.as_str()))
             .collect();
+        if self.started.rpki != new.rpki {
+            restart.push("--rpki-config".into());
+        }
         ensure!(
             restart.is_empty(),
             "restart required for changed keys: {}",
@@ -584,6 +602,27 @@ impl Signals {
     async fn stop(&mut self) {
         while !matches!(self.next().await, Ok(Signal::Stop) | Err(_)) {}
     }
+}
+
+/// The server's runtime with its signal streams already registered. A signal
+/// which arrives before `serve` polls them stays pending.
+fn service_runtime(
+    workers: Option<usize>,
+    blocking: Option<usize>,
+) -> Result<(tokio::runtime::Runtime, Signals)> {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if let Some(threads) = workers {
+        runtime.worker_threads(threads);
+    }
+    if let Some(threads) = blocking {
+        runtime.max_blocking_threads(threads);
+    }
+    let runtime = runtime.enable_all().build()?;
+    let signals = {
+        let _context = runtime.enter();
+        Signals::new().context("registering signal handlers")?
+    };
+    Ok((runtime, signals))
 }
 
 fn main() -> Result<()> {
@@ -649,8 +688,13 @@ fn main() -> Result<()> {
             }
         };
     }
-    let mut config = load_config(&cli.config, cli.rpki_config.as_deref())?;
+    let (mut config, started) = load_config(&cli.config, cli.rpki_config.as_deref())?;
     set_log_level(config.log_level.as_deref());
+    // Before the database opens: recovery or a large image can take minutes,
+    // and until the handlers exist a reload would kill the starting daemon.
+    let service = matches!(cli.command, Command::Server { .. })
+        .then(|| service_runtime(config.worker_threads, config.max_blocking_threads))
+        .transpose()?;
     if matches!(cli.command, Command::Config { .. }) {
         ensure!(
             !config.rpki_rov_filter || config.rpki.is_some(),
@@ -1119,20 +1163,21 @@ fn main() -> Result<()> {
                 .with_rpki(config.rpki.is_some())
                 .with_rpki_filter(config.rpki_rov_filter),
             );
-            let mut runtime = tokio::runtime::Builder::new_multi_thread();
-            if let Some(threads) = config.worker_threads {
-                runtime.worker_threads(threads);
-            }
-            if let Some(threads) = config.max_blocking_threads {
-                runtime.max_blocking_threads(threads);
-            }
             let files = ConfigFiles {
-                started: Config::raw(&cli.config)?,
+                started,
                 path: cli.config,
                 rpki: cli.rpki_config,
+                compact: packed,
             };
-            let runtime = runtime.enable_all().build()?;
-            let result = runtime.block_on(serve(config, store, maintenance, *authority, files));
+            let (runtime, signals) = service.context("server runtime was not started")?;
+            let result = runtime.block_on(serve(
+                config,
+                store,
+                maintenance,
+                *authority,
+                files,
+                signals,
+            ));
             // An implicit drop waits for every blocking job and detached
             // connection task; the drain inside serve was already bounded.
             runtime.shutdown_timeout(Duration::from_secs(5));
@@ -1501,8 +1546,8 @@ async fn serve(
     maintenance: Option<(PathBuf, usize)>,
     authority: AuthorityServices,
     files: ConfigFiles,
+    mut signals: Signals,
 ) -> Result<()> {
-    let mut signals = Signals::new().context("registering signal handlers")?;
     let (reloaded, live) = watch::channel(Arc::new(config.reloadable()));
     for (source, mirror) in &config.nrtm4_sync {
         mirror_worker::v4::validate_start(&store, source, mirror)?;
@@ -1740,4 +1785,69 @@ fn export<T>(path: &Path, write_snapshot: impl FnOnce(&mut dyn Write) -> Result<
     file.persist_noclobber(path)
         .context("publishing snapshot")?;
     Ok(objects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hangup_before_serving_stays_pending_instead_of_ending_the_process() {
+        let (runtime, mut signals) = service_runtime(Some(1), None).unwrap();
+        // Nothing polls the streams yet, as while the database is opening.
+        let sent = std::process::Command::new("kill")
+            .args(["-HUP", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        std::thread::sleep(Duration::from_millis(100));
+        let next = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), signals.next()).await });
+        assert!(matches!(next, Ok(Ok(Signal::Reload))));
+    }
+
+    #[test]
+    fn reload_repeats_store_checks_and_reports_the_rpki_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("irrd.toml");
+        let rpki = dir.path().join("rpki.toml");
+        let base = "database = \"db.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nmax_connections = 4\nio_timeout_seconds = 5\nmax_snapshot_bytes = 4096\n";
+        let export = format!("export = {:?}\n", dir.path().join("vrps.json"));
+        fs::write(&path, base)?;
+        fs::write(&rpki, &export)?;
+        let files = |compact| -> Result<_> {
+            Ok(ConfigFiles {
+                started: load_config(&path, Some(&rpki))?.1,
+                path: path.clone(),
+                rpki: Some(rpki.clone()),
+                compact,
+            })
+        };
+        let (live, applied) = watch::channel(Arc::new(Config::load(&path)?.reloadable()));
+        let (compact, redb) = (files(true)?, files(false)?);
+        let rejected = |files: &ConfigFiles| format!("{:#}", files.reload(&live).unwrap_err());
+
+        // A compact database cannot start with NRTMv3 serving, so the file is
+        // refused although the key itself is reloadable.
+        fs::write(
+            &path,
+            format!("{base}[nrtm3_serve]\nTEST = [\"127.0.0.1\"]\n"),
+        )?;
+        assert!(rejected(&compact).starts_with("compact databases require"));
+        assert!(applied.borrow().nrtm3_serve.is_empty());
+        redb.reload(&live)?;
+        assert!(applied.borrow().nrtm3_serve.contains_key("TEST"));
+
+        // The RPKI service does not follow its file; say so instead of
+        // reporting a reload.
+        fs::write(&path, base)?;
+        compact.reload(&live)?;
+        fs::write(&rpki, format!("{export}max_age_seconds = 3600\n"))?;
+        assert_eq!(
+            rejected(&redb),
+            "restart required for changed keys: --rpki-config"
+        );
+        Ok(())
+    }
 }

@@ -155,7 +155,7 @@ source list in the desired priority order rather than selecting that source alon
 | `max_connections` | Concurrent client limit, 1–4096. |
 | `max_connections_per_ip` | Concurrent WHOIS limit per client, at most the global limit. A client is one IPv4 address or one IPv6 /64. When omitted, the limit is a quarter of `max_connections` (at least 1) and does not apply to loopback peers; an explicit value applies to every peer that is not exempt. A refused connection receives `%% ERROR: Too many connections` and is counted in `rirrd_whois_rejected_total`. |
 | `whois_session_seconds` | Lifetime of one WHOIS connection, 1–86400 seconds; default 600. No query is read after it, pipelined or not; a query already running still gets its reply, which must be written within 5 seconds of the lifetime. Commands without a reply, such as `!!`, do not restart the idle timeout. |
-| `log_level` | Optional `tracing` filter such as `warn` or `info,rust_irrd::whois=debug`; default `info`. The `RUST_LOG` environment variable takes precedence. |
+| `log_level` | Optional `tracing` filter such as `warn` or `info,rust_irrd::whois=debug`; default `info`. A directive without `=` must be a level (`off`, `error`, `warn`, `info`, `debug` or `trace`), so a mistyped level is refused instead of silencing the log. The `RUST_LOG` environment variable takes precedence. |
 | `connection_limit_exempt_ips` | Optional list of up to 256 exact IPv4 or IPv6 addresses exempt from the per-IP limit. The global limit still applies. |
 | `io_timeout_seconds` | Deadline per read, lookup or write, 1–300 seconds. |
 | `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. Public object lookups have a separate 2 MiB materialization budget. |
@@ -176,6 +176,11 @@ started with, for at most `whois_session_seconds`; they count against the
 reloaded per-client limit. If the file is invalid, or any other
 key differs from the running configuration, nothing is applied, the daemon
 keeps serving with its current settings and logs the keys that need a restart.
+A changed `--rpki-config` file is reported the same way, as `--rpki-config`.
+The file must also be one the daemon could start with: on a compact database a
+non-empty `nrtm3_serve` is refused. The signal handlers are installed before
+the database is opened, and a `SIGHUP` received during startup is applied once
+the daemon serves.
 
 `SIGUSR1` is logged and ignored. Logs are JSON on standard error, so there is no
 file to reopen.
