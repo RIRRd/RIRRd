@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -56,7 +56,35 @@ struct Access {
     aliases: SourceAliases,
     defaults: Arc<[String]>,
     nrtm3: HashMap<String, HashSet<IpAddr>>,
-    settings: WhoisConfig,
+    settings: Settings,
+}
+
+/// Configuration shared by the TCP and HTTP query paths.
+#[derive(Clone, Default)]
+pub struct Settings {
+    limits: WhoisConfig,
+    authoritative: Arc<HashSet<String>>,
+    class_filters: Arc<HashMap<String, Vec<String>>>,
+}
+
+impl Settings {
+    pub fn new(config: &Config) -> Self {
+        let class_filters = config
+            .nrtm3_sync
+            .iter()
+            .filter(|(_, mirror)| !mirror.object_class_filter.is_empty())
+            .map(|(source, mirror)| {
+                let mut classes: Vec<_> = mirror.object_class_filter.iter().cloned().collect();
+                classes.sort_unstable();
+                (source.clone(), classes)
+            })
+            .collect::<HashMap<_, _>>();
+        Self {
+            limits: config.whois,
+            authoritative: Arc::new(config.authoritative_sources.clone()),
+            class_filters: Arc::new(class_filters),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -104,11 +132,18 @@ fn admit(
     })
 }
 
+/// RIPE flags that shape one reply. A new line starts without any.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LineFlags {
+    classes: Vec<String>,
+    key_fields: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Query {
     Text {
         value: String,
-        classes: Vec<String>,
+        flags: LineFlags,
     },
     Object {
         class: String,
@@ -123,13 +158,13 @@ enum Query {
         prefix: String,
         origins_only: bool,
         mode: PrefixMatch,
-        classes: Vec<String>,
+        flags: LineFlags,
         irrd: bool,
     },
     Inverse {
         field: &'static str,
         value: String,
-        classes: Vec<String>,
+        flags: LineFlags,
         irrd: bool,
     },
     Set {
@@ -147,13 +182,17 @@ enum Query {
     },
     Nrtm3Sources,
     SerialRange(Option<Vec<String>>),
+    Status(Option<Vec<String>>),
+    Template(String),
     Version,
 }
 
 impl Query {
     fn uses_irrd_framing(&self) -> bool {
         match self {
-            Self::Text { .. } | Self::Nrtm3 { .. } | Self::Nrtm3Sources => false,
+            Self::Text { .. } | Self::Nrtm3 { .. } | Self::Nrtm3Sources | Self::Template(_) => {
+                false
+            }
             Self::Route { irrd, .. } | Self::Inverse { irrd, .. } => *irrd,
             _ => true,
         }
@@ -191,7 +230,7 @@ pub fn http_router_with_aliases(
     store: Arc<Store>,
     sources: Vec<String>,
     aliases: SourceAliases,
-    settings: WhoisConfig,
+    settings: Settings,
     deadline: Duration,
 ) -> Router {
     let aliases = query_sources::visible(&sources, &aliases);
@@ -274,7 +313,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
                 aliases,
                 defaults: selected.into(),
                 nrtm3: HashMap::new(),
-                settings: state.client.access.settings,
+                settings: state.client.access.settings.clone(),
             }),
             include_invalid: false,
             include_scope: false,
@@ -289,7 +328,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
     };
     let control = crate::storage::QueryControl::with_objects(
         state.deadline,
-        client.access.settings.object_limits(),
+        client.access.settings.limits.object_limits(),
     );
     let _cancel = control.cancel_on_drop();
     let response_control = control.clone();
@@ -320,7 +359,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     let configured = &client.access.sources;
     let mut sources = client.access.defaults.clone();
     let mut persistent = false;
-    let mut classes = Vec::new();
+    let mut flags = LineFlags::default();
     let invalid = || {
         (
             StatusCode::BAD_REQUEST,
@@ -334,7 +373,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
         &client.access.aliases,
         &mut sources,
         &mut persistent,
-        &mut classes,
+        &mut flags,
     ) else {
         return Ok(invalid());
     };
@@ -359,7 +398,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     if prepared.is_empty() && query.starts_with('-') {
         return Ok(no_content());
     }
-    let Some(query) = parse_query_text(prepared, classes) else {
+    let Some(query) = parse_query_text(prepared, flags) else {
         return Ok(invalid());
     };
     if matches!(&query, Query::Nrtm3 { .. }) {
@@ -461,7 +500,7 @@ pub async fn serve(
         aliases: config.source_aliases.clone(),
         defaults: query_sources::available(&config.sources, &config.source_aliases).into(),
         nrtm3: config.nrtm3_serve.clone(),
-        settings: config.whois,
+        settings: Settings::new(config),
     });
 
     let mut warned: Option<Instant> = None;
@@ -523,7 +562,7 @@ async fn handle(
         return;
     }
     let access = &client.access;
-    let limits = access.settings;
+    let limits = access.settings.limits;
     let (read, mut write) = socket.into_split();
     let mut input = BufReader::new(read);
     let mut selected = access.defaults.clone();
@@ -537,8 +576,7 @@ async fn handle(
     let mut line = Vec::new();
     loop {
         line.clear();
-        // Class filters never outlive the line that sets them.
-        let mut classes = Vec::new();
+        let mut flags = LineFlags::default();
         let mut bounded = (&mut input).take(MAX_QUERY_BYTES + 1);
         let read = tokio::select! {
             biased;
@@ -565,7 +603,7 @@ async fn handle(
                 &access.aliases,
                 &mut selected,
                 &mut persistent,
-                &mut classes,
+                &mut flags,
             )
         });
         let mut response_control = None;
@@ -617,8 +655,7 @@ async fn handle(
             None => {
                 if prepared == Some("") && text.is_some_and(|query| query.starts_with('-')) {
                     NO_ENTRIES.to_owned()
-                } else if let Some(query) =
-                    prepared.and_then(|line| parse_query_text(line, classes))
+                } else if let Some(query) = prepared.and_then(|line| parse_query_text(line, flags))
                 {
                     if matches!(&query, Query::Nrtm3 { source, .. }
                         if !client.permits_nrtm3(source))
@@ -773,13 +810,12 @@ fn ripe_modifiers<'a>(
     aliases: &SourceAliases,
     selected: &mut Arc<[String]>,
     persistent: &mut bool,
-    classes: &mut Vec<String>,
+    flags: &mut LineFlags,
 ) -> Option<&'a str> {
     if !query.starts_with('-') {
         return Some(query);
     }
     let mut next_sources = None;
-    let mut next_classes = None;
     let mut keep_alive = false;
     let mut ripe_only = false;
     loop {
@@ -804,7 +840,7 @@ fn ripe_modifiers<'a>(
                         filter.push(name);
                     }
                 }
-                next_classes = Some(filter);
+                flags.classes = filter;
                 query = rest;
             }
             "-a" => {
@@ -813,6 +849,10 @@ fn ripe_modifiers<'a>(
             }
             "-k" => {
                 keep_alive = true;
+                query = argument;
+            }
+            "-K" => {
+                flags.key_fields = true;
                 query = argument;
             }
             "-F" | "-r" => query = argument,
@@ -833,9 +873,6 @@ fn ripe_modifiers<'a>(
     }
     if let Some(next_sources) = next_sources {
         *selected = next_sources;
-    }
-    if let Some(next_classes) = next_classes {
-        *classes = next_classes;
     }
     *persistent |= keep_alive;
     Some(query)
@@ -916,7 +953,7 @@ async fn lookup(
     let irrd = query.uses_irrd_framing();
     let control = crate::storage::QueryControl::with_objects(
         deadline,
-        client.access.settings.object_limits(),
+        client.access.settings.limits.object_limits(),
     );
     let _cancel = control.cancel_on_drop();
     let in_time = |response| match control.run(crate::storage::check_query_deadline) {
@@ -1042,14 +1079,18 @@ fn execute_inner(
     client: &Client,
 ) -> Result<String> {
     // Ask for one more than the budget, so an oversized reply fails whole.
-    let max_objects = client.access.settings.max_objects;
+    let max_objects = client.access.settings.limits.max_objects;
     let limit = max_objects + 1;
-    let frame = |objects: Vec<crate::rpsl::Object>, irrd| {
+    let frame = |objects: Vec<crate::rpsl::Object>, irrd, key_fields| {
         ensure!(
             objects.len() <= max_objects,
             crate::storage::QueryMaterializationLimit
         );
-        frame_objects(objects, irrd, Some(store))
+        if key_fields {
+            frame_key_fields(&objects, client.access.settings.limits.max_object_bytes)
+        } else {
+            frame_objects(objects, irrd, Some(store))
+        }
     };
     match query {
         Query::Version => Ok(frame_irrd(&format!(
@@ -1072,11 +1113,11 @@ fn execute_inner(
             prefix,
             origins_only,
             mode,
-            classes,
+            flags,
             irrd,
         } => {
-            if !classes.is_empty() && !classes.iter().any(|c| c == class) {
-                return frame(Vec::new(), irrd);
+            if !flags.classes.is_empty() && !flags.classes.iter().any(|c| c == class) {
+                return frame(Vec::new(), irrd, false);
             }
             if origins_only {
                 debug_assert!(irrd && mode == PrefixMatch::Exact);
@@ -1088,24 +1129,24 @@ fn execute_inner(
                 )?));
             }
             let routes = store.routes_matching_prefix(class, &prefix, mode, sources, limit)?;
-            frame(routes, irrd)
+            frame(routes, irrd, flags.key_fields)
         }
         Query::Inverse {
             field,
             value,
-            classes,
+            flags,
             irrd,
         } => {
-            let matches = if classes.is_empty() {
+            let matches = if flags.classes.is_empty() {
                 store.inverse(field, &value, sources, limit)?
             } else {
                 let filter = crate::storage::InverseFilter {
                     field,
                     values: vec![value],
                 };
-                store.filtered_objects(None, sources, &classes, &[filter], limit)?
+                store.filtered_objects(None, sources, &flags.classes, &[filter], limit)?
             };
-            frame(matches, irrd)
+            frame(matches, irrd, flags.key_fields)
         }
         Query::Set { name, recursive } => Ok(frame_values(crate::sets::members(
             store, sources, &name, recursive, excluded,
@@ -1115,6 +1156,11 @@ fn execute_inner(
         )?)),
         Query::Nrtm3Sources => nrtm3_sources(store, client),
         Query::SerialRange(requested) => source_serial_ranges(store, client, requested.as_deref()),
+        Query::Status(requested) => source_status(store, client, requested.as_deref()),
+        Query::Template(class) => Ok(crate::rpsl::template(&class).map_or_else(
+            || error_frame(false, &format!("Unknown object class: {class}")),
+            |template| format!("{template}\n\n\n"),
+        )),
         Query::Nrtm3 { source, start, end } => {
             let Some((end, operations)) = store.nrtm3_journal(
                 &source,
@@ -1141,18 +1187,23 @@ fn execute_inner(
             writeln!(reply, "%END {source}\n\n")?;
             Ok(reply)
         }
-        Query::Text { value, classes } => {
+        Query::Text { value, flags } => {
             if value.contains(['.', ':'])
                 && let Some((class, prefix)) = address_prefix(&value)
             {
-                let objects = store.covering_resources(class, &prefix, sources, &classes, limit)?;
-                return frame(objects, false);
+                let objects =
+                    store.covering_resources(class, &prefix, sources, &flags.classes, limit)?;
+                return frame(objects, false, flags.key_fields);
             }
-            if !classes.is_empty() {
-                let objects = store.exact_objects(&[value], sources, &classes, limit)?;
-                return frame(objects, false);
+            if !flags.classes.is_empty() {
+                let objects = store.exact_objects(&[value], sources, &flags.classes, limit)?;
+                return frame(objects, false, flags.key_fields);
             }
-            frame(store.exact(&value, sources, limit)?, false)
+            frame(
+                store.exact(&value, sources, limit)?,
+                false,
+                flags.key_fields,
+            )
         }
     }
 }
@@ -1192,6 +1243,115 @@ fn source_serial_ranges(
     Ok(frame_irrd(body.trim_end_matches('\n')))
 }
 
+/// Field names and order follow IRRd's `!J`. Values the registry does not
+/// record, such as export serials and update times, are null.
+#[derive(Serialize)]
+#[serde(untagged)]
+// At most a few hundred exist, only while one reply is rendered.
+#[allow(clippy::large_enum_variant)]
+enum SourceStatus<'a> {
+    Regular {
+        source_type: &'static str,
+        authoritative: bool,
+        object_class_filter: Option<Vec<&'a str>>,
+        rpki_rov_filter: bool,
+        scopefilter_enabled: bool,
+        route_preference: Option<i32>,
+        local_journal_kept: bool,
+        serial_oldest_journal: Option<u64>,
+        serial_newest_journal: Option<u64>,
+        serial_last_export: Option<u64>,
+        serial_newest_mirror: Option<u64>,
+        nrtm4_client_session_id: Option<String>,
+        nrtm4_client_version: Option<u64>,
+        nrtm4_server_session_id: Option<String>,
+        nrtm4_server_version: Option<u64>,
+        nrtm4_server_last_update_notification_file_update: Option<String>,
+        nrtm4_server_last_snapshot_version: Option<u64>,
+        rpsl_data_updated: Option<String>,
+        last_update: Option<String>,
+        synchronised_serials: bool,
+    },
+    Alias {
+        source_type: &'static str,
+        aliased_sources: &'a [String],
+    },
+    Unknown {
+        error: &'static str,
+    },
+}
+
+/// IRRd's `!J`: one indented JSON object keyed by source. Registries come
+/// first, then aliases, then unknown names.
+fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -> Result<String> {
+    let Access {
+        sources,
+        aliases,
+        settings,
+        ..
+    } = client.access.as_ref();
+    let available = query_sources::available(sources, aliases);
+    let mut seen = HashSet::new();
+    let (mut statuses, mut groups, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+    for source in requested.unwrap_or(&available) {
+        if !seen.insert(source) {
+            continue;
+        }
+        if sources.contains(source) {
+            let journal = store.nrtm3_journal_bounds(source)?;
+            let mirror = store.source_serial(source)?;
+            let nrtm4 = store.nrtm4_state(source)?;
+            let policy = store.query_policy.as_ref();
+            let status = SourceStatus::Regular {
+                source_type: "regular",
+                authoritative: settings.authoritative.contains(source),
+                object_class_filter: settings
+                    .class_filters
+                    .get(source)
+                    .map(|classes| classes.iter().map(String::as_str).collect()),
+                rpki_rov_filter: store.rpki_rov_filter,
+                scopefilter_enabled: policy.is_some_and(|policy| policy.scope_enabled(source)),
+                route_preference: policy.and_then(|policy| policy.priority(source)),
+                local_journal_kept: journal.is_some()
+                    || store.source_local_serial(source)?.is_some(),
+                serial_oldest_journal: journal.map(|(oldest, _)| oldest),
+                serial_newest_journal: journal.map(|(_, newest)| newest),
+                serial_last_export: None,
+                serial_newest_mirror: mirror,
+                nrtm4_client_session_id: nrtm4.as_ref().map(|state| state.session_id.clone()),
+                nrtm4_client_version: nrtm4.as_ref().map(|state| state.version),
+                nrtm4_server_session_id: None,
+                nrtm4_server_version: None,
+                nrtm4_server_last_update_notification_file_update: None,
+                nrtm4_server_last_snapshot_version: None,
+                rpsl_data_updated: None,
+                last_update: None,
+                synchronised_serials: journal.is_some_and(|(_, newest)| Some(newest) == mirror),
+            };
+            statuses.push((source, status));
+        } else if let Some(members) = aliases.get(source) {
+            let status = SourceStatus::Alias {
+                source_type: "alias",
+                aliased_sources: members,
+            };
+            groups.push((source, status));
+        } else {
+            let status = SourceStatus::Unknown {
+                error: "Unknown source",
+            };
+            unknown.push((source, status));
+        }
+    }
+    statuses.append(&mut groups);
+    statuses.append(&mut unknown);
+    let mut body = Vec::new();
+    let format = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    let mut output = serde_json::Serializer::with_formatter(&mut body, format);
+    // Stream the pairs; a JSON map would sort the sources by name.
+    serde::Serializer::collect_map(&mut output, statuses)?;
+    Ok(frame_irrd(std::str::from_utf8(&body)?))
+}
+
 fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
     let mut response = String::new();
     for source in client.access.sources.iter() {
@@ -1208,6 +1368,79 @@ fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
     }
     response.push_str("\n\n");
     Ok(response)
+}
+
+/// `-K`: primary key attributes plus set members, without repeated results.
+/// Text annotations never apply, and members count towards the byte budget.
+fn frame_key_fields(objects: &[crate::rpsl::Object], max_bytes: usize) -> Result<String> {
+    let mut seen = HashSet::new();
+    let mut response = String::new();
+    for object in objects {
+        crate::storage::check_query_deadline()?;
+        let fields = key_fields(object, max_bytes - response.len())?;
+        if seen.contains(&fields) {
+            continue;
+        }
+        if !response.is_empty() {
+            response.push('\n');
+        }
+        response.push_str(&fields);
+        ensure!(
+            response.len() <= max_bytes,
+            crate::storage::QueryMaterializationLimit
+        );
+        seen.insert(fields);
+    }
+    if response.is_empty() {
+        return Ok(NO_ENTRIES.to_owned());
+    }
+    response.push_str("\n\n");
+    Ok(response)
+}
+
+fn key_fields(object: &crate::rpsl::Object, max_bytes: usize) -> Result<String> {
+    let class = object.class.as_str();
+    let key = object.key.as_str();
+    let mut fields = match class {
+        "route" | "route6" => {
+            let (prefix, asn) = key.rsplit_once("AS").context("invalid stored route key")?;
+            format!(
+                "{class}: {}\norigin: AS{asn}\n",
+                prefix.to_ascii_lowercase()
+            )
+        }
+        "inet6num" => format!("{class}: {}\n", key.to_ascii_lowercase()),
+        "person" | "role" => format!("nic-hdl: {key}\n"),
+        // Domain names keep their registered case; the stored key does not.
+        "domain" => {
+            let text = object.public_text();
+            let name = text
+                .lines()
+                .find_map(|line| line.split_once(':'))
+                .map(|(_, value)| value.split('#').next().unwrap_or_default().trim())
+                .filter(|name| name.to_uppercase() == key);
+            format!("domain: {}\n", name.unwrap_or(key))
+        }
+        _ => format!("{class}: {key}\n"),
+    };
+    if matches!(class, "as-set" | "route-set" | "rtr-set") {
+        let text = object.public_text();
+        crate::storage::bound_set_lookup_values(&text)?;
+        let lookup = crate::rpsl::lookup_attributes(class, &text).map_err(anyhow::Error::msg)?;
+        for (name, members) in [
+            ("members", &lookup.members),
+            ("mp-members", &lookup.mp_members),
+        ] {
+            for member in members {
+                writeln!(fields, "{name}: {member}")?;
+            }
+        }
+    }
+    ensure!(
+        fields.len() <= max_bytes,
+        crate::storage::QueryMaterializationLimit
+    );
+    Ok(fields)
 }
 
 fn error_frame(irrd: bool, message: &str) -> String {
@@ -1358,14 +1591,14 @@ fn frame_objects(
 
 #[cfg(test)]
 fn parse_query(line: &[u8]) -> Option<Query> {
-    parse_query_text(query_line(line)?, Vec::new())
+    parse_query_text(query_line(line)?, LineFlags::default())
 }
 
-fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
+fn parse_query_text(line: &str, flags: LineFlags) -> Option<Query> {
     if line == "!v" {
         return Some(Query::Version);
     }
-    if let Some(requested) = line.strip_prefix("!j") {
+    if let Some(requested) = line.strip_prefix("!j").or_else(|| line.strip_prefix("!J")) {
         let sources = if requested == "-*" {
             None
         } else {
@@ -1378,7 +1611,11 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
                 .collect::<Option<Vec<_>>>()?;
             Some(sources)
         };
-        return Some(Query::SerialRange(sources));
+        return Some(if line.starts_with("!J") {
+            Query::Status(sources)
+        } else {
+            Query::SerialRange(sources)
+        });
     }
     if let Some(origin) = line.strip_prefix("!g") {
         return Some(Query::Origin {
@@ -1402,10 +1639,10 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             "M" => (PrefixMatch::MoreSpecific, false),
             _ => return None,
         };
-        return route_query(prefix, mode, origins_only, true, Vec::new());
+        return route_query(prefix, mode, origins_only, true, flags);
     }
     if let Some(value) = line.strip_prefix("!o") {
-        return inverse_query("mnt-by", value, true, Vec::new());
+        return inverse_query("mnt-by", value, true, flags);
     }
     if let Some(argument) = line.strip_prefix("!i") {
         let (name, recursive) = argument
@@ -1427,8 +1664,8 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             family,
         });
     }
-    if let Some(flags) = line.strip_prefix('-') {
-        let (flag, argument) = flags.split_once(' ')?;
+    if let Some(search) = line.strip_prefix('-') {
+        let (flag, argument) = search.split_once(' ')?;
         let argument = argument.trim();
         if flag == "g" {
             return parse_journal_query(argument);
@@ -1436,9 +1673,12 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
         if flag == "q" && argument == "sources" {
             return Some(Query::Nrtm3Sources);
         }
+        if flag == "t" {
+            return (!argument.is_empty()).then(|| Query::Template(argument.to_owned()));
+        }
         if flag == "i" {
             let (field, value) = argument.split_once(' ')?;
-            return inverse_query(field, value, false, classes);
+            return inverse_query(field, value, false, flags);
         }
         let mode = match flag {
             "x" => PrefixMatch::Exact,
@@ -1447,7 +1687,7 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             "M" => PrefixMatch::MoreSpecific,
             _ => return None,
         };
-        return route_query(argument, mode, false, false, classes);
+        return route_query(argument, mode, false, false, flags);
     }
     if let Some(argument) = line.strip_prefix("!m") {
         let (class, key) = argument.split_once(',')?;
@@ -1472,7 +1712,7 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
     }
     (!line.is_empty() && !line.starts_with(['!', '-'])).then(|| Query::Text {
         value: line.to_uppercase(),
-        classes,
+        flags,
     })
 }
 
@@ -1527,20 +1767,20 @@ fn route_query(
     mode: PrefixMatch,
     origins_only: bool,
     irrd: bool,
-    classes: Vec<String>,
+    flags: LineFlags,
 ) -> Option<Query> {
     let (class, prefix) = address_prefix(prefix)?;
     Some(Query::Route {
         class,
         prefix,
-        classes,
+        flags,
         origins_only,
         mode,
         irrd,
     })
 }
 
-fn inverse_query(field: &str, value: &str, irrd: bool, classes: Vec<String>) -> Option<Query> {
+fn inverse_query(field: &str, value: &str, irrd: bool, flags: LineFlags) -> Option<Query> {
     let value = value.trim();
     if value.is_empty() {
         return None;
@@ -1555,7 +1795,7 @@ fn inverse_query(field: &str, value: &str, irrd: bool, classes: Vec<String>) -> 
     };
     Some(Query::Inverse {
         field,
-        classes,
+        flags,
         value,
         irrd,
     })
@@ -2117,8 +2357,11 @@ mod tests {
                 )]),
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
-                settings: WhoisConfig {
-                    max_objects: MAX_RESULTS,
+                settings: Settings {
+                    limits: WhoisConfig {
+                        max_objects: MAX_RESULTS,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             }),
@@ -2229,8 +2472,11 @@ mod tests {
                 aliases: SourceAliases::new(),
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
-                settings: WhoisConfig {
-                    max_objects,
+                settings: Settings {
+                    limits: WhoisConfig {
+                        max_objects,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             }),
@@ -2242,7 +2488,7 @@ mod tests {
         let run = |query, client: &Client| {
             crate::storage::QueryControl::with_objects(
                 Duration::from_secs(60),
-                client.access.settings.object_limits(),
+                client.access.settings.limits.object_limits(),
             )
             .run(|| execute_http(query, &store, client))
         };
@@ -2508,6 +2754,130 @@ mod tests {
     }
 
     #[test]
+    fn key_fields_templates_and_json_status_follow_the_reference_layout() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("fields.redb"))?;
+        let record = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        let route = "route: 192.0.2.0/24\ndescr: Long\norigin: AS64496\nmnt-by: DEMO-MNT\n";
+        store.replace_source(
+            "TEST",
+            [
+                record(&format!("{route}source: TEST"))?,
+                record("route6: 2001:DB8::/32\norigin: as64496\nmnt-by: DEMO-MNT\nsource: TEST")?,
+                record("route-set: RS-DEMO\nmembers: 192.0.2.0/24, # comment\n+ rs-other\nmp-members: 2001:db8::/32\ndescr: members: hidden\nsource: TEST")?,
+                record("person: Demo Name\nnic-hdl: DEMO-TEST\nsource: TEST")?,
+                record("domain: 2.0.192.in-addr.arpa\nsource: TEST")?,
+                record("mntner: DEMO-MNT\nauth: BCRYPT-PW private\nsource: TEST")?,
+            ]
+            .map(Ok),
+        )?;
+        store.replace_source("OTHER", [record(&format!("{route}source: OTHER"))])?;
+        store.apply_nrtm3(
+            "OTHER",
+            (7, 7),
+            Some(6),
+            [Ok(crate::nrtm3::Operation {
+                kind: crate::nrtm3::Kind::Add,
+                serial: 7,
+                object: record(&format!("{route}source: OTHER"))?,
+            })],
+        )?;
+        let sources = vec!["TEST".to_owned(), "OTHER".to_owned()];
+        let aliases = SourceAliases::from([("GROUP".into(), vec!["OTHER".into()])]);
+        let client = Client {
+            access: Arc::new(Access {
+                defaults: sources.clone().into(),
+                sources: sources.into(),
+                aliases,
+                nrtm3: HashMap::new(),
+                settings: Settings {
+                    authoritative: Arc::new(["TEST".to_owned()].into()),
+                    class_filters: Arc::new([("OTHER".to_owned(), vec!["route".into()])].into()),
+                    ..Default::default()
+                },
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let query = |q| execute_http(q, &store, &client);
+        let v4 = "route: 192.0.2.0/24\norigin: AS64496";
+        let v6 = "route6: 2001:db8::/32\norigin: AS64496";
+        for (line, expected) in [
+            // The same route in a second source adds nothing.
+            ("-K -x 192.0.2.0/24", v4.to_owned()),
+            ("-K 192.0.2.1", v4.to_owned()),
+            ("-K -i origin AS64496", format!("{v4}\n\n{v6}")),
+            ("-K -T route6 -i mnt-by DEMO-MNT", v6.to_owned()),
+            (
+                "-K RS-DEMO",
+                "route-set: RS-DEMO\nmembers: 192.0.2.0/24\nmembers: RS-OTHER\nmp-members: 2001:db8::/32".to_owned(),
+            ),
+            ("-s TEST -K DEMO-TEST", "nic-hdl: DEMO-TEST".to_owned()),
+            ("-K -T mntner DEMO-MNT", "mntner: DEMO-MNT".to_owned()),
+            (
+                "-K -T domain 2.0.192.in-addr.arpa",
+                "domain: 2.0.192.in-addr.arpa".to_owned(),
+            ),
+        ] {
+            assert_eq!(query(line)?, (StatusCode::OK, expected), "{line}");
+        }
+        assert_eq!(query("-K AS-MISSING")?.0, StatusCode::NO_CONTENT);
+        assert_eq!(query("-K !gAS64496")?.0, StatusCode::BAD_REQUEST);
+        assert!(
+            frame_key_fields(&store.exact("RS-DEMO", &["TEST".into()], 2)?, 60)
+                .unwrap_err()
+                .is::<crate::storage::QueryMaterializationLimit>()
+        );
+
+        let (_, template) = query("-t route")?;
+        assert!(template.starts_with(
+            "route:          [mandatory]  [single]    [primary/look-up key]\ndescr:          [optional]   [multiple]  []\norigin:         [mandatory]  [single]    [primary key]\n"
+        ), "{template}");
+        assert!(template.contains(
+            "\nmember-of:      [optional]   [multiple]  [look-up key, weak references route-set]\n"
+        ));
+        assert_eq!(
+            query("-t poem")?,
+            (StatusCode::BAD_REQUEST, "Unknown object class: poem".into())
+        );
+
+        let (_, status) = query("!Jgroup,other,TEST,missing,other")?;
+        assert!(
+            status.starts_with("{\n    \"OTHER\": {\n        \"source_type\": \"regular\",\n"),
+            "{status}"
+        );
+        let positions = ["OTHER", "TEST", "GROUP", "MISSING"]
+            .map(|name| status.find(&format!("\n    \"{name}\": {{")).unwrap());
+        assert!(positions.is_sorted());
+        let status: serde_json::Value = serde_json::from_str(&status)?;
+        assert_eq!(
+            status["GROUP"]["aliased_sources"],
+            serde_json::json!(["OTHER"])
+        );
+        assert_eq!(
+            status["MISSING"],
+            serde_json::json!({"error": "Unknown source"})
+        );
+        assert_eq!(status["TEST"]["authoritative"], true);
+        assert_eq!(
+            status["TEST"]["object_class_filter"],
+            serde_json::Value::Null
+        );
+        let other = &status["OTHER"];
+        assert_eq!(other["object_class_filter"], serde_json::json!(["route"]));
+        assert_eq!(other["serial_newest_mirror"], 7);
+        assert_eq!(other["serial_oldest_journal"], 7);
+        assert_eq!(other["synchronised_serials"], true);
+        assert!(other["last_update"].is_null());
+        let all: serde_json::Value = serde_json::from_str(&query("!J-*")?.1)?;
+        assert_eq!(all.as_object().unwrap().len(), 3);
+        assert_eq!(query("!J")?.0, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[test]
     fn missing_parameters_use_the_reference_error_text() {
         let message = |command: &str| match session_command(command) {
             Some(SessionCommand::MissingParameter(message)) => Some(message),
@@ -2570,7 +2940,7 @@ mod tests {
             parse_query(b"as64496\r\n"),
             Some(Query::Text {
                 value: "AS64496".into(),
-                classes: Vec::new()
+                flags: LineFlags::default()
             })
         );
         assert_eq!(

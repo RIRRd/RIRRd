@@ -4096,7 +4096,7 @@ pub(crate) enum ExactFields {
 
 /// Bound typed lookup extraction before allocating member vectors. Large
 /// irrelevant remarks are cheap, but millions of repeated members are not.
-fn bound_set_lookup_values(text: &str) -> Result<()> {
+pub(crate) fn bound_set_lookup_values(text: &str) -> Result<()> {
     let mut remaining = crate::sets::MAX_RESULTS;
     let mut lookup_field = false;
     for line in text.lines() {

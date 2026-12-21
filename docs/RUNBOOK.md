@@ -100,10 +100,13 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 | `!i<set>[,1]`, `!a[4|6]<as-set>` | Direct or recursive members, or originating routes for an AS-set. |
 | `!!`, `-k`, `!q` | Start a persistent connection or close it. Each session has a 30-second idle deadline by default. Use `!t<seconds>` to set it from 1 to 1,000 seconds, up to the configured ceiling. |
 | `!s<source-list>`, `!s-lc`, `!e<set-list>`, `!e-lc` | Select and inspect query sources or recursive set exclusions for the current connection. `!s-*` and unknown sources leave the selection unchanged. |
+| `-K` | Return only primary key attributes and set members for the RIPE search on the same line. |
+| `-t <class>` | Attribute template for one RPSL class. |
 | `-s <source-list>`, `-a`, `-V <client>` | RIPE-style source selection, source reset and client identification. |
 | `-q sources` | List configured sources, retained NRTMv3 journal bounds and whether the peer may mirror each source. |
 | `!v`, `!n<client>` | Report version or acknowledge client identification. |
 | `!j<source-list>`, `!j-*` | Report retained journal availability and serial bounds, or unknown-source status. Export serials are omitted because they are not persisted. |
+| `!J<source-list>`, `!J-*` | The same sources as indented JSON with authority, filter, journal and mirror fields. Values RIRRd does not record are null. |
 
 Bare, route and inverse WHOIS lookups return up to 262,144 objects and 96 MiB of raw
 text and identities by default, checked before copying database values. Set

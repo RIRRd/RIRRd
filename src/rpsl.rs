@@ -12,6 +12,17 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub mod lookup;
 pub(crate) use lookup::{inverse_field_name, lookup_attributes};
 
+/// Object templates in IRRd's `-t` layout, one blank-line separated block per
+/// class in the pinned declaration order.
+const TEMPLATES: &str = include_str!("rpsl/templates.txt");
+
+pub(crate) fn template(class: &str) -> Option<&'static str> {
+    TEMPLATES
+        .split("\n\n")
+        .map(str::trim_end)
+        .find(|block| block.split_once(':').is_some_and(|(name, _)| name == class))
+}
+
 pub const MAX_OBJECT_BYTES: usize = 64 * 1024;
 /// Large published routing policies are valid snapshot inputs. Submission and
 /// NRTM paths retain their independent, smaller admission limits.
@@ -531,6 +542,44 @@ pub fn canonical_prefix(value: &str, ipv6: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn templates_match_the_pinned_attribute_inventory() {
+        let inventory: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/docs/compatibility/IRRD_4_5_4_RPSL_ATTRIBUTES.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let classes = inventory["classes"].as_object().unwrap();
+        assert_eq!(TEMPLATES.split("\n\n").count(), classes.len());
+        for (class, attributes) in classes {
+            assert!(supported_class(class));
+            let lines: Vec<_> = template(class).unwrap().lines().collect();
+            let attributes = attributes.as_array().unwrap();
+            assert_eq!(lines.len(), attributes.len(), "{class}");
+            for (line, attribute) in lines.iter().zip(attributes) {
+                let name = attribute["name"].as_str().unwrap();
+                assert!(line.starts_with(&format!("{name}: ")), "{class}: {line}");
+                let flag = |field: &str| attribute[field] == true;
+                assert_eq!(line.contains("[mandatory]"), flag("required"), "{line}");
+                assert_eq!(line.contains("[multiple]"), flag("multiple"), "{line}");
+                assert_eq!(line.contains("look-up key"), flag("lookup_key"), "{line}");
+                assert_eq!(line.contains("[primary"), flag("primary_key"), "{line}");
+                for target in attribute["reference_targets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    assert!(line.contains(target.as_str().unwrap()), "{line}");
+                }
+            }
+        }
+        assert!(template("poem").is_none());
+        assert!(template("").is_none());
+    }
 
     #[test]
     fn folded_identity_and_lookup_normalisation_preserves_comment_boundaries() {

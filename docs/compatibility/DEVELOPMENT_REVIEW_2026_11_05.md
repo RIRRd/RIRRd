@@ -40,7 +40,7 @@ Full IRRd parity remains incomplete.
 - WHOIS `!jSOURCE`, lists and `!j-*` expose retained journal/serial status.
   The optional export serial is omitted because it is not persisted. A configured
   but unloaded source reports `N:-`; upstream skips absent status rows. `!J`
-  JSON status remains open.
+  JSON status was added later; see the [checklist](COMPATIBILITY_CHECKLIST.md).
 - Verification counts already-sorted source/class groups without allocating two
   strings per object. Public snapshot export sanitizes borrowed text using the
   same redaction function as queries, avoiding a whole-record clone.
@@ -96,7 +96,7 @@ private-key/API-key rules and deliberate-secret canaries remain active.
 | Authoritative data | Complete schema/reference semantics; authoritative `inetnum`, `inet6num`, `key-cert` and `irt` workflows. All 19 classes remain available for mirrored ingestion and bounded queries. |
 | Authentication and accounts | OpenPGP, scoped tokens, account lifecycle, override/suspension, maintainer provisioning, mail submission and notifications. |
 | Mirroring and recovery | NRTMv4 publication/scheduling/rollover/retention, bidirectional qualification, broader NRTMv3/reseed failure cases and sustained restart/recovery testing. |
-| Queries and policy | Full GraphQL filters/relationships/journals, source aliases, `!J`, live scope and route-preference visibility/journal transitions. |
+| Queries and policy | Full GraphQL filters/relationships/journals, source aliases, live scope and route-preference visibility/journal transitions. |
 | Resource use | Synchronous mirror fetching can occupy a blocking worker until timeout; a one-worker pool can delay queries. Further object-table packing/compression needs representative measurements and a compatible migration plan. |
 | Operations and release | Config reload/migration, sustained mixed-load and full-catalog small-host qualification. Existing green packaging/platform checks do not establish those properties. |
 

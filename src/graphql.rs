@@ -2276,7 +2276,7 @@ pub struct HttpServiceConfig {
     pub timeout: Duration,
     pub dashboard: crate::dashboard::Metadata,
     pub whois_sources: Option<Vec<String>>,
-    pub whois: crate::config::WhoisConfig,
+    pub whois: crate::whois::Settings,
     pub public_queries: bool,
     pub journal_sources: Vec<String>,
     pub public_policy: crate::config::PublicHttpPolicy,

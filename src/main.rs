@@ -1505,7 +1505,7 @@ async fn serve(
                 update_sources,
                 timeout,
                 whois_sources: config.http_whois_sources.clone(),
-                whois: config.whois,
+                whois: whois::Settings::new(&config),
                 public_queries: config.http_public_queries,
                 journal_sources: config.graphql_journal_sources.clone(),
                 public_policy: config.http_public_policy,
