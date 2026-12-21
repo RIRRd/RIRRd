@@ -325,6 +325,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     };
     if let Some(command) = session_command(prepared) {
         return Ok(match command {
+            SessionCommand::MissingParameter(message) => (StatusCode::BAD_REQUEST, message),
             SessionCommand::ListSources => (StatusCode::OK, sources.join(",")),
             SessionCommand::Persistent
             | SessionCommand::ListExclusions
@@ -555,6 +556,7 @@ async fn handle(
         let mut response_control = None;
         let response = match prepared.and_then(session_command) {
             Some(SessionCommand::Quit) => return,
+            Some(SessionCommand::MissingParameter(message)) => format!("F {message}\n"),
             Some(SessionCommand::IncludeScope) => {
                 client.include_scope = true;
                 "C\n".to_owned()
@@ -586,7 +588,6 @@ async fn handle(
                     idle = requested.min(deadline);
                     "C\n".to_owned()
                 }
-                None if value.is_empty() => "F Missing parameter for t query\n".to_owned(),
                 None => format!("F Invalid value for timeout: {value}\n"),
             },
             Some(SessionCommand::SelectSources(requested)) => {
@@ -671,9 +672,22 @@ enum SessionCommand<'a> {
     Timeout(&'a str),
     Identify,
     Noop,
+    MissingParameter(String),
 }
 
 fn session_command(command: &str) -> Option<SessionCommand<'_>> {
+    // bgpq4 compares the bare !a reply with this exact text to decide whether
+    // the server can expand sets. IRRd words the other commands differently.
+    let missing = match command.as_bytes() {
+        b"!a" | b"!a4" | b"!a6" => Some("Missing required set name for A query".to_owned()),
+        [b'!', name] if b"tg6ijmnors".contains(name) => {
+            Some(format!("Missing parameter for {} query", char::from(*name)))
+        }
+        _ => None,
+    };
+    if let Some(message) = missing {
+        return Some(SessionCommand::MissingParameter(message));
+    }
     match command {
         "!!" => Some(SessionCommand::Persistent),
         "!fno-rpki-filter" | "!fno-rpki-mode-filter" => Some(SessionCommand::IncludeInvalid),
@@ -2380,6 +2394,29 @@ mod tests {
     }
 
     #[test]
+    fn missing_parameters_use_the_reference_error_text() {
+        let message = |command: &str| match session_command(command) {
+            Some(SessionCommand::MissingParameter(message)) => Some(message),
+            _ => None,
+        };
+        for command in ["!a", "!a4", "!a6"] {
+            assert_eq!(
+                message(command).unwrap(),
+                "Missing required set name for A query"
+            );
+        }
+        for name in "tg6ijmnors".chars() {
+            assert_eq!(
+                message(&format!("!{name}")).unwrap(),
+                format!("Missing parameter for {name} query")
+            );
+        }
+        for command in ["!e", "!v", "!!", "!aAS-DEMO", "!gAS1", "!z", "a"] {
+            assert_eq!(message(command), None, "{command}");
+        }
+    }
+
+    #[test]
     fn accept_errors_distinguish_lost_connections_from_resource_shortages() {
         use std::io::{Error, ErrorKind};
         for kind in [
@@ -2783,7 +2820,8 @@ TEST = ["127.0.0.1"]
                 "TEST:Y:0-11\nOTHER:N:-\nMISSING:X:Database unknown",
             ),
             ("?q=%21j-*", 200, "TEST:Y:0-11\nOTHER:N:-"),
-            ("?q=%21j", 400, "Invalid or unsupported query"),
+            ("?q=%21j", 400, "Missing parameter for j query"),
+            ("?q=%21a", 400, "Missing required set name for A query"),
             ("?q=%21jTEST%2C", 400, "Invalid or unsupported query"),
             ("?q=%21v%00", 400, "Queries may not contain null bytes"),
             ("?q=%21v%0A%21v", 400, "Invalid or unsupported query"),

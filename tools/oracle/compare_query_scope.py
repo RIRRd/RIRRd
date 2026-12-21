@@ -194,7 +194,10 @@ def main():
     for query in ['!gASBAD', '!r192.0.2.0/999', '!mroute', '!i', '!a']:
         replies = [tcp(address, [SOURCES[0]], query) for address in [args.reference_tcp, args.candidate_tcp]]
         equal('tcp_rejections', query, [reply[0] for reply in replies], ['F', 'F'])
-        if replies[0][1] != replies[1][1]:
+        if query in ('!i', '!a'):
+            # bgpq4 selects server-side expansion by matching the bare !a text.
+            equal('tcp_missing_parameter_text', query, replies[0][1], replies[1][1])
+        elif replies[0][1] != replies[1][1]:
             differences.append({'query': query, 'scope': 'Error text differs; both reject with F/HTTP400'})
         replies = [http(base, '/v1/whois/?'+urlencode({'q': query}))
                    for base in [args.reference_http, args.candidate_http]]

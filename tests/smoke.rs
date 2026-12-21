@@ -689,6 +689,10 @@ max_snapshot_bytes = 4096
         "aut-num: AS64496\r\ndescr: Original object\r\nsource: TEST\r\n\r\n"
     );
     assert_eq!(whois(address, b"AS64497\r\n"), "% No entries found\r\n");
+    assert_eq!(
+        whois(address, b"!!\n!a\n!a4\n!a6\n!g\n!s\n!q\n"),
+        "F Missing required set name for A query\nF Missing required set name for A query\nF Missing required set name for A query\nF Missing parameter for g query\nF Missing parameter for s query\n"
+    );
     let body = "aut-num: AS64496\ndescr: Original object\nsource: TEST\n";
     assert_eq!(
         whois(address, b"!maut-num,AS64496\n"),
