@@ -73,8 +73,7 @@ from this local RIRRd database.
 A bare IPv4 or IPv6 address or network returns exact and covering routes
 and allocations. An IPv4 range must contain the entire requested network.
 Use `-T` before a RIPE query to select one or more comma-separated classes.
-The filter applies to the next search only, including on a persistent TCP
-connection. Explicit `-x`, `-l`, `-L` and `-M` searches return routes only.
+The filter applies to the search on the same line only. Explicit `-x`, `-l`, `-L` and `-M` searches return routes only.
 
 ```sh
 whois -h irrd.tools 193.0.0.1
@@ -83,8 +82,9 @@ whois -h irrd.tools -- '-T inetnum 193.0.0.0/21'
 curl --fail --get --data-urlencode 'q=-s RIPE -T route6 -i origin AS3333' https://irrd.tools/v1/whois/
 ```
 
-Source and class filters apply before the 16-object and 2 MiB limits.
-If a query exceeds either limit, narrow it by source or class. For lists
+Source and class filters apply before the object and byte limits, 262,144
+objects and 96 MiB by default. If a query exceeds either limit, narrow it by
+source or class. For lists
 of prefixes by origin, use `!g` or `!6`.
 
 ## Structured GraphQL
@@ -124,7 +124,7 @@ a whole. Narrow the keys, sources or classes on a limit error. Empty filter
 lists select nothing. A null value omits that filter. See the
 [GraphQL query examples and compatibility report](../compatibility/GRAPHQL_456.md).
 
-Object queries check a 2 MiB raw text/identity budget before copying
+GraphQL object queries check a 2 MiB raw text/identity budget before copying
 records. An oversized query returns a limit error, never a partial routing list.
 Larger mirrored objects remain in storage and can be exported by the operator.
 The key browsing endpoint below can list their identities without loading text.

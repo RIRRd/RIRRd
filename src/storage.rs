@@ -217,6 +217,22 @@ impl QueryView {
     }
 }
 
+/// Object-returning WHOIS replies carry their configured budgets. Every other
+/// caller keeps the fixed per-lookup limits.
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectLimits {
+    pub objects: usize,
+    pub bytes: usize,
+}
+
+fn object_limits() -> Option<ObjectLimits> {
+    QUERY_CONTROL.with(|active| active.borrow().as_ref()?.state.objects)
+}
+
+fn query_object_bytes() -> usize {
+    object_limits().map_or(MAX_QUERY_OBJECT_BYTES, |limits| limits.bytes)
+}
+
 #[derive(Clone)]
 pub(crate) struct QueryControl {
     state: Arc<QueryState>,
@@ -225,6 +241,7 @@ pub(crate) struct QueryControl {
 // The guard, resolver and worker share a single allocation and lifetime.
 struct QueryState {
     deadline: Instant,
+    objects: Option<ObjectLimits>,
     cancelled: AtomicBool,
     heavy: std::sync::Mutex<Option<Arc<HeavyQueryLease>>>,
 }
@@ -251,9 +268,18 @@ impl std::error::Error for QueryDeadlineExceeded {}
 
 impl QueryControl {
     pub(crate) fn new(timeout: Duration) -> Self {
+        Self::build(timeout, None)
+    }
+
+    pub(crate) fn with_objects(timeout: Duration, limits: ObjectLimits) -> Self {
+        Self::build(timeout, Some(limits))
+    }
+
+    fn build(timeout: Duration, objects: Option<ObjectLimits>) -> Self {
         Self {
             state: Arc::new(QueryState {
                 deadline: Instant::now() + timeout,
+                objects,
                 cancelled: AtomicBool::new(false),
                 heavy: std::sync::Mutex::new(None),
             }),
@@ -2195,7 +2221,7 @@ impl Store {
         let read = self.read_transaction()?;
         let records = self.object_reader(&read)?;
         let mut objects = Vec::new();
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_bytes = query_object_bytes();
         // A single requested class supplies the entire primary key. Preserve
         // key/source order, duplicate handling and the aggregate byte limit.
         if let [class] = classes {
@@ -2273,12 +2299,13 @@ impl Store {
         let records = self.objects_table(&read)?;
         let inverse = self.inverse_table(&read)?;
         let mut objects = Vec::new();
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_bytes = query_object_bytes();
         for source in sources {
             let source = source.as_str();
             let lower = (source, field.as_str(), value.as_str(), "", "");
             let upper = (source, field.as_str(), next_value.as_str(), "", "");
             for entry in inverse.range(lower..upper)? {
+                check_query_deadline()?;
                 let (identity, _) = entry?;
                 let (source, _, _, class, key) = identity.value();
                 if !visibility.object_at(source, class, key)? {
@@ -2307,10 +2334,11 @@ impl Store {
         let records = self.object_reader(&read)?;
         let origins = self.origin_reader(&read)?;
         let mut routes = Vec::new();
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_bytes = query_object_bytes();
         for source in sources {
             for class in ["route", "route6"] {
                 for prefix in origins.get((source.as_str(), class, origin))? {
+                    check_query_deadline()?;
                     let prefix = prefix?;
                     if !visibility.route_at(source, class, prefix.value(), origin)? {
                         continue;
@@ -2381,7 +2409,7 @@ impl Store {
         let read = self.read_transaction()?;
         let records = self.object_reader(&read)?;
         let points = leaf::sparse::Objects(&records, sources.len() > 1);
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_bytes = query_object_bytes();
         for source in sources {
             if let Some(object) = read_visible_object(
                 &points,
@@ -2480,7 +2508,7 @@ impl Store {
         let read = self.read_transaction()?;
         let records = self.object_reader(&read)?;
         let mut routes = Vec::new();
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_bytes = query_object_bytes();
         let mut push = |id: Identity<'_>, text: &str, bytes: usize| -> Result<bool> {
             let (source, class, key) = id;
             if !visibility.object_at(source, class, key)? {
@@ -2561,7 +2589,7 @@ impl Store {
                 .collect::<Vec<_>>()
         });
         let mut objects = Vec::new();
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_bytes = query_object_bytes();
         for source in sources {
             let source = source.as_str();
             for length in (0..=prefix.length).rev() {
@@ -2653,9 +2681,10 @@ impl Store {
         let records = self.objects_table(&read)?;
         let prefixes = self.prefixes_table(&read)?;
         let mut routes = Vec::new();
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_bytes = query_object_bytes();
         let mut collect = |range: RangeInclusive<PrefixKey<'_>>| -> Result<usize> {
             for entry in prefixes.range(range)? {
+                check_query_deadline()?;
                 let (index_key, _) = entry?;
                 let (source, class, network, length, origin) = index_key.value();
                 let key = route_key(class, network, length, origin)?;
@@ -4054,6 +4083,8 @@ fn route_index_parts<'a>(class: &str, key: &'a str) -> Result<Option<(&'a str, &
 /// Bound raw object text and owned identities before public query materialization.
 /// Stored snapshot records can be much larger than the public response budget.
 pub(crate) const MAX_QUERY_OBJECT_BYTES: usize = 2 * 1024 * 1024;
+/// Above this, a WHOIS object reply takes the single large-query lease.
+const HEAVY_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Exact metadata queries still pay the full stored-record byte budget.
 /// Identity-only projections never copy potentially sensitive RPSL text.
@@ -4120,6 +4151,11 @@ fn charge_query_object(
     *remaining_bytes = remaining_bytes
         .checked_sub(bytes)
         .ok_or(QueryMaterializationLimit)?;
+    if object_limits()
+        .is_some_and(|limits| limits.bytes.saturating_sub(*remaining_bytes) > HEAVY_OBJECT_BYTES)
+    {
+        acquire_heavy_query()?;
+    }
     Ok(())
 }
 
@@ -4333,6 +4369,42 @@ mod tests {
         let recovered = contender.run(acquire_heavy_query)?;
         drop(recovered);
         drop(contender);
+        // Same test: the lease is process-wide and tests run in parallel.
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("budget.redb"))?;
+        store.replace_source(
+            "TEST",
+            (0..3).map(|index| {
+                crate::rpsl::parse_snapshot(&format!(
+                    "aut-num: AS{}\nmnt-by: BIG-MNT\nremarks: {}\nsource: TEST\n",
+                    64496 + index,
+                    "x".repeat(7 * 1024 * 1024)
+                ))
+                .map_err(anyhow::Error::msg)
+            }),
+        )?;
+        let sources = [String::from("TEST")];
+        let search = |bytes| {
+            let control = QueryControl::with_objects(
+                Duration::from_secs(60),
+                ObjectLimits { objects: 10, bytes },
+            );
+            let result = control.run(|| store.inverse("mnt-by", "BIG-MNT", &sources, 11));
+            (result, control)
+        };
+        assert!(
+            search(15 * 1024 * 1024)
+                .0
+                .unwrap_err()
+                .is::<QueryMaterializationLimit>()
+        );
+        // 21 MiB of objects take the lease and hold it until the reply is sent.
+        let (rows, control) = search(64 * 1024 * 1024);
+        assert_eq!(rows?.len(), 3);
+        let (busy, _) = search(64 * 1024 * 1024);
+        assert!(busy.unwrap_err().is::<HeavyQueryBusy>());
+        drop(control);
+        assert!(search(64 * 1024 * 1024).0.is_ok());
         Ok(())
     }
 

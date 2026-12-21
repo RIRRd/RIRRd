@@ -33,7 +33,6 @@ use crate::{
 const MAX_QUERY_BYTES: u64 = 512;
 const MAX_ENCODED_HTTP_QUERY_BYTES: usize = MAX_QUERY_BYTES as usize * 3 + 32;
 const MAX_HTTP_LOOKUPS: usize = 8;
-const MAX_RESULTS: usize = 16;
 /// Let a worker that notices its own deadline answer before the waiter gives up.
 const DEADLINE_GRACE: Duration = Duration::from_millis(250);
 const WRITE_CHUNK_BYTES: usize = 64 * 1024;
@@ -57,6 +56,7 @@ struct Access {
     aliases: SourceAliases,
     defaults: Arc<[String]>,
     nrtm3: HashMap<String, HashSet<IpAddr>>,
+    settings: WhoisConfig,
 }
 
 #[derive(Clone)]
@@ -178,13 +178,20 @@ struct HttpParameters {
 /// privileges belong only to the separate TCP listener and its peer ACL.
 #[cfg(test)]
 pub fn http_router(store: Arc<Store>, sources: Vec<String>, deadline: Duration) -> Router {
-    http_router_with_aliases(store, sources, SourceAliases::new(), deadline)
+    http_router_with_aliases(
+        store,
+        sources,
+        SourceAliases::new(),
+        Default::default(),
+        deadline,
+    )
 }
 
 pub fn http_router_with_aliases(
     store: Arc<Store>,
     sources: Vec<String>,
     aliases: SourceAliases,
+    settings: WhoisConfig,
     deadline: Duration,
 ) -> Router {
     let aliases = query_sources::visible(&sources, &aliases);
@@ -196,6 +203,7 @@ pub fn http_router_with_aliases(
                 aliases,
                 defaults,
                 nrtm3: HashMap::new(),
+                settings,
             }),
             include_invalid: false,
             include_scope: false,
@@ -266,6 +274,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
                 aliases,
                 defaults: selected.into(),
                 nrtm3: HashMap::new(),
+                settings: state.client.access.settings,
             }),
             include_invalid: false,
             include_scope: false,
@@ -278,7 +287,10 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
     let Ok(permit) = state.slots.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let control = crate::storage::QueryControl::new(state.deadline);
+    let control = crate::storage::QueryControl::with_objects(
+        state.deadline,
+        client.access.settings.object_limits(),
+    );
     let _cancel = control.cancel_on_drop();
     let response_control = control.clone();
     let worker = with_query_view(state.store, false, move |store| {
@@ -449,6 +461,7 @@ pub async fn serve(
         aliases: config.source_aliases.clone(),
         defaults: query_sources::available(&config.sources, &config.source_aliases).into(),
         nrtm3: config.nrtm3_serve.clone(),
+        settings: config.whois,
     });
 
     let mut warned: Option<Instant> = None;
@@ -486,7 +499,7 @@ pub async fn serve(
                     &slots, &mut peers, ip, peer_limit, config.max_connections,
                 ) {
                     let client = Client { access: access.clone(), peer: ip, include_invalid:false,include_scope:false,include_suppressed:false };
-                    clients.spawn(handle(socket, store.clone(), client, config.whois, deadline, permit, stopped.clone()));
+                    clients.spawn(handle(socket, store.clone(), client, deadline, permit, stopped.clone()));
                 }
             }
         }
@@ -500,7 +513,6 @@ async fn handle(
     socket: TcpStream,
     store: Arc<Store>,
     mut client: Client,
-    limits: WhoisConfig,
     deadline: Duration,
     mut permit: ConnectionPermit,
     mut stopped: watch::Receiver<bool>,
@@ -511,6 +523,7 @@ async fn handle(
         return;
     }
     let access = &client.access;
+    let limits = access.settings;
     let (read, mut write) = socket.into_split();
     let mut input = BufReader::new(read);
     let mut selected = access.defaults.clone();
@@ -901,7 +914,10 @@ async fn lookup(
 ) -> Result<(String, ConnectionPermit, crate::storage::QueryControl), String> {
     let nrtm = matches!(&query, Query::Nrtm3 { .. });
     let irrd = query.uses_irrd_framing();
-    let control = crate::storage::QueryControl::new(deadline);
+    let control = crate::storage::QueryControl::with_objects(
+        deadline,
+        client.access.settings.object_limits(),
+    );
     let _cancel = control.cancel_on_drop();
     let in_time = |response| match control.run(crate::storage::check_query_deadline) {
         Ok(()) => response,
@@ -916,7 +932,7 @@ async fn lookup(
     if let Query::Origin { class, origin } = &query
         && let Some(prefixes) = store.try_cached_origin_prefixes(class, origin, &sources)
     {
-        let response = in_time(frame_origin_prefixes(prefixes));
+        let response = in_time(frame_bounded_values(prefixes));
         return Ok((response, permit, control));
     }
     if let Query::Set { name, recursive } = &query {
@@ -1025,6 +1041,16 @@ fn execute_inner(
     excluded: &[String],
     client: &Client,
 ) -> Result<String> {
+    // Ask for one more than the budget, so an oversized reply fails whole.
+    let max_objects = client.access.settings.max_objects;
+    let limit = max_objects + 1;
+    let frame = |objects: Vec<crate::rpsl::Object>, irrd| {
+        ensure!(
+            objects.len() <= max_objects,
+            crate::storage::QueryMaterializationLimit
+        );
+        frame_objects(objects, irrd, Some(store))
+    };
     match query {
         Query::Version => Ok(frame_irrd(&format!(
             "rust-irrd {}",
@@ -1039,7 +1065,7 @@ fn execute_inner(
         Query::Origin { class, origin } => {
             let prefixes =
                 store.origin_prefixes(class, &origin, sources, crate::sets::MAX_RESULTS + 1)?;
-            Ok(frame_origin_prefixes(prefixes))
+            Ok(frame_bounded_values(prefixes))
         }
         Query::Route {
             class,
@@ -1050,19 +1076,19 @@ fn execute_inner(
             irrd,
         } => {
             if !classes.is_empty() && !classes.iter().any(|c| c == class) {
-                return Ok(frame_objects(&[], irrd, Some(store)));
+                return frame(Vec::new(), irrd);
             }
             if origins_only {
                 debug_assert!(irrd && mode == PrefixMatch::Exact);
-                let origins = store.origins_at_prefix(class, &prefix, sources, MAX_RESULTS + 1)?;
-                if origins.len() > MAX_RESULTS {
-                    return Ok("F Too many results\n".to_owned());
-                }
-                return Ok(frame_values(origins));
+                return Ok(frame_bounded_values(store.origins_at_prefix(
+                    class,
+                    &prefix,
+                    sources,
+                    crate::sets::MAX_RESULTS + 1,
+                )?));
             }
-            let routes =
-                store.routes_matching_prefix(class, &prefix, mode, sources, MAX_RESULTS + 1)?;
-            Ok(frame_objects(&routes, irrd, Some(store)))
+            let routes = store.routes_matching_prefix(class, &prefix, mode, sources, limit)?;
+            frame(routes, irrd)
         }
         Query::Inverse {
             field,
@@ -1071,15 +1097,15 @@ fn execute_inner(
             irrd,
         } => {
             let matches = if classes.is_empty() {
-                store.inverse(field, &value, sources, MAX_RESULTS + 1)?
+                store.inverse(field, &value, sources, limit)?
             } else {
                 let filter = crate::storage::InverseFilter {
                     field,
                     values: vec![value],
                 };
-                store.filtered_objects(None, sources, &classes, &[filter], MAX_RESULTS + 1)?
+                store.filtered_objects(None, sources, &classes, &[filter], limit)?
             };
-            Ok(frame_objects(&matches, irrd, Some(store)))
+            frame(matches, irrd)
         }
         Query::Set { name, recursive } => Ok(frame_values(crate::sets::members(
             store, sources, &name, recursive, excluded,
@@ -1119,16 +1145,14 @@ fn execute_inner(
             if value.contains(['.', ':'])
                 && let Some((class, prefix)) = address_prefix(&value)
             {
-                let objects =
-                    store.covering_resources(class, &prefix, sources, &classes, MAX_RESULTS + 1)?;
-                return Ok(frame_objects(&objects, false, Some(store)));
+                let objects = store.covering_resources(class, &prefix, sources, &classes, limit)?;
+                return frame(objects, false);
             }
             if !classes.is_empty() {
-                let objects = store.exact_objects(&[value], sources, &classes, MAX_RESULTS + 1)?;
-                return Ok(frame_objects(&objects, false, Some(store)));
+                let objects = store.exact_objects(&[value], sources, &classes, limit)?;
+                return frame(objects, false);
             }
-            let objects = store.exact(&value, sources, MAX_RESULTS + 1)?;
-            Ok(frame_objects(&objects, false, Some(store)))
+            frame(store.exact(&value, sources, limit)?, false)
         }
     }
 }
@@ -1207,7 +1231,7 @@ fn frame_irrd(body: &str) -> String {
     frame
 }
 
-fn frame_origin_prefixes(prefixes: Vec<String>) -> String {
+fn frame_bounded_values(prefixes: Vec<String>) -> String {
     if prefixes.len() > crate::sets::MAX_RESULTS
         || prefixes
             .iter()
@@ -1297,49 +1321,39 @@ fn normalized_text(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(normalized)
 }
 
-fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool, store: Option<&Store>) -> String {
-    match (objects.len(), irrd) {
-        (0, true) => return "D\n".to_owned(),
-        (0, false) => return NO_ENTRIES.to_owned(),
-        (count, true) if count > MAX_RESULTS => return "F Too many results\n".to_owned(),
-        (count, false) if count > MAX_RESULTS => {
-            return "%% ERROR: Too many results\n\n\n".to_owned();
-        }
-        _ => {}
+/// Release each object once it is framed, so a large reply does not keep a
+/// second complete copy alongside the response buffer.
+fn frame_objects(
+    objects: Vec<crate::rpsl::Object>,
+    irrd: bool,
+    store: Option<&Store>,
+) -> Result<String> {
+    if objects.is_empty() {
+        return Ok(if irrd { "D\n" } else { NO_ENTRIES }.to_owned());
     }
-    if let [object] = objects {
-        let body = normalized_text(store.map_or_else(
-            || object.public_text(),
-            |store| query_public_text(object, store),
-        ));
-        return if irrd {
-            frame_irrd(&body)
-        } else {
-            format!("{body}\n\n\n")
-        };
-    }
-    let texts: Vec<_> = objects
+    let bytes = objects
         .iter()
-        .map(|object| {
-            normalized_text(store.map_or_else(
-                || object.public_text(),
-                |store| query_public_text(object, store),
-            ))
-        })
-        .collect();
-    let bytes = texts.iter().map(|text| text.len()).sum::<usize>() + (texts.len() - 1) * 2;
+        .map(|object| object.text.len() + 2)
+        .sum::<usize>();
     let mut response = String::with_capacity(bytes + 32);
-    if irrd {
-        writeln!(response, "A{}", bytes + 1).expect("writing to a String");
-    }
-    for (index, text) in texts.iter().enumerate() {
+    for (index, object) in objects.into_iter().enumerate() {
+        crate::storage::check_query_deadline()?;
         if index != 0 {
             response.push_str("\n\n");
         }
-        response.push_str(text);
+        response.push_str(&normalized_text(store.map_or_else(
+            || object.public_text(),
+            |store| query_public_text(&object, store),
+        )));
     }
-    response.push_str(if irrd { "\nC\n" } else { "\n\n\n" });
-    response
+    if irrd {
+        // Redaction and annotations settle the length only after framing.
+        response.insert_str(0, &format!("A{}\n", response.len() + 1));
+        response.push_str("\nC\n");
+    } else {
+        response.push_str("\n\n\n");
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1600,6 +1614,7 @@ mod tests {
                 aliases: Default::default(),
                 defaults: sources.clone(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             peer: "127.0.0.1".parse()?,
             include_invalid: false,
@@ -1655,6 +1670,7 @@ mod tests {
                 aliases: Default::default(),
                 defaults: sources.clone(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             peer: "127.0.0.1".parse()?,
             include_invalid: true,
@@ -2060,6 +2076,7 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let store = Store::open(&directory.path().join("addresses.redb"))?;
+        const MAX_RESULTS: usize = 16;
         let record = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
         let mut records = vec![
             record("inetnum: 192.0.1.254 - 192.0.3.1\nsource: TEST")?,
@@ -2100,6 +2117,10 @@ mod tests {
                 )]),
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
+                settings: WhoisConfig {
+                    max_objects: MAX_RESULTS,
+                    ..Default::default()
+                },
             }),
             include_invalid: false,
             include_scope: false,
@@ -2164,6 +2185,11 @@ mod tests {
                 (StatusCode::BAD_REQUEST, "Too many results".into())
             );
         }
+        // Origin lists carry only ASNs and keep the larger set-member bound.
+        assert_eq!(
+            query("!r198.51.100.0/24,o")?.1.split(' ').count(),
+            MAX_RESULTS + 1
+        );
         assert_eq!(
             query("-T inetnum 198.51.100.1")?.1,
             "inetnum: 198.51.100.0/24\nsource: TEST"
@@ -2175,6 +2201,72 @@ mod tests {
             assert_eq!(
                 query(narrow)?.1,
                 "route6: 2001:db8::/32\norigin: AS64497\nmnt-by: TEST-MNT\nsource: TEST"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_limits_return_thousands_of_objects_for_every_search_form() -> Result<()> {
+        const ROUTES: usize = 5000; // Above the fixed GraphQL candidate limit.
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("many.redb"))?;
+        store.replace_source(
+            "TEST",
+            (0..ROUTES).map(|index| {
+                crate::rpsl::parse(&format!(
+                    "route: 10.{}.{}.0/24\norigin: AS64496\nmnt-by: MANY-MNT\nremarks: {}\nsource: TEST\n",
+                    index / 256,
+                    index % 256,
+                    "x".repeat(500)
+                ))
+                .map_err(anyhow::Error::msg)
+            }),
+        )?;
+        let access = |max_objects| Client {
+            access: Arc::new(Access {
+                sources: vec!["TEST".into()].into(),
+                aliases: SourceAliases::new(),
+                defaults: vec!["TEST".into()].into(),
+                nrtm3: HashMap::new(),
+                settings: WhoisConfig {
+                    max_objects,
+                    ..Default::default()
+                },
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let run = |query, client: &Client| {
+            crate::storage::QueryControl::with_objects(
+                Duration::from_secs(60),
+                client.access.settings.object_limits(),
+            )
+            .run(|| execute_http(query, &store, client))
+        };
+        let default = access(WhoisConfig::default().max_objects);
+        let exact = access(ROUTES);
+        let short = access(ROUTES - 1);
+        for query in [
+            "!oMANY-MNT",
+            "!r10.0.0.0/8,M",
+            "-M 10.0.0.0/8",
+            "-i origin AS64496",
+            "-T route -i mnt-by MANY-MNT",
+            "-T route,route6 -i origin AS64496",
+        ] {
+            for client in [&default, &exact] {
+                let (status, body) = run(query, client)?;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                assert_eq!(body.matches("route: ").count(), ROUTES, "{query}");
+            }
+            // One object over the budget fails whole, never truncated.
+            assert_eq!(
+                run(query, &short)?,
+                (StatusCode::BAD_REQUEST, "Too many results".into()),
+                "{query}"
             );
         }
         Ok(())
@@ -2195,13 +2287,7 @@ mod tests {
         });
         store.replace_source("TEST", records)?;
         let search = |classes: &[String]| {
-            store.covering_resources(
-                "route",
-                "192.0.2.1/32",
-                &["TEST".into()],
-                classes,
-                MAX_RESULTS + 1,
-            )
+            store.covering_resources("route", "192.0.2.1/32", &["TEST".into()], classes, 17)
         };
         assert!(
             search(&[])
@@ -2288,6 +2374,7 @@ mod tests {
                 aliases: SourceAliases::new(),
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             include_invalid: false,
             include_scope: false,
@@ -2404,18 +2491,18 @@ mod tests {
             for objects in [vec![object.clone()], vec![object.clone(), object]] {
                 let expected = vec![expected.as_str(); objects.len()].join("\n\n");
                 assert_eq!(
-                    frame_objects(&objects, true, None),
+                    frame_objects(objects.clone(), true, None).unwrap(),
                     format!("A{}\n{expected}\nC\n", expected.len() + 1)
                 );
                 assert_eq!(
-                    frame_objects(&objects, false, None),
+                    frame_objects(objects, false, None).unwrap(),
                     format!("{expected}\n\n\n")
                 );
             }
         }
         let object = crate::rpsl::parse("aut-num: AS64496\nsource: TEST\n").unwrap();
         assert_eq!(
-            frame_objects(&[object], true, None),
+            frame_objects(vec![object], true, None).unwrap(),
             "A30\naut-num: AS64496\nsource: TEST\nC\n"
         );
     }
@@ -2773,6 +2860,7 @@ max_idle_timeout_seconds = 4
                         aliases: Default::default(),
                         defaults: sources.clone(),
                         nrtm3: HashMap::new(),
+                        settings: Default::default(),
                     }),
                     peer: "127.0.0.1".parse()?,
                     include_invalid: false,

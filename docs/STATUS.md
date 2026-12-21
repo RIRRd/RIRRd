@@ -87,8 +87,8 @@ limit. Bounded index probes select the smallest candidate set rather than the
 filter with the fewest input values, and scans check cancellation/deadlines. There is a 4,096-candidate work ceiling; exceeding it fails the field rather
 than returning an incomplete intersection. See [API commands](operations/API_COMMANDS.md).
 
-Public object lookups check a 2 MiB raw-text/identity budget before allocating
-owned records. This is per storage lookup, not a whole-process or GraphQL-request
+Public object lookups check a raw-text/identity budget before allocating owned
+records: 2 MiB for GraphQL and `whois.max_object_bytes` for WHOIS. This is per storage lookup, not a whole-process or GraphQL-request
 memory ceiling. Snapshot import can still retain 8 MiB records, and operator
 exports preserve them. Authoritative submissions retain their 64 KiB record limit.
 Set and object limits return explicit client errors without partial routing lists.

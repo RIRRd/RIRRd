@@ -102,6 +102,9 @@ pub struct WhoisConfig {
     /// Ceiling for `!t`, which IRRd accepts up to 1000 seconds.
     pub max_idle_timeout_seconds: u64,
     pub max_session_queries: u32,
+    /// Budgets for each object-returning WHOIS reply over TCP and HTTP.
+    pub max_objects: usize,
+    pub max_object_bytes: usize,
 }
 
 impl Default for WhoisConfig {
@@ -111,11 +114,20 @@ impl Default for WhoisConfig {
             max_idle_timeout_seconds: 1000,
             // One !i reply can name 262,144 members to follow up one by one.
             max_session_queries: 1_000_000,
+            max_objects: 262_144,
+            max_object_bytes: 96 * 1024 * 1024,
         }
     }
 }
 
 impl WhoisConfig {
+    pub(crate) fn object_limits(self) -> crate::storage::ObjectLimits {
+        crate::storage::ObjectLimits {
+            objects: self.max_objects,
+            bytes: self.max_object_bytes,
+        }
+    }
+
     fn validate(self) -> Result<()> {
         ensure!(
             (1..=1000).contains(&self.max_idle_timeout_seconds),
@@ -128,6 +140,14 @@ impl WhoisConfig {
         ensure!(
             self.max_session_queries > 0,
             "whois.max_session_queries must be positive"
+        );
+        ensure!(
+            (1..=4_000_000).contains(&self.max_objects),
+            "whois.max_objects must be between 1 and 4000000"
+        );
+        ensure!(
+            (64 * 1024..=512 * 1024 * 1024).contains(&self.max_object_bytes),
+            "whois.max_object_bytes must be between 65536 and 536870912"
         );
         Ok(())
     }

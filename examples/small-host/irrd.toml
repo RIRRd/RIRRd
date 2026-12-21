@@ -11,6 +11,10 @@ max_connections_per_ip = 8
 io_timeout_seconds = 5
 max_snapshot_bytes = 16777216
 
+[whois]
+# A large object reply can briefly need about twice this much memory.
+max_object_bytes = 16777216
+
 [node]
 name = "Local RIRRd"
 # Set your own public-facing labels; these are returned by the read-only UI.

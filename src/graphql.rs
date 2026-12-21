@@ -2276,6 +2276,7 @@ pub struct HttpServiceConfig {
     pub timeout: Duration,
     pub dashboard: crate::dashboard::Metadata,
     pub whois_sources: Option<Vec<String>>,
+    pub whois: crate::config::WhoisConfig,
     pub public_queries: bool,
     pub journal_sources: Vec<String>,
     pub public_policy: crate::config::PublicHttpPolicy,
@@ -2296,6 +2297,7 @@ pub async fn serve(
         timeout,
         dashboard,
         whois_sources,
+        whois,
         public_queries,
         journal_sources,
         public_policy,
@@ -2330,6 +2332,7 @@ pub async fn serve(
             store.clone(),
             whois_sources.unwrap_or_else(|| sources.clone()),
             source_aliases,
+            whois,
             timeout,
         ));
     if let Some(update_sources) = update_sources {
@@ -2455,6 +2458,7 @@ mod tests {
             update_sources,
             timeout: Duration::from_secs(2),
             whois_sources: None,
+            whois: Default::default(),
             public_queries: false,
             journal_sources: Vec::new(),
             public_policy: Default::default(),
