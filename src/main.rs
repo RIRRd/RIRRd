@@ -1657,7 +1657,8 @@ async fn serve(
             .then(|| config.authoritative_sources.clone());
         let timeout = Duration::from_secs(config.io_timeout_seconds);
         let mut stopped = stopped.clone();
-        // A request may take one handler deadline to answer; leave margin.
+        // For receiving a request and for a stalled response write. A
+        // running handler is not timed here (`runtime::in_flight`).
         let http = runtime::Listener::new(
             http,
             config.http_max_connections,

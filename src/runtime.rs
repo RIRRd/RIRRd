@@ -1,13 +1,23 @@
 //! Process-level admission shared by the listeners and maintenance jobs.
 use std::{
+    collections::BTreeMap,
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
 
+use axum::{
+    body::{Body, Bytes, HttpBody},
+    extract::{ConnectInfo, Request},
+    middleware::Next,
+    response::Response,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -37,6 +47,83 @@ pub fn dedicated<T: Send + 'static>(
     result
 }
 
+/// What the request handler of a connection tells its I/O deadline.
+#[derive(Default)]
+struct Gate {
+    /// A complete request is with its handler, which has its own deadline or
+    /// must not be cut off (a submission waiting for the writer).
+    busy: AtomicBool,
+    /// Handlers returned; each gives the response a fresh deadline.
+    served: AtomicUsize,
+}
+
+// By peer address, which is what a request knows of its connection. Bounded
+// by the listener's connection cap.
+static GATES: Mutex<BTreeMap<SocketAddr, Arc<Gate>>> = Mutex::new(BTreeMap::new());
+
+fn gates() -> std::sync::MutexGuard<'static, BTreeMap<SocketAddr, Arc<Gate>>> {
+    GATES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Handling(Arc<Gate>);
+
+impl Drop for Handling {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Relaxed);
+        self.0.served.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Marks the connection busy once the request body has been received.
+struct Received {
+    body: Body,
+    gate: Arc<Gate>,
+}
+
+impl HttpBody for Received {
+    type Data = Bytes;
+    type Error = axum::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None)) || (frame.is_ready() && self.body.is_end_stream()) {
+            self.gate.busy.store(true, Ordering::Relaxed);
+        }
+        frame
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Outermost HTTP layer for a `Listener`: the connection deadline covers
+/// receiving a request and writing its response, not the handler in between.
+/// Hyper polls the socket while a handler runs, so an expired deadline would
+/// drop the handler and reset the client, even after a submission was queued.
+pub async fn in_flight(request: Request, next: Next) -> Response {
+    let gate = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .and_then(|ConnectInfo(peer)| gates().get(peer).cloned());
+    // Not accepted by a `Listener`: nothing to pause.
+    let Some(gate) = gate else {
+        return next.run(request).await;
+    };
+    let _handling = Handling(gate.clone());
+    let request = request.map(|body| {
+        if body.is_end_stream() {
+            gate.busy.store(true, Ordering::Relaxed);
+        }
+        Body::new(Received { body, gate })
+    });
+    next.run(request).await
+}
+
 /// Loopback HTTP listener with a connection cap and a request deadline.
 /// Hyper has no timer under `axum::serve`, so a peer holding a partial request
 /// would otherwise pin a task forever and stall graceful shutdown.
@@ -64,6 +151,21 @@ pub struct Connection {
     // Armed from the first request byte (or a stalled write) until response
     // bytes move. Idle keep-alive connections of the proxy are not timed.
     armed: bool,
+    peer: SocketAddr,
+    gate: Arc<Gate>,
+    served: usize,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut gates = gates();
+        if gates
+            .get(&self.peer)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
+        {
+            gates.remove(&self.peer);
+        }
+    }
 }
 
 impl Connection {
@@ -73,6 +175,15 @@ impl Connection {
         self.armed = true;
     }
     fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.gate.busy.load(Ordering::Relaxed) {
+            return false;
+        }
+        let served = self.gate.served.load(Ordering::Relaxed);
+        if served != self.served {
+            // The handler may have outlasted the timer; time the response anew.
+            self.served = served;
+            self.arm();
+        }
         self.armed && self.timer.as_mut().poll(cx).is_ready()
     }
 }
@@ -88,6 +199,8 @@ impl axum::serve::Listener for Listener {
             .await
             .expect("HTTP admission semaphore remains open");
         let (tcp, address) = axum::serve::Listener::accept(&mut self.tcp).await;
+        let gate = Arc::<Gate>::default();
+        gates().insert(address, gate.clone());
         (
             Connection {
                 tcp,
@@ -95,6 +208,9 @@ impl axum::serve::Listener for Listener {
                 deadline: self.deadline,
                 timer: Box::pin(tokio::time::sleep(self.deadline)),
                 armed: true,
+                peer: address,
+                gate,
+                served: 0,
             },
             address,
         )
@@ -178,11 +294,74 @@ mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn a_running_handler_is_not_cut_off_but_a_stalled_body_is() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = Listener::new(tcp, 4, Duration::from_millis(200));
+        // Longer than the connection deadline, as a submission waiting for
+        // the database writer.
+        let slow = |_body: Bytes| async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            "done"
+        };
+        let app = axum::Router::new()
+            .route("/", axum::routing::any(slow))
+            .layer(axum::middleware::from_fn(in_flight));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                axum::serve::ListenerExt::tap_io(listener, |_| ()),
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        let get = request(address, b"GET / HTTP/1.1\r\nhost: x\r\n\r\n");
+        let post = request(
+            address,
+            b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 4\r\n\r\nbody",
+        );
+        // The handler is not reached while the body is incomplete.
+        let stalled = request(
+            address,
+            b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 4\r\n\r\nbo",
+        );
+        let started = Instant::now();
+        let ((_get, get), (_post, post), (_stalled, stalled)) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(get, post, stalled)
+            })
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(700));
+        assert!(
+            get.starts_with("HTTP/1.1 200") && get.ends_with("done"),
+            "{get}"
+        );
+        assert!(
+            post.starts_with("HTTP/1.1 200") && post.ends_with("done"),
+            "{post}"
+        );
+        // Closed, or refused once the body read failed at the deadline.
+        assert!(
+            stalled.is_empty() || stalled.starts_with("HTTP/1.1 400"),
+            "{stalled}"
+        );
+        let peer = _get.local_addr().unwrap();
+        assert!(gates().contains_key(&peer));
+        drop((_get, _post, _stalled));
+        while gates().contains_key(&peer) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        server.abort();
+    }
+
     async fn request(address: SocketAddr, text: &[u8]) -> (TcpStream, String) {
         let mut client = TcpStream::connect(address).await.unwrap();
         client.write_all(text).await.unwrap();
         let mut reply = vec![0; 512];
-        let n = client.read(&mut reply).await.unwrap();
+        // A connection closed by its deadline reads as empty.
+        let n = client.read(&mut reply).await.unwrap_or(0);
         (client, String::from_utf8_lossy(&reply[..n]).into_owned())
     }
 

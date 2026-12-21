@@ -2368,6 +2368,8 @@ pub async fn serve(
         listener.local_addr()?.ip(),
         bound_host,
     ));
+    // Outermost: sees every request as soon as its headers are parsed.
+    app = app.layer(middleware::from_fn(crate::runtime::in_flight));
     tracing::info!(address = %listener.local_addr()?, "GraphQL listening");
     // The no-op tap provides peer addresses for any admission listener.
     axum::serve(
