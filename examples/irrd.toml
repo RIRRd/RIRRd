@@ -10,5 +10,6 @@ max_snapshot_bytes = 1073741824
 # idle_timeout_seconds = 30
 # max_idle_timeout_seconds = 1000
 # max_session_queries = 1000000
+# min_write_bytes_per_second = 65536
 # max_objects = 262144
 # max_object_bytes = 100663296

@@ -161,10 +161,11 @@ source list in the desired priority order rather than selecting that source alon
 | `max_connections` | Concurrent client limit, 1–4096. |
 | `max_connections_per_ip` | Optional concurrent WHOIS limit per client IP, at most the global limit. |
 | `connection_limit_exempt_ips` | Optional list of up to 256 exact IPv4 or IPv6 addresses exempt from the per-IP limit. The global limit still applies. |
-| `io_timeout_seconds` | Deadline per WHOIS lookup, and the longest pause while a client reads a reply, 1–300 seconds. A complete WHOIS reply may take longer if the client averages at least 1 MiB per second. HTTP requests and mirror connections use the same value. |
+| `io_timeout_seconds` | Deadline per WHOIS lookup, and the longest pause while a client reads a reply, 1–300 seconds. A complete WHOIS reply may take longer if the client averages at least `whois.min_write_bytes_per_second`. HTTP requests and mirror connections use the same value. |
 | `whois.idle_timeout_seconds` | Wait for the next WHOIS line before closing the connection. Default 30. |
 | `whois.max_idle_timeout_seconds` | Largest idle wait a client can request with `!t`, 1–1000 seconds. Default 1000. Larger requests are accepted and capped. |
 | `whois.max_session_queries` | Lines served on one persistent WHOIS connection before an explicit error closes it. Default 1,000,000. |
+| `whois.min_write_bytes_per_second` | Slowest average rate at which a client may read one WHOIS reply, 1 KiB–1 GiB. Default 64 KiB. The connection closes once a reply takes `io_timeout_seconds` plus its size divided by this rate. Large set expansions run one at a time, and a slow reader keeps that slot until its reply ends. Raise the rate if this blocks other clients. |
 | `whois.max_objects` | Objects in one TCP or HTTP WHOIS reply, 1–4,000,000. Default 262,144. |
 | `whois.max_object_bytes` | Raw object text and identities in one WHOIS reply, 64 KiB–512 MiB. Default 96 MiB. The reply must also finish within `io_timeout_seconds` of lookup time. |
 | `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. GraphQL object lookups have a separate 2 MiB materialization budget; WHOIS uses `whois.max_object_bytes`. |

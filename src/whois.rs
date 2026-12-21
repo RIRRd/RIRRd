@@ -36,8 +36,6 @@ const MAX_HTTP_LOOKUPS: usize = 8;
 /// Let a worker that notices its own deadline answer before the waiter gives up.
 const DEADLINE_GRACE: Duration = Duration::from_millis(250);
 const WRITE_CHUNK_BYTES: usize = 64 * 1024;
-/// Slowest average reader served in full. A reply can hold the large-query lease.
-const MIN_WRITE_BYTES_PER_SECOND: usize = 1024 * 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
@@ -572,6 +570,7 @@ async fn handle(
     let mut persistent = false;
     let mut idle = Duration::from_secs(limits.idle_timeout_seconds);
     let max_idle = Duration::from_secs(limits.max_idle_timeout_seconds);
+    let min_rate = limits.min_write_bytes_per_second;
     let mut remaining = limits.max_session_queries;
     let mut line = Vec::new();
     loop {
@@ -591,7 +590,14 @@ async fn handle(
                 line.trim_ascii_start().starts_with(b"!"),
                 "Session query limit reached; reconnect to continue",
             );
-            write_response(&mut write, error.as_bytes(), deadline, &mut stopped).await;
+            write_response(
+                &mut write,
+                error.as_bytes(),
+                deadline,
+                min_rate,
+                &mut stopped,
+            )
+            .await;
             return;
         }
         remaining -= 1;
@@ -693,6 +699,7 @@ async fn handle(
                                     &mut write,
                                     error.as_bytes(),
                                     deadline,
+                                    min_rate,
                                     &mut stopped,
                                 )
                                 .await;
@@ -707,7 +714,14 @@ async fn handle(
                 }
             }
         };
-        if !write_response(&mut write, response.as_bytes(), deadline, &mut stopped).await
+        if !write_response(
+            &mut write,
+            response.as_bytes(),
+            deadline,
+            min_rate,
+            &mut stopped,
+        )
+        .await
             || !persistent
             || line.len() as u64 > MAX_QUERY_BYTES
         {
@@ -717,13 +731,14 @@ async fn handle(
     }
 }
 
-/// Bound each chunk by the stall timeout and the whole reply by a minimum rate,
-/// so a slow but healthy reader still receives every byte its header promised.
+/// Bound each chunk by the stall timeout and the whole reply by a minimum rate.
+/// The rate matters because a slow reply can hold the large-query lease.
 /// Returns false when the session must end.
 async fn write_response(
     output: &mut (impl AsyncWrite + Unpin),
     response: &[u8],
     stall: Duration,
+    min_rate: u32,
     stopped: &mut watch::Receiver<bool>,
 ) -> bool {
     let write = async {
@@ -734,8 +749,7 @@ async fn write_response(
         }
         true
     };
-    let ceiling =
-        stall + Duration::from_secs_f64(response.len() as f64 / MIN_WRITE_BYTES_PER_SECOND as f64);
+    let ceiling = stall + Duration::from_secs_f64(response.len() as f64 / f64::from(min_rate));
     tokio::pin!(write);
     tokio::select! {
         biased;
@@ -3231,12 +3245,52 @@ max_idle_timeout_seconds = 4
             }
         });
         // Forty chunks take at least 800 ms, longer than one stall interval.
-        assert!(write_response(&mut writer, &body, stall, &mut stopped.clone()).await);
+        assert!(write_response(&mut writer, &body, stall, 64 * 1024, &mut stopped.clone()).await);
         slow.await.unwrap();
         let (mut writer, _reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
         let started = Instant::now();
-        assert!(!write_response(&mut writer, &body, stall, &mut stopped.clone()).await);
+        assert!(!write_response(&mut writer, &body, stall, 64 * 1024, &mut stopped.clone()).await);
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn readers_below_the_minimum_rate_are_cut_without_ever_stalling() -> Result<()> {
+        let stall = Duration::from_millis(400);
+        let (_stop, stopped) = watch::channel(false);
+        let body = vec![b'x'; 40 * WRITE_CHUNK_BYTES];
+        // Reading takes at least two seconds, in steps far below the stall.
+        for (min_rate, complete) in [(4 * 1024 * 1024, false), (64 * 1024, true)] {
+            let (mut writer, mut reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+            let slow = tokio::spawn(async move {
+                let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+                loop {
+                    sleep(Duration::from_millis(50)).await;
+                    if reader.read_exact(&mut chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let started = Instant::now();
+            let sent =
+                write_response(&mut writer, &body, stall, min_rate, &mut stopped.clone()).await;
+            assert_eq!(sent, complete);
+            // The ceiling is the stall plus 625 ms at 4 MiB/s, past one stall.
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            drop(writer);
+            slow.await?;
+        }
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        for (rate, valid) in [(1023, false), (1024, true)] {
+            std::fs::write(
+                &file,
+                format!(
+                    "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n[whois]\nmin_write_bytes_per_second={rate}\n"
+                ),
+            )?;
+            assert_eq!(Config::load(&file).is_ok(), valid);
+        }
+        Ok(())
     }
 
     #[test]
