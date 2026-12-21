@@ -1022,14 +1022,17 @@ async fn lookup(
     let (response, permit) = match timeout(deadline + DEADLINE_GRACE, lookup).await {
         Ok(Ok((Ok(response), permit))) => (response, permit),
         Ok(Ok((Err(error), permit))) => {
-            tracing::error!(%error, "WHOIS lookup failed");
             // A queued worker can start after its deadline has already passed.
             let message = if error.is::<crate::storage::QueryDeadlineExceeded>() {
+                tracing::debug!("WHOIS query timed out");
                 QUERY_TIMED_OUT
-            } else if nrtm {
-                "Requested NRTMv3 range is unavailable"
             } else {
-                INTERNAL_ERROR
+                tracing::error!(%error, "WHOIS lookup failed");
+                if nrtm {
+                    "Requested NRTMv3 range is unavailable"
+                } else {
+                    INTERNAL_ERROR
+                }
             };
             (error_frame(irrd, message), permit)
         }
@@ -3362,6 +3365,53 @@ max_idle_timeout_seconds = 4
             }
             Ok::<_, anyhow::Error>(())
         })
+    }
+
+    #[tokio::test]
+    async fn expired_queued_queries_are_not_logged_as_failures() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("late.redb"))?);
+        let log = directory.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(Arc::new(std::fs::File::create(&log)?))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let client = Client {
+            access: Arc::new(Access {
+                sources: sources.clone(),
+                aliases: Default::default(),
+                defaults: sources.clone(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+        };
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = admit(&slots, &mut HashMap::new(), client.peer, None, 1).unwrap();
+        // The deadline has passed before the worker starts.
+        let reply = lookup(
+            parse_query(b"AS-DEMO\n").unwrap(),
+            store,
+            sources,
+            Arc::from([]),
+            client,
+            Duration::ZERO,
+            permit,
+        )
+        .await;
+        assert_eq!(
+            reply.ok().map(|(reply, ..)| reply).as_deref(),
+            Some("%% ERROR: Query timed out\n\n\n")
+        );
+        let log = std::fs::read_to_string(log)?;
+        assert!(log.contains("WHOIS query timed out"), "{log}");
+        assert!(!log.contains("ERROR"), "{log}");
+        Ok(())
     }
 
     #[tokio::test]
