@@ -288,5 +288,24 @@ async fn protected_identities_scope_constraints_and_suspension_survive_override(
     req.request_type = crate::storage::suspension::Action::Reactivate;
     suspend(&req)?;
     assert_eq!(state.store.verify()?, 2);
+    // Override and suspension rows share the source's journal suffix. Both the
+    // affected object and its neighbour stay readable, without operator provenance.
+    let history = |text: &str| -> Result<Vec<(&str, &str)>> {
+        let parent = crate::rpsl::parse(text).map_err(anyhow::Error::msg)?;
+        let rows = state
+            .store
+            .graphql_journal(&[parent], &Default::default(), 1)?;
+        Ok(rows[0]
+            .iter()
+            .map(|row| (row.operation, row.origin))
+            .collect())
+    };
+    let cycle = [
+        ("add_or_update", "auth_change"),
+        ("delete", "suspension"),
+        ("add_or_update", "suspension"),
+    ];
+    assert_eq!(history(CONTACT)?, cycle);
+    assert_eq!(history(&owner)?, cycle);
     Ok(())
 }
