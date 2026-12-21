@@ -93,6 +93,30 @@ pub(super) struct RepoOutcome {
     pub outcome: &'static str,
     pub reason: Option<String>,
 }
+// The HTTP status is recorded when the headers arrive. A body can still
+// fail during decoding, XML processing or integrity checks. Routinator 0.16
+// exposes the terminal stale/unavailable result only in its repository log.
+// Use the final local disposition, never a substring from a publisher or
+// an intermediate delta error followed by a successful snapshot.
+fn rrdp_updated(item: &routinator::metrics::RrdpRepositoryMetrics) -> bool {
+    if !matches!(item.status().into_i16(), 200 | 304)
+        || item.serial.is_none()
+        || item.session.is_none()
+    {
+        return false;
+    }
+    let last = item
+        .log_book
+        .as_ref()
+        .and_then(|log| log.into_iter().next_back());
+    !last.is_some_and(|entry| {
+        entry.content == "Update failed and there is no current copy."
+            || entry
+                .content
+                .starts_with("Update failed and current copy is expired since ")
+    })
+}
+
 impl FetchStats {
     pub(super) fn unsynced_repositories(&self) -> u64 {
         self.by_method_outcome
@@ -118,7 +142,7 @@ impl FetchStats {
             })
         };
         for item in &metrics.rrdp {
-            let ok = matches!(item.status().into_i16(), 200 | 304);
+            let ok = rrdp_updated(item);
             fetch.rrdp_fails += u64::from(!ok);
             http.insert(
                 points::notification_key(&item.notify_uri),
@@ -346,6 +370,10 @@ fn validate(dir: &Path, cache: &Path, threads: usize, external_ports: bool) -> R
     c.stale = FilterPolicy::Reject;
     c.rsync_command = "/usr/bin/rsync".into();
     c.rrdp_fallback = FallbackPolicy::Stale;
+    // The library also uses its daemon refresh interval as the minimum
+    // lifetime of an RRDP cache entry. We schedule one-shot workers
+    // externally. Permit rsync fallback even on a rapid retry.
+    c.refresh = Duration::ZERO;
     c.rrdp_fallback_time = Duration::ZERO;
     c.rsync_timeout = Some(Duration::from_secs(120));
     c.rrdp_timeout = Some(Duration::from_secs(300));
@@ -442,6 +470,39 @@ fn validate(dir: &Path, cache: &Path, threads: usize, external_ports: bool) -> R
 mod tests {
     use super::*;
     use points::notification_key;
+
+    #[test]
+    fn http_success_requires_a_completed_rrdp_update() {
+        use routinator::{
+            collector::HttpStatus, log::LogBookWriter, metrics::RrdpRepositoryMetrics,
+        };
+        let mut item =
+            RrdpRepositoryMetrics::new("https://rrdp.example/notification.xml".parse().unwrap());
+        item.notify_status = HttpStatus::Response(200u16.try_into().unwrap());
+        assert!(!rrdp_updated(&item)); // Notification body never parsed.
+        item.serial = Some(1);
+        item.session = Some(Default::default());
+        item.payload_status = Some(HttpStatus::Response(200u16.try_into().unwrap()));
+        assert!(rrdp_updated(&item));
+        for message in [
+            "Update failed and there is no current copy.",
+            "Update failed and current copy is expired since 2026-01-01 00:00:00 UTC.",
+        ] {
+            let mut log = LogBookWriter::new(None, None, "warn".parse().unwrap());
+            log.warn(format_args!("{message}"));
+            item.log_book = Some(log.into_book());
+            assert!(!rrdp_updated(&item));
+        }
+        let mut log = LogBookWriter::new(None, None, "warn".parse().unwrap());
+        log.warn(format_args!("Failed delta. Trying snapshot."));
+        item.log_book = Some(log.into_book());
+        assert!(rrdp_updated(&item));
+        item.payload_status = None;
+        item.notify_status = HttpStatus::Response(304u16.try_into().unwrap());
+        assert!(rrdp_updated(&item));
+        item.payload_status = Some(HttpStatus::Error);
+        assert!(!rrdp_updated(&item));
+    }
 
     #[test]
     fn notification_identity_matches_validator_and_preserves_path() {

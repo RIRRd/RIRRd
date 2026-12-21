@@ -323,6 +323,9 @@ separate RRDP and rsync outcomes on unresolved repositories. The CLI
 limits this list to 32 entries and counts additional failures in `omitted`.
 Only the final outcome is included in the public repository health data.
 A cached validation result does not establish that a publisher is reachable.
+An HTTP success code alone cannot establish RRDP success if the payload
+fails to load. A failed snapshot with no usable copy permits rsync on this
+pass and on immediate retries. The external refresh schedule stays unchanged.
 
 ## Optional authoritative route checks
 
