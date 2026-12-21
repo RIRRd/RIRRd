@@ -13,14 +13,16 @@ use tokio::sync::watch;
 
 use crate::{
     nrtm4::{FileReference, MAX_NOTIFICATION_BYTES, MAX_PUBLIC_KEY_BYTES},
-    nrtm4_local::{FileBudget, VerifiedRecords, open_verified_file, read_small},
+    nrtm4_local::{FileBudget, Spool, StagedRecords, read_small},
     nrtm4_records::FileKind,
     nrtm4_state::{Apply, CommittedState, Trust, plan},
     storage::Store,
 };
 
 const MAX_LOCAL_FILES: usize = 512;
-const MAX_REMOTE_FILES: usize = 512;
+/// A day of one-minute deltas is 1440 files. Staging shares one spool, so the
+/// count is bounded for sanity only; the byte budget bounds the work.
+pub(crate) const DEFAULT_REMOTE_FILES: usize = 4096;
 
 pub fn apply(
     store: &Store,
@@ -79,7 +81,10 @@ pub fn apply_remote(
 pub(crate) enum Mode {
     Local(usize),
     Remote,
-    Scheduled(watch::Receiver<bool>),
+    Scheduled {
+        shutdown: watch::Receiver<bool>,
+        max_files: usize,
+    },
 }
 
 /// Verified files remain private to the staging thread. No database writer
@@ -88,7 +93,7 @@ pub(crate) struct Prepared {
     pub expected: Option<CommittedState>,
     pub next: CommittedState,
     pub replace: bool,
-    pub staged: Vec<VerifiedRecords>,
+    pub staged: StagedRecords,
 }
 
 impl Prepared {
@@ -98,7 +103,7 @@ impl Prepared {
             self.expected.as_ref(),
             &self.next,
             self.replace,
-            self.staged.into_iter().flatten(),
+            self.staged,
         )?;
         Ok(json!({
             "source": source, "session_id": self.next.session_id,
@@ -130,7 +135,7 @@ pub(crate) fn prepare_with_files<R: Read>(
         // Scheduled configuration may retain a bootstrap key across
         // rotations. It must never override or supplement committed trust.
         ensure!(
-            key.is_none() || matches!(mode, Mode::Scheduled(_)),
+            key.is_none() || matches!(mode, Mode::Scheduled { .. }),
             "NRTMv4 source already has a trusted key"
         );
         Trust::Established(committed)
@@ -141,9 +146,30 @@ pub(crate) fn prepare_with_files<R: Read>(
     };
     let transition = plan(trust, compact, SystemTime::now())?;
     let notification = &transition.notification;
+    let file_limit = match &mode {
+        Mode::Local(_) => MAX_LOCAL_FILES,
+        Mode::Remote => DEFAULT_REMOTE_FILES,
+        Mode::Scheduled { max_files, .. } => *max_files,
+    };
+    let trailing = |first| {
+        let deltas = &notification.deltas;
+        deltas.len() - deltas.partition_point(|file| file.version < first)
+    };
+    let mut action = transition.action;
+    // A delta chain too long for one application restarts from the signed
+    // snapshot when that needs fewer files, instead of failing every poll.
+    if let Apply::Deltas { first } = action
+        && trailing(first) > file_limit
+        && notification.snapshot.version >= first
+    {
+        action = Apply::Snapshot {
+            first_delta: (notification.snapshot.version < notification.version)
+                .then(|| notification.snapshot.version + 1),
+        };
+    }
     let mut selected = Vec::new();
     let mut replace = false;
-    let first_delta = match transition.action {
+    let first_delta = match action {
         Apply::UpToDate => None,
         Apply::Deltas { first } => Some(first),
         Apply::Snapshot { first_delta } => {
@@ -161,11 +187,6 @@ pub(crate) fn prepare_with_files<R: Read>(
                 .map(|file| (FileKind::Delta, file)),
         );
     }
-    let file_limit = if matches!(mode, Mode::Local(_)) {
-        MAX_LOCAL_FILES
-    } else {
-        MAX_REMOTE_FILES
-    };
     ensure!(
         selected.len() <= file_limit,
         "too many NRTMv4 files for one application"
@@ -177,36 +198,26 @@ pub(crate) fn prepare_with_files<R: Read>(
             selected.len()
         );
     }
-    let mut staged = Vec::new();
     let mut remaining = max_bytes;
     let shutdown = match mode {
-        Mode::Scheduled(shutdown) => Some(shutdown),
+        Mode::Scheduled { shutdown, .. } => Some(shutdown),
         Mode::Local(_) | Mode::Remote => None,
     };
     let decoded = FileBudget::new(max_bytes, shutdown.clone());
+    let mut spool = Spool::new(source, &notification.session_id)?;
     for (kind, reference) in selected {
         ensure!(
             !shutdown.as_ref().is_some_and(crate::mirror_worker::stopped),
             "NRTMv4 staging cancelled"
         );
         let input = open(reference, remaining)?;
-        let (reader, bytes) = open_verified_file(
-            input,
-            reference,
-            kind,
-            source,
-            &notification.session_id,
-            remaining,
-            decoded.clone(),
-        )?;
-        remaining -= bytes;
-        staged.push(reader);
+        remaining -= spool.append(input, reference, kind, remaining, &decoded)?;
     }
     Ok(Prepared {
         expected: committed,
         next: transition.next_state,
         replace,
-        staged,
+        staged: spool.records(decoded),
     })
 }
 

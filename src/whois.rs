@@ -68,7 +68,7 @@ struct Access {
     sources: Arc<[String]>,
     aliases: SourceAliases,
     defaults: Arc<[String]>,
-    nrtm3: HashMap<String, HashSet<IpAddr>>,
+    nrtm3: HashMap<String, HashSet<crate::config::PeerNet>>,
     settings: Settings,
 }
 
@@ -85,7 +85,12 @@ impl Settings {
         let class_filters = config
             .nrtm3_sync
             .iter()
-            .filter(|(_, mirror)| !mirror.object_class_filter.is_empty())
+            // A gap-tolerant mirror without a filter of its own is recorded
+            // with every class, which filters nothing and is not reported.
+            .filter(|(_, mirror)| {
+                !mirror.object_class_filter.is_empty()
+                    && mirror.object_class_filter.len() < crate::rpsl::SUPPORTED_CLASSES.len()
+            })
             .map(|(source, mirror)| {
                 let mut classes: Vec<_> = mirror.object_class_filter.iter().cloned().collect();
                 classes.sort_unstable();
@@ -114,7 +119,7 @@ impl Client {
         self.access
             .nrtm3
             .get(source)
-            .is_some_and(|peers| peers.contains(&self.peer))
+            .is_some_and(|peers| peers.iter().any(|net| net.contains(self.peer)))
     }
 }
 
@@ -123,7 +128,7 @@ pub(crate) static REJECTED_GLOBAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static REJECTED_PER_IP: AtomicU64 = AtomicU64::new(0);
 
 // One IPv6 /64 is one client, as for the HTTP limiter. Only the limit uses
-// this key; NRTMv3 access lists still match the exact peer address.
+// this key; NRTMv3 access lists are matched against the peer's own address.
 fn limit_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
@@ -212,6 +217,7 @@ enum Query {
     },
     Nrtm3 {
         source: String,
+        version: u32,
         start: u64,
         end: Option<u64>,
     },
@@ -1277,7 +1283,18 @@ fn execute_inner(
             // IRRd ends the last template line before adding the RIPE terminator.
             |template| format!("{template}\n\n\n\n"),
         )),
-        Query::Nrtm3 { source, start, end } => {
+        Query::Nrtm3 {
+            source,
+            version,
+            start,
+            end,
+        } => {
+            // IRRd serves versions 1 and 3 and names any other in its error.
+            if !matches!(version, 1 | 3) {
+                return Ok(format!("%% ERROR: Invalid NRTM version: {version}\n\n\n"));
+            }
+            // `N-LAST` is clamped to these caps; the header names the last
+            // serial served and the mirror resumes after it on its next poll.
             let Some((end, operations)) = store.nrtm3_journal(
                 &source,
                 start,
@@ -1288,13 +1305,18 @@ fn execute_inner(
             else {
                 return Ok("% Warning: there are no newer updates available\n\n\n".to_owned());
             };
-            let mut reply = format!("%START Version: 3 {source} {start}-{end}\n\n");
+            let mut reply = format!("%START Version: {version} {source} {start}-{end}\n\n");
             for operation in operations {
                 let command = match operation.kind {
                     crate::nrtm3::Kind::Add => "ADD",
                     crate::nrtm3::Kind::Delete => "DEL",
                 };
-                writeln!(reply, "{command} {}\n", operation.serial)?;
+                if version == 1 {
+                    // Version 1 operations are implicitly numbered from the header.
+                    writeln!(reply, "{command}\n")?;
+                } else {
+                    writeln!(reply, "{command} {}\n", operation.serial)?;
+                }
                 for line in operation.object.public_text().lines() {
                     writeln!(reply, "{line}")?;
                 }
@@ -1835,10 +1857,16 @@ fn parse_query_text(line: &str, flags: LineFlags) -> Option<Query> {
 }
 
 fn parse_journal_query(argument: &str) -> Option<Query> {
-    let (source, range) = argument.split_once(":3:")?;
+    let (source, rest) = argument.split_once(':')?;
+    let (version, range) = rest.split_once(':')?;
     if source.len() > 32 || !crate::rpsl::generic_name(source) {
         return None;
     }
+    // Any numeric version parses, so an unsupported one gets IRRd's NRTM error.
+    if version.is_empty() || version.len() > 4 || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let version = version.parse().ok()?;
     let (start, end) = range.split_once('-')?;
     let serial = |value: &str| {
         value
@@ -1859,6 +1887,7 @@ fn parse_journal_query(argument: &str) -> Option<Query> {
     }
     Some(Query::Nrtm3 {
         source: source.to_ascii_uppercase(),
+        version,
         start,
         end,
     })
@@ -2776,6 +2805,7 @@ mod tests {
         let replication = execute(
             Query::Nrtm3 {
                 source: "TEST".into(),
+                version: 3,
                 start: 1,
                 end: Some(1),
             },
@@ -3332,6 +3362,151 @@ max_idle_timeout_seconds = 4
         Ok(())
     }
 
+    #[test]
+    fn nrtm3_last_is_clamped_so_a_mirror_far_behind_resumes_in_batches() -> Result<()> {
+        use crate::nrtm3::{Kind, Operation};
+
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("registry.redb"))?;
+        let object = |serial: u64, padding: usize| {
+            crate::rpsl::parse(&format!(
+                "aut-num: AS{serial}\nremarks: {}\nsource: TEST\n",
+                "x".repeat(padding)
+            ))
+            .map_err(anyhow::Error::msg)
+        };
+        store.replace_source("TEST", [object(1, 1)])?;
+        // 80 operations of about 60 KiB exceed the 4 MiB reply cap, and the
+        // 1030 small ones after them exceed the 1024-operation cap.
+        let last = 1111;
+        store.apply_nrtm3(
+            "TEST",
+            (2, last),
+            Some(1),
+            (2..=last).map(|serial| {
+                Ok(Operation {
+                    kind: Kind::Add,
+                    serial,
+                    object: object(serial, if serial < 82 { 60_000 } else { 1 })
+                        .map_err(|error| error.to_string())?,
+                })
+            }),
+        )?;
+        let client = Client {
+            access: Arc::new(Access {
+                sources: vec!["TEST".into()].into(),
+                aliases: SourceAliases::new(),
+                defaults: vec!["TEST".into()].into(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let poll = |start, end| {
+            execute(
+                Query::Nrtm3 {
+                    source: "TEST".into(),
+                    version: 3,
+                    start,
+                    end,
+                },
+                &store,
+                &["TEST".into()],
+                &[],
+                &client,
+            )
+        };
+        let mut next = 2;
+        let mut batches = Vec::new();
+        loop {
+            let reply = poll(next, None)?;
+            if reply.starts_with("% Warning: there are no newer updates") {
+                break;
+            }
+            // The header range is exactly what the body holds, as RIRRd's own
+            // strict client and IRRd's cursor both require.
+            let transcript =
+                crate::nrtm3::Reader::new(reply.trim_end().as_bytes(), "TEST", u64::MAX)
+                    .map_err(anyhow::Error::msg)?;
+            let (first, end) = transcript.range();
+            assert_eq!(first, next);
+            let operations = transcript
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(operations.len() as u64, end - first + 1);
+            assert!(reply.len() <= MAX_NRTM_TEXT_BYTES + 64 * 1024);
+            batches.push(operations.len());
+            next = end + 1;
+        }
+        assert_eq!(next, last + 1);
+        assert!(batches.len() > 2 && batches[0] < 80, "{batches:?}");
+        assert!(batches.contains(&MAX_NRTM_OPERATIONS), "{batches:?}");
+        assert_eq!(batches.iter().sum::<usize>() as u64, last - 1);
+        // An explicit range over a cap is still refused rather than truncated.
+        assert!(poll(2, Some(last)).is_err());
+        assert!(poll(2, Some(81)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn source_status_reports_only_class_filters_that_remove_a_class() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        let mirror = |source: &str, extra: &str| {
+            format!(
+                "[nrtm3_sync.{source}]\nendpoint=\"192.0.2.1:43\"\ninterval_seconds=60\n{extra}"
+            )
+        };
+        std::fs::write(
+            &file,
+            format!(
+                "database=\"registry.redb\"\nsources=[\"GAPS\",\"ROUTES\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n{}{}",
+                mirror("GAPS", "allow_serial_gaps=true\n"),
+                mirror(
+                    "ROUTES",
+                    "allow_serial_gaps=true\nobject_class_filter=[\"route\"]\n"
+                ),
+            ),
+        )?;
+        let settings = Settings::new(&Config::load(&file)?);
+        assert_eq!(
+            *settings.class_filters,
+            HashMap::from([("ROUTES".to_owned(), vec!["route".to_owned()])])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn journal_queries_carry_their_nrtm_version() {
+        for (argument, expected) in [
+            ("TEST:3:1-LAST", Some((3, 1, None))),
+            ("test:1:2-5", Some((1, 2, Some(5)))),
+            ("TEST:2:1-LAST", Some((2, 1, None))),
+            ("TEST:x:1-LAST", None),
+            ("TEST::1-LAST", None),
+            ("TEST:3:5-2", None),
+            ("TEST:3:0-LAST", None),
+            ("TEST:3", None),
+        ] {
+            let parsed = parse_journal_query(argument).map(|query| match query {
+                Query::Nrtm3 {
+                    source,
+                    version,
+                    start,
+                    end,
+                } => {
+                    assert_eq!(source, "TEST");
+                    (version, start, end)
+                }
+                _ => unreachable!(),
+            });
+            assert_eq!(parsed, expected, "{argument}");
+        }
+    }
+
     #[tokio::test]
     async fn session_query_limit_ends_with_an_explicit_error() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -3620,8 +3795,8 @@ io_timeout_seconds = 2
 max_snapshot_bytes = 4096
 
 [nrtm3_serve]
-OTHER = ["192.0.2.1"]
-TEST = ["127.0.0.1"]
+OTHER = ["192.0.2.1", "2001:db8::/32"]
+TEST = ["127.0.0.0/8"]
 "#,
         )?;
         let config = Config::load(&config_file)?;
@@ -3663,6 +3838,23 @@ TEST = ["127.0.0.1"]
                 "OTHER:3:N:31-31\nEMPTY:3:N:Unknown\nTEST:3:X:41-42\n\n\n",
             ),
             ("-g OTHER:3:31-LAST\r\n", "%% ERROR: Access denied\n\n\n"),
+            ("-g OTHER:1:31-LAST\r\n", "%% ERROR: Access denied\n\n\n"),
+            (
+                "-g TEST:3:42-LAST\r\n",
+                "%START Version: 3 TEST 42-42\n\nADD 42\n\naut-num: AS64496\nsource: TEST\n\n%END TEST\n\n\n",
+            ),
+            (
+                "-g TEST:1:41-42\r\n",
+                "%START Version: 1 TEST 41-42\n\nADD\n\naut-num: AS64496\nsource: TEST\n\nADD\n\naut-num: AS64496\nsource: TEST\n\n%END TEST\n\n\n",
+            ),
+            (
+                "-g TEST:2:41-LAST\r\n",
+                "%% ERROR: Invalid NRTM version: 2\n\n\n",
+            ),
+            (
+                "-g TEST:x:41-LAST\r\n",
+                "%% ERROR: Invalid or unsupported query\n\n\n",
+            ),
             (
                 "!jtest,other,missing\n",
                 "A52\nTEST:Y:0-42\nOTHER:Y:0-31\nMISSING:X:Database unknown\nC\n",

@@ -3,7 +3,7 @@
 use std::{
     cell::Cell,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
     rc::Rc,
     time::SystemTime,
@@ -147,7 +147,7 @@ impl FileBudget {
 pub type VerifiedRecords = Reader<Box<dyn BufRead>>;
 
 pub fn open_verified_file(
-    mut input: impl Read,
+    input: impl Read,
     reference: &FileReference,
     kind: FileKind,
     source: &str,
@@ -155,57 +155,195 @@ pub fn open_verified_file(
     max_bytes: u64,
     decoded_budget: FileBudget,
 ) -> Result<(VerifiedRecords, u64)> {
-    let mut staged = tempfile::tempfile().context("creating private verification file")?;
-    let mut hasher = Sha256::new();
-    let mut remaining = max_bytes;
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        decoded_budget.check()?;
-        let capacity = remaining.max(1).min(buffer.len() as u64) as usize;
-        let count = input.read(&mut buffer[..capacity])?;
-        if count == 0 {
-            break;
-        }
-        ensure!(
-            count as u64 <= remaining,
-            "referenced NRTMv4 file exceeds the byte limit"
-        );
-        remaining -= count as u64;
-        hasher.update(&buffer[..count]);
-        staged.write_all(&buffer[..count])?;
-    }
-    let digest: [u8; 32] = hasher.finalize().into();
-    ensure!(
-        digest == reference.sha256(),
-        "NRTMv4 file hash does not match the signed notification"
-    );
-    staged.rewind()?;
+    let mut spool = Spool::new(source, session)?;
+    let bytes = spool.append(input, reference, kind, max_bytes, &decoded_budget)?;
+    Ok((spool.open(&spool.files[0], decoded_budget)?, bytes))
+}
 
-    let mut input = BufReader::new(staged);
-    let gzip = input.fill_buf()?.starts_with(&[0x1f, 0x8b]);
-    ensure!(
-        gzip == reference.url.ends_with(".gz"),
-        "NRTMv4 compression does not match the signed filename"
-    );
-    let input: Box<dyn Read> = if gzip {
-        Box::new(MultiGzDecoder::new(input))
-    } else {
-        Box::new(input)
-    };
-    let max_decoded = decoded_budget.remaining.get();
-    let reader: Box<dyn BufRead> = Box::new(BufReader::new(BudgetReader {
-        input,
-        budget: decoded_budget,
-    }));
-    let records = Reader::new(
-        reader,
-        kind,
-        source,
-        session,
-        reference.version,
-        max_decoded,
-    )?;
-    Ok((records, max_bytes - remaining))
+/// Every verified file of one signed plan, appended to a single private
+/// file. A long delta chain then costs one descriptor and one decoder at a
+/// time instead of one of each per file.
+pub(crate) struct Spool {
+    file: Rc<File>,
+    end: u64,
+    files: Vec<Segment>,
+    source: String,
+    session: String,
+}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    start: u64,
+    end: u64,
+    kind: FileKind,
+    version: u64,
+    gzip: bool,
+}
+
+impl Spool {
+    pub(crate) fn new(source: &str, session: &str) -> Result<Self> {
+        Ok(Self {
+            file: Rc::new(tempfile::tempfile().context("creating private verification file")?),
+            end: 0,
+            files: Vec::new(),
+            source: source.to_owned(),
+            session: session.to_owned(),
+        })
+    }
+
+    /// Stage one file only if it matches its signed hash, filename and header.
+    /// Returns its wire bytes. Records are decoded later, in plan order.
+    pub(crate) fn append(
+        &mut self,
+        mut input: impl Read,
+        reference: &FileReference,
+        kind: FileKind,
+        max_bytes: u64,
+        decoded_budget: &FileBudget,
+    ) -> Result<u64> {
+        let mut staged = &*self.file;
+        staged.seek(SeekFrom::Start(self.end))?;
+        let mut hasher = Sha256::new();
+        let mut remaining = max_bytes;
+        let mut buffer = [0; 64 * 1024];
+        let mut magic = [0; 2];
+        loop {
+            decoded_budget.check()?;
+            let capacity = remaining.max(1).min(buffer.len() as u64) as usize;
+            let count = input.read(&mut buffer[..capacity])?;
+            if count == 0 {
+                break;
+            }
+            ensure!(
+                count as u64 <= remaining,
+                "referenced NRTMv4 file exceeds the byte limit"
+            );
+            for (seen, byte) in (max_bytes - remaining..2).zip(&buffer[..count]) {
+                magic[seen as usize] = *byte;
+            }
+            remaining -= count as u64;
+            hasher.update(&buffer[..count]);
+            staged.write_all(&buffer[..count])?;
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        ensure!(
+            digest == reference.sha256(),
+            "NRTMv4 file hash does not match the signed notification"
+        );
+        let bytes = max_bytes - remaining;
+        let gzip = bytes >= 2 && magic == [0x1f, 0x8b];
+        ensure!(
+            gzip == reference.url.ends_with(".gz"),
+            "NRTMv4 compression does not match the signed filename"
+        );
+        let segment = Segment {
+            start: self.end,
+            end: self.end + bytes,
+            kind,
+            version: reference.version,
+            gzip,
+        };
+        // Reject a wrong header before any later file is fetched. The probe
+        // has its own allowance; decoded bytes are charged when applied.
+        self.open(
+            &segment,
+            FileBudget::new(
+                decoded_budget.remaining.get(),
+                decoded_budget.shutdown.clone(),
+            ),
+        )?;
+        self.end = segment.end;
+        self.files.push(segment);
+        Ok(bytes)
+    }
+
+    fn open(&self, segment: &Segment, decoded_budget: FileBudget) -> Result<VerifiedRecords> {
+        let input = BufReader::new(SegmentReader {
+            file: self.file.clone(),
+            position: segment.start,
+            end: segment.end,
+        });
+        let input: Box<dyn Read> = if segment.gzip {
+            Box::new(MultiGzDecoder::new(input))
+        } else {
+            Box::new(input)
+        };
+        let max_decoded = decoded_budget.remaining.get();
+        let reader: Box<dyn BufRead> = Box::new(BufReader::new(BudgetReader {
+            input,
+            budget: decoded_budget,
+        }));
+        Reader::new(
+            reader,
+            segment.kind,
+            &self.source,
+            &self.session,
+            segment.version,
+            max_decoded,
+        )
+    }
+
+    /// Decode the staged files in order under one shared decoded-byte ceiling.
+    pub(crate) fn records(self, decoded_budget: FileBudget) -> StagedRecords {
+        StagedRecords {
+            spool: self,
+            next: 0,
+            current: None,
+            budget: decoded_budget,
+        }
+    }
+}
+
+/// Positioned reads, so sequential readers can share the one descriptor.
+struct SegmentReader {
+    file: Rc<File>,
+    position: u64,
+    end: u64,
+}
+
+impl Read for SegmentReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let capacity = bytes
+            .len()
+            .min(usize::try_from(self.end - self.position).unwrap_or(usize::MAX));
+        if capacity == 0 {
+            return Ok(0);
+        }
+        let mut file = &*self.file;
+        file.seek(SeekFrom::Start(self.position))?;
+        let count = file.read(&mut bytes[..capacity])?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+pub(crate) struct StagedRecords {
+    spool: Spool,
+    next: usize,
+    current: Option<VerifiedRecords>,
+    budget: FileBudget,
+}
+
+impl Iterator for StagedRecords {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(record) = self.current.as_mut().and_then(Iterator::next) {
+                return Some(record);
+            }
+            let segment = self.spool.files.get(self.next)?;
+            self.next += 1;
+            match self.spool.open(segment, self.budget.clone()) {
+                Ok(reader) => self.current = Some(reader),
+                Err(error) => {
+                    self.current = None;
+                    self.next = self.spool.files.len();
+                    return Some(Err(error));
+                }
+            }
+        }
+    }
 }
 
 struct BudgetReader {

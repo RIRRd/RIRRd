@@ -2091,6 +2091,9 @@ impl Store {
     }
 
     /// Read one retained contiguous interval and its ending serial from a single snapshot.
+    /// An open-ended request (`end` of `None`) is clamped to the caps and reports
+    /// the last serial actually read, so a mirror far behind resumes in batches.
+    /// An explicit range over a cap is an error.
     /// Returned operation text is raw and can contain sensitive attributes.
     pub fn nrtm3_journal(
         &self,
@@ -2108,7 +2111,8 @@ impl Store {
         if end.is_none() && committed.checked_add(1) == Some(start) {
             return Ok(None);
         }
-        let end = end.unwrap_or(committed);
+        let open_ended = end.is_none();
+        let mut end = end.unwrap_or(committed);
         ensure!(
             start <= end && end <= committed,
             "NRTMv3 journal range unavailable"
@@ -2117,8 +2121,14 @@ impl Store {
             start > committed.saturating_sub(NRTM3_RETAINED_OPERATIONS),
             "NRTMv3 journal range unavailable"
         );
-        let count = usize::try_from(end - start + 1)?;
-        ensure!(count <= max_entries, "NRTMv3 journal entry limit exceeded");
+        if open_ended {
+            // Always serve at least one operation so the requester advances.
+            end = end.min(start.saturating_add(max_entries.max(1) as u64 - 1));
+        }
+        ensure!(
+            end - start < max_entries.max(1) as u64 && (open_ended || max_entries > 0),
+            "NRTMv3 journal entry limit exceeded"
+        );
         let journal = read
             .open_table(JOURNAL)
             .context("NRTMv3 journal unavailable")?;
@@ -2132,9 +2142,15 @@ impl Store {
                 "NRTMv3 journal range unavailable"
             );
             let (is_add, class, key, text) = value.value();
-            remaining_bytes = remaining_bytes
-                .checked_sub(text.len())
-                .context("NRTMv3 journal byte limit exceeded")?;
+            remaining_bytes = match remaining_bytes.checked_sub(text.len()) {
+                Some(remaining) => remaining,
+                None if open_ended && !operations.is_empty() => {
+                    end = serial - 1;
+                    break;
+                }
+                None if open_ended => 0,
+                None => anyhow::bail!("NRTMv3 journal byte limit exceeded"),
+            };
             operations.push(Operation {
                 kind: if is_add { Kind::Add } else { Kind::Delete },
                 serial,
@@ -2147,7 +2163,7 @@ impl Store {
             });
         }
         ensure!(
-            operations.len() == count,
+            operations.len() as u64 == end - start + 1,
             "NRTMv3 journal range unavailable"
         );
         Ok(Some((end, operations)))
@@ -6336,16 +6352,27 @@ mod tests {
         assert!(store.nrtm3_journal("TEST", 2, Some(4), 2, bytes).is_err());
         assert!(store.nrtm3_journal("TEST", 5, None, 2, bytes).is_err());
         assert!(store.nrtm3_journal("TEST", 1, None, 3, bytes).is_err());
+        // LAST is clamped to either cap and reports the serial actually read;
+        // the next request resumes after it. One operation is always served.
+        for (entries, bytes) in [(1, bytes), (2, bytes - 1), (0, 0)] {
+            let (end, operations) = store
+                .nrtm3_journal("TEST", 2, None, entries, bytes)?
+                .unwrap();
+            assert_eq!((end, &operations[..]), (2, &expected[..1]));
+        }
+        let (end, operations) = store.nrtm3_journal("TEST", 3, None, 1, 0)?.unwrap();
+        assert_eq!((end, &operations[..]), (3, &expected[1..]));
+        // An explicit range over a cap stays an error.
         assert!(
             store
-                .nrtm3_journal("TEST", 2, None, 1, bytes)
+                .nrtm3_journal("TEST", 2, Some(3), 1, bytes)
                 .unwrap_err()
                 .to_string()
                 .contains("entry limit")
         );
         assert!(
             store
-                .nrtm3_journal("TEST", 2, None, 2, bytes - 1)
+                .nrtm3_journal("TEST", 2, Some(3), 2, bytes - 1)
                 .unwrap_err()
                 .to_string()
                 .contains("byte limit")

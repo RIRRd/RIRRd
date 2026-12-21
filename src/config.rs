@@ -38,7 +38,7 @@ pub struct Reloadable {
     /// The derived default does not apply to loopback peers.
     pub per_ip_explicit: bool,
     pub connection_limit_exempt_ips: HashSet<IpAddr>,
-    pub nrtm3_serve: HashMap<String, HashSet<IpAddr>>,
+    pub nrtm3_serve: HashMap<String, HashSet<PeerNet>>,
     pub http_public_policy: PublicHttpPolicy,
     pub log_level: Option<String>,
 }
@@ -115,14 +115,79 @@ pub struct Config {
     pub log_level: Option<String>,
     #[serde(default)]
     pub connection_limit_exempt_ips: HashSet<IpAddr>,
+    /// Per-source NRTMv3 export peers: addresses or CIDR prefixes.
     #[serde(default)]
-    pub nrtm3_serve: HashMap<String, HashSet<IpAddr>>,
+    pub nrtm3_serve: HashMap<String, HashSet<PeerNet>>,
     #[serde(default)]
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
     #[serde(default)]
     pub nrtm4_sync: HashMap<String, Mirror4Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
+}
+
+/// One export peer entry: an address, or a prefix without host bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PeerNet {
+    network: IpAddr,
+    length: u8,
+}
+
+impl PeerNet {
+    fn bits(address: IpAddr) -> (u128, u8) {
+        match address {
+            IpAddr::V4(address) => (u128::from(u32::from(address)), 32),
+            IpAddr::V6(address) => (u128::from(address), 128),
+        }
+    }
+
+    /// `peer` must already be canonical, as every accepted connection is.
+    pub fn contains(&self, peer: IpAddr) -> bool {
+        let ((network, width), (peer, peer_width)) = (Self::bits(self.network), Self::bits(peer));
+        // A zero-length prefix admits its whole family and only that family.
+        width == peer_width && (self.length == 0 || (network ^ peer) >> (width - self.length) == 0)
+    }
+}
+
+impl TryFrom<String> for PeerNet {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let (address, length) = match text.split_once('/') {
+            Some((address, length)) => (address, Some(length)),
+            None => (text.as_str(), None),
+        };
+        let address: IpAddr = address
+            .parse()
+            .map_err(|_| format!("invalid NRTMv3 export peer {text}"))?;
+        let width = Self::bits(address).1;
+        let length = match length {
+            Some(length) => length
+                .parse::<u8>()
+                .ok()
+                .filter(|bits| *bits <= width && !length.starts_with('+'))
+                .ok_or_else(|| format!("invalid NRTMv3 export prefix length in {text}"))?,
+            None => width,
+        };
+        // Peers are compared in canonical form, so an IPv4-mapped entry must be too.
+        let (network, length) = match address.to_canonical() {
+            mapped @ IpAddr::V4(_) if address.is_ipv6() => {
+                if length < 96 {
+                    return Err(format!(
+                        "IPv4-mapped NRTMv3 export prefix {text} is too short"
+                    ));
+                }
+                (mapped, length - 96)
+            }
+            _ => (address, length),
+        };
+        let (bits, width) = Self::bits(network);
+        if length < width && bits << (128 - width + length) != 0 {
+            return Err(format!("NRTMv3 export prefix {text} has host bits set"));
+        }
+        Ok(Self { network, length })
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -281,6 +346,10 @@ pub struct MirrorConfig {
     /// Retain these classes while consuming every upstream serial.
     #[serde(default)]
     pub object_class_filter: HashSet<String>,
+    /// Accept increasing serials with omissions, as IRRd does. No downstream
+    /// journal is kept, because an omission cannot be told from a lost update.
+    #[serde(default)]
+    pub allow_serial_gaps: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -290,6 +359,10 @@ pub struct Mirror4Config {
     pub interval_seconds: u64,
     #[serde(default = "default_v4_timeout_seconds")]
     pub timeout_seconds: u64,
+    /// Snapshot and delta files one signed plan may apply. The download byte
+    /// budget and timeout still bound the work.
+    #[serde(default = "default_v4_max_files")]
+    pub max_files: usize,
     /// Path relative to the configuration file. Only used on first trust.
     pub public_key: Option<PathBuf>,
     #[serde(skip)]
@@ -302,6 +375,10 @@ pub struct Mirror4Config {
 
 fn default_v4_timeout_seconds() -> u64 {
     600
+}
+
+fn default_v4_max_files() -> usize {
+    crate::nrtm4_apply::DEFAULT_REMOTE_FILES
 }
 
 #[derive(Deserialize)]
@@ -535,7 +612,7 @@ impl Config {
                 "scope exemptions must be authoritative sources"
             );
         }
-        for (source, peers) in &mut config.nrtm3_serve {
+        for (source, peers) in &config.nrtm3_serve {
             ensure!(
                 seen.contains(source),
                 "unknown NRTMv3 export source {source}"
@@ -544,16 +621,12 @@ impl Config {
                 (1..=256).contains(&peers.len()),
                 "NRTMv3 export requires 1–256 peers per source"
             );
-            *peers = std::mem::take(peers)
-                .into_iter()
-                .map(|address| address.to_canonical())
-                .collect();
         }
         ensure!(
             config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
             "at most 16 scheduled mirrors are supported"
         );
-        for (source, mirror) in &config.nrtm3_sync {
+        for (source, mirror) in &mut config.nrtm3_sync {
             ensure!(
                 seen.contains(source) && !config.authoritative_sources.contains(source),
                 "scheduled NRTMv3 source must be configured and non-authoritative"
@@ -578,6 +651,17 @@ impl Config {
                 mirror.object_class_filter.is_empty() || !config.nrtm3_serve.contains_key(source),
                 "a filtered NRTMv3 mirror cannot serve a complete upstream journal"
             );
+            ensure!(
+                !mirror.allow_serial_gaps || !config.nrtm3_serve.contains_key(source),
+                "an NRTMv3 mirror that allows serial gaps cannot serve its journal"
+            );
+            if mirror.allow_serial_gaps && mirror.object_class_filter.is_empty() {
+                // The gap-tolerant profile is the filtered one, keeping every class.
+                mirror.object_class_filter = crate::rpsl::SUPPORTED_CLASSES
+                    .iter()
+                    .map(|class| (*class).to_owned())
+                    .collect();
+            }
         }
         ensure!(
             (1..=4096).contains(&config.max_connections),
@@ -636,6 +720,10 @@ impl Config {
                 (1..=3600).contains(&mirror.timeout_seconds),
                 "NRTMv4 download timeout must be between 1 and 3600 seconds"
             );
+            ensure!(
+                (1..=65_536).contains(&mirror.max_files),
+                "NRTMv4 max_files must be between 1 and 65536"
+            );
             crate::nrtm4_remote::parse_notification_uri(&mirror.notification_url)?;
             if let Some(path) = &mirror.public_key {
                 let path = directory.join(path);
@@ -687,7 +775,13 @@ mod tests {
         )?;
         let live = Config::load(&path)?.reloadable();
         assert_eq!((live.connections_per_ip, live.per_ip_explicit), (2, true));
-        assert!(live.nrtm3_serve["TEST"].contains(&"192.0.2.1".parse()?));
+        // An IPv4-mapped entry is stored, and matched, as IPv4.
+        let peer = "192.0.2.1".parse()?;
+        assert!(
+            live.nrtm3_serve["TEST"]
+                .iter()
+                .any(|net| net.contains(peer))
+        );
         assert_eq!(
             Config::changed_keys(&old, &Config::load_with_table(&path)?.1),
             [
@@ -699,6 +793,82 @@ mod tests {
         );
         fs::write(&path, format!("{base}max_connections = 3\n"))?;
         assert_eq!(Config::load(&path)?.reloadable().connections_per_ip, 1);
+        Ok(())
+    }
+
+    fn load(extra: &str) -> Result<Config> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("irrd.toml");
+        fs::write(
+            &file,
+            format!(
+                "database='registry.redb'\nsources=['TEST']\nlisten='127.0.0.1:0'\n\
+                 max_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n{extra}"
+            ),
+        )?;
+        Config::load(&file)
+    }
+
+    #[test]
+    fn nrtm3_export_peers_accept_addresses_and_prefixes_without_host_bits() -> Result<()> {
+        let net = |text: &str| PeerNet::try_from(text.to_owned());
+        let permits = |text: &str, peer: &str| net(text).unwrap().contains(peer.parse().unwrap());
+        assert!(permits("192.0.2.7", "192.0.2.7"));
+        assert!(!permits("192.0.2.7", "192.0.2.8"));
+        assert!(permits("192.0.2.0/24", "192.0.2.255"));
+        assert!(!permits("192.0.2.0/24", "192.0.3.0"));
+        assert!(permits("2001:db8::/32", "2001:db8:ffff::1"));
+        assert!(!permits("2001:db8::/32", "2001:db9::1"));
+        assert!(permits("2001:db8::1", "2001:db8::1"));
+        // Peers are canonical, so an IPv4-mapped entry is stored as IPv4.
+        assert_eq!(net("::ffff:192.0.2.0/120"), net("192.0.2.0/24"));
+        assert_eq!(net("::ffff:192.0.2.7"), net("192.0.2.7"));
+        // Each family must be opened explicitly.
+        assert!(permits("0.0.0.0/0", "203.0.113.9"));
+        assert!(!permits("0.0.0.0/0", "2001:db8::1"));
+        assert!(permits("::/0", "2001:db8::1"));
+        assert!(!permits("::/0", "203.0.113.9"));
+        for invalid in [
+            "192.0.2.1/24",
+            "2001:db8::1/32",
+            "192.0.2.0/33",
+            "2001:db8::/129",
+            "192.0.2.0/",
+            "192.0.2.0/+24",
+            "::ffff:192.0.2.0/64",
+            "example.net",
+            "",
+        ] {
+            assert!(net(invalid).is_err(), "{invalid}");
+        }
+        let config = load("[nrtm3_serve]\nTEST=['192.0.2.0/24','2001:db8::/48','127.0.0.1']\n")?;
+        assert_eq!(config.nrtm3_serve["TEST"].len(), 3);
+        assert!(load("[nrtm3_serve]\nTEST=['192.0.2.9/24']\n").is_err());
+        assert!(load("[nrtm3_serve]\nTEST=[]\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn serial_gaps_are_opt_in_and_never_combined_with_a_served_journal() -> Result<()> {
+        let mirror = "[nrtm3_sync.TEST]\nendpoint='192.0.2.1:43'\ninterval_seconds=60\n";
+        let strict = load(mirror)?;
+        assert!(!strict.nrtm3_sync["TEST"].allow_serial_gaps);
+        assert!(strict.nrtm3_sync["TEST"].object_class_filter.is_empty());
+        // The gap-tolerant profile is the filtered one with every class kept.
+        let gaps = load(&format!("{mirror}allow_serial_gaps=true\n"))?;
+        let classes = &gaps.nrtm3_sync["TEST"].object_class_filter;
+        assert_eq!(classes.len(), crate::rpsl::SUPPORTED_CLASSES.len());
+        assert!(classes.contains("mntner") && classes.contains("route6"));
+        let narrowed = load(&format!(
+            "{mirror}allow_serial_gaps=true\nobject_class_filter=['route']\n"
+        ))?;
+        assert_eq!(narrowed.nrtm3_sync["TEST"].object_class_filter.len(), 1);
+        assert!(
+            load(&format!(
+                "{mirror}allow_serial_gaps=true\n[nrtm3_serve]\nTEST=['127.0.0.1']\n"
+            ))
+            .is_err()
+        );
         Ok(())
     }
 }

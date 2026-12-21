@@ -297,16 +297,18 @@ rust-irrd source sync-nrtm3 --source EXAMPLE --base-serial 41 --endpoint 127.0.0
 
 Subsequent updates use the committed serial automatically. Run `rust-irrd source status --source EXAMPLE` to read it. A full snapshot replacement or purge clears the recorded serial.
 
-This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. Filtered streams can legally contain serial gaps and are outside the supported profile. Remote sync uses plaintext TCP with an explicitly supplied peer IP and port. Use a trusted network or authenticated tunnel for replication traffic.
+This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. An upstream that omits serials, such as an IRRd source with synchronised serials or suppressed journal entries, needs `allow_serial_gaps = true` in its `[nrtm3_sync.SOURCE]` table. That profile accepts increasing serials with omissions, keeps every supported class and retains no downstream journal, so the source cannot also appear in `nrtm3_serve`. Changing the setting on an existing mirror requires a fresh snapshot. Remote sync uses plaintext TCP with an explicitly supplied peer IP and port. Use a trusted network or authenticated tunnel for replication traffic.
 
-The registry retains up to 4,096 recently applied operations per source. To serve those records over WHOIS, list the trusted peer addresses for each source:
+The registry retains up to 4,096 recently applied operations per source. To serve those records over WHOIS, list the trusted peer addresses or CIDR prefixes for each source, up to 256 entries:
 
 ```toml
 [nrtm3_serve]
-EXAMPLE = ["127.0.0.1", "::1"]
+EXAMPLE = ["127.0.0.1", "::1", "192.0.2.0/24", "2001:db8::/48"]
 ```
 
-Peers can request `-g EXAMPLE:3:42-LAST` or give an explicit end serial. Responses allow at most 1,024 operations and 4 MiB of raw object text per request. Use an explicit range when catching up in chunks. The server checks the source-specific peer list independently of the connection's WHOIS source selection. Journal text uses the same credential redaction as public WHOIS. Snapshot replacement and source purge clear retained journal history.
+A prefix must not have host bits set. IPv4 and IPv6 are matched separately, so public access needs both `0.0.0.0/0` and `::/0` written out.
+
+Peers can request `-g EXAMPLE:3:42-LAST` or give an explicit end serial. Responses allow at most 1,024 operations and 4 MiB of raw object text per request. A `LAST` request with a larger backlog is answered with the first operations that fit, and the `%START` header names the last serial served; the mirror resumes after it on its next poll. An explicit range over either limit is refused. `-g EXAMPLE:1:42-LAST` returns the version 1 framing without per-operation serials, and any other version returns `%% ERROR: Invalid NRTM version`. The server checks the source-specific peer list independently of the connection's WHOIS source selection. Journal text uses the same credential redaction as public WHOIS. Snapshot replacement and source purge clear retained journal history.
 
 Authoritative submissions add local operations in the same transaction as the registry change. `source status` reports their cursor as `local_serial`. A trusted snapshot replacement or purge creates a gap in the serial history so peers requesting across it must reload a snapshot. To bootstrap a peer, use `export snapshot --source EXAMPLE --public --file example.rpsl` and give the peer the `serial` reported by the command along with that file.
 
@@ -321,7 +323,7 @@ interval_seconds = 300
 base_serial = 41
 ```
 
-The first update uses the snapshot's base serial. Subsequent attempts read the committed serial. The worker stages each response privately before acquiring the write gate, retries on the configured interval, and publishes only complete, valid transcripts. Each scheduled response is capped at 64 MiB and the peer deadline is capped at 15 seconds.
+The first update uses the snapshot's base serial. Subsequent attempts read the committed serial. The worker stages each response privately before acquiring the write gate, retries on the configured interval, and publishes only complete, valid transcripts. Each scheduled response is capped at 64 MiB. Each request has a deadline of `io_timeout_seconds`, at most 15 seconds, and one poll may spend four of them. A reply that is too large or too slow is narrowed to a finite serial range; the worker remembers the range that fitted, requests it directly on later polls and fetches the next batch at once, up to 256 batches before the interval applies again. A failed poll logs its full reason. `/ui/mirrors.json` reports only a fixed `last_error` category: `deadline`, `oversized`, `server-error`, `serial-gap`, `filter-changed`, `transport` or `invalid-response`.
 
 ## NRTMv4 verification and mirroring
 
@@ -363,7 +365,7 @@ rust-irrd source sync-nrtm4 --source EXAMPLE --public-key peer.pem \
   --notification-url https://mirror.example.net/nrtm4/update-notification-file.jose
 ```
 
-Set the URL to a trusted peer. TLS uses the WebPKI root set. The client rejects redirects and fetches only signed relative references on the same HTTPS origin, after authenticating the notification. A sync processes up to 512 referenced files within the configured byte limits and a 600-second default download budget. Use `--timeout-seconds` to set that budget. Subsequent syncs use the persisted signing key.
+Set the URL to a trusted peer. TLS uses the WebPKI root set. The client rejects redirects and fetches only signed relative references on the same HTTPS origin, after authenticating the notification. A sync processes up to 4,096 referenced files within the configured byte limits and a 600-second default download budget. Use `--timeout-seconds` to set that budget. Subsequent syncs use the persisted signing key.
 
 ### Scheduled NRTMv4 client
 
@@ -375,12 +377,13 @@ notification_url = "https://mirror.example.net/nrtm4/update-notification-file.jo
 public_key = "peer.pem"
 interval_seconds = 300
 timeout_seconds = 600
+max_files = 4096
 ```
 
 - A source without committed NRTMv4 trust needs an independently obtained `public_key`. Relative paths resolve beside the TOML file. After the first successful sync, you can remove the `public_key` setting. Any file still configured must be readable at startup. Only the persisted signer and its authenticated successor are trusted for later updates. If the database does not exist yet, initialize it with the one-shot sync above before starting `server`.
 - Use a non-authoritative source with no NRTMv3 receive or serving configuration and no committed NRTMv3 or local serial. Scheduled sources reject generic snapshot imports, online snapshot reconciliation and NRTMv3 updates. Up to 16 scheduled peers are supported across both protocols.
 - The first poll runs as soon as a slot is available. The interval is 1–86,400 seconds. Failed polls retain the last committed source and retry with exponential backoff and jitter. The download budget defaults to 600 seconds and accepts 1–3,600 seconds. Each HTTPS request uses the shortest of `io_timeout_seconds`, 30 seconds and the remaining download budget.
-- One NRTMv4 poll at a time stages and verifies signed files outside the writer lock. `max_snapshot_bytes` independently bounds the combined compressed size and the combined decoded size. Downloads stream into a single private file per reference. Allow temporary space for the compressed files plus space for the database transaction. Shutdown cancels queued work and checks for cancellation between reads and records. In-flight network operations can wait for their timeout. A durable commit already in progress finishes before exit.
+- One NRTMv4 poll at a time stages and verifies signed files outside the writer lock. `max_snapshot_bytes` independently bounds the combined compressed size and the combined decoded size. Verified downloads are appended to one private file per poll. `max_files` bounds the snapshot and delta files one signed plan may apply; it defaults to 4,096 and accepts 1–65,536. A day of one-minute deltas is 1,440 files. When a delta chain is longer than the limit and the signed snapshot is newer than the committed version, the poll restarts from that snapshot. Allow temporary space for the compressed files plus space for the database transaction. Shutdown cancels queued work and checks for cancellation between reads and records. In-flight network operations can wait for their timeout. A durable commit already in progress finishes before exit.
 - `/ui/mirrors.json` exposes `nrtm4_session_id` and reports the committed version as `serial`. The `rirrd_mirror_*` metrics track progress, failures and retries. Check the session before comparing versions across a rollover.
 
 Use the [offline NRTMv4 publisher](operations/NRTMV4_PUBLISHER.md)

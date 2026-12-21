@@ -27,6 +27,16 @@
 - A full public HTTP rate-limit table no longer rejects every new client. Refilled entries are dropped and the remaining new clients share one bounded budget.
 - Online repack, snapshot reconciliation, NRTMv3 mirror polls, RPKI reloads and health probes run on their own threads, so they no longer take query workers. `max_blocking_threads` now sizes query concurrency only and must be at least 2.
 
+### NRTM mirroring and export
+
+- The NRTMv3 server answers `-g SOURCE:3:N-LAST` with the first 1,024 operations or 4 MiB when the backlog is larger, naming the last serial served in the header. A mirror that fell far behind now resumes in batches instead of receiving the same range error on every poll. Explicit ranges over the limit are still refused.
+- The scheduled NRTMv4 client stages a signed plan in one private file and applies up to `max_files` snapshot and delta files (default 4,096, previously a fixed 512). A delta chain longer than the limit restarts from a newer signed snapshot.
+- Scheduled NRTMv3 catch-up remembers the serial range that fitted, fetches the next batch at once and gives each request its own deadline. A reply that is too slow is narrowed like one that is too large.
+- A failed NRTMv3 poll logs its reason, including the upstream's error line. `/ui/mirrors.json` adds a fixed `last_error` category.
+- **Configuration** — `allow_serial_gaps = true` on an NRTMv3 mirror accepts upstreams that omit serials. Such a source keeps no downstream journal. The default stays strict.
+- **Configuration** — `nrtm3_serve` entries can be CIDR prefixes as well as single addresses.
+- `-g SOURCE:1:…` returns NRTM version 1 framing, and other versions return `%% ERROR: Invalid NRTM version`.
+
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
 
 - Small exact TCP WHOIS lookups (`!m`) can use a compact page already in memory. This saves a worker dispatch on eligible hits while preserving source order, visibility, redaction and response framing.
