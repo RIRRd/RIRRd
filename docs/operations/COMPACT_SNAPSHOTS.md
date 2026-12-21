@@ -94,6 +94,18 @@ Older readers release their entries when outstanding queries finish.
 These budgets exclude allocator overhead, in-flight results and the redb
 cache. Visibility checks still run against each request's snapshot.
 
+For multi-source lookups, a compact reader can keep individual matches and
+misses without retaining every decoded page it visits. Each reader budgets
+512 KiB for object lookups and 3 MiB for origin lookups, with a maximum of
+2,048 keys per table. An interrupted origin lookup never becomes a cached
+complete result. New queries after a commit use a fresh reader.
+
+Small TCP `!m` queries can return from an already decoded page if the first
+selected source contains the exact class and key. The object reader keeps
+up to 128 weak page references. This path preserves public redaction and
+framing. Routes, filtered queries, objects over 4 KiB and missing entries
+use the normal worker, which checks later sources in order when needed.
+
 For a single source without visibility filters, a short TCP `!g` or `!6`
 lookup can use an origin page that is already in memory. The reader
 keeps at most 128 weak references. A key must fall strictly between the
