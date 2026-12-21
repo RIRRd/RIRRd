@@ -376,7 +376,7 @@ Replacement hashing shares the authentication work budget and occurs inside the
 transaction before publication. The placeholder and plaintext password are never
 stored. The normal CLI and HTTP paths have local and pinned-oracle coverage.
 
-For local HTTP submission, set `http_authoritative_updates = true` alongside a loopback `http_listen`. Send JSON to `/v1/submit/` using POST to create or modify, or DELETE to remove. Use an `objects` list with one `object_text` per entry and a top-level `passwords` list. Each submission covers a single authoritative source. The server commits the batch and its audit records together. HTTP reports omit object text and secrets. Deleted contact and maintainer names are protected from reuse in their source.
+For local HTTP submission, set `http_authoritative_updates = true` alongside a loopback `http_listen`. Send JSON to `/v1/submit/` using POST to create or modify, or DELETE to remove. Use an `objects` list with one `object_text` per entry and a top-level `passwords` list. Each submission covers a single authoritative source. The server commits the batch and its audit records together. The [report](operations/AUTHORITY.md#http-submission-reports) names every object and never echoes rejected text or secrets. Free text on a continuation line may begin with `delete:`, `api-key:` or `suspension:`. A continuation that begins with `password:` or `override:` is still refused, as is any of the five as an attribute. Deleted contact and maintainer names are protected from reuse in their source.
 
 ## Development checks
 

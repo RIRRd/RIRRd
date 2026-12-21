@@ -179,11 +179,10 @@ fn accepts_only_direct_loopback_with_one_proof() -> Result<()> {
     }
     let mut data = body(&[CONTACT], SECRET);
     assert!(decode_http(&serde_json::to_vec(&data)?, false, true, false).is_err());
-    assert!(
-        decode_http(&serde_json::to_vec(&data)?, false, true, true)?
-            .operator
-            .is_some()
-    );
+    assert!(matches!(
+        decode_http(&serde_json::to_vec(&data)?, false, true, true)?,
+        Decoded::Ready(submission) if submission.operator.is_some()
+    ));
     for (name, value) in [
         ("api_keys", json!(["00000000-0000-4000-8000-000000000000"])),
         ("passwords", json!(["other"])),

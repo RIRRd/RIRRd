@@ -350,7 +350,8 @@ prefixes = ["198.51.100.128/25"]
         serde_json::json!({"objects":[{"object_text":contact}],"passwords":["root test secret"]});
     let accepted = request("POST", "/v1/submit/", payload.clone());
     assert_eq!(accepted["summary"]["successful_create"], 1);
-    assert!(accepted["objects"][0]["new_object_text"].is_null());
+    assert_eq!(accepted["objects"][0]["rpsl_pk"], "HTTP-TEST");
+    assert_eq!(accepted["objects"][0]["new_object_text"], contact);
     let visible = request(
         "POST",
         "/graphql/",

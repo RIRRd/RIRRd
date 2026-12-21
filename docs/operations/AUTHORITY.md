@@ -90,6 +90,31 @@ The archive and a single request are bounded to 100,000 records and
 The archive contains sensitive originals and is excluded from public
 exports. Keep a private full backup before changing state.
 
+### HTTP submission reports
+
+`/v1/submit/` answers HTTP 200 with IRRd's report shape. A batch covers
+one source and is atomic, where IRRd decides each object separately: one
+rejected object fails every line, and `successful` is all or nothing.
+Each line carries `object_class`, `rpsl_pk` and one fixed `error_messages`
+entry:
+
+| Message | Meaning |
+| --- | --- |
+| `object failed syntax or schema validation` | This object's own text is unparsable or outside its class schema. |
+| `all objects in a submission must use one source` | This object names a different source from the first. |
+| `not applied: another object in this atomic submission was rejected` | This object passed the checks above. |
+| `submission rejected` | Authorization, references, protected names, scope, RPKI, limits or an unwritable source. The cause is not disclosed. |
+
+`type` is `create` or `modify` for a rejected POST, taken from the public
+view, so `failed_create`, `failed_modify` and `failed_delete` sum to
+`failed`. It is null for an unparsable object, mixed sources, an
+unwritable source or a refused override, and as in IRRd such objects are
+in no breakdown. `submitted_object_text` and `new_object_text` are set
+only for accepted creates and modifies and use the public rendering, without
+credentials. Rejected text is never echoed. `new_object_text` is null for
+`key-cert`, whose generated attributes are added at commit. Malformed JSON,
+an invalid credential shape, inline metadata and size limits return HTTP 400.
+
 The authority preserves shared objects while another owner remains active.
 Restoration uses the owners at suspension, skips occupied object identities
 and reports them. Review every skip against your pre-change backup before
