@@ -624,18 +624,11 @@ impl Store {
         let read = self.db.begin_read()?;
         self.check_repack_schema(&read)?;
         let original = read.open_table(OBJECTS)?;
-        // The Windows backup staging handle denies reopening by path. A
-        // normal private tempfile permits Store::open_compact on this file.
-        #[cfg(windows)]
-        let stage = tempfile::NamedTempFile::new_in(
-            output
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?;
-        #[cfg(not(windows))]
         let stage = crate::backup::stage_for(output)?;
-        let target = Store::open_compact(stage.path())?;
+        let target = Store::create_compact(
+            stage.as_file().try_clone()?,
+            crate::config::DEFAULT_DATABASE_CACHE_MIB * 1024 * 1024,
+        )?;
         let mut objects = 0u64;
         let mut sources = 0u64;
         let mut rows = original
@@ -753,9 +746,14 @@ impl Store {
         let expected;
         let stage = crate::backup::stage_for(output)?;
         {
-            let db = Database::builder()
-                .set_cache_size(cache_bytes)
-                .create_file(stage.as_file().try_clone()?)?;
+            let file = stage.as_file().try_clone()?;
+            let db = if self.leaf {
+                leaf::empty_compact_database(file, cache_bytes)?
+            } else {
+                Database::builder()
+                    .set_cache_size(cache_bytes)
+                    .create_file(file)?
+            };
             let write = db.begin_write()?;
             macro_rules! copy { ($($definition:expr),*) => { $(tables += copy_table(&read, &write, $definition, &mut hash, cancel)?;)* }; }
             normal_tables!(copy, self.leaf);
