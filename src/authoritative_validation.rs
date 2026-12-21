@@ -20,8 +20,16 @@ const ROUTE_OPTIONAL: &[&str] = &[
     "descr",
     "holes",
     "member-of",
+    // Opaque text in the pinned IRRd schema; no aggregation semantics apply.
+    "inject",
+    "aggr-bndry",
+    "aggr-mtd",
+    "export-comps",
+    "components",
     "admin-c",
     "tech-c",
+    "geoidx",
+    "roa-uri",
     "remarks",
     "notify",
     "changed",
@@ -103,145 +111,8 @@ pub(crate) fn strip_generated(object: &mut Object) {
 
 /// Validate a new or replacement authoritative object.
 pub fn validate(object: &Object) -> Result<()> {
-    let (required, optional): (&[&str], &[&str]) = match object.class.as_str() {
-        "key-cert" => (
-            &["key-cert", "certif", "mnt-by", "source"],
-            &[
-                "method", "owner", "fingerpr", "remarks", "admin-c", "tech-c", "notify", "changed",
-            ],
-        ),
-        "person" => (
-            &[
-                "person", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
-            ],
-            &["fax-no", "remarks", "notify", "changed"],
-        ),
-        "role" => (
-            &[
-                "role", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
-            ],
-            &[
-                "trouble", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
-            ],
-        ),
-        "mntner" => (
-            &["mntner", "admin-c", "upd-to", "auth", "mnt-by", "source"],
-            &["descr", "tech-c", "mnt-nfy", "remarks", "notify", "changed"],
-        ),
-        "organisation" => (
-            &[
-                "organisation",
-                "org-name",
-                "country",
-                "address",
-                "e-mail",
-                "mnt-by",
-                "source",
-            ],
-            &[
-                "phone", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
-            ],
-        ),
-        "as-block" => (
-            &["as-block", "admin-c", "tech-c", "mnt-by", "source"],
-            &["descr", "remarks", "notify", "changed"],
-        ),
-        "domain" => (
-            &["domain", "admin-c", "tech-c", "zone-c", "mnt-by", "source"],
-            &[
-                "descr", "nserver", "sub-dom", "dom-net", "refer", "remarks", "notify", "changed",
-            ],
-        ),
-        "inetnum" | "inet6num" => (
-            if object.class == "inetnum" {
-                &[
-                    "inetnum", "netname", "country", "admin-c", "tech-c", "status", "mnt-by",
-                    "source",
-                ]
-            } else {
-                &[
-                    "inet6num", "netname", "country", "admin-c", "tech-c", "status", "mnt-by",
-                    "source",
-                ]
-            },
-            &[
-                "descr", "rev-srv", "geofeed", "remarks", "notify", "changed",
-            ],
-        ),
-        "irt" => (
-            &[
-                "irt",
-                "address",
-                "e-mail",
-                "abuse-mailbox",
-                "mnt-by",
-                "source",
-            ],
-            &[
-                "phone", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
-            ],
-        ),
-        "route" => (&["route", "origin", "mnt-by", "source"], ROUTE_OPTIONAL),
-        "route6" => (&["route6", "origin", "mnt-by", "source"], ROUTE_OPTIONAL),
-        "as-set" => (&["as-set", "mnt-by", "source"], AS_SET_OPTIONAL),
-        "route-set" => (&["route-set", "mnt-by", "source"], ROUTE_SET_OPTIONAL),
-        "filter-set" => (
-            &["filter-set", "filter", "mnt-by", "source"],
-            &[
-                "descr",
-                "mp-filter",
-                "admin-c",
-                "tech-c",
-                "remarks",
-                "notify",
-                "changed",
-            ],
-        ),
-        "peering-set" => (
-            &["peering-set", "mnt-by", "source"],
-            &[
-                "descr",
-                "peering",
-                "mp-peering",
-                "admin-c",
-                "tech-c",
-                "remarks",
-                "notify",
-                "changed",
-            ],
-        ),
-        "rtr-set" => (&["rtr-set", "mnt-by", "source"], ROUTE_SET_OPTIONAL),
-        "inet-rtr" => (
-            &["inet-rtr", "local-as", "mnt-by", "source"],
-            &[
-                "descr",
-                "alias",
-                "ifaddr",
-                "interface",
-                "peer",
-                "mp-peer",
-                "member-of",
-                "rs-in",
-                "rs-out",
-                "admin-c",
-                "tech-c",
-                "remarks",
-                "notify",
-                "changed",
-            ],
-        ),
-        "aut-num" => (
-            &[
-                "aut-num", "as-name", "admin-c", "tech-c", "mnt-by", "source",
-            ],
-            AUT_NUM_OPTIONAL,
-        ),
-        _ => {
-            return Err(anyhow!(
-                "object class is outside the authoritative submission profile"
-            ));
-        }
-    };
+    let (required, optional) = schema(&object.class)
+        .ok_or_else(|| anyhow!("object class is outside the authoritative submission profile"))?;
 
     let fields = attributes(object)?;
     ensure!(
@@ -279,6 +150,11 @@ pub fn validate(object: &Object) -> Result<()> {
                     | "route"
                     | "route6"
                     | "origin"
+                    | "aggr-bndry"
+                    | "aggr-mtd"
+                    | "export-comps"
+                    | "components"
+                    | "roa-uri"
                     | "as-set"
                     | "route-set"
                     | "aut-num"
@@ -452,6 +328,147 @@ pub fn validate(object: &Object) -> Result<()> {
     }
     extract_maintainers(&fields, true)?;
     Ok(())
+}
+
+/// Required and optional attributes per class, following the pinned IRRd
+/// field tables. `mnt-by` is required everywhere: authorization needs it.
+fn schema(class: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    let tables: (&[&str], &[&str]) = match class {
+        "key-cert" => (
+            &["key-cert", "certif", "mnt-by", "source"],
+            &[
+                "method", "owner", "fingerpr", "remarks", "admin-c", "tech-c", "notify", "changed",
+            ],
+        ),
+        "person" => (
+            &[
+                "person", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
+            ],
+            &["fax-no", "remarks", "notify", "changed"],
+        ),
+        "role" => (
+            &[
+                "role", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
+            ],
+            &[
+                "trouble", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
+            ],
+        ),
+        "mntner" => (
+            &["mntner", "admin-c", "upd-to", "auth", "mnt-by", "source"],
+            &["descr", "tech-c", "mnt-nfy", "remarks", "notify", "changed"],
+        ),
+        "organisation" => (
+            &[
+                "organisation",
+                "org-name",
+                "country",
+                "address",
+                "e-mail",
+                "mnt-by",
+                "source",
+            ],
+            &[
+                "phone", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
+            ],
+        ),
+        "as-block" => (
+            &["as-block", "admin-c", "tech-c", "mnt-by", "source"],
+            &["descr", "remarks", "notify", "changed"],
+        ),
+        "domain" => (
+            &["domain", "admin-c", "tech-c", "zone-c", "mnt-by", "source"],
+            &[
+                "descr", "nserver", "sub-dom", "dom-net", "refer", "remarks", "notify", "changed",
+            ],
+        ),
+        "inetnum" | "inet6num" => (
+            if class == "inetnum" {
+                &[
+                    "inetnum", "netname", "country", "admin-c", "tech-c", "status", "mnt-by",
+                    "source",
+                ]
+            } else {
+                &[
+                    "inet6num", "netname", "country", "admin-c", "tech-c", "status", "mnt-by",
+                    "source",
+                ]
+            },
+            &[
+                "descr", "rev-srv", "geofeed", "remarks", "notify", "changed",
+            ],
+        ),
+        "irt" => (
+            &[
+                "irt",
+                "address",
+                "e-mail",
+                "abuse-mailbox",
+                "mnt-by",
+                "source",
+            ],
+            &[
+                "phone", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
+            ],
+        ),
+        "route" => (&["route", "origin", "mnt-by", "source"], ROUTE_OPTIONAL),
+        "route6" => (&["route6", "origin", "mnt-by", "source"], ROUTE_OPTIONAL),
+        "as-set" => (&["as-set", "mnt-by", "source"], AS_SET_OPTIONAL),
+        "route-set" => (&["route-set", "mnt-by", "source"], ROUTE_SET_OPTIONAL),
+        "filter-set" => (
+            &["filter-set", "filter", "mnt-by", "source"],
+            &[
+                "descr",
+                "mp-filter",
+                "admin-c",
+                "tech-c",
+                "remarks",
+                "notify",
+                "changed",
+            ],
+        ),
+        "peering-set" => (
+            &["peering-set", "mnt-by", "source"],
+            &[
+                "descr",
+                "peering",
+                "mp-peering",
+                "admin-c",
+                "tech-c",
+                "remarks",
+                "notify",
+                "changed",
+            ],
+        ),
+        "rtr-set" => (&["rtr-set", "mnt-by", "source"], ROUTE_SET_OPTIONAL),
+        "inet-rtr" => (
+            &["inet-rtr", "local-as", "mnt-by", "source"],
+            &[
+                "descr",
+                "alias",
+                "ifaddr",
+                "interface",
+                "peer",
+                "mp-peer",
+                "member-of",
+                "rs-in",
+                "rs-out",
+                "admin-c",
+                "tech-c",
+                "remarks",
+                "notify",
+                "changed",
+            ],
+        ),
+        "aut-num" => (
+            &[
+                "aut-num", "as-name", "admin-c", "tech-c", "mnt-by", "source",
+            ],
+            AUT_NUM_OPTIONAL,
+        ),
+        _ => return None,
+    };
+    Some(tables)
 }
 
 /// Return the parent ASN required when creating a validated policy or router set.
@@ -1135,13 +1152,73 @@ mod tests {
     }
 
     #[test]
+    fn class_tables_match_the_pinned_irrd_attribute_table() {
+        let pinned: serde_json::Value = serde_json::from_str(include_str!(
+            "../docs/compatibility/IRRD_4_5_4_RPSL_ATTRIBUTES.json"
+        ))
+        .unwrap();
+        // Deliberate tightening: every authoritative object needs a maintainer
+        // to authorize later changes, so `mnt-by` is never optional.
+        let deviations = [("aut-num", "mnt-by"), ("domain", "mnt-by")];
+        let classes = pinned["classes"].as_object().unwrap();
+        assert_eq!(classes.len(), 19);
+        for (class, attributes) in classes {
+            let (required, optional) = schema(class).unwrap_or_else(|| panic!("{class}"));
+            let mut expected = (HashSet::new(), HashSet::new());
+            for attribute in attributes.as_array().unwrap() {
+                let name = attribute["name"].as_str().unwrap();
+                let must = attribute["required"].as_bool().unwrap()
+                    || deviations.contains(&(class.as_str(), name));
+                if must {
+                    expected.0.insert(name);
+                } else {
+                    expected.1.insert(name);
+                }
+            }
+            let set = |names: &'static [&'static str]| names.iter().copied().collect();
+            assert_eq!((set(required), set(optional)), expected, "{class}");
+            assert_eq!(
+                required.len() + optional.len(),
+                attributes.as_array().unwrap().len()
+            );
+        }
+        for (class, name) in deviations {
+            let pinned = classes[class].as_array().unwrap();
+            let attribute = pinned.iter().find(|field| field["name"] == name).unwrap();
+            assert_eq!(
+                attribute["required"], false,
+                "stale deviation {class} {name}"
+            );
+        }
+        assert!(schema("unknown").is_none());
+    }
+
+    #[test]
+    fn accepts_the_pinned_opaque_route_policy_attributes() -> Result<()> {
+        let policy = "inject: upon static\ninject: at AS64496\naggr-bndry: AS64496\n\
+            aggr-mtd: outbound\nexport-comps: {192.0.2.0/24}\ncomponents: {192.0.2.0/24^-}\n\
+            geoidx: 12345\ngeoidx: 67890\nroa-uri: rsync://rpki.example.net/roa";
+        validate(&object(&ROUTE.replace("descr: Example route", policy)))?;
+        validate(&object(&format!(
+            "route6: 2001:db8::/32\norigin: AS64497\n{policy}\nmnt-by: EXAMPLE-MNT\nsource: EXAMPLE\n"
+        )))?;
+        Ok(())
+    }
+
+    #[test]
     fn rejects_incomplete_route_schema_and_unsupported_policy_fields() {
         for malformed in [
             ROUTE.replace("mnt-by: EXAMPLE-MNT\n", ""),
-            ROUTE.replace("descr: Example route", "components: {192.0.2.0/24^-}"),
-            ROUTE.replace("descr: Example route", "inject: upon static"),
-            ROUTE.replace("descr: Example route", "roa-uri: https://example.net/"),
-            ROUTE.replace("descr: Example route", "rpki-ov-state: valid"),
+            ROUTE.replace("descr: Example route", "components:"),
+            ROUTE.replace(
+                "descr: Example route",
+                "roa-uri: rsync://a/\nroa-uri: rsync://b/",
+            ),
+            ROUTE.replace(
+                "descr: Example route",
+                "aggr-mtd: outbound\naggr-mtd: inbound",
+            ),
+            ROUTE.replace("descr: Example route", "unknown-policy: text"),
             ROUTE.replace("AS64496:rs-example", "AS64496:AS-EXAMPLE"),
             ROUTE.replace("AS64496:rs-example", "RS-ANY"),
             ROUTE.replace("AS64496:rs-example", "RS-A:RS-B:RS-C:RS-D:RS-E:RS-F"),

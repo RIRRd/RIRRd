@@ -352,7 +352,7 @@ Registration alone grants no write access. Follow the
 [writer migration guide](compatibility/WRITER_MIGRATION.md) before
 transferring permissions from another authority.
 
-Route creation also checks the same-source parent when one exists. Exact or smallest enclosing address allocations take precedence over the closest strict covering route. Ambiguous equally specific parents reject creation. The authoritative parser requires unambiguous CIDR syntax and rejects AS0, default routes and unspecified host routes. Aggregate policy attributes are outside the supported profile.
+Route creation also checks the same-source parent when one exists. Exact or smallest enclosing address allocations take precedence over the closest strict covering route. Ambiguous equally specific parents reject creation. The authoritative parser requires unambiguous CIDR syntax and rejects default routes and unspecified host routes. It rejects AS0, AS23456, AS65535 and AS4294967295 as an origin, `aut-num` or `local-as`. The route attributes `inject`, `aggr-bndry`, `aggr-mtd`, `export-comps`, `components`, `geoidx` and `roa-uri` are stored as opaque text with IRRd's cardinality and have no effect on admission. A submitted `last-modified` line, and `rpki-ov-state` on a route, are dropped before validation and never stored, so an object fetched from WHOIS can be edited and sent back.
 
 Configure `[authoritative_scope]` with `prefixes`, `asns` or both to reject overlapping routes and excluded origin ranges. Its `exempt_sources` applies only to scope. These policies apply to new and modified authoritative routes and leave existing and mirrored query results visible.
 
