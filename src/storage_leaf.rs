@@ -110,7 +110,7 @@ pub(super) fn empty_compact_database(file: std::fs::File, cache_bytes: usize) ->
         backend.len()? == 0,
         "compact creation requires an empty file"
     );
-    const SIZE: usize = 217_088;
+    const SIZE: usize = 204_800;
     let mut image = Vec::with_capacity(SIZE);
     flate2::read::GzDecoder::new(&include_bytes!("empty-layout.gz")[..])
         .take(SIZE as u64 + 1)
@@ -1384,7 +1384,7 @@ mod tests {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>(),
-            "1e210cfbb6d53c2bdaf39d488abb295890b76f0973ad24060ee6a7ceebf8099d"
+            "b3ae3219fb58a89ea5572977f30899c55539a20436199001a8e8b5a2f149bcde"
         );
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("layout.redb");
