@@ -1,6 +1,7 @@
 # IRRd 4 compatibility inventory
 
 Current implementation, migration and test evidence: [development status](../STATUS.md).
+Per-command implemented, tested, deployed and remaining states: [compatibility checklist](COMPATIBILITY_CHECKLIST.md).
 
 > Experimental embedded RPKI was removed in beta.2 on 4 November 2026.
 > Beta.5 was IRR-only. Beta.6 includes [optional RPKI validation, query status and RTR](../operations/RPKI.md).

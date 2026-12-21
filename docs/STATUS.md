@@ -12,6 +12,7 @@ HTTP and GraphQL, AS-set traversal, authoritative maintainer checks, NRTMv3
 journaling and mirroring, signed one-shot and scheduled NRTMv4 sync, and
 verified backup and restore.
 See the feature matrix for class, authentication, query and mirroring gaps.
+The [compatibility checklist](compatibility/COMPATIBILITY_CHECKLIST.md) lists each IRRd command and interface with its code, tests and remaining gap.
 
 Active changes go to `dev`. Main and release tags are kept stable. No packages
 or releases are published from development. The self-hosted console remains

@@ -1,0 +1,231 @@
+# IRRd compatibility checklist
+
+This checklist records four independent states for each IRRd interface:
+implemented, tested, deployed and remaining. It was checked against the
+source tree at `678c56e` (package version 0.1.5) on 21 December 2026. The
+reference set is the IRRd 4.5.6 manual at tag `v4.5.6`
+([WHOIS](https://github.com/irrdnet/irrd/blob/v4.5.6/docs/users/queries/whois.rst),
+[GraphQL](https://github.com/irrdnet/irrd/blob/v4.5.6/docs/users/queries/graphql.rst),
+[mirroring](https://github.com/irrdnet/irrd/blob/v4.5.6/docs/users/mirroring.rst),
+[database changes](https://github.com/irrdnet/irrd/blob/v4.5.6/docs/users/database-changes.rst),
+[configuration](https://github.com/irrdnet/irrd/blob/v4.5.6/docs/admins/configuration.rst)).
+The [feature matrix](IRRD_FEATURE_MATRIX.md) keeps the specification
+references and security requirements. Where the two documents disagree, the
+code and tests cited here were read more recently.
+
+## How to read the columns
+
+- **Implemented** names the source file and function. `not found` means a
+  search of `src/` found no implementation.
+- **Tested** names a test. *Local* tests run in this repository's Rust and
+  Python suites. *Oracle* tests compare with pinned IRRd 4.5.4 or 4.5.6 in
+  the [upstream oracle workflow](../../.github/workflows/upstream-oracle.yml).
+  `not found` means a search of `src/`, `tests/` and `tools/` found no case.
+  A named test shows that the path is exercised. It does not show full
+  parity.
+- **Deployed** records only what the [release status](../RELEASE_STATUS.md)
+  says about the public node. That page lists read-only TCP WHOIS, HTTP
+  WHOIS, GraphQL, the console, policy previews, 14 NRTMv3 journals, six
+  scheduled snapshots and origin validation. It does not name the build
+  running there and does not list individual commands. No document records
+  0.1.5 on the public node. `not recorded` means the repository has no
+  statement. Development-node evidence is labelled as such.
+- **Remaining** is a concrete gap for a drop-in replacement.
+
+Paths are relative to the repository root. `smoke` means `tests/smoke.rs`,
+`protocols` means `tools/testing/protocols.py` and `oracle/` means
+`tools/oracle/`.
+
+## WHOIS: IRRd-style commands
+
+All commands are parsed in `src/whois.rs`. Session commands go through
+`session_command`; queries go through `parse_query_text` and `execute_inner`.
+
+| Command | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| `!!` | `session_command` (`Persistent`), `handle` | Local: smoke `whois_pipelines_commands_and_keeps_source_selection_per_connection`; protocols `test_tcp_pipeline_exact_frames`. Oracle: `oracle/compare_query_scope.py` `tcp` | TCP WHOIS listed; command not recorded | A session ends after 1,024 queries (`MAX_SESSION_QUERIES`). IRRd has no such limit. |
+| `!t<seconds>` | `session_command` (`Timeout`), `parse_timeout` | Local: `src/whois.rs` `tcp_timeout_command_changes_only_the_sessions_idle_read_ceiling`. Oracle: not found | not recorded | Values from 1 to 1000 are accepted but capped at `io_timeout_seconds`. |
+| `!a`, `!a4`, `!a6` | `parse_query_text` (`SetRoutes`), `src/sets.rs` `routes_for_as_set` | Local: smoke `source_aliases_preserve_priority_and_obey_transport_scope`. Oracle: `oracle/compare_query_scope.py`, `oracle/compare_large_queries.py` | not recorded | Finite work and output limits return `F Too many results`. IRRd is unbounded. |
+| `!g`, `!6` | `parse_query_text` (`Origin`), `Store::origin_prefixes` | Local: smoke `imports_atomically_and_serves_persisted_objects`. Oracle: `tools/differential_whois.py` default cases, `oracle/compare_query_scope.py` | README shows `!gAS3333` against the public node; no test record | Limited to 262,144 prefixes or 16 MiB. `compatibility.asdot_queries`: not found as a setting; `parse_origin` always accepts ASDOT. |
+| `!i<set>`, `!i<set>,1` | `parse_query_text` (`Set`), `src/sets.rs` `members` | Local: smoke `whois_pipelines_commands_and_keeps_source_selection_per_connection`; `src/whois.rs` `set_limits_fail_without_partial_answers_on_tcp_and_http`. Oracle: `oracle/compare_query_scope.py`, `oracle/compare_large_queries.py` | not recorded | `compatibility.ipv4_only_route_set_members`: not found. |
+| `!j`, `!j-*` | `parse_query_text` (`SerialRange`), `source_serial_ranges` | Local: `src/whois.rs` `advertises_nrtm3_ranges_with_per_peer_acl_and_ripe_framing`. Oracle: `tools/differential_whois.py` (`!jDIFFERENTIAL`, `!jMISSING`) | not recorded | The optional last-export serial field is never emitted because there is no export serial. |
+| `!J` | not found | not found | not recorded | JSON source status is missing. GraphQL `databaseStatus` holds comparable fields. |
+| `!m<class>,<key>` | `parse_query_text` (`Object`), `Store::first` | Local: smoke `full_standard_class_profile_is_queryable_after_restart`. Oracle: `tools/differential_whois.py` (25 `!m` cases, legacy route keys) | not recorded | None known in the compared corpus. |
+| `!o<mntner>` | `inverse_query("mnt-by")` | Local: smoke `whois_pipelines_commands_and_keeps_source_selection_per_connection`; `tests/compact_writable.rs` `nrtm3_rollback_keeps_indexes_cursor_and_journal_in_step`. Oracle: not found | not recorded | More than 16 objects returns `F Too many results` (`MAX_RESULTS` in `src/whois.rs`). |
+| `!n<text>` | `session_command` (`Identify`); the value is discarded | Local: `tools/bgpq3-integration/check.py` `run` (manual tool, not in a workflow). Oracle: not found | not recorded | The client name is not logged. |
+| `!r<prefix>` | `parse_query_text`, `route_query`, `Store::routes_matching_prefix` | Local: smoke `imports_atomically_and_serves_persisted_objects`. Oracle: `tools/differential_whois.py` | not recorded | 16-object limit. |
+| `!r<prefix>,o` | `Store::origins_at_prefix` | Same local test. Oracle: `tools/differential_whois.py`, `oracle/compare_query_scope.py` | not recorded | 16-origin limit. |
+| `!r<prefix>,l` | `PrefixMatch::ClosestCovering` | Same local test. Oracle: `tools/differential_whois.py` | not recorded | 16-object limit. |
+| `!r<prefix>,L` | `PrefixMatch::AllCovering` | Same local test. Oracle: `tools/differential_whois.py` | not recorded | 16-object limit. |
+| `!r<prefix>,M` | `PrefixMatch::MoreSpecific` | Same local test. Oracle: `tools/differential_whois.py` | not recorded | 16-object limit makes this unusable for large aggregates. |
+| `!s<sources>`, `!s-lc` | `session_command` (`SelectSources`, `ListSources`), `select_sources` | Local: smoke `source_aliases_preserve_priority_and_obey_transport_scope`; protocols `test_tcp_sessions_keep_source_selection_private`. Oracle: `oracle/compare_query_scope.py`, `oracle/compare_source_aliases.py` | not recorded | `sources_default` as a separate setting: not found. The default is every configured source in order, followed by the configured aliases. |
+| `!e<sets>`, `!e-lc` | `session_command` (`Exclude`, `ListExclusions`), `parse_exclusions` | Oracle: `oracle/compare_query_scope.py` (`tcp_exclusions`). `!e-lc`: not found | not recorded | Add a case for `!e-lc`. |
+| `!v` | `execute_inner` (`Version`) | Local: `src/whois.rs` `parses_one_bounded_line_and_normalises_legacy_route_keys`; protocols `test_large_mirrored_record_is_retained_but_public_queries_fail_with_limits`. Oracle: not found | Compose health check uses `!v`; public node not recorded | Replies `rust-irrd <version>`. Clients that parse `IRRd -- version` need a change. |
+| `!fno-rpki-filter` | `session_command` (`IncludeInvalid`), `src/rov_filter.rs` | Local: smoke `rov_filter_is_connection_scoped_for_diagnostics_and_reloads_without_irr_writes` | not recorded | Filtering is off by default, unlike IRRd in RPKI-aware mode. |
+| `!fno-scope-filter` | `session_command` (`IncludeScope`), `src/storage_policy.rs` | WHOIS command: not found. Policy: `src/storage_policy.rs` `overlapping_preferences_use_pinned_global_sources_and_scope_is_independent` | not recorded | Add a TCP session case. |
+| `!fno-route-preference-filter` | `session_command` (`IncludeSuppressed`), `src/storage_policy.rs` | WHOIS command: not found. Policy: same test as above | not recorded | Add a TCP session case. |
+| `A`/`C`/`D`/`F` framing | `frame_irrd`, `frame_values`, `frame_objects` | Local: protocols `test_tcp_utf8_length_is_bytes`. Oracle: `tools/differential_whois.py` compares framing before content | not recorded | Error text after `F` differs from IRRd. `oracle/compare_query_scope.py` records this as a known difference. |
+
+## WHOIS: RIPE-style queries and flags
+
+Flags are consumed by `ripe_modifiers` and queries by `parse_query_text`,
+both in `src/whois.rs`.
+
+| Query or flag | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| `-x`, `-l`, `-L`, `-M` | `parse_query_text`, `route_query` | Local: `src/whois.rs` `ripe_ip_lookups_require_full_containment_and_apply_class_filters_before_limits`. Oracle: `oracle/compare_query_scope.py` (`-x`, `-L` over HTTP) | not recorded | 16-object limit. `-l` and `-M` have no oracle case. |
+| `-i <attribute> <value>` | `inverse_query`, `Store::inverse` | Local: smoke `imports_atomically_and_serves_persisted_objects`. Oracle: `oracle/compare_query_scope.py` (`origin`, `mnt-by`) | not recorded | 16-object limit. Supported attributes are those in `rpsl::inverse_field_name`. |
+| `-t <class>` | not found | not found | not recorded | Class templates are missing. |
+| `-q sources` | `parse_query_text` (`Nrtm3Sources`), `nrtm3_sources` | Local: `src/whois.rs` `advertises_nrtm3_ranges_with_per_peer_acl_and_ripe_framing`. Oracle: not found | not recorded | No oracle case compares the line format with IRRd. |
+| `-g <source>:3:<range>` | `parse_journal_query`, `Store::nrtm3_journal` | See NRTMv3 server below | not recorded | See NRTMv3 server below. |
+| Free text: primary key | `execute_inner` (`Text`), `Store::exact` | Oracle: `oracle/compare_query_scope.py` (`AS-DUPLICATE` over HTTP) | not recorded | On TCP an empty result is `% No entries found` with CRLF, and results use CRLF line ends. IRRd uses LF and `%  No entries found for the selected source(s).` |
+| Free text: IP or prefix | `execute_inner` (`Text`), `Store::covering_resources` | Local: `src/whois.rs` `ripe_ip_lookups_require_full_containment_and_apply_class_filters_before_limits`. Oracle: `oracle/compare_query_scope.py` (four address forms over HTTP) | not recorded | 16-object limit. |
+| Free text: AS number including `as-block` | Exact key only | not found | not recorded | Containing `as-block` lookup is missing on WHOIS. GraphQL `textSearch` has it. |
+| Free text: `person` or `role` name | not found | not found | not recorded | Name search is missing on WHOIS. GraphQL `textSearch` has it. |
+| `-k` | `ripe_modifiers` | Local: smoke `whois_pipelines_commands_and_keeps_source_selection_per_connection` | not recorded | None known. |
+| `-s <sources>`, `-a` | `ripe_modifiers`, `select_sources` | Local: same smoke test. Oracle: `oracle/compare_query_scope.py` (`-s`). `-a`: local only | not recorded | None known. |
+| `-T <classes>` | `ripe_modifiers`; reset after each query | Local: `src/whois.rs` `ripe_class_selection_applies_once_on_persistent_tcp_and_preserves_acl`. Oracle: `oracle/compare_query_scope.py` (seven `-T` cases) | not recorded | The [issue backlog](IRRD_ISSUE_BACKLOG.md) still says `-T` is absent. |
+| `-K` | not found | not found | not recorded | Key-fields output is missing. The query is rejected. |
+| `-V <agent>` | `ripe_modifiers`; allows a following `!` query | Local: smoke `whois_pipelines_commands_and_keeps_source_selection_per_connection` | not recorded | The value is discarded. |
+| `-r`, `-F` | `ripe_modifiers`; accepted and ignored | not found | not recorded | Add a case. |
+| `-B` | not found. It is not in the IRRd 4.5 manual | not found | not recorded | Rejected as an invalid query. |
+| Errors | `handle` | Local: smoke `imports_atomically_and_serves_persisted_objects` | not recorded | An unparsed RIPE query returns `% Invalid or unsupported query` with CRLF. IRRd returns `%% ERROR: <message>`. |
+
+## GraphQL
+
+The schema is built in `src/graphql.rs` `schema_builder` and served by
+`serve` at POST `/graphql` and `/graphql/`.
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| Schema types, fields and arguments | `schema_builder`, `src/graphql_filters.rs` `arguments`, `src/graphql_references.rs` `field` | Oracle: `oracle/compare_graphql_parity.py` against 4.5.6: 36 types, 513 fields and 40 arguments, none missing ([report](GRAPHQL_456.md)) | GraphQL listed; schema version not recorded | Rerun for each new IRRd release. |
+| `rpslObjects` | `objects` | Local: `src/graphql.rs` `queries_exact_keys_filters_and_typed_fields`; smoke `graphql_serves_filtered_registry_objects_over_http`. Oracle: `oracle/compare_graphql_parity.py` (71 paired queries), `oracle/compare_inverse_graphql.py` | not recorded | A bare source or class is refused as a broad scan. `recordLimit` defaults to 8 and stops at 128. |
+| Inverse filters (`mntBy`, `memberOf`, `mbrsByRef`, `adminC`, `techC`, `zoneC`, `members`, `mpMembers`, `person`, `role`, `origin`) | `INVERSE_FILTERS`, `Store::filtered_objects` | Local: `src/graphql.rs` `inverse_object_filters_combine_with_keys_classes_and_sources`. Oracle: `oracle/compare_inverse_graphql.py` | not recorded | Intersections stop at 4,096 candidates. |
+| IP, ASN and text filters, status filters | `src/graphql_filters.rs` `parse` | Local: `src/graphql_filters.rs` `resources_cover_addresses_irregular_ranges_and_nearest_ties`, `status_overrides_keep_other_pinned_policies_and_paging_in_force`. Oracle: `oracle/compare_graphql_parity.py` | not recorded | SQL wildcard and ASDOT text search are disabled. |
+| `databaseStatus` | `database_status` | Local: `src/graphql.rs` `database_status_reports_config_and_committed_mirror_state`. Oracle: `oracle/compare_graphql_parity.py`, `oracle/compare_source_aliases.py` | not recorded | Fields without a local equivalent return null. |
+| `asnPrefixes` | `asn_prefixes` | Local: `src/graphql.rs` `resolves_asn_prefixes_with_unsigned_asns_and_source_filters`. Oracle: `oracle/compare_query_scope.py` `graph` | not recorded | Finite output budget. |
+| `asSetPrefixes` | `as_set_prefixes` | Local: `src/graphql.rs` `expands_as_set_prefixes_with_exclusions_and_empty_results`. Oracle: `oracle/compare_query_scope.py`, `oracle/compare_large_queries.py` | not recorded | `sqlTrace` is accepted in the schema and refused by `graphql_filters::reject_trace`. |
+| `recursiveSetMembers` | `recursive_set_members` | Local: `src/graphql.rs` `recursive_set_members_supports_depth_and_excludes_with_input_limits`. Oracle: `oracle/compare_query_scope.py` | not recorded | `rootSource` as an input is a RIRRd extension. |
+| Relationship fields (`mntByObjs`, `adminCObjs`, `memberOfObjs`, …) | `src/graphql_references.rs` `field` | Local: `src/graphql_references.rs` `contact_union_sticky_links_and_weak_set_members_respect_visibility`. Oracle: `oracle/compare_graphql_parity.py` | not recorded | Descendants share 64 lookups and 256 rows per operation. |
+| `journal` field | `src/graphql_journal.rs` `field`, `request` | Local: `src/graphql_journal.rs` `journal_schema_history_order_and_credential_redaction_match_local_operations`. Oracle: `oracle/compare_graphql_parity.py` (permissions and two changes) | not recorded | Needs `graphql_journal_sources` and a direct loopback client. IRRd uses the NRTM access list. |
+| `updated` timestamp | `src/storage_object_times.rs` | Local: `src/graphql.rs` `updated_resolves_on_exact_aliases_filters_and_nested_contacts` | not recorded | The value is this registry's write time. It cannot match times held in the IRRd database being replaced. |
+| Limits and errors | `MAX_DEPTH` 8, `MAX_COMPLEXITY` 24, `MAX_HTTP_BYTES` 16 KiB, 8 concurrent requests | Local: `src/graphql.rs` `rejects_unbounded_queries_and_large_alias_sets`, `graph_query_failures_use_typed_codes_and_discard_all_alias_data` | not recorded | Queries that IRRd accepts can fail here. Rejection HTTP statuses differ; `oracle/compare_query_scope.py` records this. |
+| GraphiQL at GET `/graphql/` | not found. The bundled console is `src/dashboard.rs` `router` at `/ui/` | Local: `tools/testing/web.py` (console only) | Console listed | A GET explorer at the IRRd path is missing. |
+| Mutations and subscriptions | not found. IRRd has none either | Local: protocols `test_graphql_read_only_schema_rejects_mutation` | not recorded | None. |
+
+## NRTMv3
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| Client: scheduled stream | `src/mirror_worker.rs` `run`, `src/nrtm_client.rs` `fetch_staged`, `src/nrtm3.rs` | Local: smoke `scheduled_mirror_retries_a_bad_transcript_and_publishes_a_valid_update`; `src/mirror_worker.rs` `worker_retries_failed_batch_and_uses_the_committed_cursor`. Oracle: `oracle/check_nrtm3_filtered.py` (parser cases only) | 14 NRTMv3 journals on the public node | `nrtm3_sync.endpoint` is a socket address; host names are not accepted. No live interop run against an IRRd NRTMv3 server was found. |
+| Client: one-shot CLI | `src/main.rs` `SourceCommand::SyncNrtm3`, `ApplyNrtm3` | Local: smoke `nrtm3_commits_objects_and_serial_together_over_file_and_tcp`, `bounded_nrtm3_cli_rejects_a_peer_that_exceeds_the_requested_range` | not recorded | None known. |
+| Client: `object_class_filter` | `src/config.rs` `MirrorConfig`, `nrtm3::filtered` | Local: smoke `filtered_nrtm3_survives_restart_and_keeps_excluded_classes_out_of_public_queries`; protocols `test_filtered_ripe_extensions_sync_cli_rollback_and_restart` | not recorded | None known. |
+| Client: reload after a serial gap | Manual: `import snapshot --reconcile`, `src/snapshot_control.rs` `serve` | Local: `tests/snapshot_repair.rs`; `src/snapshot_control.rs` `six_snapshot_feeds_reconcile_over_private_socket_and_bad_digest_rolls_back` | Six scheduled snapshots on the public node, run by a scheduler outside this repository | Automatic reload from `import_source` with `import_timer`: not found in the daemon. |
+| Client: character sets | `nrtm3::Encoding` | Local: `src/nrtm3.rs` `explicit_latin1_decoding_preserves_text_and_strict_utf8_default` | not recorded | None known. |
+| Server: `-g SOURCE:3:a-b` and `LAST` | `src/whois.rs` `parse_journal_query`, `execute_inner` (`Nrtm3`) | Local: smoke `authoritative_nrtm3_publishes_changes_and_rejects_ranges_across_rebases`; `tests/compact_writable.rs` `nrtm3_rollback_keeps_indexes_cursor_and_journal_in_step`. Oracle: not found | not recorded | Protocol version 1: not found. No run with an IRRd client consuming this server was found. A reply holds at most 1,024 operations. |
+| Server: access list | `nrtm3_serve` in `src/config.rs`, `Client::permits_nrtm3` | Local: `src/whois.rs` `advertises_nrtm3_ranges_with_per_peer_acl_and_ripe_framing` | not recorded | Single addresses only. `nrtm_access_list_unfiltered`, serial range and age limits, response header and dummified output: not found. |
+| Journal for authoritative sources | `Store::nrtm3_journal`, local serials | Local: smoke `authoritative_nrtm3_publishes_changes_and_rejects_ranges_across_rebases` | not recorded | `keep_journal` as a per-source switch: not found. |
+
+## NRTMv4
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| Client: scheduled sync | `src/mirror_v4.rs` `run`, `src/nrtm4_apply.rs` `apply_remote`, `src/nrtm4_state.rs` `plan` | Local: `src/mirror_v4.rs` `scheduled_https_bootstraps_retries_rotates_and_resumes`. Oracle: `oracle/check_nrtm4.py` (IRRd 4.5.6 publisher to RIRRd client) | not recorded for the public node. Development node: live RIPE publication ([checklist](../PUBLIC_BETA_CHECKLIST.md)) | `file://` notification URLs: not found for the scheduler; local files use `source apply-nrtm4`. |
+| Client: signature, hash and session checks | `src/nrtm4.rs` `verify`, `src/nrtm4_state.rs` `validate` | Local: `src/nrtm4.rs` `rejects_wrong_keys_algorithms_headers_and_tampering`; `src/nrtm4_state.rs` `rejects_same_session_downgrades_and_reference_rewrites` | not recorded | The supported draft revision follows IRRd 4.5.6. Later IETF revisions are open in the feature matrix. |
+| Client: key rotation | `src/nrtm4_state.rs` | Local: `src/nrtm4_state.rs` `session_rollover_can_promote_only_a_previously_announced_key` | not recorded | None known. |
+| Client: CLI | `src/main.rs` `SourceCommand::SyncNrtm4`, `ApplyNrtm4`, `VerifyNrtm4` | Local: smoke `nrtm4_cli_verifies_signed_metadata_and_the_same_compressed_file_it_parses` | not recorded | None known. |
+| Publisher: signed snapshot, deltas and notification | `src/nrtm4_publish/mod.rs` `run` (`source publish-nrtm4`) | Local: `src/nrtm4_publish/tests.rs` (12 cases, including `process_exit_at_publication_boundaries_recovers_on_reopen`). Oracle: `oracle/check_nrtm4.py --rust-publisher` (IRRd 4.5.6 client consumes it) | not recorded | Offline command on a closed database. No daemon task, timer or HTTP route. The operator supplies scheduling and the HTTPS server. |
+| Publisher: key rotation and retention | `src/nrtm4_publish/writer.rs` `successor`, `src/nrtm4_publish/files.rs` `prune` | Local: `src/nrtm4_publish/tests.rs` `announced_signer_survives_refresh_and_untrusted_or_retired_signers_fail` | not recorded | None known. |
+| Suspension seen by NRTMv4 consumers | `src/storage_suspension.rs` | Oracle: `oracle/check_nrtm4.py --suspension`, `oracle/suspension_case.py` | not recorded | None known. |
+
+## Bulk exports
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| Per-source RPSL export | `src/main.rs` `ExportCommand::Snapshot`, `Store::export_source`, `Store::export_public_source` | Local: smoke `full_standard_class_profile_is_queryable_after_restart`; `tests/authoritative_allocations.rs` `export` | not recorded | Offline command. Output is plain text, not gzip. |
+| Public and unfiltered variants | `--public`, `--include-sensitive` | Local: `src/storage.rs` `public_export_borrows_large_records_and_redacts_sensitive_attributes`, `export_selects_only_the_named_source_and_separates_raw_objects` | not recorded | None known. |
+| `SOURCE.CURRENTSERIAL` file | not found. `--public` prints the serial as JSON | not found | not recorded | Serial companion file is missing. |
+| `export_timer` schedule | not found | not found | not recorded | Periodic export from the running daemon is missing. |
+| Import of an export into IRRd | not found | Oracle fixtures are loaded into both daemons, but a RIRRd export is not loaded into IRRd | not recorded | Add a round-trip case. |
+
+## Event stream
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| `/v1/event-stream/initial/` | not found | not found | not recorded | Not implemented. |
+| `/v1/event-stream/` WebSocket | not found | not found | not recorded | Not implemented. No WebSocket dependency in `Cargo.toml`. |
+| `server.http.event_stream_access_list` | not found | not found | not recorded | Not implemented. |
+
+## HTTP and management APIs
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| GET `/v1/whois/?q=` | `src/whois.rs` `http_router_with_aliases`, `http_query`, `unframe_http` | Local: `src/whois.rs` `http_whois_returns_unframed_results_without_mirror_privileges`. Oracle: `tools/differential_whois.py --http`, `oracle/compare_query_scope.py` | HTTP WHOIS listed | Returns 503 and 504 for capacity and deadline, which IRRd does not. The `sources` parameter is an extension. |
+| POST and DELETE `/v1/submit/` | `src/submission_http.rs` `router`, `submit`, `decode_http` | Local: smoke `authoritative_cli_checks_maintainers_and_rolls_back_a_mixed_batch`. Oracle: `oracle/compare_policy_set_auth.py`, `oracle/compare_allocation_auth.py` (HTTP outcomes) | Write endpoints are off the public listeners | A batch is atomic; IRRd decides per object. `error_messages` is the fixed text `submission rejected`. `info_messages`, `new_object_text` and `submitted_object_text` are empty. |
+| POST and DELETE `/v1/suspension/` | `src/submission_http.rs` `suspension`, `src/storage_suspension.rs` `change_suspension` | Local: `src/storage_suspension.rs` `multi_owner_order_restore_journal_and_repack`. Oracle: `oracle/suspension_case.py` | Off the public listeners | Compare the response body with IRRd. |
+| Status page `/v1/status/` | not found. Related: `/ui/meta.json` and `/ui/mirrors.json` in `src/dashboard.rs` | Local: smoke `bundled_dashboard_serves_local_assets_metadata_and_uses_the_private_api` | Console listed | The IRRd text status page and `status_access_list` are missing. |
+| Prometheus `/metrics/` | `src/operations.rs` `router` serves `/metrics`, `/healthz`, `/readyz` | Local: protocols `test_local_probes_and_prometheus`, `test_readiness_tracks_committed_visible_sources` | not recorded | Metric names start with `rirrd_`. IRRd dashboards need new queries. The path has no trailing slash. |
+| Object browse `/v1/irr/objects` | `src/irr_api.rs` `router` (RIRRd extension) | Local: protocols `test_key_pagination_has_no_duplicate_or_missing_keys` | not recorded | No IRRd equivalent. |
+| Web UI accounts | `src/account_portal.rs` `serve_portal` (private listener) | Local: `tests/authoritative/accounts.rs`; `tools/check_account_portal.py` in the router workflow | Off the public listeners | IRRd logins, sessions and WebAuthn are not imported. See [account portal](ACCOUNT_PORTAL.md). |
+
+## Configuration migration and reload
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| Native TOML with unknown-key rejection | `src/config.rs` `Config::load`, `validate` (`deny_unknown_fields`) | Local: protocols `test_invalid_config_does_not_create_database`; smoke `unconfigured_validator_and_legacy_settings_fail_without_creating_a_database` | not recorded | None. |
+| Read or convert `irrd.yaml` | not found | not found | not recorded | No converter and no report of unsupported IRRd settings. |
+| Reload on SIGHUP | not found. `src/main.rs` `shutdown_signal` handles SIGTERM and interrupt only | not found | not recorded | Every configuration change needs a restart. The RPKI export reloads on its own timer. |
+| `server.whois.access_list` | not found | not found | not recorded | Only connection limits exist (`max_connections`, `max_connections_per_ip`). |
+| `source_aliases` | `src/query_sources.rs` `expand` | Local: `src/query_sources.rs` `aliases_preserve_priority_deduplicate_and_cannot_cross_interface_scope`. Oracle: `oracle/compare_source_aliases.py` | not recorded | None known. |
+| `readonly_standby` | not found | not found | not recorded | Not applicable to the embedded database. Use backup and restore. |
+| `auth.set_creation` options | Fixed rules in `src/authoritative_validation.rs` `set_creation_asn` | Local: `validates_set_schemas_and_extracts_creation_parent`. Oracle: `oracle/compare_policy_set_auth.py` | not recorded | `prefix_required` and `autnum_authentication` cannot be configured. |
+| Logging options | JSON `tracing` output to standard error in `src/main.rs` | not found | not recorded | `log.logfile_path` and `log.level` settings: not found in `src/config.rs`. |
+
+## Authoritative features
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| 19 object classes with strict validation | `src/authoritative_validation.rs` `validate` | Local: 17 unit tests in that file; smoke `authoritative_policy_sets_and_routers_preserve_authorization_and_atomicity`; `tests/authoritative_allocations.rs`. Oracle: `oracle/check_policy_set_schema.py`, `check_allocation_schema.py`, `check_delegation_schema.py`, `check_organisation_schema.py` | Off the public node | `authoritative_non_strict_mode_dangerous` and `authoritative_retain_last_modified`: not found. |
+| `mnt-by`, parent and route creation checks | `src/authoritative.rs` `authorize`; `allocation_parent` and `route_parent` in `src/storage.rs` | Local: smoke `authoritative_cli_checks_maintainers_and_rolls_back_a_mixed_batch`. Oracle: `oracle/compare_policy_set_auth.py` (71 outcomes), `oracle/compare_allocation_auth.py` | Off the public node | `auth.authenticate_parents_route_creation` cannot be switched off. |
+| `BCRYPT-PW` | `src/maintainer_auth.rs` `authenticates`, `validate_new` | Local: `validates_and_verifies_supported_bcrypt_variants`. Oracle: `oracle/compare_policy_set_auth.py` | Off the public node | None known. |
+| `MD5-PW` | `src/legacy_md5.rs` `verify`; `legacy_md5_sources` | Local: smoke `legacy_md5_auth_is_source_opt_in_and_can_rotate_to_bcrypt` | Off the public node | Verification only, per source. New MD5 hashes are refused. |
+| `CRYPT-PW` | not found. New values are rejected by `validate` | Local: `src/authoritative_validation.rs` `rejects_unsupported_auth_without_echoing_the_value` | Off the public node | Maintainers that hold only `CRYPT-PW` cannot authenticate after migration. |
+| `PGPKEY-` and `key-cert` | `src/signed_update.rs` `verify`, `authorizes`; `src/authoritative_validation/key_cert.rs` `prepare` | Local: `tests/authoritative/signed_cli.rs`, `tests/authoritative/key_lifecycle.rs`. Oracle: `oracle/check_signed_cli.py`, `oracle/check_key_cert.py` | Off the public node | A signature is honoured only through an operator-configured delegation, not from `auth: PGPKEY-` on the maintainer alone. `auth.gnupg_keyring` import: not found. |
+| Override | `src/submission_operator.rs` `authenticate` | Local: `src/submission_operator_tests.rs` (four cases) | Off the public node | Direct loopback only. Web override accounts: not found. |
+| API keys | `src/accounts.rs` `authorizes`; `api_keys` in `src/submission_http.rs` | Local: `tests/authoritative/accounts.rs`. Oracle: `oracle/check_account_tokens.py` | Off the public node | IRRd keys are not imported. New tokens are issued after re-enrolment. |
+| Protected names and references | `src/storage_suspension.rs` `check_name`; reference checks in `src/storage.rs` | Local: smoke `authoritative_references_reject_name_takeover_and_allow_atomic_deletion` | Off the public node | None known. |
+| Suspension | `src/storage_suspension.rs` `change_suspension` | Local: five tests in that file. Oracle: `oracle/suspension_case.py` | Off the public node | Enabled for the server by `--suspension-hash-file`. A per-source `suspension_enabled` key: not found. |
+| Scope filter | `src/scope.rs` `compile`; `query_scope`, `authoritative_scope` | Local: `src/scope.rs` (four cases). Oracle: `oracle/check_projection.py` | not recorded | Status transitions enter a journal only in the offline projection (`src/storage_projection.rs` `project`). |
+| Route object preference | `src/storage_policy.rs` `preferred`; `route_object_preference` | Local: `overlapping_preferences_use_pinned_global_sources_and_scope_is_independent`. Oracle: `oracle/check_projection.py`, `oracle/run_graphql_parity.py` | not recorded | Evaluated at query time. `route_object_preference.update_timer`: not applicable. |
+| RPKI-aware mode | `src/rpki.rs`, `src/rov_filter.rs`; `rpki`, `rpki_rov_filter`, `authoritative_rpki_sources` | Local: smoke `rov_filter_is_connection_scoped_for_diagnostics_and_reloads_without_irr_writes`, `authoritative_rpki_rejects_invalid_batches_but_never_blocks_withdrawal`; protocols `test_rpki_offline_and_atomic_reload`. Oracle: `oracle/check_projection.py` | Origin validation runs on the public node. Invalid routes stay visible in WHOIS and GraphQL | Report-only by default. Pseudo-source `RPKI` objects exist only in the offline projection. `rpki.notify_invalid_enabled`: not found. |
+| Notifications | `src/storage_mail.rs`, `src/delivery.rs` `run` (`mail-deliver`), `notice_addresses` in `src/authoritative_validation.rs` | Local: `tests/authoritative/mail_intake.rs`, `src/delivery/tests.rs`. Oracle: `oracle/check_mail_intake.py`. Workflow: `tools/authority-integration/run.sh` with Exim | Off the public node | Delivery needs a trusted local MTA. Report text differs from IRRd. `email.*` settings: not found. |
+| E-mail submission | `src/mail_intake.rs` `serve` (Maildir), `src/offline_mail.rs` `parse` (`mail-update`) | Local: `tests/authoritative/mail_intake.rs`, `offline_mail.rs`, `inline_mail.rs` | Off the public node | No `irrd_submit_email` pipe. The reply format differs. |
+
+## Authoritative migration testing
+
+| Item | Implemented | Tested | Deployed | Remaining |
+| --- | --- | --- | --- | --- |
+| Restore an IRRd export as an authoritative source | `src/main.rs` `import snapshot --authoritative-restore`; `Store::replace_authoritative_source` | Local: `tests/compact_writable.rs` `authoritative_restore_authentication_audit_and_rebase_survive_reopen`. Oracle: `oracle/make_auth_fixture.py` loads one fixture into both daemons | not recorded | Only synthetic fixtures. No run with a production-size IRRd export was found. |
+| Keep the published serial across the move | `--serial-floor` | Local: smoke `authoritative_nrtm3_publishes_changes_and_rejects_ranges_across_rebases` | not recorded | The IRRd journal itself is not imported. Downstream NRTMv3 mirrors must reload. |
+| Permission inventory from the IRRd database | `tools/account_migration.py` | Local: `tools/testing/test_account_migration.py`. Oracle: `oracle/check_account_migration.py` | not recorded | Read-only report. Users, sessions and API keys are re-enrolled by hand. |
+| Side-by-side answers before cutover | `tools/differential_whois.py`, `oracle/compare_*.py` | Run in the oracle workflow on synthetic data | not recorded | No tool compares a live IRRd with a live RIRRd on the operator's own data set. |
+| Rollback | `src/backup.rs` `create`, `restore`; [writer migration](WRITER_MIGRATION.md) | Local: protocols `test_backup_restore_and_checksum_rejection`; package rollback in `deploy/packages/rehearsal/guest.sh` | not recorded | Writes accepted after cutover are replayed by hand. |
+| End-to-end rehearsal | [Authority qualification](AUTHORITY_QUALIFICATION.md) describes a development run with synthetic users | not found as an automated test | Development node only | No automated case moves a populated IRRd, with PostgreSQL state, maintainers and mirrors, to RIRRd and back. |
+
+## Ten most valuable remaining gaps
+
+Sizes are rough: S is under 300 changed lines, M is 300 to 1,000 and L is
+more. Each item needs matching oracle cases.
+
+| # | Gap | Why it matters | Size | Files |
+| --- | --- | --- | --- | --- |
+| 1 | WHOIS object queries stop at 16 objects | `!o`, `!r,M`, `-i` and free-text queries fail for ordinary maintainers and aggregates | M | `src/whois.rs`, `src/storage_queries.rs`, `tests/smoke.rs`, `tools/oracle/compare_query_scope.py` |
+| 2 | `!J`, the `/v1/status/` page and access lists | Monitoring and mirror operators read these to check health and to restrict clients | M | `src/whois.rs`, `src/operations.rs`, `src/config.rs`, `src/graphql.rs` (reuse `database_status`), `tools/differential_whois.py` |
+| 3 | Scheduled exports with gzip and `CURRENTSERIAL`, and NRTMv4 publication from the running daemon | Downstream mirrors bootstrap from these files. Today both need a stopped or copied database and an outside scheduler | L | `src/main.rs`, `src/storage.rs`, `src/nrtm4_publish/mod.rs`, `src/config.rs`, new export worker |
+| 4 | `irrd.yaml` conversion and SIGHUP reload | Operators cannot carry settings over or change sources without a restart | M to L | `src/config.rs`, `src/main.rs`, new converter under `tools/`, `docs/RUNBOOK.md` |
+| 5 | NRTMv3 client parity: host names, automatic full reload, in-daemon snapshot timer | A mirror configuration cannot be translated one to one, and gap recovery is manual | M to L | `src/config.rs`, `src/mirror_worker.rs`, `src/source_fetch.rs`, `src/snapshot_control.rs` |
+| 6 | Submission reports and per-object outcomes | Clients and scripts parse IRRd's per-object messages and expect partial success | M | `src/submission_http.rs`, `src/authoritative.rs`, `src/storage_mail.rs`, `tools/oracle/compare_policy_set_auth.py` |
+| 7 | Authentication carried by existing maintainers: `CRYPT-PW`, `auth: PGPKEY-` without delegation, existing API keys | Without these, every maintainer must act before cutover | L | `src/maintainer_auth.rs`, `src/signed_update.rs`, `src/authoritative.rs`, `src/accounts/admin.rs` |
+| 8 | RIPE-style gaps: `-K`, `-t`, name and `as-block` free text, TCP framing of free-text replies and errors | Standard `whois` clients send these forms | S to M | `src/whois.rs`, `src/rpsl.rs`, `src/authoritative_validation.rs` (templates), `tools/differential_whois.py` |
+| 9 | Event stream endpoints | Consumers of `/v1/event-stream/` have no replacement | L | new module, `src/graphql.rs` (router), `src/storage.rs` (global change order), `Cargo.toml` |
+| 10 | Automated end-to-end authoritative migration rehearsal on a populated IRRd | The individual steps are tested; the whole move and rollback are not | M | `tools/oracle/` (new case), `tools/account_migration.py`, `.github/workflows/upstream-oracle.yml`, [writer migration](WRITER_MIGRATION.md) |
