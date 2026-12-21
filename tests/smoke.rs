@@ -686,9 +686,16 @@ max_snapshot_bytes = 4096
     let (_server, address) = Server::start(&config);
     assert_eq!(
         whois(address, b"as64496\r\n"),
-        "aut-num: AS64496\r\ndescr: Original object\r\nsource: TEST\r\n\r\n"
+        "aut-num: AS64496\ndescr: Original object\nsource: TEST\n\n\n"
     );
-    assert_eq!(whois(address, b"AS64497\r\n"), "% No entries found\r\n");
+    assert_eq!(
+        whois(address, b"AS64497\r\n"),
+        "%  No entries found for the selected source(s).\n\n\n"
+    );
+    assert_eq!(
+        whois(address, b"!!\n!a\n!a6\n!g\n!q\n"),
+        "F Missing required set name for A query\nF Missing required set name for A query\nF Missing parameter for g query\n"
+    );
     let body = "aut-num: AS64496\ndescr: Original object\nsource: TEST\n";
     assert_eq!(
         whois(address, b"!maut-num,AS64496\n"),
@@ -716,11 +723,11 @@ max_snapshot_bytes = 4096
     }
     assert_eq!(
         whois(address, b"TEST-MNT\r\n"),
-        "mntner: TEST-MNT\r\nsource: TEST\r\n\r\n"
+        "mntner: TEST-MNT\nsource: TEST\n\n\n"
     );
     assert_eq!(
         whois(address, b"-i auth AS64496\r\n"),
-        "% Invalid or unsupported query\r\n"
+        "%% ERROR: Invalid or unsupported query\n\n\n"
     );
     assert_eq!(
         whois(address, b"-i origin as64496\r\n"),
@@ -784,7 +791,7 @@ max_snapshot_bytes = 4096
             b"!!\n!s-lc\n!sother,test\n!sMISSING\n!s-lc\n!maut-num,AS64496\n!Q\n"
         ),
         format!(
-            "A11\nTEST,OTHER\nC\nC\nF Invalid source selection\nA11\nOTHER,TEST\nC\nA{}\n{other}C\n",
+            "A11\nTEST,OTHER\nC\nC\nF One or more selected sources are unavailable.\nA11\nOTHER,TEST\nC\nA{}\n{other}C\n",
             other.len()
         )
     );
@@ -3818,4 +3825,57 @@ rpki_rov_filter = true
         publish(64496);
         wait(&|| get(browse).contains("192.0.2.0/24AS64496"));
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn whois_listener_survives_file_descriptor_exhaustion() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    fs::write(&config, "database = \"test.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nmax_connections = 4\nio_timeout_seconds = 2\nmax_snapshot_bytes = 4096\n").unwrap();
+    let snapshot = workspace.path().join("snapshot.rpsl");
+    fs::write(&snapshot, "aut-num: AS64496\nsource: TEST\n").unwrap();
+    successful(
+        cli(&config)
+            .args(["import", "snapshot", "--source", "TEST", "--file"])
+            .arg(snapshot)
+            .output()
+            .unwrap(),
+    );
+    let (mut server, address) = Server::start(&config);
+    let pid = server.child.id();
+    let set_soft_limit = |soft| {
+        let mut old = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both pointers reference initialized limits for our own child.
+        unsafe {
+            let pid = pid as libc::pid_t;
+            assert_eq!(
+                libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &mut old),
+                0
+            );
+            let new = libc::rlimit {
+                rlim_cur: soft,
+                ..old
+            };
+            assert_eq!(
+                libc::prlimit(pid, libc::RLIMIT_NOFILE, &new, std::ptr::null_mut()),
+                0
+            );
+        }
+        old.rlim_cur
+    };
+    // Descriptors below the lowered limit stay usable, but none is free.
+    let previous = set_soft_limit(3);
+    let mut waiting = TcpStream::connect_timeout(&address, IO_DEADLINE).unwrap();
+    waiting.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+    waiting.write_all(b"!v\n").unwrap();
+    thread::sleep(Duration::from_millis(700));
+    assert!(server.child.try_wait().unwrap().is_none());
+    set_soft_limit(previous);
+    let mut reply = String::new();
+    waiting.read_to_string(&mut reply).unwrap();
+    assert!(reply.contains("rust-irrd"), "{reply}");
 }

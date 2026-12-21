@@ -4,7 +4,7 @@ use std::{
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr},
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -15,17 +15,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 use crate::{
-    config::Config,
+    config::{Config, WhoisConfig},
     query_sources::{self, SourceAliases},
     storage::{PrefixMatch, Store},
 };
@@ -33,8 +33,14 @@ use crate::{
 const MAX_QUERY_BYTES: u64 = 512;
 const MAX_ENCODED_HTTP_QUERY_BYTES: usize = MAX_QUERY_BYTES as usize * 3 + 32;
 const MAX_HTTP_LOOKUPS: usize = 8;
-const MAX_RESULTS: usize = 16;
-const MAX_SESSION_QUERIES: usize = 1024;
+/// Let a worker that notices its own deadline answer before the waiter gives up.
+const DEADLINE_GRACE: Duration = Duration::from_millis(250);
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
+const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
+const QUERY_TIMED_OUT: &str = "Query timed out";
+const NO_ENTRIES: &str = "%  No entries found for the selected source(s).\n\n\n";
 const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -48,6 +54,35 @@ struct Access {
     aliases: SourceAliases,
     defaults: Arc<[String]>,
     nrtm3: HashMap<String, HashSet<IpAddr>>,
+    settings: Settings,
+}
+
+/// Configuration shared by the TCP and HTTP query paths.
+#[derive(Clone, Default)]
+pub struct Settings {
+    limits: WhoisConfig,
+    authoritative: Arc<HashSet<String>>,
+    class_filters: Arc<HashMap<String, Vec<String>>>,
+}
+
+impl Settings {
+    pub fn new(config: &Config) -> Self {
+        let class_filters = config
+            .nrtm3_sync
+            .iter()
+            .filter(|(_, mirror)| !mirror.object_class_filter.is_empty())
+            .map(|(source, mirror)| {
+                let mut classes: Vec<_> = mirror.object_class_filter.iter().cloned().collect();
+                classes.sort_unstable();
+                (source.clone(), classes)
+            })
+            .collect::<HashMap<_, _>>();
+        Self {
+            limits: config.whois,
+            authoritative: Arc::new(config.authoritative_sources.clone()),
+            class_filters: Arc::new(class_filters),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -95,11 +130,18 @@ fn admit(
     })
 }
 
+/// RIPE flags that shape one reply. A new line starts without any.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LineFlags {
+    classes: Vec<String>,
+    key_fields: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Query {
     Text {
         value: String,
-        classes: Vec<String>,
+        flags: LineFlags,
     },
     Object {
         class: String,
@@ -114,13 +156,13 @@ enum Query {
         prefix: String,
         origins_only: bool,
         mode: PrefixMatch,
-        classes: Vec<String>,
+        flags: LineFlags,
         irrd: bool,
     },
     Inverse {
         field: &'static str,
         value: String,
-        classes: Vec<String>,
+        flags: LineFlags,
         irrd: bool,
     },
     Set {
@@ -138,13 +180,17 @@ enum Query {
     },
     Nrtm3Sources,
     SerialRange(Option<Vec<String>>),
+    Status(Option<Vec<String>>),
+    Template(String),
     Version,
 }
 
 impl Query {
     fn uses_irrd_framing(&self) -> bool {
         match self {
-            Self::Text { .. } | Self::Nrtm3 { .. } | Self::Nrtm3Sources => false,
+            Self::Text { .. } | Self::Nrtm3 { .. } | Self::Nrtm3Sources | Self::Template(_) => {
+                false
+            }
             Self::Route { irrd, .. } | Self::Inverse { irrd, .. } => *irrd,
             _ => true,
         }
@@ -169,13 +215,20 @@ struct HttpParameters {
 /// privileges belong only to the separate TCP listener and its peer ACL.
 #[cfg(test)]
 pub fn http_router(store: Arc<Store>, sources: Vec<String>, deadline: Duration) -> Router {
-    http_router_with_aliases(store, sources, SourceAliases::new(), deadline)
+    http_router_with_aliases(
+        store,
+        sources,
+        SourceAliases::new(),
+        Default::default(),
+        deadline,
+    )
 }
 
 pub fn http_router_with_aliases(
     store: Arc<Store>,
     sources: Vec<String>,
     aliases: SourceAliases,
+    settings: Settings,
     deadline: Duration,
 ) -> Router {
     let aliases = query_sources::visible(&sources, &aliases);
@@ -187,6 +240,7 @@ pub fn http_router_with_aliases(
                 aliases,
                 defaults,
                 nrtm3: HashMap::new(),
+                settings,
             }),
             include_invalid: false,
             include_scope: false,
@@ -257,6 +311,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
                 aliases,
                 defaults: selected.into(),
                 nrtm3: HashMap::new(),
+                settings: state.client.access.settings.clone(),
             }),
             include_invalid: false,
             include_scope: false,
@@ -269,7 +324,10 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
     let Ok(permit) = state.slots.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let control = crate::storage::QueryControl::new(state.deadline);
+    let control = crate::storage::QueryControl::with_objects(
+        state.deadline,
+        client.access.settings.limits.object_limits(),
+    );
     let _cancel = control.cancel_on_drop();
     let response_control = control.clone();
     let worker = with_query_view(state.store, false, move |store| {
@@ -288,11 +346,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
         }
         Ok(Ok(Err(error))) => {
             tracing::error!(%error, "HTTP WHOIS lookup failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "An internal error occurred while processing this query.",
-            )
-                .into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR).into_response()
         }
         Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
@@ -303,7 +357,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     let configured = &client.access.sources;
     let mut sources = client.access.defaults.clone();
     let mut persistent = false;
-    let mut classes = Vec::new();
+    let mut flags = LineFlags::default();
     let invalid = || {
         (
             StatusCode::BAD_REQUEST,
@@ -317,12 +371,13 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
         &client.access.aliases,
         &mut sources,
         &mut persistent,
-        &mut classes,
+        &mut flags,
     ) else {
         return Ok(invalid());
     };
     if let Some(command) = session_command(prepared) {
         return Ok(match command {
+            SessionCommand::MissingParameter(message) => (StatusCode::BAD_REQUEST, message),
             SessionCommand::ListSources => (StatusCode::OK, sources.join(",")),
             SessionCommand::Persistent
             | SessionCommand::ListExclusions
@@ -341,7 +396,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     if prepared.is_empty() && query.starts_with('-') {
         return Ok(no_content());
     }
-    let Some(query) = parse_query_text(prepared, classes) else {
+    let Some(query) = parse_query_text(prepared, flags) else {
         return Ok(invalid());
     };
     if matches!(&query, Query::Nrtm3 { .. }) {
@@ -408,29 +463,24 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
             error.trim_end_matches('\n').to_owned(),
         ));
     }
-    if response.ends_with("\n\n\n")
-        && response != "%  No entries found for the selected source(s).\n\n\n"
-    {
-        response.truncate(response.len() - 3);
-        return Ok((StatusCode::OK, response));
+    if response == NO_ENTRIES {
+        return Ok((StatusCode::NO_CONTENT, String::new()));
     }
-    match response.as_str() {
-        "% No entries found\r\n" | "%  No entries found for the selected source(s).\n\n\n" => {
-            Ok((StatusCode::NO_CONTENT, String::new()))
-        }
-        "% Too many results\r\n" => Ok((StatusCode::BAD_REQUEST, "Too many results".into())),
-        response => {
-            let body = if let Some(body) = response.strip_suffix("\n\n\n") {
-                body.to_owned()
-            } else {
-                response
-                    .strip_suffix("\r\n\r\n")
-                    .context("invalid internal WHOIS response terminator")?
-                    .replace("\r\n", "\n")
-            };
-            Ok((StatusCode::OK, body))
-        }
-    }
+    ensure!(
+        response.ends_with("\n\n\n"),
+        "invalid internal WHOIS response terminator"
+    );
+    response.truncate(response.len() - 3);
+    Ok((StatusCode::OK, response))
+}
+
+/// These errors end one incoming connection and leave the listener healthy.
+fn lost_connection(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+    matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted
+    )
 }
 
 pub async fn serve(
@@ -448,8 +498,10 @@ pub async fn serve(
         aliases: config.source_aliases.clone(),
         defaults: query_sources::available(&config.sources, &config.source_aliases).into(),
         nrtm3: config.nrtm3_serve.clone(),
+        settings: Settings::new(config),
     });
 
+    let mut warned: Option<Instant> = None;
     tracing::info!(address = %listener.local_addr()?, "WHOIS listening");
     loop {
         tokio::select! {
@@ -461,7 +513,22 @@ pub async fn serve(
                 }
             }
             accepted = listener.accept() => {
-                let (socket, address) = accepted?;
+                let (socket, address) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) if lost_connection(&error) => continue,
+                    // Descriptor or memory shortages pass once clients leave.
+                    // Returning here would stop every service in the daemon.
+                    Err(error) => {
+                        if warned.is_none_or(|last| last.elapsed() >= ACCEPT_WARNING_INTERVAL) {
+                            tracing::warn!(%error, "WHOIS accept failed; retrying");
+                            warned = Some(Instant::now());
+                        }
+                        tokio::select! {
+                            _ = stopped.changed() => break,
+                            _ = sleep(ACCEPT_BACKOFF) => continue,
+                        }
+                    }
+                };
                 let ip = address.ip().to_canonical();
                 let peer_limit = config.max_connections_per_ip
                     .filter(|_| !config.connection_limit_exempt_ips.contains(&ip));
@@ -493,6 +560,7 @@ async fn handle(
         return;
     }
     let access = &client.access;
+    let limits = access.settings.limits;
     let (read, mut write) = socket.into_split();
     let mut input = BufReader::new(read);
     let mut selected = access.defaults.clone();
@@ -500,11 +568,14 @@ async fn handle(
     let mut physical_sources = access.sources.clone();
     let mut excluded: Arc<[String]> = Arc::new([]);
     let mut persistent = false;
-    let mut classes = Vec::new();
-    let mut idle = deadline;
+    let mut idle = Duration::from_secs(limits.idle_timeout_seconds);
+    let max_idle = Duration::from_secs(limits.max_idle_timeout_seconds);
+    let min_rate = limits.min_write_bytes_per_second;
+    let mut remaining = limits.max_session_queries;
     let mut line = Vec::new();
-    for _ in 0..MAX_SESSION_QUERIES {
+    loop {
         line.clear();
+        let mut flags = LineFlags::default();
         let mut bounded = (&mut input).take(MAX_QUERY_BYTES + 1);
         let read = tokio::select! {
             biased;
@@ -514,6 +585,22 @@ async fn handle(
         if !matches!(read, Ok(Ok(n)) if n > 0) {
             return;
         }
+        if remaining == 0 {
+            let error = error_frame(
+                line.trim_ascii_start().starts_with(b"!"),
+                "Session query limit reached; reconnect to continue",
+            );
+            write_response(
+                &mut write,
+                error.as_bytes(),
+                deadline,
+                min_rate,
+                &mut stopped,
+            )
+            .await;
+            return;
+        }
+        remaining -= 1;
         let text = query_line(&line);
         let prepared = text.and_then(|query| {
             ripe_modifiers(
@@ -522,12 +609,13 @@ async fn handle(
                 &access.aliases,
                 &mut selected,
                 &mut persistent,
-                &mut classes,
+                &mut flags,
             )
         });
         let mut response_control = None;
         let response = match prepared.and_then(session_command) {
             Some(SessionCommand::Quit) => return,
+            Some(SessionCommand::MissingParameter(message)) => error_frame(true, &message),
             Some(SessionCommand::IncludeScope) => {
                 client.include_scope = true;
                 "C\n".to_owned()
@@ -556,10 +644,9 @@ async fn handle(
             Some(SessionCommand::Identify | SessionCommand::Noop) => "C\n".to_owned(),
             Some(SessionCommand::Timeout(value)) => match parse_timeout(value) {
                 Some(requested) => {
-                    idle = requested.min(deadline);
+                    idle = requested.min(max_idle);
                     "C\n".to_owned()
                 }
-                None if value.is_empty() => "F Missing parameter for t query\n".to_owned(),
                 None => format!("F Invalid value for timeout: {value}\n"),
             },
             Some(SessionCommand::SelectSources(requested)) => {
@@ -568,14 +655,13 @@ async fn handle(
                         selected = requested.into();
                         "C\n".to_owned()
                     }
-                    None => "F Invalid source selection\n".to_owned(),
+                    None => error_frame(true, "One or more selected sources are unavailable."),
                 }
             }
             None => {
                 if prepared == Some("") && text.is_some_and(|query| query.starts_with('-')) {
-                    "%  No entries found for the selected source(s).\n\n\n".to_owned()
-                } else if let Some(query) =
-                    prepared.and_then(|line| parse_query_text(line, std::mem::take(&mut classes)))
+                    NO_ENTRIES.to_owned()
+                } else if let Some(query) = prepared.and_then(|line| parse_query_text(line, flags))
                 {
                     if matches!(&query, Query::Nrtm3 { source, .. }
                         if !client.permits_nrtm3(source))
@@ -591,7 +677,7 @@ async fn handle(
                             physical_sources = sources.into();
                             expanded_selection = selected.clone();
                         }
-                        let Some((response, returned_permit, control)) = lookup(
+                        match lookup(
                             query,
                             store.clone(),
                             physical_sources.clone(),
@@ -601,33 +687,79 @@ async fn handle(
                             permit,
                         )
                         .await
-                        else {
-                            return;
-                        };
-                        permit = returned_permit;
-                        response_control = Some(control);
-                        response
+                        {
+                            Ok((response, returned_permit, control)) => {
+                                permit = returned_permit;
+                                response_control = Some(control);
+                                response
+                            }
+                            // The worker kept the permit, so the session ends.
+                            Err(error) => {
+                                write_response(
+                                    &mut write,
+                                    error.as_bytes(),
+                                    deadline,
+                                    min_rate,
+                                    &mut stopped,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
                     }
                 } else {
-                    if prepared.is_some_and(|query| query.starts_with('!'))
-                        || line.trim_ascii_start().starts_with(b"!")
-                    {
-                        "F Invalid or unsupported query\n".to_owned()
-                    } else {
-                        "% Invalid or unsupported query\r\n".to_owned()
-                    }
+                    let irrd = prepared.is_some_and(|query| query.starts_with('!'))
+                        || line.trim_ascii_start().starts_with(b"!");
+                    error_frame(irrd, "Invalid or unsupported query")
                 }
             }
         };
-        if !matches!(
-            timeout(deadline, write.write_all(response.as_bytes())).await,
-            Ok(Ok(()))
-        ) || !persistent
+        if !write_response(
+            &mut write,
+            response.as_bytes(),
+            deadline,
+            min_rate,
+            &mut stopped,
+        )
+        .await
+            || !persistent
             || line.len() as u64 > MAX_QUERY_BYTES
         {
             return;
         }
         drop(response_control);
+    }
+}
+
+/// Bound each chunk by the stall timeout and the whole reply by a minimum rate.
+/// The rate matters because a slow reply can hold the large-query lease.
+/// Returns false when the session must end.
+async fn write_response(
+    output: &mut (impl AsyncWrite + Unpin),
+    response: &[u8],
+    stall: Duration,
+    min_rate: u32,
+    stopped: &mut watch::Receiver<bool>,
+) -> bool {
+    let write = async {
+        for chunk in response.chunks(WRITE_CHUNK_BYTES) {
+            if !matches!(timeout(stall, output.write_all(chunk)).await, Ok(Ok(()))) {
+                return false;
+            }
+        }
+        true
+    };
+    let ceiling = stall + Duration::from_secs_f64(response.len() as f64 / f64::from(min_rate));
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        complete = &mut write => complete,
+        _ = sleep(ceiling) => false,
+        _ = stopped.changed() => {
+            // Shutdown waits one stall interval, not for the whole ceiling.
+            let _ = timeout(stall, write).await;
+            false
+        }
     }
 }
 
@@ -644,9 +776,22 @@ enum SessionCommand<'a> {
     Timeout(&'a str),
     Identify,
     Noop,
+    MissingParameter(String),
 }
 
 fn session_command(command: &str) -> Option<SessionCommand<'_>> {
+    // bgpq4 compares the bare !a reply with this exact text to decide whether
+    // the server can expand sets. IRRd words the other commands differently.
+    let missing = match command.as_bytes() {
+        b"!a" | b"!a4" | b"!a6" => Some("Missing required set name for A query".to_owned()),
+        [b'!', name] if b"tg6ijmnors".contains(name) => {
+            Some(format!("Missing parameter for {} query", char::from(*name)))
+        }
+        _ => None,
+    };
+    if let Some(message) = missing {
+        return Some(SessionCommand::MissingParameter(message));
+    }
     match command {
         "!!" => Some(SessionCommand::Persistent),
         "!fno-rpki-filter" | "!fno-rpki-mode-filter" => Some(SessionCommand::IncludeInvalid),
@@ -654,6 +799,7 @@ fn session_command(command: &str) -> Option<SessionCommand<'_>> {
         "!fno-route-preference-filter" => Some(SessionCommand::IncludeSuppressed),
         "!q" | "!Q" => Some(SessionCommand::Quit),
         "!s-lc" => Some(SessionCommand::ListSources),
+        // IRRd accepts this for old IRRToolSet clients and keeps the selection.
         "!s-*" => Some(SessionCommand::Noop),
         "!e-lc" => Some(SessionCommand::ListExclusions),
         _ if command.starts_with("!e") => command.strip_prefix("!e").map(SessionCommand::Exclude),
@@ -678,13 +824,12 @@ fn ripe_modifiers<'a>(
     aliases: &SourceAliases,
     selected: &mut Arc<[String]>,
     persistent: &mut bool,
-    classes: &mut Vec<String>,
+    flags: &mut LineFlags,
 ) -> Option<&'a str> {
     if !query.starts_with('-') {
         return Some(query);
     }
     let mut next_sources = None;
-    let mut next_classes = None;
     let mut keep_alive = false;
     let mut ripe_only = false;
     loop {
@@ -709,7 +854,7 @@ fn ripe_modifiers<'a>(
                         filter.push(name);
                     }
                 }
-                next_classes = Some(filter);
+                flags.classes = filter;
                 query = rest;
             }
             "-a" => {
@@ -718,6 +863,10 @@ fn ripe_modifiers<'a>(
             }
             "-k" => {
                 keep_alive = true;
+                query = argument;
+            }
+            "-K" => {
+                flags.key_fields = true;
                 query = argument;
             }
             "-F" | "-r" => query = argument,
@@ -738,9 +887,6 @@ fn ripe_modifiers<'a>(
     }
     if let Some(next_sources) = next_sources {
         *selected = next_sources;
-    }
-    if let Some(next_classes) = next_classes {
-        *classes = next_classes;
     }
     *persistent |= keep_alive;
     Some(query)
@@ -806,6 +952,8 @@ async fn with_selected_view<T: Send + 'static>(
     .await?
 }
 
+/// An error carries the final reply for a session whose worker still owns the
+/// connection permit; the caller closes the connection after sending it.
 async fn lookup(
     query: Query,
     store: Arc<Store>,
@@ -814,25 +962,29 @@ async fn lookup(
     client: Client,
     deadline: Duration,
     permit: ConnectionPermit,
-) -> Option<(String, ConnectionPermit, crate::storage::QueryControl)> {
+) -> Result<(String, ConnectionPermit, crate::storage::QueryControl), String> {
     let nrtm = matches!(&query, Query::Nrtm3 { .. });
-    let discovery = matches!(&query, Query::Nrtm3Sources);
     let irrd = query.uses_irrd_framing();
-    let control = crate::storage::QueryControl::new(deadline);
+    let control = crate::storage::QueryControl::with_objects(
+        deadline,
+        client.access.settings.limits.object_limits(),
+    );
     let _cancel = control.cancel_on_drop();
+    let in_time = |response| match control.run(crate::storage::check_query_deadline) {
+        Ok(()) => response,
+        Err(_) => error_frame(irrd, QUERY_TIMED_OUT),
+    };
     if let Query::Object { class, key } = &query
         && let Some(object) = store.try_cached_first(class, key, &sources)
     {
-        let response = frame_exact_object(&object, &store);
-        control.run(crate::storage::check_query_deadline).ok()?;
-        return Some((response, permit, control));
+        let response = in_time(frame_exact_object(&object, &store));
+        return Ok((response, permit, control));
     }
     if let Query::Origin { class, origin } = &query
         && let Some(prefixes) = store.try_cached_origin_prefixes(class, origin, &sources)
     {
-        let response = frame_origin_prefixes(prefixes);
-        control.run(crate::storage::check_query_deadline).ok()?;
-        return Some((response, permit, control));
+        let response = in_time(frame_bounded_values(prefixes));
+        return Ok((response, permit, control));
     }
     if let Query::Set { name, recursive } = &query {
         let response = control.run(|| {
@@ -845,8 +997,8 @@ async fn lookup(
             Ok(framed)
         });
         match response {
-            Ok(Some(response)) => return Some((response, permit, control)),
-            Err(_) => return Some(("F Query timed out\n".into(), permit, control)),
+            Ok(Some(response)) => return Ok((response, permit, control)),
+            Err(_) => return Ok((error_frame(irrd, QUERY_TIMED_OUT), permit, control)),
             Ok(None) => {}
         }
     }
@@ -867,24 +1019,30 @@ async fn lookup(
             worker_control.run(|| execute_resolved(query, store, &sources, &excluded, &client));
         (result, permit)
     });
-    let response = match timeout(deadline, lookup).await {
+    let (response, permit) = match timeout(deadline + DEADLINE_GRACE, lookup).await {
         Ok(Ok((Ok(response), permit))) => (response, permit),
         Ok(Ok((Err(error), permit))) => {
-            tracing::error!(%error, "WHOIS lookup failed");
-            let response = if nrtm {
-                "%% ERROR: Requested NRTMv3 range is unavailable\n\n\n"
-            } else if discovery {
-                "%% ERROR: An internal error occurred while processing this query.\n\n\n"
-            } else if irrd {
-                "F Lookup failed\n"
+            // A queued worker can start after its deadline has already passed.
+            let message = if error.is::<crate::storage::QueryDeadlineExceeded>() {
+                tracing::debug!("WHOIS query timed out");
+                QUERY_TIMED_OUT
             } else {
-                "% Lookup failed\r\n"
+                tracing::error!(%error, "WHOIS lookup failed");
+                if nrtm {
+                    "Requested NRTMv3 range is unavailable"
+                } else {
+                    INTERNAL_ERROR
+                }
             };
-            (response.to_owned(), permit)
+            (error_frame(irrd, message), permit)
         }
-        _ => return None,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "WHOIS worker failed");
+            return Err(error_frame(irrd, INTERNAL_ERROR));
+        }
+        Err(_) => return Err(error_frame(irrd, QUERY_TIMED_OUT)),
     };
-    Some((response.0, response.1, control))
+    Ok((response, permit, control))
 }
 
 fn execute(
@@ -910,35 +1068,21 @@ fn execute_resolved(
 ) -> Result<String> {
     let irrd = query.uses_irrd_framing();
     match execute_inner(query, store, sources, excluded, client) {
-        Err(error) if error.is::<crate::rov_filter::Unavailable>() => Ok(if irrd {
-            "F RPKI validation unavailable\n"
-        } else {
-            "%% ERROR: RPKI validation unavailable\n\n\n"
+        Err(error) if error.is::<crate::rov_filter::Unavailable>() => {
+            Ok(error_frame(irrd, "RPKI validation unavailable"))
         }
-        .to_owned()),
-        Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => Ok(if irrd {
-            "F Large query capacity busy; retry later\n"
-        } else {
-            "%% ERROR: Large query capacity busy; retry later\n\n\n"
+        Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => {
+            Ok(error_frame(irrd, "Large query capacity busy; retry later"))
         }
-        .to_owned()),
-        Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => Ok(if irrd {
-            "F Query timed out\n"
-        } else {
-            "%% ERROR: Query timed out\n\n\n"
+        Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => {
+            Ok(error_frame(irrd, QUERY_TIMED_OUT))
         }
-        .to_owned()),
         Err(error)
             if error.is::<crate::sets::LimitExceeded>()
                 || error.is::<crate::storage::QueryMaterializationLimit>()
                 || error.is::<crate::storage::QueryScanLimit>() =>
         {
-            Ok(if irrd {
-                "F Too many results\n"
-            } else {
-                "%% ERROR: Too many results\n\n\n"
-            }
-            .to_owned())
+            Ok(error_frame(irrd, "Too many results"))
         }
         result => result,
     }
@@ -951,6 +1095,20 @@ fn execute_inner(
     excluded: &[String],
     client: &Client,
 ) -> Result<String> {
+    // Ask for one more than the budget, so an oversized reply fails whole.
+    let max_objects = client.access.settings.limits.max_objects;
+    let limit = max_objects + 1;
+    let frame = |objects: Vec<crate::rpsl::Object>, irrd, key_fields| {
+        ensure!(
+            objects.len() <= max_objects,
+            crate::storage::QueryMaterializationLimit
+        );
+        if key_fields {
+            frame_key_fields(&objects, client.access.settings.limits.max_object_bytes)
+        } else {
+            frame_objects(objects, irrd, Some(store))
+        }
+    };
     match query {
         Query::Version => Ok(frame_irrd(&format!(
             "rust-irrd {}",
@@ -965,47 +1123,47 @@ fn execute_inner(
         Query::Origin { class, origin } => {
             let prefixes =
                 store.origin_prefixes(class, &origin, sources, crate::sets::MAX_RESULTS + 1)?;
-            Ok(frame_origin_prefixes(prefixes))
+            Ok(frame_bounded_values(prefixes))
         }
         Query::Route {
             class,
             prefix,
             origins_only,
             mode,
-            classes,
+            flags,
             irrd,
         } => {
-            if !classes.is_empty() && !classes.iter().any(|c| c == class) {
-                return Ok(frame_objects(&[], irrd, Some(store)));
+            if !flags.classes.is_empty() && !flags.classes.iter().any(|c| c == class) {
+                return frame(Vec::new(), irrd, false);
             }
             if origins_only {
                 debug_assert!(irrd && mode == PrefixMatch::Exact);
-                let origins = store.origins_at_prefix(class, &prefix, sources, MAX_RESULTS + 1)?;
-                if origins.len() > MAX_RESULTS {
-                    return Ok("F Too many results\n".to_owned());
-                }
-                return Ok(frame_values(origins));
+                return Ok(frame_bounded_values(store.origins_at_prefix(
+                    class,
+                    &prefix,
+                    sources,
+                    crate::sets::MAX_RESULTS + 1,
+                )?));
             }
-            let routes =
-                store.routes_matching_prefix(class, &prefix, mode, sources, MAX_RESULTS + 1)?;
-            Ok(frame_objects(&routes, irrd, Some(store)))
+            let routes = store.routes_matching_prefix(class, &prefix, mode, sources, limit)?;
+            frame(routes, irrd, flags.key_fields)
         }
         Query::Inverse {
             field,
             value,
-            classes,
+            flags,
             irrd,
         } => {
-            let matches = if classes.is_empty() {
-                store.inverse(field, &value, sources, MAX_RESULTS + 1)?
+            let matches = if flags.classes.is_empty() {
+                store.inverse(field, &value, sources, limit)?
             } else {
                 let filter = crate::storage::InverseFilter {
                     field,
                     values: vec![value],
                 };
-                store.filtered_objects(None, sources, &classes, &[filter], MAX_RESULTS + 1)?
+                store.filtered_objects(None, sources, &flags.classes, &[filter], limit)?
             };
-            Ok(frame_objects(&matches, irrd, Some(store)))
+            frame(matches, irrd, flags.key_fields)
         }
         Query::Set { name, recursive } => Ok(frame_values(crate::sets::members(
             store, sources, &name, recursive, excluded,
@@ -1015,6 +1173,12 @@ fn execute_inner(
         )?)),
         Query::Nrtm3Sources => nrtm3_sources(store, client),
         Query::SerialRange(requested) => source_serial_ranges(store, client, requested.as_deref()),
+        Query::Status(requested) => source_status(store, client, requested.as_deref()),
+        Query::Template(class) => Ok(crate::rpsl::template(&class).map_or_else(
+            || error_frame(false, &format!("Unknown object class: {class}")),
+            // IRRd ends the last template line before adding the RIPE terminator.
+            |template| format!("{template}\n\n\n\n"),
+        )),
         Query::Nrtm3 { source, start, end } => {
             let Some((end, operations)) = store.nrtm3_journal(
                 &source,
@@ -1041,34 +1205,23 @@ fn execute_inner(
             writeln!(reply, "%END {source}\n\n")?;
             Ok(reply)
         }
-        Query::Text { value, classes } => {
+        Query::Text { value, flags } => {
             if value.contains(['.', ':'])
                 && let Some((class, prefix)) = address_prefix(&value)
             {
                 let objects =
-                    store.covering_resources(class, &prefix, sources, &classes, MAX_RESULTS + 1)?;
-                return Ok(frame_objects(&objects, false, Some(store)));
+                    store.covering_resources(class, &prefix, sources, &flags.classes, limit)?;
+                return frame(objects, false, flags.key_fields);
             }
-            if !classes.is_empty() {
-                let objects = store.exact_objects(&[value], sources, &classes, MAX_RESULTS + 1)?;
-                return Ok(frame_objects(&objects, false, Some(store)));
+            if !flags.classes.is_empty() {
+                let objects = store.exact_objects(&[value], sources, &flags.classes, limit)?;
+                return frame(objects, false, flags.key_fields);
             }
-            let objects = store.exact(&value, sources, MAX_RESULTS + 1)?;
-            if objects.len() > MAX_RESULTS {
-                return Ok("% Too many results\r\n".to_owned());
-            }
-            if objects.is_empty() {
-                return Ok("% No entries found\r\n".to_owned());
-            }
-            let mut response = String::new();
-            for object in objects {
-                for line in query_public_text(&object, store).lines() {
-                    response.push_str(line);
-                    response.push_str("\r\n");
-                }
-                response.push_str("\r\n");
-            }
-            Ok(response)
+            frame(
+                store.exact(&value, sources, limit)?,
+                false,
+                flags.key_fields,
+            )
         }
     }
 }
@@ -1108,6 +1261,115 @@ fn source_serial_ranges(
     Ok(frame_irrd(body.trim_end_matches('\n')))
 }
 
+/// Field names and order follow IRRd's `!J`. Values the registry does not
+/// record, such as export serials and update times, are null.
+#[derive(Serialize)]
+#[serde(untagged)]
+// At most a few hundred exist, only while one reply is rendered.
+#[allow(clippy::large_enum_variant)]
+enum SourceStatus<'a> {
+    Regular {
+        source_type: &'static str,
+        authoritative: bool,
+        object_class_filter: Option<Vec<&'a str>>,
+        rpki_rov_filter: bool,
+        scopefilter_enabled: bool,
+        route_preference: Option<i32>,
+        local_journal_kept: bool,
+        serial_oldest_journal: Option<u64>,
+        serial_newest_journal: Option<u64>,
+        serial_last_export: Option<u64>,
+        serial_newest_mirror: Option<u64>,
+        nrtm4_client_session_id: Option<String>,
+        nrtm4_client_version: Option<u64>,
+        nrtm4_server_session_id: Option<String>,
+        nrtm4_server_version: Option<u64>,
+        nrtm4_server_last_update_notification_file_update: Option<String>,
+        nrtm4_server_last_snapshot_version: Option<u64>,
+        rpsl_data_updated: Option<String>,
+        last_update: Option<String>,
+        synchronised_serials: bool,
+    },
+    Alias {
+        source_type: &'static str,
+        aliased_sources: &'a [String],
+    },
+    Unknown {
+        error: &'static str,
+    },
+}
+
+/// IRRd's `!J`: one indented JSON object keyed by source. Registries come
+/// first, then aliases, then unknown names.
+fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -> Result<String> {
+    let Access {
+        sources,
+        aliases,
+        settings,
+        ..
+    } = client.access.as_ref();
+    let available = query_sources::available(sources, aliases);
+    let mut seen = HashSet::new();
+    let (mut statuses, mut groups, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+    for source in requested.unwrap_or(&available) {
+        if !seen.insert(source) {
+            continue;
+        }
+        if sources.contains(source) {
+            let journal = store.nrtm3_journal_bounds(source)?;
+            let mirror = store.source_serial(source)?;
+            let nrtm4 = store.nrtm4_state(source)?;
+            let policy = store.query_policy.as_ref();
+            let status = SourceStatus::Regular {
+                source_type: "regular",
+                authoritative: settings.authoritative.contains(source),
+                object_class_filter: settings
+                    .class_filters
+                    .get(source)
+                    .map(|classes| classes.iter().map(String::as_str).collect()),
+                rpki_rov_filter: store.rpki_rov_filter,
+                scopefilter_enabled: policy.is_some_and(|policy| policy.scope_enabled(source)),
+                route_preference: policy.and_then(|policy| policy.priority(source)),
+                local_journal_kept: journal.is_some()
+                    || store.source_local_serial(source)?.is_some(),
+                serial_oldest_journal: journal.map(|(oldest, _)| oldest),
+                serial_newest_journal: journal.map(|(_, newest)| newest),
+                serial_last_export: None,
+                serial_newest_mirror: mirror,
+                nrtm4_client_session_id: nrtm4.as_ref().map(|state| state.session_id.clone()),
+                nrtm4_client_version: nrtm4.as_ref().map(|state| state.version),
+                nrtm4_server_session_id: None,
+                nrtm4_server_version: None,
+                nrtm4_server_last_update_notification_file_update: None,
+                nrtm4_server_last_snapshot_version: None,
+                rpsl_data_updated: None,
+                last_update: None,
+                synchronised_serials: journal.is_some_and(|(_, newest)| Some(newest) == mirror),
+            };
+            statuses.push((source, status));
+        } else if let Some(members) = aliases.get(source) {
+            let status = SourceStatus::Alias {
+                source_type: "alias",
+                aliased_sources: members,
+            };
+            groups.push((source, status));
+        } else {
+            let status = SourceStatus::Unknown {
+                error: "Unknown source",
+            };
+            unknown.push((source, status));
+        }
+    }
+    statuses.append(&mut groups);
+    statuses.append(&mut unknown);
+    let mut body = Vec::new();
+    let format = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    let mut output = serde_json::Serializer::with_formatter(&mut body, format);
+    // Stream the pairs; a JSON map would sort the sources by name.
+    serde::Serializer::collect_map(&mut output, statuses)?;
+    Ok(frame_irrd(std::str::from_utf8(&body)?))
+}
+
 fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
     let mut response = String::new();
     for source in client.access.sources.iter() {
@@ -1126,6 +1388,87 @@ fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
     Ok(response)
 }
 
+/// `-K`: primary key attributes plus set members, without repeated results.
+/// Text annotations never apply, and members count towards the byte budget.
+fn frame_key_fields(objects: &[crate::rpsl::Object], max_bytes: usize) -> Result<String> {
+    let mut seen = HashSet::new();
+    let mut response = String::new();
+    for object in objects {
+        crate::storage::check_query_deadline()?;
+        let fields = key_fields(object, max_bytes - response.len())?;
+        if seen.contains(&fields) {
+            continue;
+        }
+        if !response.is_empty() {
+            response.push('\n');
+        }
+        response.push_str(&fields);
+        ensure!(
+            response.len() <= max_bytes,
+            crate::storage::QueryMaterializationLimit
+        );
+        seen.insert(fields);
+    }
+    if response.is_empty() {
+        return Ok(NO_ENTRIES.to_owned());
+    }
+    response.push_str("\n\n");
+    Ok(response)
+}
+
+fn key_fields(object: &crate::rpsl::Object, max_bytes: usize) -> Result<String> {
+    let class = object.class.as_str();
+    let key = object.key.as_str();
+    let mut fields = match class {
+        "route" | "route6" => {
+            let (prefix, asn) = key.rsplit_once("AS").context("invalid stored route key")?;
+            format!(
+                "{class}: {}\norigin: AS{asn}\n",
+                prefix.to_ascii_lowercase()
+            )
+        }
+        "inet6num" => format!("{class}: {}\n", key.to_ascii_lowercase()),
+        "person" | "role" => format!("nic-hdl: {key}\n"),
+        // Domain names keep their registered case; the stored key does not.
+        "domain" => {
+            let text = object.public_text();
+            let name = text
+                .lines()
+                .find_map(|line| line.split_once(':'))
+                .map(|(_, value)| value.split('#').next().unwrap_or_default().trim())
+                .filter(|name| name.to_uppercase() == key);
+            format!("domain: {}\n", name.unwrap_or(key))
+        }
+        _ => format!("{class}: {key}\n"),
+    };
+    if matches!(class, "as-set" | "route-set" | "rtr-set") {
+        let text = object.public_text();
+        crate::storage::bound_set_lookup_values(&text)?;
+        let lookup = crate::rpsl::lookup_attributes(class, &text).map_err(anyhow::Error::msg)?;
+        for (name, members) in [
+            ("members", &lookup.members),
+            ("mp-members", &lookup.mp_members),
+        ] {
+            for member in members {
+                writeln!(fields, "{name}: {member}")?;
+            }
+        }
+    }
+    ensure!(
+        fields.len() <= max_bytes,
+        crate::storage::QueryMaterializationLimit
+    );
+    Ok(fields)
+}
+
+fn error_frame(irrd: bool, message: &str) -> String {
+    if irrd {
+        format!("F {message}\n")
+    } else {
+        format!("%% ERROR: {message}\n\n\n")
+    }
+}
+
 fn frame_irrd(body: &str) -> String {
     if body.is_empty() {
         return "C\n".to_owned();
@@ -1139,7 +1482,7 @@ fn frame_irrd(body: &str) -> String {
     frame
 }
 
-fn frame_origin_prefixes(prefixes: Vec<String>) -> String {
+fn frame_bounded_values(prefixes: Vec<String>) -> String {
     if prefixes.len() > crate::sets::MAX_RESULTS
         || prefixes
             .iter()
@@ -1229,74 +1572,70 @@ fn normalized_text(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(normalized)
 }
 
-fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool, store: Option<&Store>) -> String {
-    match (objects.len(), irrd) {
-        (0, true) => return "D\n".to_owned(),
-        (0, false) => return "%  No entries found for the selected source(s).\n\n\n".to_owned(),
-        (count, true) if count > MAX_RESULTS => return "F Too many results\n".to_owned(),
-        (count, false) if count > MAX_RESULTS => {
-            return "%% ERROR: Too many results\n\n\n".to_owned();
-        }
-        _ => {}
+/// Release each object once it is framed, so a large reply does not keep a
+/// second complete copy alongside the response buffer.
+fn frame_objects(
+    objects: Vec<crate::rpsl::Object>,
+    irrd: bool,
+    store: Option<&Store>,
+) -> Result<String> {
+    if objects.is_empty() {
+        return Ok(if irrd { "D\n" } else { NO_ENTRIES }.to_owned());
     }
-    if let [object] = objects {
-        let body = normalized_text(store.map_or_else(
-            || object.public_text(),
-            |store| query_public_text(object, store),
-        ));
-        return if irrd {
-            frame_irrd(&body)
-        } else {
-            format!("{body}\n\n\n")
-        };
-    }
-    let texts: Vec<_> = objects
+    let bytes = objects
         .iter()
-        .map(|object| {
-            normalized_text(store.map_or_else(
-                || object.public_text(),
-                |store| query_public_text(object, store),
-            ))
-        })
-        .collect();
-    let bytes = texts.iter().map(|text| text.len()).sum::<usize>() + (texts.len() - 1) * 2;
+        .map(|object| object.text.len() + 2)
+        .sum::<usize>();
     let mut response = String::with_capacity(bytes + 32);
-    if irrd {
-        writeln!(response, "A{}", bytes + 1).expect("writing to a String");
-    }
-    for (index, text) in texts.iter().enumerate() {
+    for (index, object) in objects.into_iter().enumerate() {
+        crate::storage::check_query_deadline()?;
         if index != 0 {
             response.push_str("\n\n");
         }
-        response.push_str(text);
+        response.push_str(&normalized_text(store.map_or_else(
+            || object.public_text(),
+            |store| query_public_text(&object, store),
+        )));
     }
-    response.push_str(if irrd { "\nC\n" } else { "\n\n\n" });
-    response
+    if irrd {
+        // Redaction and annotations settle the length only after framing.
+        response.insert_str(0, &format!("A{}\n", response.len() + 1));
+        response.push_str("\nC\n");
+    } else {
+        response.push_str("\n\n\n");
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
 fn parse_query(line: &[u8]) -> Option<Query> {
-    parse_query_text(query_line(line)?, Vec::new())
+    parse_query_text(query_line(line)?, LineFlags::default())
 }
 
-fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
+fn parse_query_text(line: &str, flags: LineFlags) -> Option<Query> {
     if line == "!v" {
         return Some(Query::Version);
     }
-    if let Some(requested) = line.strip_prefix("!j") {
+    if let Some(requested) = line.strip_prefix("!j").or_else(|| line.strip_prefix("!J")) {
         let sources = if requested == "-*" {
             None
         } else {
             let sources = requested
                 .split(',')
                 .map(|source| {
-                    (source.len() <= 32 && crate::rpsl::generic_name(source))
+                    // IRRd reports the empty name in a bare !J as unknown.
+                    let empty = source.is_empty() && line.starts_with("!J");
+                    (empty || source.len() <= 32 && crate::rpsl::generic_name(source))
                         .then(|| source.to_ascii_uppercase())
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some(sources)
         };
-        return Some(Query::SerialRange(sources));
+        return Some(if line.starts_with("!J") {
+            Query::Status(sources)
+        } else {
+            Query::SerialRange(sources)
+        });
     }
     if let Some(origin) = line.strip_prefix("!g") {
         return Some(Query::Origin {
@@ -1320,10 +1659,10 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             "M" => (PrefixMatch::MoreSpecific, false),
             _ => return None,
         };
-        return route_query(prefix, mode, origins_only, true, Vec::new());
+        return route_query(prefix, mode, origins_only, true, flags);
     }
     if let Some(value) = line.strip_prefix("!o") {
-        return inverse_query("mnt-by", value, true, Vec::new());
+        return inverse_query("mnt-by", value, true, flags);
     }
     if let Some(argument) = line.strip_prefix("!i") {
         let (name, recursive) = argument
@@ -1345,8 +1684,8 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             family,
         });
     }
-    if let Some(flags) = line.strip_prefix('-') {
-        let (flag, argument) = flags.split_once(' ')?;
+    if let Some(search) = line.strip_prefix('-') {
+        let (flag, argument) = search.split_once(' ')?;
         let argument = argument.trim();
         if flag == "g" {
             return parse_journal_query(argument);
@@ -1354,9 +1693,12 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
         if flag == "q" && argument == "sources" {
             return Some(Query::Nrtm3Sources);
         }
+        if flag == "t" {
+            return (!argument.is_empty()).then(|| Query::Template(argument.to_owned()));
+        }
         if flag == "i" {
             let (field, value) = argument.split_once(' ')?;
-            return inverse_query(field, value, false, classes);
+            return inverse_query(field, value, false, flags);
         }
         let mode = match flag {
             "x" => PrefixMatch::Exact,
@@ -1365,7 +1707,7 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             "M" => PrefixMatch::MoreSpecific,
             _ => return None,
         };
-        return route_query(argument, mode, false, false, classes);
+        return route_query(argument, mode, false, false, flags);
     }
     if let Some(argument) = line.strip_prefix("!m") {
         let (class, key) = argument.split_once(',')?;
@@ -1390,7 +1732,7 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
     }
     (!line.is_empty() && !line.starts_with(['!', '-'])).then(|| Query::Text {
         value: line.to_uppercase(),
-        classes,
+        flags,
     })
 }
 
@@ -1445,20 +1787,20 @@ fn route_query(
     mode: PrefixMatch,
     origins_only: bool,
     irrd: bool,
-    classes: Vec<String>,
+    flags: LineFlags,
 ) -> Option<Query> {
     let (class, prefix) = address_prefix(prefix)?;
     Some(Query::Route {
         class,
         prefix,
-        classes,
+        flags,
         origins_only,
         mode,
         irrd,
     })
 }
 
-fn inverse_query(field: &str, value: &str, irrd: bool, classes: Vec<String>) -> Option<Query> {
+fn inverse_query(field: &str, value: &str, irrd: bool, flags: LineFlags) -> Option<Query> {
     let value = value.trim();
     if value.is_empty() {
         return None;
@@ -1473,7 +1815,7 @@ fn inverse_query(field: &str, value: &str, irrd: bool, classes: Vec<String>) -> 
     };
     Some(Query::Inverse {
         field,
-        classes,
+        flags,
         value,
         irrd,
     })
@@ -1532,6 +1874,7 @@ mod tests {
                 aliases: Default::default(),
                 defaults: sources.clone(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             peer: "127.0.0.1".parse()?,
             include_invalid: false,
@@ -1560,7 +1903,7 @@ mod tests {
         ));
         // There is no Tokio runtime here. Dispatch to a worker would fail.
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Some((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
+        let Poll::Ready(Ok((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
             panic!("warm exact lookup suspended")
         };
         assert_eq!(response, expected);
@@ -1587,6 +1930,7 @@ mod tests {
                 aliases: Default::default(),
                 defaults: sources.clone(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             peer: "127.0.0.1".parse()?,
             include_invalid: true,
@@ -1611,7 +1955,7 @@ mod tests {
         ));
         // No runtime is installed. A blocking-pool dispatch would fail here.
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Some((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
+        let Poll::Ready(Ok((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
             panic!("warm lookup suspended")
         };
         assert_eq!(response, expected);
@@ -1992,6 +2336,7 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let store = Store::open(&directory.path().join("addresses.redb"))?;
+        const MAX_RESULTS: usize = 16;
         let record = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
         let mut records = vec![
             record("inetnum: 192.0.1.254 - 192.0.3.1\nsource: TEST")?,
@@ -2032,6 +2377,13 @@ mod tests {
                 )]),
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
+                settings: Settings {
+                    limits: WhoisConfig {
+                        max_objects: MAX_RESULTS,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
             }),
             include_invalid: false,
             include_scope: false,
@@ -2096,6 +2448,11 @@ mod tests {
                 (StatusCode::BAD_REQUEST, "Too many results".into())
             );
         }
+        // Origin lists carry only ASNs and keep the larger set-member bound.
+        assert_eq!(
+            query("!r198.51.100.0/24,o")?.1.split(' ').count(),
+            MAX_RESULTS + 1
+        );
         assert_eq!(
             query("-T inetnum 198.51.100.1")?.1,
             "inetnum: 198.51.100.0/24\nsource: TEST"
@@ -2107,6 +2464,75 @@ mod tests {
             assert_eq!(
                 query(narrow)?.1,
                 "route6: 2001:db8::/32\norigin: AS64497\nmnt-by: TEST-MNT\nsource: TEST"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_limits_return_thousands_of_objects_for_every_search_form() -> Result<()> {
+        const ROUTES: usize = 5000; // Above the fixed GraphQL candidate limit.
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("many.redb"))?;
+        store.replace_source(
+            "TEST",
+            (0..ROUTES).map(|index| {
+                crate::rpsl::parse(&format!(
+                    "route: 10.{}.{}.0/24\norigin: AS64496\nmnt-by: MANY-MNT\nremarks: {}\nsource: TEST\n",
+                    index / 256,
+                    index % 256,
+                    "x".repeat(500)
+                ))
+                .map_err(anyhow::Error::msg)
+            }),
+        )?;
+        let access = |max_objects| Client {
+            access: Arc::new(Access {
+                sources: vec!["TEST".into()].into(),
+                aliases: SourceAliases::new(),
+                defaults: vec!["TEST".into()].into(),
+                nrtm3: HashMap::new(),
+                settings: Settings {
+                    limits: WhoisConfig {
+                        max_objects,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let run = |query, client: &Client| {
+            crate::storage::QueryControl::with_objects(
+                Duration::from_secs(60),
+                client.access.settings.limits.object_limits(),
+            )
+            .run(|| execute_http(query, &store, client))
+        };
+        let default = access(WhoisConfig::default().max_objects);
+        let exact = access(ROUTES);
+        let short = access(ROUTES - 1);
+        for query in [
+            "!oMANY-MNT",
+            "!r10.0.0.0/8,M",
+            "-M 10.0.0.0/8",
+            "-i origin AS64496",
+            "-T route -i mnt-by MANY-MNT",
+            "-T route,route6 -i origin AS64496",
+        ] {
+            for client in [&default, &exact] {
+                let (status, body) = run(query, client)?;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                assert_eq!(body.matches("route: ").count(), ROUTES, "{query}");
+            }
+            // One object over the budget fails whole, never truncated.
+            assert_eq!(
+                run(query, &short)?,
+                (StatusCode::BAD_REQUEST, "Too many results".into()),
+                "{query}"
             );
         }
         Ok(())
@@ -2127,13 +2553,7 @@ mod tests {
         });
         store.replace_source("TEST", records)?;
         let search = |classes: &[String]| {
-            store.covering_resources(
-                "route",
-                "192.0.2.1/32",
-                &["TEST".into()],
-                classes,
-                MAX_RESULTS + 1,
-            )
+            store.covering_resources("route", "192.0.2.1/32", &["TEST".into()], classes, 17)
         };
         assert!(
             search(&[])
@@ -2176,7 +2596,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                "{route}\n\n\n{route}\n\n{allocation}\n\n\n%  No entries found for the selected source(s).\n\n\n{allocation}\n\n\nmntner: TEST-MNT\nsource: TEST\n\n\n%% ERROR: Access denied\n\n\n"
+                "{route}\n\n\n{route}\n\n{allocation}\n\n\n{NO_ENTRIES}{route}\n\n{allocation}\n\n\nmntner: TEST-MNT\nsource: TEST\n\n\n%% ERROR: Access denied\n\n\n"
             )
         );
         stop.send(true)?;
@@ -2220,6 +2640,7 @@ mod tests {
                 aliases: SourceAliases::new(),
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             include_invalid: false,
             include_scope: false,
@@ -2336,20 +2757,226 @@ mod tests {
             for objects in [vec![object.clone()], vec![object.clone(), object]] {
                 let expected = vec![expected.as_str(); objects.len()].join("\n\n");
                 assert_eq!(
-                    frame_objects(&objects, true, None),
+                    frame_objects(objects.clone(), true, None).unwrap(),
                     format!("A{}\n{expected}\nC\n", expected.len() + 1)
                 );
                 assert_eq!(
-                    frame_objects(&objects, false, None),
+                    frame_objects(objects, false, None).unwrap(),
                     format!("{expected}\n\n\n")
                 );
             }
         }
         let object = crate::rpsl::parse("aut-num: AS64496\nsource: TEST\n").unwrap();
         assert_eq!(
-            frame_objects(&[object], true, None),
+            frame_objects(vec![object], true, None).unwrap(),
             "A30\naut-num: AS64496\nsource: TEST\nC\n"
         );
+    }
+
+    #[test]
+    fn key_fields_templates_and_json_status_follow_the_reference_layout() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("fields.redb"))?;
+        let record = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        let route = "route: 192.0.2.0/24\ndescr: Long\norigin: AS64496\nmnt-by: DEMO-MNT\n";
+        store.replace_source(
+            "TEST",
+            [
+                record(&format!("{route}source: TEST"))?,
+                record("route6: 2001:DB8::/32\norigin: as64496\nmnt-by: DEMO-MNT\nsource: TEST")?,
+                record("route-set: RS-DEMO\nmembers: 192.0.2.0/24, # comment\n+ rs-other\nmp-members: 2001:db8::/32\ndescr: members: hidden\nsource: TEST")?,
+                record("person: Demo Name\nnic-hdl: DEMO-TEST\nsource: TEST")?,
+                record("domain: 2.0.192.in-addr.arpa\nsource: TEST")?,
+                record("mntner: DEMO-MNT\nauth: BCRYPT-PW private\nsource: TEST")?,
+                record("mntner: Example-MNT\nauth: BCRYPT-PW private\nsource: TEST")?,
+                record("role: Demo Role\nnic-hdl: Role-Test\nsource: TEST")?,
+                record("inet-rtr: rtr1.example.net\nsource: TEST")?,
+                record("as-set: AS64496:as-Demo\nsource: TEST")?,
+            ]
+            .map(Ok),
+        )?;
+        store.replace_source("OTHER", [record(&format!("{route}source: OTHER"))])?;
+        store.apply_nrtm3(
+            "OTHER",
+            (7, 7),
+            Some(6),
+            [Ok(crate::nrtm3::Operation {
+                kind: crate::nrtm3::Kind::Add,
+                serial: 7,
+                object: record(&format!("{route}source: OTHER"))?,
+            })],
+        )?;
+        let sources = vec!["TEST".to_owned(), "OTHER".to_owned()];
+        let aliases = SourceAliases::from([("GROUP".into(), vec!["OTHER".into()])]);
+        let client = Client {
+            access: Arc::new(Access {
+                defaults: sources.clone().into(),
+                sources: sources.into(),
+                aliases,
+                nrtm3: HashMap::new(),
+                settings: Settings {
+                    authoritative: Arc::new(["TEST".to_owned()].into()),
+                    class_filters: Arc::new([("OTHER".to_owned(), vec!["route".into()])].into()),
+                    ..Default::default()
+                },
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let query = |q| execute_http(q, &store, &client);
+        let v4 = "route: 192.0.2.0/24\norigin: AS64496";
+        let v6 = "route6: 2001:db8::/32\norigin: AS64496";
+        for (line, expected) in [
+            // The same route in a second source adds nothing.
+            ("-K -x 192.0.2.0/24", v4.to_owned()),
+            ("-K 192.0.2.1", v4.to_owned()),
+            ("-K -i origin AS64496", format!("{v4}\n\n{v6}")),
+            ("-K -T route6 -i mnt-by DEMO-MNT", v6.to_owned()),
+            (
+                "-K RS-DEMO",
+                "route-set: RS-DEMO\nmembers: 192.0.2.0/24\nmembers: RS-OTHER\nmp-members: 2001:db8::/32".to_owned(),
+            ),
+            ("-s TEST -K DEMO-TEST", "nic-hdl: DEMO-TEST".to_owned()),
+            ("-K -T mntner DEMO-MNT", "mntner: DEMO-MNT".to_owned()),
+            // IRRd uppercases these names in parsed_data, which -K prints.
+            ("-K -T mntner example-mnt", "mntner: EXAMPLE-MNT".to_owned()),
+            ("-K role-test", "nic-hdl: ROLE-TEST".to_owned()),
+            (
+                "-K -T inet-rtr rtr1.example.net",
+                "inet-rtr: RTR1.EXAMPLE.NET".to_owned(),
+            ),
+            ("-K as64496:as-demo", "as-set: AS64496:AS-DEMO".to_owned()),
+            (
+                "-K -T domain 2.0.192.in-addr.arpa",
+                "domain: 2.0.192.in-addr.arpa".to_owned(),
+            ),
+        ] {
+            assert_eq!(query(line)?, (StatusCode::OK, expected), "{line}");
+        }
+        assert_eq!(query("-K AS-MISSING")?.0, StatusCode::NO_CONTENT);
+        assert_eq!(query("-K !gAS64496")?.0, StatusCode::BAD_REQUEST);
+        assert!(
+            frame_key_fields(&store.exact("RS-DEMO", &["TEST".into()], 2)?, 60)
+                .unwrap_err()
+                .is::<crate::storage::QueryMaterializationLimit>()
+        );
+
+        let template = [
+            "route:          [mandatory]  [single]    [primary/look-up key]",
+            "descr:          [optional]   [multiple]  []",
+            "origin:         [mandatory]  [single]    [primary key]",
+            "holes:          [optional]   [multiple]  []",
+            "member-of:      [optional]   [multiple]  [look-up key, weak references route-set]",
+            "inject:         [optional]   [multiple]  []",
+            "aggr-bndry:     [optional]   [single]    []",
+            "aggr-mtd:       [optional]   [single]    []",
+            "export-comps:   [optional]   [single]    []",
+            "components:     [optional]   [single]    []",
+            "admin-c:        [optional]   [multiple]  [look-up key, strong references role/person]",
+            "tech-c:         [optional]   [multiple]  [look-up key, strong references role/person]",
+            "geoidx:         [optional]   [multiple]  []",
+            "roa-uri:        [optional]   [single]    []",
+            "remarks:        [optional]   [multiple]  []",
+            "notify:         [optional]   [multiple]  []",
+            "mnt-by:         [mandatory]  [multiple]  [look-up key, strong references mntner]",
+            "changed:        [optional]   [multiple]  []",
+            "source:         [mandatory]  [single]    []",
+        ]
+        .join("\n");
+        assert_eq!(
+            query("-t route")?,
+            (StatusCode::OK, format!("{template}\n"))
+        );
+        assert_eq!(
+            execute(
+                Query::Template("route".into()),
+                &store,
+                &["TEST".into()],
+                &[],
+                &client
+            )?,
+            format!("{template}\n\n\n\n")
+        );
+        assert_eq!(
+            query("-t poem")?,
+            (StatusCode::BAD_REQUEST, "Unknown object class: poem".into())
+        );
+
+        let (_, status) = query("!Jgroup,other,TEST,missing,other")?;
+        assert!(
+            status.starts_with("{\n    \"OTHER\": {\n        \"source_type\": \"regular\",\n"),
+            "{status}"
+        );
+        let positions = ["OTHER", "TEST", "GROUP", "MISSING"]
+            .map(|name| status.find(&format!("\n    \"{name}\": {{")).unwrap());
+        assert!(positions.is_sorted());
+        let status: serde_json::Value = serde_json::from_str(&status)?;
+        assert_eq!(
+            status["GROUP"]["aliased_sources"],
+            serde_json::json!(["OTHER"])
+        );
+        assert_eq!(
+            status["MISSING"],
+            serde_json::json!({"error": "Unknown source"})
+        );
+        assert_eq!(status["TEST"]["authoritative"], true);
+        assert_eq!(
+            status["TEST"]["object_class_filter"],
+            serde_json::Value::Null
+        );
+        let other = &status["OTHER"];
+        assert_eq!(other["object_class_filter"], serde_json::json!(["route"]));
+        assert_eq!(other["serial_newest_mirror"], 7);
+        assert_eq!(other["serial_oldest_journal"], 7);
+        assert_eq!(other["synchronised_serials"], true);
+        assert!(other["last_update"].is_null());
+        let all: serde_json::Value = serde_json::from_str(&query("!J-*")?.1)?;
+        assert_eq!(all.as_object().unwrap().len(), 3);
+        let unnamed = "{\n    \"\": {\n        \"error\": \"Unknown source\"\n    }\n}";
+        assert_eq!(query("!J")?, (StatusCode::OK, unnamed.into()));
+        assert_eq!(query("!jTEST,")?.0, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_parameters_use_the_reference_error_text() {
+        let message = |command: &str| match session_command(command) {
+            Some(SessionCommand::MissingParameter(message)) => Some(message),
+            _ => None,
+        };
+        for command in ["!a", "!a4", "!a6"] {
+            assert_eq!(
+                message(command).unwrap(),
+                "Missing required set name for A query"
+            );
+        }
+        for name in "tg6ijmnors".chars() {
+            assert_eq!(
+                message(&format!("!{name}")).unwrap(),
+                format!("Missing parameter for {name} query")
+            );
+        }
+        for command in ["!e", "!v", "!!", "!aAS-DEMO", "!gAS1", "!z", "a"] {
+            assert_eq!(message(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn accept_errors_distinguish_lost_connections_from_resource_shortages() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(lost_connection(&kind.into()));
+        }
+        // EMFILE, ENFILE, ENOBUFS and ENOMEM need a pause before retrying.
+        for code in [24, 23, 105, 12] {
+            assert!(!lost_connection(&Error::from_raw_os_error(code)));
+        }
     }
 
     #[test]
@@ -2376,7 +3003,7 @@ mod tests {
             parse_query(b"as64496\r\n"),
             Some(Query::Text {
                 value: "AS64496".into(),
-                classes: Vec::new()
+                flags: LineFlags::default()
             })
         );
         assert_eq!(
@@ -2478,12 +3105,15 @@ mod tests {
         assert!(response(&mut client).await?.contains("after commit"));
         client
             .get_mut()
-            .write_all(b"!sEMPTY\n!maut-num,AS64496\n!sHIDDEN\n!maut-num,AS64496\n!s-lc\n!q\n")
+            .write_all(
+                b"!sEMPTY\n!maut-num,AS64496\n!sHIDDEN\n!s-*\n!maut-num,AS64496\n!s-lc\n!q\n",
+            )
             .await?;
         for expected in [
             "C\n",
             "D\n",
-            "F Invalid source selection\n",
+            "F One or more selected sources are unavailable.\n",
+            "C\n",
             "D\n",
             "EMPTY\n",
         ] {
@@ -2496,7 +3126,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_timeout_command_changes_only_the_sessions_idle_read_ceiling() -> Result<()> {
+    async fn tcp_timeout_command_is_separate_from_the_query_deadline_and_other_sessions()
+    -> Result<()> {
         let directory = tempfile::tempdir()?;
         let config_file = directory.path().join("irrd.toml");
         std::fs::write(
@@ -2506,8 +3137,12 @@ database = "registry.redb"
 sources = ["TEST"]
 listen = "127.0.0.1:0"
 max_connections = 4
-io_timeout_seconds = 3
+io_timeout_seconds = 1
 max_snapshot_bytes = 4096
+
+[whois]
+idle_timeout_seconds = 3
+max_idle_timeout_seconds = 4
 "#,
         )?;
         let config = Config::load(&config_file)?;
@@ -2551,6 +3186,8 @@ max_snapshot_bytes = 4096
             timeout(Duration::from_millis(2500), short.read_line(&mut line)).await??,
             0
         );
+        // Idle for longer than io_timeout_seconds, but within the !t request.
+        sleep(Duration::from_millis(1500)).await;
         capped.get_mut().write_all(b"!s-lc\n").await?;
         let mut frame = [0; 10];
         timeout(Duration::from_secs(2), capped.read_exact(&mut frame)).await??;
@@ -2562,6 +3199,218 @@ max_snapshot_bytes = 4096
 
         let _ = stop.send(true);
         timeout(Duration::from_secs(3), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_query_limit_ends_with_an_explicit_error() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        std::fs::write(
+            &file,
+            "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n[whois]\nmax_session_queries=1500\n",
+        )?;
+        let config = Config::load(&file)?;
+        let store = Arc::new(Store::open(&config.database)?);
+        let listener = TcpListener::bind(config.listen).await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let server = tokio::spawn(async move { serve(listener, &config, store, stopped).await });
+        let mut socket = TcpStream::connect(address).await?;
+        let mut queries = "!!\n".to_owned();
+        queries.push_str(&"!nclient\n".repeat(1500));
+        socket.write_all(queries.as_bytes()).await?;
+        let mut body = String::new();
+        timeout(Duration::from_secs(10), socket.read_to_string(&mut body)).await??;
+        assert_eq!(
+            body,
+            format!(
+                "{}F Session query limit reached; reconnect to continue\n",
+                "C\n".repeat(1499)
+            )
+        );
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replies_outlast_the_stall_timeout_only_while_the_reader_makes_progress() {
+        let stall = Duration::from_millis(400);
+        let (_stop, stopped) = watch::channel(false);
+        let body = vec![b'x'; 40 * WRITE_CHUNK_BYTES];
+        let (mut writer, mut reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+        let slow = tokio::spawn(async move {
+            let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+            for _ in 0..40 {
+                sleep(Duration::from_millis(20)).await;
+                reader.read_exact(&mut chunk).await.unwrap();
+            }
+        });
+        // Forty chunks take at least 800 ms, longer than one stall interval.
+        assert!(write_response(&mut writer, &body, stall, 64 * 1024, &mut stopped.clone()).await);
+        slow.await.unwrap();
+        let (mut writer, _reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+        let started = Instant::now();
+        assert!(!write_response(&mut writer, &body, stall, 64 * 1024, &mut stopped.clone()).await);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn readers_below_the_minimum_rate_are_cut_without_ever_stalling() -> Result<()> {
+        let stall = Duration::from_millis(400);
+        let (_stop, stopped) = watch::channel(false);
+        let body = vec![b'x'; 40 * WRITE_CHUNK_BYTES];
+        // Reading takes at least two seconds, in steps far below the stall.
+        for (min_rate, complete) in [(4 * 1024 * 1024, false), (64 * 1024, true)] {
+            let (mut writer, mut reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+            let slow = tokio::spawn(async move {
+                let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+                loop {
+                    sleep(Duration::from_millis(50)).await;
+                    if reader.read_exact(&mut chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let started = Instant::now();
+            let sent =
+                write_response(&mut writer, &body, stall, min_rate, &mut stopped.clone()).await;
+            assert_eq!(sent, complete);
+            // The ceiling is the stall plus 625 ms at 4 MiB/s, past one stall.
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            drop(writer);
+            slow.await?;
+        }
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        for (rate, valid) in [(1023, false), (1024, true)] {
+            std::fs::write(
+                &file,
+                format!(
+                    "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n[whois]\nmin_write_bytes_per_second={rate}\n"
+                ),
+            )?;
+            assert_eq!(Config::load(&file).is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn abandoned_workers_still_send_the_timeout_error_without_a_permit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("timeout.redb"))?);
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let slots = Arc::new(Semaphore::new(1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            for (line, expected) in [
+                (
+                    b"!iAS-DEMO
+"
+                    .as_slice(),
+                    "F Query timed out
+",
+                ),
+                (
+                    b"AS-DEMO
+",
+                    "%% ERROR: Query timed out
+
+
+",
+                ),
+            ] {
+                // Occupy the only worker, so the lookup cannot see its deadline.
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let busy = tokio::task::spawn_blocking(move || released.recv());
+                let client = Client {
+                    access: Arc::new(Access {
+                        sources: sources.clone(),
+                        aliases: Default::default(),
+                        defaults: sources.clone(),
+                        nrtm3: HashMap::new(),
+                        settings: Default::default(),
+                    }),
+                    peer: "127.0.0.1".parse()?,
+                    include_invalid: false,
+                    include_scope: false,
+                    include_suppressed: false,
+                };
+                let permit = admit(&slots, &mut HashMap::new(), client.peer, None, 1).unwrap();
+                let reply = lookup(
+                    parse_query(line).unwrap(),
+                    store.clone(),
+                    sources.clone(),
+                    Arc::from([]),
+                    client,
+                    Duration::from_millis(50),
+                    permit,
+                )
+                .await;
+                assert_eq!(reply.err().as_deref(), Some(expected));
+                assert_eq!(slots.available_permits(), 0);
+                release.send(())?;
+                busy.await??;
+                // The queued worker still runs, then returns the slot.
+                timeout(Duration::from_secs(3), async {
+                    while slots.available_permits() == 0 {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+    }
+
+    #[tokio::test]
+    async fn expired_queued_queries_are_not_logged_as_failures() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("late.redb"))?);
+        let log = directory.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(Arc::new(std::fs::File::create(&log)?))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let client = Client {
+            access: Arc::new(Access {
+                sources: sources.clone(),
+                aliases: Default::default(),
+                defaults: sources.clone(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+        };
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = admit(&slots, &mut HashMap::new(), client.peer, None, 1).unwrap();
+        // The deadline has passed before the worker starts.
+        let reply = lookup(
+            parse_query(b"AS-DEMO\n").unwrap(),
+            store,
+            sources,
+            Arc::from([]),
+            client,
+            Duration::ZERO,
+            permit,
+        )
+        .await;
+        assert_eq!(
+            reply.ok().map(|(reply, ..)| reply).as_deref(),
+            Some("%% ERROR: Query timed out\n\n\n")
+        );
+        let log = std::fs::read_to_string(log)?;
+        assert!(log.contains("WHOIS query timed out"), "{log}");
+        assert!(!log.contains("ERROR"), "{log}");
         Ok(())
     }
 
@@ -2740,7 +3589,8 @@ TEST = ["127.0.0.1"]
                 "TEST:Y:0-11\nOTHER:N:-\nMISSING:X:Database unknown",
             ),
             ("?q=%21j-*", 200, "TEST:Y:0-11\nOTHER:N:-"),
-            ("?q=%21j", 400, "Invalid or unsupported query"),
+            ("?q=%21j", 400, "Missing parameter for j query"),
+            ("?q=%21a", 400, "Missing required set name for A query"),
             ("?q=%21jTEST%2C", 400, "Invalid or unsupported query"),
             ("?q=%21v%00", 400, "Queries may not contain null bytes"),
             ("?q=%21v%0A%21v", 400, "Invalid or unsupported query"),

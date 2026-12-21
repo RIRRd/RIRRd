@@ -92,21 +92,28 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 | WHOIS request | Behaviour |
 |---|---|
 | IPv4 or IPv6 address or CIDR | Exact and covering routes and address allocations, including IPv4 ranges that contain the whole query. |
-| `-T <class-list>` | Restrict the next RIPE object search to comma-separated classes before applying the result limit. |
+| `-T <class-list>` | Restrict the RIPE object search on the same line to comma-separated classes before applying the result limit. |
 | Other bare primary keys, `!m<class>,<key>` | Case-insensitive exact keys. `!m` returns the first result in source priority order and accepts legacy space or hyphen separators in route keys. |
 | `!r<prefix>[,o|l|L|M]`, `-x`, `-l`, `-L`, `-M` | Exact routes, exact origins, nearest strict cover, all covers including exact, and strict descendants. |
 | `!g<asn>`, `!6<asn>` | Distinct IPv4 and IPv6 prefixes for an origin. |
 | `!o<maintainer>`, `-i <field> <value>` | Maintainer or supported inverse-attribute lookup. |
 | `!i<set>[,1]`, `!a[4|6]<as-set>` | Direct or recursive members, or originating routes for an AS-set. |
-| `!!`, `-k`, `!q` | Start a persistent connection or close it. Each session has an idle deadline and a 1,024-line budget. Use `!t<seconds>` to set its idle deadline within the configured ceiling. |
-| `!s<source-list>`, `!s-lc`, `!e<set-list>`, `!e-lc` | Select and inspect query sources or recursive set exclusions for the current connection. |
+| `!!`, `-k`, `!q` | Start a persistent connection or close it. Each session has a 30-second idle deadline by default. Use `!t<seconds>` to set it from 1 to 1,000 seconds, up to the configured ceiling. |
+| `!s<source-list>`, `!s-lc`, `!e<set-list>`, `!e-lc` | Select and inspect query sources or recursive set exclusions for the current connection. `!s-*` and unknown sources leave the selection unchanged. |
+| `-K` | Return only primary key attributes and set members for the RIPE search on the same line. |
+| `-t <class>` | Attribute template for one RPSL class. |
 | `-s <source-list>`, `-a`, `-V <client>` | RIPE-style source selection, source reset and client identification. |
 | `-q sources` | List configured sources, retained NRTMv3 journal bounds and whether the peer may mirror each source. |
 | `!v`, `!n<client>` | Report version or acknowledge client identification. |
 | `!j<source-list>`, `!j-*` | Report retained journal availability and serial bounds, or unknown-source status. Export serials are omitted because they are not persisted. |
+| `!J<source-list>`, `!J-*` | The same sources as indented JSON with authority, filter, journal and mirror fields. Values RIRRd does not record are null. |
 
-Bare, route and inverse lookups return at most 16 objects. Object lookups also have
-a 2 MiB budget for raw text and identities, checked before copying database values.
+Bare, route and inverse WHOIS lookups return up to 262,144 objects and 96 MiB of raw
+text and identities by default, checked before copying database values. Set
+`whois.max_objects` and `whois.max_object_bytes` to change these budgets. Lower the
+byte budget on small hosts: a large reply can briefly need about twice that memory.
+A reply above either budget fails as a whole. GraphQL lookups keep a separate fixed
+2 MiB budget.
 Single-AS origin lookups and set-member queries allow up to 262,144 values and
 16 MiB of unframed output. AS-set **prefix** expansion has a separate finite
 budget of 4,000,000 distinct prefixes and 96 MiB, so large transit sets can return
@@ -119,7 +126,7 @@ and 64 MiB. Lookup extraction checks at most 262,144 tokens per set before
 allocating member vectors. Prefixes and indirect members use indexes without
 copying full RPSL records.
 
-Only one query above 262,144 collected prefixes may run at a time, across TCP,
+Only one query above 262,144 collected prefixes or 16 MiB of WHOIS objects may run at a time, across TCP,
 HTTP and GraphQL. Its lease remains held through serialization and response
 consumption, including slow readers; competing large queries receive an explicit
 capacity error and no partial answer. Smaller queries retain their ordinary
@@ -154,8 +161,23 @@ source list in the desired priority order rather than selecting that source alon
 | `max_connections` | Concurrent client limit, 1–4096. |
 | `max_connections_per_ip` | Optional concurrent WHOIS limit per client IP, at most the global limit. |
 | `connection_limit_exempt_ips` | Optional list of up to 256 exact IPv4 or IPv6 addresses exempt from the per-IP limit. The global limit still applies. |
-| `io_timeout_seconds` | Deadline per read, lookup or write, 1–300 seconds. |
-| `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. Public object lookups have a separate 2 MiB materialization budget. |
+| `io_timeout_seconds` | Deadline per WHOIS lookup, and the longest pause while a client reads a reply, 1–300 seconds. A complete WHOIS reply may take longer if the client averages at least `whois.min_write_bytes_per_second`. HTTP requests and mirror connections use the same value. |
+| `whois.idle_timeout_seconds` | Wait for the next WHOIS line before closing the connection. Default 30. |
+| `whois.max_idle_timeout_seconds` | Largest idle wait a client can request with `!t`, 1–1000 seconds. Default 1000. Larger requests are accepted and capped. |
+| `whois.max_session_queries` | Lines served on one persistent WHOIS connection before an explicit error closes it. Default 1,000,000. |
+| `whois.min_write_bytes_per_second` | Slowest average rate at which a client may read one WHOIS reply, 1 KiB–1 GiB. Default 64 KiB. The connection closes once a reply takes `io_timeout_seconds` plus its size divided by this rate. Large set expansions run one at a time, and a slow reader keeps that slot until its reply ends. Raise the rate if this blocks other clients. |
+| `whois.max_objects` | Objects in one TCP or HTTP WHOIS reply, 1–4,000,000. Default 262,144. |
+| `whois.max_object_bytes` | Raw object text and identities in one WHOIS reply, 64 KiB–512 MiB. Default 96 MiB. The reply must also finish within `io_timeout_seconds` of lookup time. |
+| `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. GraphQL object lookups have a separate 2 MiB materialization budget; WHOIS uses `whois.max_object_bytes`. |
+
+When upgrading from 0.1.5 or earlier, check the idle limits. `io_timeout_seconds`
+used to limit the idle wait as well:
+
+- If it is below 30, an idle WHOIS client now keeps its connection slot longer, up to
+  1,000 seconds with `!t`. Set `max_connections_per_ip` so one address cannot hold
+  every slot, or lower `whois.max_idle_timeout_seconds`.
+- If it is above 30, the idle wait drops to 30 seconds. Set
+  `whois.idle_timeout_seconds` to the old value to keep it.
 
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 
@@ -13,6 +14,11 @@ parser.add_argument('--reference',help='pinned official IRRd, loaded with the sa
 parser.add_argument('--router-image',default='rirrd-router-tools:local')
 args=parser.parse_args()
 root=Path(__file__).resolve().parents[2]
+# Without this exact reply bgpq4 silently falls back to one query per member ASN.
+host,port=args.candidate.rsplit(':',1)
+with socket.create_connection((host.strip('[]'),int(port)),timeout=15) as probe:
+    probe.sendall(b'!a\n')
+    assert probe.makefile('rb').readline()==b'F Missing required set name for A query\n','bgpq4 set-expansion probe'
 expected4={'192.0.2.0/24','198.51.100.0/24'}
 expected6={'2001:db8:100::/48','2001:db8:200::/48'}
 cases=[]

@@ -144,9 +144,9 @@ class Case:
         if self.output is None:
             check(status, 1, "invalid source exit code")
             check(out, "", "invalid source output")
-            check(err, "ERROR:Invalid source(s) 'UNKNOWN': F Invalid source selection", "error")
+            check(err, "ERROR:Invalid source(s) 'UNKNOWN': F One or more selected sources are unavailable.", "error")
             check(request, "!!\n!sUNKNOWN\n", "invalid source commands")
-            check(reply, "F Invalid source selection\n", "invalid source reply")
+            check(reply, "F One or more selected sources are unavailable.\n", "invalid source reply")
         else:
             check((status, err), (0, ""), "bgpq3 exit code and stderr")
             lines = ["!!", f"!s{self.source}", "!nbgpq3 0.1.36.1"]

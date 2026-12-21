@@ -75,6 +75,9 @@ pub struct Config {
     /// Finite admission budgets for requests forwarded by the trusted proxy.
     #[serde(default)]
     pub http_public_policy: PublicHttpPolicy,
+    /// Session budgets for the TCP WHOIS listener.
+    #[serde(default)]
+    pub whois: WhoisConfig,
     #[serde(default)]
     pub http_authoritative_updates: bool,
     pub max_connections: usize,
@@ -89,6 +92,72 @@ pub struct Config {
     pub nrtm4_sync: HashMap<String, Mirror4Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WhoisConfig {
+    /// Wait for the next complete line, before any `!t` in the session.
+    pub idle_timeout_seconds: u64,
+    /// Ceiling for `!t`, which IRRd accepts up to 1000 seconds.
+    pub max_idle_timeout_seconds: u64,
+    pub max_session_queries: u32,
+    /// Slowest average reader that still receives a complete reply.
+    pub min_write_bytes_per_second: u32,
+    /// Budgets for each object-returning WHOIS reply over TCP and HTTP.
+    pub max_objects: usize,
+    pub max_object_bytes: usize,
+}
+
+impl Default for WhoisConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_seconds: 30,
+            max_idle_timeout_seconds: 1000,
+            // One !i reply can name 262,144 members to follow up one by one.
+            max_session_queries: 1_000_000,
+            min_write_bytes_per_second: 64 * 1024,
+            max_objects: 262_144,
+            max_object_bytes: 96 * 1024 * 1024,
+        }
+    }
+}
+
+impl WhoisConfig {
+    pub(crate) fn object_limits(self) -> crate::storage::ObjectLimits {
+        crate::storage::ObjectLimits {
+            objects: self.max_objects,
+            bytes: self.max_object_bytes,
+        }
+    }
+
+    fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=1000).contains(&self.max_idle_timeout_seconds),
+            "whois.max_idle_timeout_seconds must be between 1 and 1000"
+        );
+        ensure!(
+            (1..=self.max_idle_timeout_seconds).contains(&self.idle_timeout_seconds),
+            "whois.idle_timeout_seconds must be between 1 and max_idle_timeout_seconds"
+        );
+        ensure!(
+            self.max_session_queries > 0,
+            "whois.max_session_queries must be positive"
+        );
+        ensure!(
+            (1024..=1024 * 1024 * 1024).contains(&self.min_write_bytes_per_second),
+            "whois.min_write_bytes_per_second must be between 1024 and 1073741824"
+        );
+        ensure!(
+            (1..=4_000_000).contains(&self.max_objects),
+            "whois.max_objects must be between 1 and 4000000"
+        );
+        ensure!(
+            (64 * 1024..=512 * 1024 * 1024).contains(&self.max_object_bytes),
+            "whois.max_object_bytes must be between 65536 and 536870912"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -234,6 +303,7 @@ impl Config {
             .with_context(|| format!("reading config {}", path.display()))?;
         let mut config: Self = toml::from_str(&contents).context("invalid configuration")?;
         config.http_public_policy.validate()?;
+        config.whois.validate()?;
         crate::storage::policy::Policy::load(&config)?;
         if let Some(bgp) = &config.bgp {
             bgp.checked()?;
