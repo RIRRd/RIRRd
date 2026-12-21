@@ -255,11 +255,20 @@ fn append_value(output: &mut String, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Submission metadata belongs in the JSON envelope, never in object text.
+/// A continuation line is ordinary free text to IRRd, so only the two markers
+/// that precede a pasted secret are still refused there.
 pub(crate) fn inline_metadata(line: &str) -> bool {
+    let continuation = line.starts_with([' ', '\t', '+']);
     let line = line.trim_ascii_start();
     let line = line.strip_prefix('+').map_or(line, str::trim_ascii_start);
+    let markers: &[&str] = if continuation {
+        &["password", "override"]
+    } else {
+        &["password", "override", "api-key", "delete", "suspension"]
+    };
     line.split_once(':').is_some_and(|(name, _)| {
-        ["password", "override", "api-key", "delete", "suspension"]
+        markers
             .iter()
             .any(|marker| name.trim_ascii_end().eq_ignore_ascii_case(marker))
     })
@@ -650,6 +659,22 @@ mod tests {
             );
             assert!(!message.contains("synthetic"));
         }
+        // Free text folded under an attribute is not metadata.
+        for text in [
+            "+ Delete: old entry, see website",
+            "  API-Key: rotation is described at example.net",
+            "\tsuspension: none",
+            "+ contact: override desk",
+        ] {
+            let mut object = contact("TEST");
+            object["object_text"] = json!(format!(
+                "{}remarks: Peering policy\n{text}\n",
+                object["object_text"].as_str().unwrap()
+            ));
+            let decoded = run(&body(vec![object]), false)?;
+            assert!(decoded.changes[0].object().text.contains(text));
+        }
+        assert!(inline_metadata("  password: synthetic") && inline_metadata("+Override : x"));
         Ok(())
     }
 
