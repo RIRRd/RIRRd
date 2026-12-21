@@ -288,7 +288,8 @@ mod unix {
             let sources = sources.clone();
             let database = database.clone();
             let shutdown = stopped.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
+            // Up to the reconcile deadline; never on a query worker.
+            crate::runtime::dedicated("rirrd-snapshot", move || -> Result<()> {
                 let result = receive(&mut stream, &store, &sources, &database, max_bytes, reserve, &shutdown);
                 let reply = match result {
                     Ok(value) => { tracing::info!(source = value["source"].as_str(), "trusted snapshot reconciled");value }

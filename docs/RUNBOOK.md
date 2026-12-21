@@ -147,7 +147,7 @@ source list in the desired priority order rather than selecting that source alon
 | `database` | redb file. A relative path is resolved against the TOML file's parent. |
 | `database_cache_mib` | redb cache budget for daemon and offline commands; default 64 MiB, range 1–65536. This is not a total process-memory bound. |
 | `worker_threads` | Optional Tokio runtime worker count, 1–64. Omit to use automatic CPU detection. |
-| `max_blocking_threads` | Optional blocking-worker cap, 1–256. Omit for the runtime default. |
+| `max_blocking_threads` | Optional query-worker cap, 2–256. Omit for the runtime default. Repack, snapshot reconciliation, mirror polls, RPKI reloads and health probes run on their own threads and do not use these workers. |
 | `sources` | Ordered allowlist for imports and WHOIS queries, with 1–256 distinct uppercase names. |
 | `listen` | TCP socket address. The example binds IPv4 loopback on port 4343. |
 | `http_listen` | Optional loopback HTTP address for GraphQL and HTTP WHOIS. |

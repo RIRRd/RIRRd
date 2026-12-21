@@ -136,7 +136,7 @@ pub async fn run(
             let source = source.clone();
             let shutdown = shutdown.clone();
             let config = config.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::runtime::dedicated("rirrd-nrtm3", move || {
                 let result = fetch_once(&store, &source, &config, max_bytes, timeout, &shutdown);
                 (result, permit)
             })
@@ -162,7 +162,7 @@ pub async fn run(
                 let config = config.clone();
                 let shutdown = shutdown.clone();
                 // Once applying starts, wait for commit/rollback on shutdown.
-                tokio::task::spawn_blocking(move || {
+                crate::runtime::dedicated("rirrd-nrtm3", move || {
                     if stopped(&shutdown) {
                         return Ok(None);
                     }

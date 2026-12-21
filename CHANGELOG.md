@@ -5,6 +5,7 @@
 ## Unreleased
 
 - A full public HTTP rate-limit table no longer rejects every new client. Refilled entries are dropped and the remaining new clients share one bounded budget.
+- Online repack, snapshot reconciliation, NRTMv3 mirror polls, RPKI reloads and health probes run on their own threads, so they no longer take query workers. `max_blocking_threads` now sizes query concurrency only and must be at least 2.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
 

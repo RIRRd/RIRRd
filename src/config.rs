@@ -279,8 +279,8 @@ impl Config {
         }
         if let Some(threads) = config.max_blocking_threads {
             ensure!(
-                (1..=256).contains(&threads),
-                "max_blocking_threads must be between 1 and 256"
+                (2..=256).contains(&threads),
+                "max_blocking_threads must be between 2 and 256"
             );
         }
         if let Some(http) = config.http_listen {

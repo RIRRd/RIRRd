@@ -68,7 +68,8 @@ impl Monitor {
         let busy = StatusCode::SERVICE_UNAVAILABLE;
         let slot = self.slots.clone().try_acquire_owned().map_err(|_| busy)?;
         let monitor = self.clone();
-        let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        // Off the blocking pool: a probe must not queue behind query workers.
+        let read = crate::runtime::dedicated("rirrd-probe", move || -> anyhow::Result<_> {
             let _slot = slot;
             // One snapshot of the transactionally maintained counters.
             let table = monitor.store.class_counts()?;

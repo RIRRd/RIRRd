@@ -35,6 +35,7 @@ mod route_policy;
 mod rov_filter;
 mod rpki;
 mod rpsl;
+mod runtime;
 mod scope;
 mod sets;
 mod signed_update;
@@ -1528,7 +1529,8 @@ async fn serve(
     let maintenance = maintenance.map(|(path, cache)| {
         let store = store.clone();
         let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        // Minutes of scanning; never on a query worker.
+        runtime::dedicated("rirrd-repack", move || {
             let started = Instant::now();
             match store.repack_with_cancel(&path, cache, Some(&cancel)) {
                 Ok(report) => {
