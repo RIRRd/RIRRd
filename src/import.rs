@@ -12,6 +12,9 @@ pub fn replace(
     source: &str,
     records: impl Iterator<Item = Result<Object>> + Send,
 ) -> Result<u64> {
+    // The compact writer sorts each table itself. Keep the input runs intact
+    // for that sort, including mirrors that already export in index order.
+    let interleave = !store.is_compact();
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
         std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -29,7 +32,7 @@ pub fn replace(
                 // first and fill the gaps on a second pass in this same batch.
                 // Every error ends its batch and still reaches the writer last.
                 let index = batch.len() + deferred.len();
-                if !stop && matches!(index % 9, 2 | 4 | 6 | 8) {
+                if interleave && !stop && matches!(index % 9, 2 | 4 | 6 | 8) {
                     deferred.push(item);
                 } else {
                     if stop {
@@ -66,7 +69,13 @@ mod tests {
     #[test]
     fn pipelined_replacement_rolls_back_a_late_failure() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let store = crate::storage::Store::open(&dir.path().join("db"))?;
+        check_replacement(crate::storage::Store::open(&dir.path().join("db"))?)?;
+        check_replacement(crate::storage::Store::open_compact(
+            &dir.path().join("compact"),
+        )?)
+    }
+
+    fn check_replacement(store: crate::storage::Store) -> Result<()> {
         let records = || {
             (1..=4100).map(|n| {
                 parse_snapshot_owned(format!("aut-num: AS{n}\nsource: TEST\n"))

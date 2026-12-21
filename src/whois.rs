@@ -978,23 +978,17 @@ fn execute_inner(
             if !classes.is_empty() && !classes.iter().any(|c| c == class) {
                 return Ok(frame_objects(&[], irrd, Some(store)));
             }
+            if origins_only {
+                debug_assert!(irrd && mode == PrefixMatch::Exact);
+                let origins = store.origins_at_prefix(class, &prefix, sources, MAX_RESULTS + 1)?;
+                if origins.len() > MAX_RESULTS {
+                    return Ok("F Too many results\n".to_owned());
+                }
+                return Ok(frame_values(origins));
+            }
             let routes =
                 store.routes_matching_prefix(class, &prefix, mode, sources, MAX_RESULTS + 1)?;
-            if !origins_only || routes.is_empty() || routes.len() > MAX_RESULTS {
-                return Ok(frame_objects(&routes, irrd, Some(store)));
-            }
-            let origins = routes
-                .iter()
-                .map(|route| {
-                    route
-                        .key
-                        .strip_prefix(&prefix)
-                        .context("invalid route key in storage")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(frame_values(
-                origins.into_iter().map(str::to_owned).collect(),
-            ))
+            Ok(frame_objects(&routes, irrd, Some(store)))
         }
         Query::Inverse {
             field,

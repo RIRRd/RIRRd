@@ -6,7 +6,7 @@ use crate::storage::compact::Run;
 use redb::Key;
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap},
+    collections::{BTreeMap, BinaryHeap, HashMap},
     fs::File,
     io::{BufReader, BufWriter, Read, Seek, Write},
     marker::PhantomData,
@@ -14,8 +14,8 @@ use std::{
 };
 
 // Per-table limits below sum to 448 MiB of logical bytes, including the slot
-// directory. Vec growth can reserve up to twice that. Bound merge file handles
-// and the number of pending records independently of the total input size.
+// directory. Capacity grows in smaller steps than Vec's default doubling.
+// Bound merge file handles independently of the total input size.
 const MIB: usize = 1 << 20;
 const FAN_IN: usize = 24;
 const IO_SIZE: usize = 128 << 10;
@@ -162,14 +162,49 @@ fn merge<K: Key>(
     Ok(())
 }
 
+// An inverse index is ordered by (source, field, value, class, key). One
+// source is built at a time. Keep its small set of canonical field names in
+// order, so each row needs only the final three components during sorting.
+// All fields share one spill budget, one sorted spill and one merge heap.
+enum Buffer<'a> {
+    Flat(Run),
+    Inverse {
+        source: &'a str,
+        fields: BTreeMap<&'static str, Run>,
+    },
+}
+
 struct Rows<'a, K> {
     cancel: Option<&'a AtomicBool>,
     kind: u8,
     limit: usize,
     used: usize,
-    run: Run,
+    buffer: Buffer<'a>,
     parts: Vec<Spill>,
     marker: PhantomData<K>,
+}
+
+impl<'a> Rows<'a, InverseKey> {
+    fn grouped(source: &'a str, limit: usize, cancel: Option<&'a AtomicBool>) -> Self {
+        Self {
+            buffer: Buffer::Inverse {
+                source,
+                fields: BTreeMap::new(),
+            },
+            ..Self::new(INVERSE_IDX, limit, cancel)
+        }
+    }
+
+    fn push_field(
+        &mut self,
+        field: &'static str,
+        value: &str,
+        class: &str,
+        key: &str,
+    ) -> Result<()> {
+        let suffix = IdentityKey::as_bytes(&(value, class, key));
+        self.append(Some(field), suffix.as_ref(), &[])
+    }
 }
 
 impl<'a, K: Key + 'static> Rows<'a, K> {
@@ -179,7 +214,7 @@ impl<'a, K: Key + 'static> Rows<'a, K> {
             kind,
             limit,
             used: 0,
-            run: Run::default(),
+            buffer: Buffer::Flat(Run::default()),
             parts: Vec::new(),
             marker: PhantomData,
         }
@@ -187,37 +222,70 @@ impl<'a, K: Key + 'static> Rows<'a, K> {
 
     fn push(&mut self, key: K::SelfType<'_>, value: &[u8]) -> Result<()> {
         let encoded = K::as_bytes(&key);
-        let key = encoded.as_ref();
+        self.append(None, encoded.as_ref(), value)
+    }
+
+    fn append(&mut self, field: Option<&'static str>, key: &[u8], value: &[u8]) -> Result<()> {
         let size = key.len() + value.len() + 3 * size_of::<u32>();
         if self.used != 0 && self.used + size > self.limit {
             self.sort()?;
             self.spill()?;
         }
-        self.run.push(key, value)?;
+        let run = match (&mut self.buffer, field) {
+            (Buffer::Flat(run), None) => run,
+            (Buffer::Inverse { fields, .. }, Some(field)) => fields.entry(field).or_default(),
+            _ => anyhow::bail!("inconsistent snapshot sort key"),
+        };
+        run.push_for_sort(key, value)?;
         self.used += size;
         Ok(())
     }
 
     fn sort(&mut self) -> Result<()> {
         maintenance::check_cancelled(self.cancel)?;
-        self.run.sort::<K>(
-            matches!(self.kind, EXACT_IDX | ORIGIN),
-            self.kind == INVERSE_IDX,
-        )?;
+        match &mut self.buffer {
+            Buffer::Flat(run) => run.sort::<K>(
+                matches!(self.kind, EXACT_IDX | ORIGIN),
+                self.kind == INVERSE_IDX,
+            )?,
+            Buffer::Inverse { fields, .. } => {
+                for run in fields.values_mut() {
+                    maintenance::check_cancelled(self.cancel)?;
+                    run.sort::<IdentityKey>(false, true)?;
+                }
+            }
+        }
         maintenance::check_cancelled(self.cancel)
     }
 
     fn visit_run(&self, mut emit: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
-        for i in 0..self.run.len() {
-            maintenance::check_cancelled(self.cancel)?;
-            emit(self.run.key(i), self.run.value(i))?;
+        match &self.buffer {
+            Buffer::Flat(run) => {
+                for i in 0..run.len() {
+                    maintenance::check_cancelled(self.cancel)?;
+                    emit(run.key(i), run.value(i))?;
+                }
+            }
+            Buffer::Inverse { source, fields } => {
+                for (&field, run) in fields {
+                    for i in 0..run.len() {
+                        maintenance::check_cancelled(self.cancel)?;
+                        let (value, class, key) = IdentityKey::from_bytes(run.key(i));
+                        let full = InverseKey::as_bytes(&(*source, field, value, class, key));
+                        emit(full.as_ref(), &[])?;
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     fn spill(&mut self) -> Result<()> {
         let part = Spill::write(|emit| self.visit_run(emit))?;
-        self.run = Run::default();
+        match &mut self.buffer {
+            Buffer::Flat(run) => *run = Run::default(),
+            Buffer::Inverse { fields, .. } => fields.clear(),
+        }
         self.used = 0;
         self.parts.push(part);
         if self.parts.len() == FAN_IN {
@@ -307,7 +375,7 @@ fn prepare(
     maintenance::check_cancelled(cancel)?;
     let mut objects = Rows::<IdentityKey>::new(TEXT, 128 * MIB, cancel);
     let mut exact = Rows::<ExactKey>::new(EXACT_IDX, 64 * MIB, cancel);
-    let mut inverse = Rows::<InverseKey>::new(INVERSE_IDX, 96 * MIB, cancel);
+    let mut inverse = Rows::grouped(source, 96 * MIB, cancel);
     let mut prefixes = Rows::<PrefixIndexKey>::new(PREFIX, 48 * MIB, cancel);
     let mut origins = Rows::<IdentityKey>::new(ORIGIN, 48 * MIB, cancel);
     let mut inetnum = Rows::<CoverIndexKey>::new(INET, 48 * MIB, cancel);
@@ -344,7 +412,7 @@ fn prepare(
             None => object.lookup_attributes().map_err(anyhow::Error::msg)?,
         };
         for (field, value) in attributes.inverse_entries() {
-            inverse.push((source, field, value.as_ref(), class, key), &[])?;
+            inverse.push_field(field, value.as_ref(), class, key)?;
         }
         skipped = skipped
             .checked_add(attributes.skipped_invalid_values)
@@ -398,6 +466,71 @@ fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_inverse_matches_full_tuple_order_in_memory_and_across_spills() -> Result<()> {
+        let long = "ab".repeat(200);
+        let mut expected = Vec::new();
+        for field in ["tech-c", "mnt-by", "members", "future-field", "admin-c"] {
+            for value in ["X", "X0", "X\0Y", "Å", long.as_str()] {
+                for class in ["route6", "route"] {
+                    for key in ["AS1", "AS10", "AS2"] {
+                        expected.push(("TEST", field, value, class, key));
+                    }
+                }
+            }
+        }
+        expected.sort_unstable();
+        for limit in [MIB, 1, 900] {
+            let mut rows = Rows::grouped("TEST", limit, None);
+            for &(_, field, value, class, key) in expected.iter().rev().chain(&expected) {
+                rows.push_field(field, value, class, key)?;
+            }
+            assert_eq!(rows.parts.is_empty(), limit == MIB);
+            rows.sort()?;
+            let mut want = expected.iter();
+            rows.visit(|key, value| {
+                let next = want.next().unwrap();
+                assert_eq!(key, InverseKey::as_bytes(next).as_ref());
+                assert!(value.is_empty());
+                Ok(())
+            })?;
+            assert!(want.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_sort_reservations_follow_the_logical_size() -> Result<()> {
+        let mut rows = Rows::grouped("TEST", MIB, None);
+        let mut plain = Rows::<InverseKey>::new(INVERSE_IDX, MIB, None);
+        for i in 0..10_001 {
+            let key = format!("AS{i}");
+            rows.push_field("mnt-by", "TEST-MNT", "aut-num", &key)?;
+            plain.push(("TEST", "mnt-by", "TEST-MNT", "aut-num", &key), &[])?;
+        }
+        let Buffer::Inverse { fields, .. } = &rows.buffer else {
+            unreachable!();
+        };
+        let reserved: usize = fields.values().map(Run::memory).sum();
+        assert!(rows.parts.is_empty() && plain.parts.is_empty());
+        assert!(reserved <= rows.used + rows.used / 4);
+        assert!(reserved < plain.used);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_multimap_pairs_fail_in_memory_and_across_spills() -> Result<()> {
+        for limit in [MIB, 1] {
+            let mut rows = Rows::<ExactKey>::new(EXACT_IDX, limit, None);
+            for value in [b"role".as_slice(), b"person", b"role"] {
+                rows.push(("TEST", "X"), value)?;
+            }
+            let result = rows.sort().and_then(|_| rows.visit(|_, _| Ok(())));
+            assert!(result.unwrap_err().to_string().contains("duplicate"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn merge_matches_in_memory_sort_including_multimap_ties() -> Result<()> {

@@ -52,6 +52,21 @@ pub(in crate::storage) fn seek<K: Key>(run: &Run, key: &[u8], after_equal: bool)
     left
 }
 
+pub(in crate::storage) fn equal_range<K: Key>(run: &Run, key: &[u8]) -> Range<usize> {
+    let first = seek::<K>(run, key, false);
+    let matches = |i| i < run.len() && K::compare(run.key(i), key).is_eq();
+    // Most exact keys have a single class. Only seek again on a
+    // genuine duplicate, keeping large origin groups logarithmic.
+    let end = if !matches(first) {
+        first
+    } else if !matches(first + 1) {
+        first + 1
+    } else {
+        seek::<K>(run, key, true)
+    };
+    first..end
+}
+
 fn edge<'a, K: Key + 'static>(run: &Run, b: Bound<&K::SelfType<'a>>, end: bool) -> usize {
     match b {
         Bound::Unbounded => {
@@ -158,19 +173,7 @@ impl<K: Key + 'static> ReadMulti<K> {
             }
             Self::Packed(run) => {
                 let encoded = K::as_bytes(&key);
-                let key = encoded.as_ref();
-                let first = seek::<K>(run, key, false);
-                let matches = |i| i < run.len() && K::compare(run.key(i), key).is_eq();
-                // Most exact keys have a single class. Only seek again on a
-                // genuine duplicate, keeping large origin groups logarithmic.
-                let end = if !matches(first) {
-                    first
-                } else if !matches(first + 1) {
-                    first + 1
-                } else {
-                    seek::<K>(run, key, true)
-                };
-                Values::Packed(run, first..end)
+                Values::Packed(run, equal_range::<K>(run, encoded.as_ref()))
             }
         })
     }
@@ -180,6 +183,8 @@ impl<K: Key + 'static> ReadMulti<K> {
 // iterator would add a heap allocation to every exact and origin lookup.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Values<'a> {
+    Empty,
+    Page(Arc<Run>, Range<usize>),
     Leaf(Box<leaf::Cursor<'a>>),
     Native(u64, redb::MultimapValue<'a, &'static str>),
     Packed(&'a Run, Range<usize>),
@@ -192,7 +197,8 @@ impl<'a> Iterator for Values<'a> {
             // redb 2.6 does not decrement the length on reverse reads.
             Self::Native(n, _) => (*n as usize, Some(*n as usize)),
             Self::Leaf(..) => (0, None),
-            Self::Packed(_, rows) => {
+            Self::Empty => (0, Some(0)),
+            Self::Page(_, rows) | Self::Packed(_, rows) => {
                 let n = rows.len();
                 (n, Some(n))
             }
@@ -200,6 +206,8 @@ impl<'a> Iterator for Values<'a> {
     }
     fn next(&mut self) -> Option<Self::Item> {
         Some(match self {
+            Self::Empty => return None,
+            Self::Page(run, rows) => Ok(Guard::Leaf(run.clone(), rows.next()?, false)),
             Self::Leaf(c) => return c.next_value(false),
             Self::Native(remaining, iter) => iter
                 .next()?
@@ -216,6 +224,8 @@ impl<'a> Iterator for Values<'a> {
 impl DoubleEndedIterator for Values<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         Some(match self {
+            Self::Empty => return None,
+            Self::Page(run, rows) => Ok(Guard::Leaf(run.clone(), rows.next_back()?, false)),
             Self::Leaf(c) => return c.next_value(true),
             Self::Native(remaining, iter) => iter
                 .next_back()?

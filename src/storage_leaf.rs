@@ -4,11 +4,14 @@
 use super::*;
 use compact::{
     Run, checked_key, common, get_size, put_size,
-    tables::{Guard, Rows, seek},
+    tables::{Guard, Rows, Values, equal_range, seek},
     take,
 };
 use redb::{Key, Value};
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 use std::ops::{Bound, Range, RangeBounds};
+use std::sync::{LazyLock, Mutex};
 
 #[path = "storage_leaf_builder.rs"]
 pub(super) mod builder;
@@ -231,6 +234,11 @@ fn source_of(key: &[u8]) -> Result<&str> {
     );
     Ok(std::str::from_utf8(&key[..end])?)
 }
+// Compare the complete, terminated source field. A query may use a NUL
+// sentinel in an upper bound, so parse only the stored fence as a source.
+fn same_source(upper: &[u8], key: &[u8]) -> Result<bool> {
+    Ok(key.starts_with(&upper[..source_of(upper)?.len() + 2]))
+}
 fn limits(source: &str) -> (Vec<u8>, Vec<u8>) {
     let mut first = Vec::new();
     field(&mut first, source);
@@ -321,9 +329,9 @@ impl Encoder {
         pages: &mut Pages<'_>,
         kind: u8,
         compressor: &mut zstd::bulk::Compressor<'_>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         if self.count == 0 {
-            return Ok(());
+            return Ok(0);
         }
         let key = fence(kind, &self.last, &self.end_value);
         let mut payload = Vec::with_capacity(self.raw.len() / 3 + 32);
@@ -339,13 +347,33 @@ impl Encoder {
         self.end_value.clear();
         self.count = 0;
         self.bytes = 0;
-        Ok(())
+        // A redb leaf holding one variable-length pair uses a four-byte
+        // header and two four-byte offsets. This is only a sizing hint.
+        Ok(12 + key.len() + payload.len())
     }
+}
+
+// A block just over an allocation boundary can occupy twice as many
+// pages. Use the preceding block's compression ratio to aim a little
+// below a nearby power of two. Never split a record or change the wire
+// format. A single oversized row is a poor predictor for its neighbours.
+fn next_leaf_target(logical: usize, stored: usize) -> usize {
+    if logical == 0 || stored == 0 || logical > TARGET + TARGET / 4 {
+        return TARGET;
+    }
+    let scaled = (stored as u64 * TARGET as u64 / logical as u64).max(1);
+    let mut bucket = (scaled * 100 / 82).next_power_of_two().max(8192);
+    if bucket > 8192 && bucket * 10 > scaled * 18 {
+        bucket /= 2;
+    }
+    let goal = logical as u64 * bucket * 82 / 100 / stored as u64;
+    goal.clamp(72 << 10, 192 << 10) as usize
 }
 
 struct LeafSink<'a> {
     pages: Pages<'a>,
     kind: u8,
+    target: usize,
     encoder: Encoder,
     compressor: zstd::bulk::Compressor<'static>,
 }
@@ -354,21 +382,26 @@ impl<'a> LeafSink<'a> {
         Ok(Self {
             pages: write.open_table(def(kind))?,
             kind,
+            target: TARGET,
             encoder: Encoder::default(),
-            compressor: zstd::bulk::Compressor::new(5)?,
+            compressor: zstd::bulk::Compressor::new(4)?,
         })
     }
     fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.encoder.push(self.kind, key, value)?;
-        if self.encoder.bytes >= TARGET {
-            self.encoder
+        let logical = self.encoder.bytes;
+        if logical >= self.target {
+            let stored = self
+                .encoder
                 .flush(&mut self.pages, self.kind, &mut self.compressor)?;
+            self.target = next_leaf_target(logical, stored);
         }
         Ok(())
     }
     fn finish(mut self) -> Result<()> {
         self.encoder
-            .flush(&mut self.pages, self.kind, &mut self.compressor)
+            .flush(&mut self.pages, self.kind, &mut self.compressor)?;
+        Ok(())
     }
 }
 fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
@@ -390,7 +423,9 @@ fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
     let buf = zstd::bulk::decompress(data, len)?;
     ensure!(buf.len() == len, "short compact page");
     let mut raw = buf.as_slice();
-    let mut run = Run::default();
+    // Most rows share the source and class, which are not repeated in the
+    // raw stream. Cap allocation hints separately from the expansion limit.
+    let mut run = Run::with_page_capacity(n.min(16_384), (len + n * 48).min(TARGET + TARGET / 4));
     let mut key = Vec::new();
     let mut bytes = 0usize;
     let mut val = Vec::new();
@@ -422,41 +457,80 @@ fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
     Ok(run)
 }
 
-// Cache keys include the exact stored bytes. Transactions from different
-// files and old pinned readers can never observe a newer version of a row.
+// Reuse decoded pages across blocking workers. An eight-entry per-thread
+// cache thrashes even for a repeated lookup across 21 sources. The hash
+// selects a shard only. A hit requires the entire fence and stored bytes,
+// so old readers and unrelated databases cannot observe a different row.
+const SHARDS: usize = 4;
+const SHARD_BYTES: usize = (16 << 20) / SHARDS;
+const PAGE_BYTES: usize = 2 << 20;
 struct Cached {
     kind: u8,
-    upper: Vec<u8>,
-    data: Vec<u8>,
+    upper: Box<[u8]>,
+    data: Box<[u8]>,
     run: Arc<Run>,
 }
-thread_local! {
-    static CACHE:RefCell<std::collections::VecDeque<Cached>>=const{ RefCell::new(std::collections::VecDeque::new()) };
+impl Cached {
+    fn bytes(&self) -> usize {
+        self.run.memory()
+            + self.upper.len()
+            + self.data.len()
+            + size_of::<Self>()
+            + size_of::<Run>()
+    }
+}
+#[derive(Default)]
+struct Shard {
+    entries: VecDeque<Cached>,
+    bytes: usize,
+}
+impl Shard {
+    fn lookup(&mut self, kind: u8, upper: &[u8], data: &[u8]) -> Option<Arc<Run>> {
+        let i = self
+            .entries
+            .iter()
+            .position(|p| p.kind == kind && p.upper.as_ref() == upper && p.data.as_ref() == data)?;
+        if i != 0 {
+            let hit = self.entries.remove(i).unwrap();
+            self.entries.push_front(hit);
+        }
+        Some(self.entries[0].run.clone())
+    }
+    fn insert(&mut self, entry: Cached) -> Arc<Run> {
+        // A concurrent miss may already have filled the slot.
+        if let Some(hit) = self.lookup(entry.kind, &entry.upper, &entry.data) {
+            return hit;
+        }
+        let bytes = entry.bytes();
+        while self.bytes + bytes > SHARD_BYTES || self.entries.len() >= 128 {
+            self.bytes -= self.entries.pop_back().unwrap().bytes();
+        }
+        self.bytes += bytes;
+        self.entries.push_front(entry);
+        self.entries[0].run.clone()
+    }
 }
 fn page<K: Key>(kind: u8, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
-    CACHE.with_borrow_mut(|c| {
-        if let Some(i) = c
-            .iter()
-            .position(|p| p.kind == kind && p.upper == upper && p.data == data)
-        {
-            let hit = c.remove(i).unwrap();
-            let run = hit.run.clone();
-            c.push_front(hit);
-            return Ok(run);
-        }
-        check_query_deadline()?;
-        let run = Arc::new(decode::<K>(kind, upper, data)?);
-        if run.memory() + upper.len() + data.len() <= 2 << 20 {
-            c.push_front(Cached {
-                kind,
-                upper: upper.to_vec(),
-                data: data.to_vec(),
-                run: run.clone(),
-            });
-            c.truncate(8);
-        }
-        Ok(run)
-    })
+    static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    static CACHE: LazyLock<[Mutex<Shard>; SHARDS]> = LazyLock::new(Default::default);
+    let i = HASH.hash_one((kind, upper)) as usize % SHARDS;
+    let lock = || CACHE[i].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = lock().lookup(kind, upper, data) {
+        return Ok(hit);
+    }
+    // Do not serialize zstd decompression or row validation behind a lock.
+    check_query_deadline()?;
+    let run = Arc::new(decode::<K>(kind, upper, data)?);
+    if run.memory() + upper.len() + data.len() > PAGE_BYTES {
+        return Ok(run);
+    }
+    let entry = Cached {
+        kind,
+        upper: upper.into(),
+        data: data.into(),
+        run,
+    };
+    Ok(lock().insert(entry))
 }
 type Physical<'a> = redb::Range<'a, Bytes, Bytes>;
 type Slice = (Arc<Run>, Range<usize>);
@@ -554,17 +628,21 @@ fn cursor<'a, 'b, K: Key + 'static>(
     // trimmed after decoding. A UTF-8 multimap value always sorts below FF.
     let last = if let Some((k, inclusive)) = &end {
         let key = fence(kind, k, if *inclusive { &[255] } else { &[] });
-        table
-            .range(key.as_slice()..)?
-            .next()
-            .transpose()?
-            .map(|(k, _)| k.value().to_vec())
+        match table.range(key.as_slice()..)?.next().transpose()? {
+            Some((upper, _)) if same_source(upper.value(), &key)? => {
+                Bound::Included(upper.value().to_vec())
+            }
+            // A leaf never straddles sources. A missing key at the end
+            // of one source cannot require decoding its neighbour.
+            Some((upper, _)) => Bound::Excluded(upper.value().to_vec()),
+            None => Bound::Unbounded,
+        }
     } else {
-        None
+        Bound::Unbounded
     };
     let pages = table.range::<&[u8]>((
         first.as_deref().map_or(Bound::Unbounded, Bound::Included),
-        last.as_deref().map_or(Bound::Unbounded, Bound::Included),
+        last.as_ref().map(Vec::as_slice),
     ))?;
     Ok(Box::new(Cursor {
         pages,
@@ -603,6 +681,9 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
     let Some((upper, data)) = table.range(lower.as_slice()..)?.next().transpose()? else {
         return Ok(None);
     };
+    if !same_source(upper.value(), &lower)? {
+        return Ok(None);
+    }
     let run = page::<K>(kind, upper.value(), data.value())?;
     let i = seek::<K>(&run, raw.as_ref(), false);
     Ok(
@@ -635,14 +716,26 @@ impl Read {
     ) -> Result<Rows<'_, K, V>> {
         Ok(Rows::Leaf(cursor::<K>(&self.table, self.kind, bounds)?))
     }
-    pub(super) fn values<K: Key + 'static>(
-        &self,
-        key: K::SelfType<'_>,
-    ) -> Result<compact::tables::Values<'_>> {
+    pub(super) fn values<K: Key + 'static>(&self, key: K::SelfType<'_>) -> Result<Values<'_>> {
         let raw = K::as_bytes(&key);
+        let first = fence(self.kind, raw.as_ref(), &[]);
+        let Some((upper, data)) = self.table.range(first.as_slice()..)?.next().transpose()? else {
+            return Ok(Values::Empty);
+        };
+        if !same_source(upper.value(), &first)? {
+            return Ok(Values::Empty);
+        }
+        // A fence contains the complete terminated key followed by the
+        // value. Only a leaf ending in this very key can have more matches
+        // in the next leaf. Keep the double-ended cursor for that case.
+        if !upper.value().starts_with(&first) {
+            let run = page::<K>(self.kind, upper.value(), data.value())?;
+            let rows = equal_range::<K>(&run, raw.as_ref());
+            return Ok(Values::Page(run, rows));
+        }
         let lower = K::from_bytes(raw.as_ref());
         let upper = K::from_bytes(raw.as_ref());
-        Ok(compact::tables::Values::Leaf(cursor::<K>(
+        Ok(Values::Leaf(cursor::<K>(
             &self.table,
             self.kind,
             lower..=upper,
@@ -979,6 +1072,122 @@ pub(super) fn verify(read: &ReadTransaction, cancel: Option<&AtomicBool>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_target_allows_for_allocation_rounding_and_outliers() {
+        assert_eq!(next_leaf_target(0, 0), TARGET);
+        assert_eq!(next_leaf_target(TARGET * 2, 1000), TARGET);
+        assert_eq!(next_leaf_target(TARGET, 512), 192 << 10);
+        for logical in [72 << 10, TARGET, 192 << 10] {
+            for stored in [1, 4096, 8193, 16384, 32000, 100000] {
+                let next = next_leaf_target(logical, stored);
+                assert!((72 << 10..=192 << 10).contains(&next));
+            }
+        }
+        assert!(next_leaf_target(TARGET, 16 * 1024 + 1) < TARGET);
+    }
+
+    #[test]
+    fn shared_pages_check_fence_payload_and_kind_and_evict_by_bytes() {
+        let mut shard = Shard::default();
+        let entry = |byte| Cached {
+            kind: TEXT,
+            upper: b"fence".as_slice().into(),
+            data: Box::new([byte]),
+            run: Arc::new(Run::with_page_capacity(1, SHARD_BYTES / 3)),
+        };
+        let first = shard.insert(entry(1));
+        assert!(shard.lookup(ORIGIN, b"fence", &[1]).is_none());
+        assert!(shard.lookup(TEXT, b"other", &[1]).is_none());
+        assert!(shard.lookup(TEXT, b"fence", &[2]).is_none());
+        shard.insert(entry(2));
+        // A second worker finishing a decode reuses the existing entry.
+        assert!(Arc::ptr_eq(&first, &shard.insert(entry(1))));
+        assert_eq!(shard.entries.len(), 2);
+        shard.insert(entry(3));
+        assert!(shard.bytes <= SHARD_BYTES);
+        assert_eq!(shard.entries.len(), 2);
+        assert!(shard.lookup(TEXT, b"fence", &[2]).is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &shard.lookup(TEXT, b"fence", &[1]).unwrap()
+        ));
+    }
+
+    #[test]
+    fn source_boundaries_avoid_decoding_unrelated_leaves() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let w = db.begin_write()?;
+        let mut exact = LeafSink::new(&w, EXACT_IDX)?;
+        for (key, class) in [
+            ("A", "person"),
+            ("A", "role"),
+            ("A\0", "aut-num"),
+            ("Z", "role"),
+        ] {
+            exact.push(
+                ExactKey::as_bytes(&("TEST", key)).as_ref(),
+                class.as_bytes(),
+            )?;
+        }
+        exact.finish()?;
+        // A bad page in TEST2 must fail if read, but a miss in TEST must
+        // not touch it. This includes the NUL sentinel for whole sources.
+        let bad = fence(
+            EXACT_IDX,
+            ExactKey::as_bytes(&("TEST2", "Z")).as_ref(),
+            b"role",
+        );
+        w.open_table(def(EXACT_IDX))?
+            .insert(bad.as_slice(), b"".as_slice())?;
+        let bad = fence(
+            TEXT,
+            IdentityKey::as_bytes(&("TEST2", "role", "Z")).as_ref(),
+            &[],
+        );
+        w.open_table(def(TEXT))?
+            .insert(bad.as_slice(), b"".as_slice())?;
+        w.commit()?;
+        let r = db.begin_read()?;
+        let exact = Read::open(&r, EXACT.name())?;
+        let mut both = exact.values::<ExactKey>(("TEST", "A"))?;
+        assert_eq!(both.size_hint(), (2, Some(2)));
+        assert_eq!(both.next_back().unwrap()?.value(), "role");
+        assert_eq!(both.next().unwrap()?.value(), "person");
+        assert!(both.next().is_none() && both.next_back().is_none());
+        assert_eq!(
+            exact
+                .values::<ExactKey>(("TEST", "A\0"))?
+                .next()
+                .unwrap()?
+                .value(),
+            "aut-num"
+        );
+        assert!(exact.values::<ExactKey>(("TEST", "B"))?.next().is_none());
+        assert!(
+            exact
+                .values::<ExactKey>(("TEST", "ZZ"))?
+                .next_back()
+                .is_none()
+        );
+        let mut last = exact.values::<ExactKey>(("TEST", "Z"))?;
+        assert_eq!(last.next_back().unwrap()?.value(), "role");
+        assert!(last.next().is_none());
+        let objects = Read::open(&r, OBJECTS.name())?;
+        assert!(
+            objects
+                .get::<IdentityKey, &str>(("TEST", "role", "Z"))?
+                .is_none()
+        );
+        assert!(
+            objects
+                .get::<IdentityKey, &str>(("TEST2", "role", "Z"))
+                .is_err()
+        );
+        let mut rows = objects.range::<IdentityKey, &str>(("TEST", "", "")..("TEST\0", "", ""))?;
+        assert!(rows.next_back().is_none() && rows.next().is_none());
+        Ok(())
+    }
 
     #[test]
     fn empty_layout_is_pinned_and_never_overwrites_data() -> Result<()> {

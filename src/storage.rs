@@ -2347,6 +2347,50 @@ impl Store {
         sources: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        self.map_routes_at_prefix(
+            class,
+            prefix,
+            sources,
+            limit,
+            |source, class, key, text, budget| {
+                materialize_query_object(source, class, key, text, budget, ExactFields::Complete)
+            },
+        )
+    }
+
+    /// The IRRd origin-only command returns ASNs in the exact object order,
+    /// including duplicates across sources. Charge the same complete record
+    /// budget without copying text into temporary objects.
+    pub(crate) fn origins_at_prefix(
+        &self,
+        class: &str,
+        prefix: &str,
+        sources: &[String],
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.map_routes_at_prefix(
+            class,
+            prefix,
+            sources,
+            limit,
+            |source, class, key, text, budget| {
+                charge_query_object(source, class, key, text, budget)?;
+                Ok(key
+                    .strip_prefix(prefix)
+                    .context("invalid route key in storage")?
+                    .to_owned())
+            },
+        )
+    }
+
+    fn map_routes_at_prefix<T>(
+        &self,
+        class: &str,
+        prefix: &str,
+        sources: &[String],
+        limit: usize,
+        project: impl Fn(&str, &str, &str, &str, &mut usize) -> Result<T>,
+    ) -> Result<Vec<T>> {
         if limit == 0 || sources.is_empty() {
             return Ok(Vec::new());
         }
@@ -2355,10 +2399,11 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let records = self.objects_table(&read)?;
+        let records = self.object_reader(&read)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
+            check_query_deadline()?;
             let lower = (source.as_str(), class, start.as_str());
             let upper = (source.as_str(), class, end.as_str());
             for entry in records.range(lower..upper)? {
@@ -2367,13 +2412,12 @@ impl Store {
                 if !visibility.object_at(source, class, key)? {
                     continue;
                 }
-                routes.push(materialize_query_object(
+                routes.push(project(
                     source,
                     class,
                     key,
                     text.value(),
                     &mut remaining_bytes,
-                    ExactFields::Complete,
                 )?);
                 if routes.len() == limit {
                     return Ok(routes);
@@ -3951,14 +3995,13 @@ impl std::fmt::Display for QueryMaterializationLimit {
 
 impl std::error::Error for QueryMaterializationLimit {}
 
-fn materialize_query_object(
+fn charge_query_object(
     source: &str,
     class: &str,
     key: &str,
     text: &str,
     remaining_bytes: &mut usize,
-    fields: ExactFields,
-) -> Result<Object> {
+) -> Result<()> {
     // Do not clone any record content until every owned string fits. A failure
     // aborts the whole lookup rather than returning a truncated object list.
     let bytes = text
@@ -3970,6 +4013,18 @@ fn materialize_query_object(
     *remaining_bytes = remaining_bytes
         .checked_sub(bytes)
         .ok_or(QueryMaterializationLimit)?;
+    Ok(())
+}
+
+fn materialize_query_object(
+    source: &str,
+    class: &str,
+    key: &str,
+    text: &str,
+    remaining_bytes: &mut usize,
+    fields: ExactFields,
+) -> Result<Object> {
+    charge_query_object(source, class, key, text, remaining_bytes)?;
     Ok(Object {
         source: source.to_owned(),
         class: class.to_owned(),
@@ -4423,6 +4478,12 @@ mod tests {
         ] {
             assert!(result.unwrap_err().is::<QueryMaterializationLimit>());
         }
+        assert!(
+            store
+                .origins_at_prefix("route", "192.0.2.0/24", &sources, 17)
+                .unwrap_err()
+                .is::<QueryMaterializationLimit>()
+        );
         assert_eq!(store.verify()?, 2);
         Ok(())
     }
@@ -6489,6 +6550,18 @@ mod tests {
             ],
         )?;
         let expected = [first, second, third];
+        assert_eq!(
+            store.origins_at_prefix("route", "192.0.2.0/24", &sources, 8)?,
+            ["AS64497", "AS64496", "AS64498"]
+        );
+        assert_eq!(
+            store.origins_at_prefix("route", "192.0.2.0/24", &sources, 2)?,
+            ["AS64497", "AS64496"]
+        );
+        assert_eq!(
+            store.origins_at_prefix("route6", "2001:DB8::/32", &sources, 8)?,
+            ["AS64496"]
+        );
         assert_eq!(
             store.routes_at_prefix("route", "192.0.2.0/24", &sources, 8)?,
             expected
