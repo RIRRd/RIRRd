@@ -8,6 +8,7 @@
 - Authoritative submissions drop a supplied `last-modified` line, and `rpki-ov-state` on routes, instead of rejecting the object. An object fetched from WHOIS can be edited and sent back.
 - HTTP submissions accept folded free text that begins with `delete:`, `api-key:` or `suspension:`. Continuations that begin with `password:` or `override:` are still refused.
 - Routes accept `inject`, `aggr-bndry`, `aggr-mtd`, `export-comps`, `components`, `geoidx` and `roa-uri` as opaque text. A test compares every class schema with the pinned IRRd attribute table.
+- Maintainer updates accept `MD5-PW DummyValue` and `CRYPT-PW DummyValue` placeholders and replace them with one bcrypt hash.
 - GraphQL `databaseStatus` returns `objectClassFilter` for filtered mirrors and reports every configured source when `sources` is omitted.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026

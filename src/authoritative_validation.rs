@@ -298,9 +298,12 @@ pub fn validate(object: &Object) -> Result<()> {
                 ensure!(valid_geofeed(&normalized), "invalid geofeed HTTP(S) URL");
             }
             "auth" => {
+                // A legacy scheme passes only as IRRd's placeholder, which is
+                // replaced by a bcrypt hash before anything is stored.
                 ensure!(
                     !attribute.raw.contains('\n')
-                        && scalar(attribute).is_some_and(valid_bcrypt_auth),
+                        && scalar(attribute).is_some_and(|value| valid_bcrypt_auth(value)
+                            || crate::maintainer_auth::dummy_auth(value)),
                     "invalid or unsupported auth credential"
                 );
             }

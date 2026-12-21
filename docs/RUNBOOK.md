@@ -365,8 +365,10 @@ The submission applies atomically. Run `source history --source EXAMPLE` offline
 
 To migrate stored `MD5-PW` credentials, temporarily list the authoritative source in `legacy_md5_sources`. Existing MD5-Crypt hashes can then authenticate, but proposed maintainer records must use bcrypt. To rotate a self-maintained record, supply the current password and the password matching the proposed bcrypt hash. Remove the source from this list once migration is complete.
 
-An existing maintainer can submit only `BCRYPT-PW DummyValue` auth placeholders
-with one distinct password. After authenticating the stored maintainers, the
+An existing maintainer can submit only `DummyValue` auth placeholders with one
+distinct password. `BCRYPT-PW`, `MD5-PW` and `CRYPT-PW` placeholders are
+accepted, as IRRd renders them. Public text from this server has no `auth`
+line, so add the placeholder before resubmitting a fetched maintainer. After authenticating the stored maintainers, the
 server replaces all placeholders with a fresh bcrypt hash at the library's
 default cost (currently 12). Duplicate identical passwords count once. Multiple
 distinct passwords, mixed real/dummy hashes and new-maintainer creation fail.

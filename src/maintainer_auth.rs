@@ -59,21 +59,27 @@ pub fn validate_new(object: &Object) -> Result<()> {
     Ok(())
 }
 
+/// The placeholder IRRd renders in place of every password hash, whatever its scheme.
+pub(crate) fn dummy_auth(value: &str) -> bool {
+    let mut fields = value.split_ascii_whitespace();
+    fields.next().is_some_and(|scheme| {
+        ["BCRYPT-PW", "MD5-PW", "CRYPT-PW"]
+            .iter()
+            .any(|known| scheme.eq_ignore_ascii_case(known))
+    }) && fields.next() == Some("DummyValue")
+        && fields.next().is_none()
+}
+
 /// Recognise the pinned upstream dummy-hash replacement profile. Every auth
-/// field must be a dummy bcrypt field; mixed real/dummy credentials fail closed.
+/// field must be a dummy password field; mixed real/dummy credentials fail
+/// closed. A legacy scheme is accepted only as a placeholder: the replacement
+/// is always one fresh bcrypt hash.
 pub fn dummy_update(object: &Object) -> Result<bool> {
     if object.class != "mntner" {
         return Ok(false);
     }
     let values = auth_values(object)?;
-    let is_dummy = |value: Option<&str>| {
-        let mut fields = value.unwrap_or_default().split_ascii_whitespace();
-        fields
-            .next()
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("BCRYPT-PW"))
-            && fields.next() == Some("DummyValue")
-            && fields.next().is_none()
-    };
+    let is_dummy = |value: Option<&str>| value.is_some_and(dummy_auth);
     let any = values.iter().any(|value| is_dummy(*value));
     ensure!(
         !any || values.iter().all(|value| is_dummy(*value)),
@@ -435,6 +441,107 @@ mod dummy_tests {
             work_left: 1,
         };
         assert!(authorize_dummy_update(&["secret".into()], &mut exhausted).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fetched_maintainer_text_needs_the_placeholder_to_round_trip() -> Result<()> {
+        use crate::authoritative::Change;
+        let parse = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        for (legacy, auth, password) in [
+            (
+                false,
+                format!("BCRYPT-PW {}", bcrypt::hash("first secret", 4)?),
+                "first secret",
+            ),
+            (
+                true,
+                "MD5-PW $1$abcdefgh$et/C4SixTmJ0J417I8DeX.".to_owned(),
+                "legacy secret",
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let mut store = crate::storage::Store::open(&dir.path().join("auth.redb"))?;
+            if legacy {
+                store = store.with_legacy_md5_sources(["TEST".to_owned()].into());
+            }
+            let sources = ["TEST".to_owned()];
+            store.replace_authoritative_source(
+                "TEST",
+                [
+                    parse(&format!("mntner: TEST-MNT\nadmin-c: CT1-TEST\nupd-to: noc@example.net\nauth: {auth}\nmnt-by: TEST-MNT\nsource: TEST\n")),
+                    parse("person: Example Contact\naddress: Example Road\nphone: +1 202 555 0100\ne-mail: noc@example.net\nnic-hdl: CT1-TEST\nmnt-by: TEST-MNT\nsource: TEST\n"),
+                ],
+                Some(1),
+            )?;
+            let submit = |text: &str, password: &str| {
+                store.apply_authoritative(
+                    "TEST",
+                    vec![Change::Upsert(parse(text)?)],
+                    &[password.to_owned()],
+                )
+            };
+            let current =
+                || -> Result<Object> { Ok(store.first("mntner", "TEST-MNT", &sources)?.unwrap()) };
+            // Documented difference: public text has no auth line at all, so
+            // resubmitting it as fetched is refused, never read as a reset.
+            let public = current()?.public_text().into_owned();
+            assert!(!public.to_ascii_lowercase().contains("auth"));
+            assert!(submit(&public, password).is_err());
+            // With the placeholder IRRd renders, one password authorises the
+            // edit and becomes the only, freshly hashed credential.
+            let scheme = if legacy { "MD5-PW" } else { "BCRYPT-PW" };
+            let edited = public.replace(
+                "mnt-by:",
+                &format!(
+                    "auth: {scheme} DummyValue  # Filtered for security\nremarks: edited\nmnt-by:"
+                ),
+            );
+            assert!(submit(&edited, "wrong secret").is_err());
+            assert_eq!(current()?.text.matches(&auth).count(), 1);
+            submit(&edited, password)?;
+            let stored = current()?;
+            validate_new(&stored)?;
+            assert!(stored.text.contains("remarks: edited"));
+            assert!(!stored.text.contains("DummyValue") && !stored.text.contains(&auth));
+            assert!(authenticates(
+                &stored,
+                &[password.to_owned()],
+                &mut AuthBudget::default()
+            )?);
+            assert!(!current()?.public_text().contains("BCRYPT-PW"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_scheme_placeholders_are_replaced_by_one_bcrypt_hash() -> Result<()> {
+        let parse = |auth: &str| {
+            crate::rpsl::parse(&format!(
+                "mntner: TEST-MNT\n{auth}mnt-by: TEST-MNT\nsource: TEST\n"
+            ))
+            .map_err(anyhow::Error::msg)
+        };
+        // The text IRRd shows for a maintainer with two legacy hashes.
+        let object = parse(
+            "auth: MD5-PW DummyValue  # Filtered for security\nauth: crypt-pw DummyValue  # Filtered for security\n",
+        )?;
+        assert!(dummy_update(&object)?);
+        let result = materialize_dummy_update(&object, "correct secret")?;
+        validate_new(&result)?;
+        assert_eq!(result.text.matches("auth: BCRYPT-PW $2").count(), 1);
+        assert!(!result.text.contains("MD5-PW") && !result.text.contains("DummyValue"));
+        // A real legacy hash is never a placeholder, alone or beside one.
+        let real = "auth: MD5-PW $1$abcdefgh$0123456789abcdefghijk.\n";
+        assert!(!dummy_update(&parse(real)?)?);
+        assert!(dummy_update(&parse(&format!("{real}auth: MD5-PW DummyValue\n"))?).is_err());
+        for other in [
+            "auth: PGPKEY-ABCDEF01 DummyValue\n",
+            "auth: MD5-PW DummyValue x\n",
+            "auth: MD5-PW dummyvalue\n",
+        ] {
+            assert!(!dummy_update(&parse(other)?)?, "{other}");
+        }
         Ok(())
     }
 }
