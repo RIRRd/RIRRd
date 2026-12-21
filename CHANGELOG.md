@@ -9,6 +9,7 @@
 - Compact readers share decoded pages across workers. Origin-only prefix queries can reuse validated keys and lengths while checking visibility and response limits for each request.
 - Writable compact imports group inverse attributes before sorting, limit buffer growth and adjust block sizes to fit the storage allocator. Existing databases remain readable and writable without conversion. [Storage and memory](docs/operations/COMPACT_SNAPSHOTS.md#space-and-performance)
 - A failed `accept` on the WHOIS port no longer stops the daemon. The listener retries, and the packaged systemd unit raises the open-file limit to 65,536.
+- `SIGHUP` and `SIGUSR1` no longer stop the daemon. Each is logged and ignored; configuration changes still need a restart. [Signals](docs/RUNBOOK.md#signals)
 
 ## [0.1.4](docs/releases/v0.1.4.md) · 21 December 2026
 

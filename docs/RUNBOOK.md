@@ -157,6 +157,15 @@ source list in the desired priority order rather than selecting that source alon
 | `io_timeout_seconds` | Deadline per read, lookup or write, 1–300 seconds. |
 | `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. Public object lookups have a separate 2 MiB materialization budget. |
 
+### Signals
+
+`SIGTERM` and `SIGINT` shut the daemon down. `SIGHUP` and `SIGUSR1` are handled
+before the database opens: each writes one `Signal ignored` warning to the log
+and changes nothing. Reload is not supported in this release, so restart the
+daemon to apply configuration changes. Logs go to standard error, so there is no
+log file to reopen. Closing the terminal of a daemon started in the foreground
+no longer stops it; use `SIGTERM` or `SIGINT`.
+
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 
 To export one source, use a private directory and a new filename:

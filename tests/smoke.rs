@@ -3872,3 +3872,73 @@ fn whois_listener_survives_file_descriptor_exhaustion() {
     waiting.read_to_string(&mut reply).unwrap();
     assert!(reply.contains("rust-irrd"), "{reply}");
 }
+
+#[test]
+#[cfg(unix)]
+fn hangup_and_user_signals_are_logged_and_leave_the_daemon_serving() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    fs::write(&config, "database = \"test.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nmax_connections = 4\nio_timeout_seconds = 2\nmax_snapshot_bytes = 4096\n").unwrap();
+    let snapshot = workspace.path().join("snapshot.rpsl");
+    fs::write(&snapshot, "aut-num: AS64496\nsource: TEST\n").unwrap();
+    successful(
+        cli(&config)
+            .args(["import", "snapshot", "--source", "TEST", "--file"])
+            .arg(snapshot)
+            .output()
+            .unwrap(),
+    );
+    let mut server = Server {
+        child: cli(&config)
+            .arg("server")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        log_reader: None,
+    };
+    let stderr = server.child.stderr.take().unwrap();
+    let (sender, logs) = mpsc::channel();
+    server.log_reader = Some(thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Ok(log) = serde_json::from_str::<Value>(&line) {
+                let _ = sender.send(log["fields"].clone());
+            }
+        }
+    }));
+    let next = |prefix: &str| {
+        loop {
+            let fields = logs
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|_| panic!("no log event {prefix:?}"));
+            if fields["message"].as_str().unwrap().starts_with(prefix) {
+                return fields;
+            }
+        }
+    };
+    let address = next("WHOIS listening")["address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let pid = server.child.id() as libc::pid_t;
+    let send = |signal| {
+        // SAFETY: the process is our own child and has not been reaped.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    };
+    for (signal, name) in [
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGUSR1, "SIGUSR1"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
+        send(signal);
+        assert_eq!(
+            next("Signal ignored: reload is not supported")["signal"],
+            name
+        );
+        assert!(server.child.try_wait().unwrap().is_none());
+        assert!(whois(address, b"!maut-num,AS64496\n").contains("AS64496"));
+    }
+    send(libc::SIGTERM);
+    assert!(server.child.wait().unwrap().success());
+}

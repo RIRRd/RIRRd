@@ -548,6 +548,10 @@ fn main() -> Result<()> {
             "rpki_rov_filter requires [rpki] or --rpki-config"
         );
     }
+    // Before any database access: opening or recovery can take minutes.
+    let service = matches!(cli.command, Command::Server { .. })
+        .then(|| service_runtime(&config))
+        .transpose()?;
     // Independent tools (notably the RPKI scheduler) may run under a
     // different account with no access to the registry at all. Account
     // commands use a separate ACL while the server owns the Windows file
@@ -1010,19 +1014,9 @@ fn main() -> Result<()> {
                 .with_rpki(config.rpki.is_some())
                 .with_rpki_filter(config.rpki_rov_filter),
             );
-            let mut runtime = tokio::runtime::Builder::new_multi_thread();
-            if let Some(threads) = config.worker_threads {
-                runtime.worker_threads(threads);
-            }
-            if let Some(threads) = config.max_blocking_threads {
-                runtime.max_blocking_threads(threads);
-            }
-            runtime.enable_all().build()?.block_on(serve(
-                config,
-                store,
-                maintenance,
-                *authority,
-            ))?;
+            service
+                .context("server runtime was not started")?
+                .block_on(serve(config, store, maintenance, *authority))?;
         }
         Command::Export {
             command:
@@ -1566,6 +1560,39 @@ async fn serve(
         let _ = maintenance.await;
     }
     result
+}
+
+/// Build the server's runtime with SIGHUP and SIGUSR1 already handled. Their
+/// default action would end the daemon, also while its database is opening.
+fn service_runtime(config: &Config) -> Result<tokio::runtime::Runtime> {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if let Some(threads) = config.worker_threads {
+        runtime.worker_threads(threads);
+    }
+    if let Some(threads) = config.max_blocking_threads {
+        runtime.max_blocking_threads(threads);
+    }
+    let runtime = runtime.enable_all().build()?;
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let _context = runtime.enter();
+        for (name, kind) in [
+            ("SIGHUP", SignalKind::hangup()),
+            ("SIGUSR1", SignalKind::user_defined1()),
+        ] {
+            let mut received = signal(kind).context("registering signal handlers")?;
+            runtime.spawn(async move {
+                while received.recv().await.is_some() {
+                    tracing::warn!(
+                        signal = name,
+                        "Signal ignored: reload is not supported in this release; restart to apply changes"
+                    );
+                }
+            });
+        }
+    }
+    Ok(runtime)
 }
 
 async fn shutdown_signal() -> std::io::Result<()> {

@@ -174,7 +174,7 @@ The schema is built in `src/graphql.rs` `schema_builder` and served by
 | --- | --- | --- | --- | --- |
 | Native TOML with unknown-key rejection | `src/config.rs` `Config::load`, `validate` (`deny_unknown_fields`) | Local: protocols `test_invalid_config_does_not_create_database`; smoke `unconfigured_validator_and_legacy_settings_fail_without_creating_a_database` | not recorded | None. |
 | Read or convert `irrd.yaml` | not found | not found | not recorded | No converter and no report of unsupported IRRd settings. |
-| Reload on SIGHUP | not found. `src/main.rs` `shutdown_signal` handles SIGTERM and interrupt only | not found | not recorded | Every configuration change needs a restart. The RPKI export reloads on its own timer. |
+| Reload on SIGHUP | not found. `src/main.rs` `service_runtime` logs and ignores SIGHUP and SIGUSR1; `shutdown_signal` handles SIGTERM and interrupt | Local: smoke `hangup_and_user_signals_are_logged_and_leave_the_daemon_serving` (signals ignored, no reload) | not recorded | Every configuration change needs a restart. The RPKI export reloads on its own timer. |
 | `server.whois.access_list` | not found | not found | not recorded | Only connection limits exist (`max_connections`, `max_connections_per_ip`). |
 | `source_aliases` | `src/query_sources.rs` `expand` | Local: `src/query_sources.rs` `aliases_preserve_priority_deduplicate_and_cannot_cross_interface_scope`. Oracle: `oracle/compare_source_aliases.py` | not recorded | None known. |
 | `readonly_standby` | not found | not found | not recorded | Not applicable to the embedded database. Use backup and restore. |
