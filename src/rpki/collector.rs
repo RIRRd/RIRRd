@@ -1,5 +1,5 @@
 //! Collect validated payloads using the RPKI standards library.
-use super::health::Repositories;
+use super::health::{Category, MAX_FAILURES, Method, Repositories, category, repository_host};
 use anyhow::{Context, Result, ensure};
 use routinator::{
     config::{Config, FallbackPolicy, FilterPolicy},
@@ -24,18 +24,67 @@ pub(super) struct Run {
     pub counts: Vec<(String, usize, usize)>,
     pub rrdp_fails: u64,
     pub rsync_fails: u64,
+    pub transport_diagnostics: TransportDiagnostics,
     pub cache_bytes: u64,
     pub rejected_points: u32,
     pub outside_constraints: u64,
     #[serde(skip)]
     pub json: Vec<u8>,
 }
+
+// Worker-to-CLI diagnostics only. The shared publication keeps its existing
+// schema. Never send logs, notification URLs or resolver addresses to stdout.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct TransportDiagnostics {
+    recovered_via_rsync: u64,
+    failures: Vec<FailedTransports>,
+    omitted: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FailedTransports {
+    host: Option<String>,
+    // None means no RRDP advertisement. NotFetched means no metric.
+    rrdp: Option<Category>,
+    rsync: Category,
+    rrdp_path_missing: bool,
+    rsync_at_capacity: bool,
+}
+
+struct Attempt {
+    ok: bool,
+    reason: Option<String>,
+    at_capacity: bool,
+}
+
+impl Attempt {
+    fn rsync(code: Option<i32>, log: Option<String>) -> Self {
+        // Exit 5 covers several unrelated protocol errors. Require the
+        // daemon's explicit connection-limit response as well.
+        let at_capacity = code == Some(5)
+            && log.as_deref().is_some_and(|text| {
+                text.split_once("@ERROR: max connections (")
+                    .and_then(|(_, tail)| tail.split_once(") reached"))
+                    .is_some_and(|(limit, _)| limit.parse::<u32>().is_ok())
+            });
+        Self {
+            ok: code == Some(0),
+            reason: match code {
+                Some(30 | 35) => Some("timeout".to_owned()),
+                _ => log,
+            },
+            at_capacity,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FetchStats {
     pub repos: Vec<RepoOutcome>,
     pub by_method_outcome: BTreeMap<(&'static str, &'static str), u64>,
     pub rrdp_fails: u64,
     pub rsync_fails: u64,
+    pub(super) transport_diagnostics: TransportDiagnostics,
 }
 #[derive(Clone)]
 pub(super) struct RepoOutcome {
@@ -71,42 +120,78 @@ impl FetchStats {
         for item in &metrics.rrdp {
             let ok = matches!(item.status().into_i16(), 200 | 304);
             fetch.rrdp_fails += u64::from(!ok);
-            http.insert(item.notify_uri.to_string(), (ok, reason(&item.log_book)));
+            http.insert(
+                points::notification_key(&item.notify_uri),
+                Attempt {
+                    ok,
+                    reason: reason(&item.log_book),
+                    at_capacity: false,
+                },
+            );
         }
         for item in &metrics.rsync {
-            let ok = item.status.as_ref().is_ok_and(|s| s.success());
-            fetch.rsync_fails += u64::from(!ok);
-            let detail = match item.status.as_ref().ok().and_then(|s| s.code()) {
-                Some(30 | 35) => Some("timeout".to_owned()),
-                _ => reason(&item.log_book),
-            };
-            sync.insert(item.module.canonical_module().into_owned(), (ok, detail));
+            let attempt = Attempt::rsync(
+                item.status.as_ref().ok().and_then(|s| s.code()),
+                reason(&item.log_book),
+            );
+            fetch.rsync_fails += u64::from(!attempt.ok);
+            sync.insert(item.module.canonical_module().into_owned(), attempt);
         }
         for (uri, notification) in table
             .into_inner()
             .map_err(|_| anyhow::anyhow!("incomplete RPKI transport audit"))?
         {
-            let first = notification.as_ref().and_then(|name| http.get(name));
-            let (method, outcome, reason) = match (first, sync.get(&uri)) {
-                (Some((true, _)), _) => ("rrdp", "ok", None),
-                (_, Some((true, _))) => ("rsync", "ok", None),
-                (_, Some((false, why))) => ("rsync", "failed", why.clone()),
-                (Some((false, why)), _) => ("rrdp", "failed", why.clone()),
-                _ => ("none", "cache", None),
-            };
-            *fetch
-                .by_method_outcome
-                .entry((method, outcome))
-                .or_default() += 1;
-            fetch.repos.push(RepoOutcome {
-                uri,
-                method,
-                outcome,
-                reason,
-            });
+            fetch.record(uri, notification.as_ref(), &http, &sync);
         }
         ensure!(!fetch.repos.is_empty(), "no repository results");
         Ok(fetch)
+    }
+
+    fn record(
+        &mut self,
+        uri: String,
+        notification: Option<&points::NotificationKey>,
+        http: &BTreeMap<points::NotificationKey, Attempt>,
+        sync: &BTreeMap<String, Attempt>,
+    ) {
+        let first = notification.and_then(|name| http.get(name));
+        let second = sync.get(&uri);
+        let diag = &mut self.transport_diagnostics;
+        let (method, outcome, reason) = match (first, second) {
+            (Some(a), _) if a.ok => ("rrdp", "ok", None),
+            (_, Some(b)) if b.ok => {
+                diag.recovered_via_rsync += u64::from(first.is_some());
+                ("rsync", "ok", None)
+            }
+            (_, Some(b)) => ("rsync", "failed", b.reason.clone()),
+            (Some(a), _) => ("rrdp", "failed", a.reason.clone()),
+            _ => ("none", "cache", None),
+        };
+        if outcome != "ok" {
+            if diag.failures.len() < MAX_FAILURES {
+                let cause = |method, attempt: Option<&Attempt>| {
+                    attempt.map_or(Category::NotFetched, |a| {
+                        category(method, a.reason.as_deref())
+                    })
+                };
+                diag.failures.push(FailedTransports {
+                    host: repository_host(&uri),
+                    rrdp: notification.map(|_| cause(Method::Rrdp, first)),
+                    rsync: cause(Method::Rsync, second),
+                    rrdp_path_missing: notification.is_some_and(|(_, path)| path.is_empty()),
+                    rsync_at_capacity: second.is_some_and(|a| a.at_capacity),
+                });
+            } else {
+                diag.omitted += 1;
+            }
+        }
+        *self.by_method_outcome.entry((method, outcome)).or_default() += 1;
+        self.repos.push(RepoOutcome {
+            uri,
+            method,
+            outcome,
+            reason,
+        });
     }
 }
 
@@ -339,6 +424,7 @@ fn validate(dir: &Path, cache: &Path, threads: usize, external_ports: bool) -> R
     );
     Ok(Run {
         repositories: Repositories::from_fetch(&fetch)?,
+        transport_diagnostics: fetch.transport_diagnostics,
         counts: counts
             .into_iter()
             .map(|(ta, (n, m))| (ta.to_owned(), n, m))
@@ -350,4 +436,111 @@ fn validate(dir: &Path, cache: &Path, threads: usize, external_ports: bool) -> R
         rejected_points: metrics.publication.rejected_points,
         json: data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use points::notification_key;
+
+    #[test]
+    fn notification_identity_matches_validator_and_preserves_path() {
+        let key = |text: &str| notification_key(&text.parse().unwrap());
+        let ca = key("HTTPS://NOTIFY.example/Repo/notification.xml");
+        let transfer = key("https://notify.EXAMPLE/Repo/notification.xml");
+        let other = key("https://notify.example/repo/notification.xml");
+        assert_eq!(ca, transfer);
+        assert_ne!(ca, other);
+        let success = Attempt {
+            ok: true,
+            reason: None,
+            at_capacity: false,
+        };
+        let http = BTreeMap::from([(transfer, success)]);
+        let mut fetch = FetchStats::default();
+        let uri = "rsync://ca.example/repo";
+        fetch.record(uri.into(), Some(&ca), &http, &BTreeMap::new());
+        fetch.record(uri.into(), Some(&other), &http, &BTreeMap::new());
+        assert_eq!(fetch.repos[0].method, "rrdp");
+        assert_eq!(fetch.unsynced_repositories(), 1);
+        assert_eq!(
+            fetch.transport_diagnostics.failures[0].rrdp,
+            Some(Category::NotFetched)
+        );
+    }
+
+    #[test]
+    fn transport_details_are_separate_from_the_public_outcome() -> Result<()> {
+        let key = notification_key(&"https://notification.example".parse()?);
+        let failure = Attempt {
+            ok: false,
+            reason: Some("TLS alert at 192.0.2.1 for notification.example".into()),
+            at_capacity: false,
+        };
+        let http = BTreeMap::from([(key.clone(), failure)]);
+        let uri = "rsync://CA.example/private";
+        let mut sync = BTreeMap::from([(uri.to_owned(), Attempt::rsync(Some(35), None))]);
+        let mut fetch = FetchStats::default();
+        fetch.record(uri.into(), Some(&key), &http, &sync);
+        sync.insert(uri.into(), Attempt::rsync(Some(0), None));
+        fetch.record(uri.into(), Some(&key), &http, &sync);
+        fetch.record(uri.into(), None, &http, &sync);
+        let summary = serde_json::to_value(&fetch.transport_diagnostics)?;
+        assert_eq!(
+            summary,
+            serde_json::json!({
+                "recovered_via_rsync": 1,
+                "failures": [{"host":"ca.example","rrdp":"tls","rsync":"timeout",
+                    "rrdp_path_missing":true,"rsync_at_capacity":false}],
+                "omitted": 0
+            })
+        );
+        let public = serde_json::to_value(Repositories::from_fetch(&fetch)?)?;
+        assert_eq!(
+            public,
+            serde_json::json!({
+                "total":3,"synced":2,"omitted":0,
+                "failures":[{"host":"ca.example","method":"rsync","category":"timeout"}]
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_requires_an_explicit_limit_and_a_daemon_failure() {
+        let limit = "rsync: @ERROR: max connections (50) reached -- try again later";
+        let attempt = |code, msg: &str| Attempt::rsync(Some(code), Some(msg.to_owned()));
+        assert!(attempt(5, limit).at_capacity);
+        assert!(!attempt(5, "@ERROR: Unknown module").at_capacity);
+        assert!(!attempt(5, "@ERROR: max connections (unknown) reached").at_capacity);
+        assert!(!attempt(30, limit).at_capacity);
+        assert_eq!(attempt(30, limit).reason.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn diagnostics_cap_failed_rows_and_redact_publisher_inputs() -> Result<()> {
+        let mut fetch = FetchStats::default();
+        let http = BTreeMap::new();
+        let sync = BTreeMap::new();
+        for uri in [
+            "rsync://192.0.2.1/private",
+            "rsync://user@ca.example/private",
+        ]
+        .into_iter()
+        .cycle()
+        .take(MAX_FAILURES + 3)
+        {
+            fetch.record(uri.into(), None, &http, &sync);
+        }
+        let wire = serde_json::to_vec(&fetch.transport_diagnostics)?;
+        let diag: TransportDiagnostics = serde_json::from_slice(&wire)?;
+        assert_eq!(diag.failures.len(), MAX_FAILURES);
+        assert_eq!(diag.omitted, 3);
+        assert!(
+            diag.failures
+                .iter()
+                .all(|f| f.host.is_none() && f.rrdp.is_none() && f.rsync == Category::NotFetched)
+        );
+        Ok(())
+    }
 }

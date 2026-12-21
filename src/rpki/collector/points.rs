@@ -12,17 +12,26 @@ use routinator::{
             tal::{Tal, TalUri},
             x509::{Time, Validity},
         },
-        uri::Rsync,
+        uri::{Https, Rsync},
     },
 };
 use std::{collections::BTreeSet, sync::Mutex};
 
-pub(super) type Associations = Mutex<BTreeSet<(String, Option<String>)>>;
+// Match the validator's HTTPS URI equality. Only the authority is case
+// insensitive, so two distinct notification paths must stay distinct.
+pub(super) type NotificationKey = (String, String);
+pub(super) fn notification_key(uri: &Https) -> NotificationKey {
+    (
+        uri.canonical_authority().into_owned(),
+        uri.path().to_owned(),
+    )
+}
+pub(super) type Associations = Mutex<BTreeSet<(String, Option<NotificationKey>)>>;
 pub(super) struct Audit<'a>(pub &'a ValidationReport, pub &'a Associations);
 pub(super) struct Point<'a, P>(P, &'a Associations);
 fn record(table: &Associations, cert: &CaCert) -> Result<(), Failed> {
     let module = cert.ca_repository().canonical_module().into_owned();
-    let notification = cert.rpki_notify().map(ToString::to_string);
+    let notification = cert.rpki_notify().map(notification_key);
     table
         .lock()
         .map_err(|_| Failed)?

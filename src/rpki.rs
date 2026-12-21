@@ -709,11 +709,17 @@ const MIN_RETRY_SECS: u64 = 90;
 fn retry_budget(
     previous: Option<&Snapshot>,
     reload_seconds: u32,
-    failures: u64,
+    current: &health::Repositories,
     mut clock: impl FnMut() -> (i64, Duration),
 ) -> Option<Duration> {
     let old = previous?;
-    if failures <= old.unsynced_repositories? {
+    let failures = current.total.checked_sub(current.synced)?;
+    if failures <= old.unsynced_repositories?
+        && !old
+            .repositories
+            .as_ref()
+            .is_some_and(|prior| current.newly_failing_host(prior))
+    {
         return None;
     }
     let (instant, remaining) = clock();
@@ -753,9 +759,10 @@ fn retry_budget(
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn coverage_improved(previous: (u64, u64), retry: (u64, u64)) -> bool {
-    let ((total, failed), (next_total, next_failed)) = (previous, retry);
-    next_total >= total && next_failed < failed
+fn coverage_improved(previous: &health::Repositories, retry: &health::Repositories) -> bool {
+    retry.total >= previous.total
+        && retry.total - retry.synced < previous.total - previous.synced
+        && !retry.newly_failing_host(previous)
 }
 
 #[cfg(target_os = "linux")]
@@ -782,7 +789,7 @@ fn validate_repositories(cfg: &Config) -> Result<Publication> {
         let budget = retry_budget(
             read_snapshot(cfg).ok().as_ref(),
             cfg.reload_seconds,
-            first_failures,
+            &run.repositories,
             || (now(), remaining()),
         );
         if let Some(budget) = budget {
@@ -796,13 +803,7 @@ fn validate_repositories(cfg: &Config) -> Result<Publication> {
                         && run.counts.iter().zip(&second.counts).all(
                             |((name, n, _), (other, m, _))| name == other && *m > 0 && *m * 2 >= *n,
                         )
-                        && coverage_improved(
-                            (run.repositories.total, first_failures),
-                            (
-                                second.repositories.total,
-                                second.repositories.total - second.repositories.synced,
-                            ),
-                        ) =>
+                        && coverage_improved(&run.repositories, &second.repositories) =>
                 {
                     let candidate = prepare_run(cfg, second, first_failures, "improved", started);
                     return prefer_retry(candidate, || {
@@ -845,6 +846,7 @@ fn prepare_run(
     let summary = json!({
         "mode": "validator",
         "unsynced_repositories": unsynced,
+        "transport_diagnostics": run.transport_diagnostics,
         "transport_failures": {
             "rrdp": run.rrdp_fails,
             "rsync": run.rsync_fails,
@@ -1439,6 +1441,62 @@ mod tests {
         Ok(())
     }
 
+    fn unlisted(total: u64, failed: u64) -> health::Repositories {
+        serde_json::from_value(json!({
+            "total":total,"synced":total-failed,"omitted":failed,"failures":[]
+        }))
+        .unwrap()
+    }
+
+    fn listed(names: &[&str]) -> health::Repositories {
+        let failures: Vec<_> = names
+            .iter()
+            .map(|name| {
+                json!({
+                    "host":name,"method":"rsync","category":"timeout"
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "total":127,"synced":127-names.len(),"omitted":0,"failures":failures
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn retry_detects_new_failed_hosts_even_when_others_recovered() -> Result<()> {
+        let mut old = retry_view(900, &[])?;
+        old.unsynced_repositories = Some(2);
+        old.repositories = Some(listed(&["a.example", "b.example"]));
+        let budget = |current: &health::Repositories| {
+            retry_budget(Some(&old), 60, current, || (1000, Duration::from_secs(120)))
+        };
+        let full = Some(Duration::from_secs(120));
+        assert_eq!(budget(&listed(&["B.example", "a.example"])), None);
+        assert_eq!(budget(&listed(&["b.example"])), None);
+        assert_eq!(budget(&listed(&["c.example", "a.example"])), full);
+        assert_eq!(budget(&listed(&["c.example"])), full);
+        assert_eq!(budget(&listed(&["a.example", "a.example"])), full);
+        assert_eq!(budget(&unlisted(127, 2)), None);
+        assert_eq!(budget(&unlisted(127, 3)), full);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_must_not_trade_known_hosts_for_a_better_count() {
+        let first = listed(&["a.example", "b.example", "a.example"]);
+        assert!(!coverage_improved(&first, &listed(&["c.example"])));
+        assert!(!coverage_improved(
+            &first,
+            &listed(&["b.example", "b.example"])
+        ));
+        assert!(coverage_improved(
+            &first,
+            &listed(&["B.example", "a.example"])
+        ));
+        assert!(coverage_improved(&first, &listed(&[])));
+    }
+
     // Two VRPs from a small trust anchor and eight from a large one.
     fn retry_view(age: u32, expiring: &[usize]) -> Result<Snapshot> {
         let roas: Vec<_> = (0..10)
@@ -1461,27 +1519,33 @@ mod tests {
         let mut old = retry_view(900, &[])?;
         let clock = || (1000, Duration::from_secs(800));
         assert_eq!(
-            retry_budget(Some(&old), 60, 6, clock),
+            retry_budget(Some(&old), 60, &unlisted(127, 6), clock),
             Some(Duration::from_secs(300))
         );
         // Leave at least a full reload cycle plus five seconds for slow readers.
-        assert_eq!(retry_budget(Some(&old), 595, 6, clock), None);
         assert_eq!(
-            retry_budget(Some(&old), 594, 6, clock),
+            retry_budget(Some(&old), 595, &unlisted(127, 6), clock),
+            None
+        );
+        assert_eq!(
+            retry_budget(Some(&old), 594, &unlisted(127, 6), clock),
             Some(Duration::from_secs(300))
         );
-        assert_eq!(retry_budget(None, 60, 6, clock), None);
-        assert_eq!(retry_budget(Some(&old), 60, 5, clock), None);
-        assert_eq!(retry_budget(Some(&old), 60, 4, clock), None);
+        assert_eq!(retry_budget(None, 60, &unlisted(127, 6), clock), None);
+        assert_eq!(retry_budget(Some(&old), 60, &unlisted(127, 5), clock), None);
+        assert_eq!(retry_budget(Some(&old), 60, &unlisted(127, 4), clock), None);
         assert_eq!(
-            retry_budget(Some(&old), 60, 6, || (1000, Duration::from_secs(89))),
+            retry_budget(Some(&old), 60, &unlisted(127, 6), || (
+                1000,
+                Duration::from_secs(89)
+            )),
             None
         );
         old.unsynced_repositories = None;
-        assert_eq!(retry_budget(Some(&old), 60, 6, clock), None);
-        assert!(!coverage_improved((127, 6), (126, 5)));
-        assert!(!coverage_improved((127, 6), (128, 6)));
-        assert!(coverage_improved((127, 6), (127, 5)));
+        assert_eq!(retry_budget(Some(&old), 60, &unlisted(127, 6), clock), None);
+        assert!(!coverage_improved(&unlisted(127, 6), &unlisted(126, 5)));
+        assert!(!coverage_improved(&unlisted(127, 6), &unlisted(128, 6)));
+        assert!(coverage_improved(&unlisted(127, 6), &unlisted(127, 5)));
         Ok(())
     }
 
@@ -1492,7 +1556,7 @@ mod tests {
             Ok(retry_budget(
                 Some(&retry_view(age, expiring)?),
                 60,
-                6,
+                &unlisted(127, 6),
                 clock,
             ))
         };
@@ -1506,11 +1570,17 @@ mod tests {
         let old = retry_view(900, &[0, 1])?;
         // These rows remain through a 90-second retry but expire in the reserve.
         assert_eq!(
-            retry_budget(Some(&old), 60, 6, || (1000, Duration::from_secs(90))),
+            retry_budget(Some(&old), 60, &unlisted(127, 6), || (
+                1000,
+                Duration::from_secs(90)
+            )),
             None
         );
         let old = retry_view(900, &[0])?;
-        assert_eq!(retry_budget(Some(&old), 60, 6, || (1100, clock().1)), None);
+        assert_eq!(
+            retry_budget(Some(&old), 60, &unlisted(127, 6), || (1100, clock().1)),
+            None
+        );
         Ok(())
     }
 
@@ -1519,7 +1589,7 @@ mod tests {
         let old = retry_view(900, &[0])?;
         let budget = |after, remaining| {
             let mut samples = [(1000, 180), (after, remaining)].into_iter();
-            retry_budget(Some(&old), 60, 6, || {
+            retry_budget(Some(&old), 60, &unlisted(127, 6), || {
                 let (instant, seconds) = samples.next().unwrap();
                 (instant, Duration::from_secs(seconds))
             })

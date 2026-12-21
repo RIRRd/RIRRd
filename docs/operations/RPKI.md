@@ -289,9 +289,13 @@ the pinned revisions in [Cargo.lock](../../Cargo.lock) and the
 ### Optional retry on a regression
 
 For native validation only, set `retry_on_sync_regression = true` to allow
-one extra validation pass when the new unsynced count exceeds the previous
-current publication's count. It defaults to false. A new cache, an expired
-snapshot and a persistent outage at the same count cannot trigger a retry.
+one extra validation pass if the unsynchronised count rises or a new host
+fails. A host that recovers can otherwise hide a different outage. When both
+lists contain every failed hostname, the collector compares failure counts
+per host, including multiple repositories on one host. A change of error
+category or transport alone does not trigger a retry. Truncated lists and
+anonymous failures fall back to the total count. The setting defaults to
+false. A missing or expired publication cannot trigger this retry.
 The retry uses the lesser of 300 seconds and the remaining validation time
 budget. It needs at least 90 seconds and a reserve of at least 120 seconds
 on the prior publication. For slower readers the reserve grows to cover
@@ -305,13 +309,20 @@ is never served or merged into a new validation result.
 This is a full network pass and increases upstream traffic. Use it only on
 a schedule with adequate headroom. The second result must have all configured
 trust anchors, no worker panic, no major per-anchor drop, at least as many
-repositories and fewer unsynced outcomes. The publisher still applies normal
+repositories and fewer unsynced outcomes. With complete lists the retry
+must also avoid increasing the failure count on any host. The publisher still applies normal
 age, count, rollback, SLURM and strict coverage checks to one complete
 snapshot. If the retry fails those checks, the publisher reports
 `retry = "rejected"` and checks the complete first pass against the same
 rules. If both fail, the previous file stays in place. The CLI reports `first_pass_unsynced`, `retry`, the selected
-publication and total elapsed time. A better count alone cannot establish
-that a specific publisher recovered. Compare the failed host list as well.
+publication and total elapsed time.
+
+The refresh command also reports `transport_diagnostics`. Check
+`recovered_via_rsync` for successful fallback and `failures` for the
+separate RRDP and rsync outcomes on unresolved repositories. The CLI
+limits this list to 32 entries and counts additional failures in `omitted`.
+Only the final outcome is included in the public repository health data.
+A cached validation result does not establish that a publisher is reachable.
 
 ## Optional authoritative route checks
 
