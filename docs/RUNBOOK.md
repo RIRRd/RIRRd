@@ -170,6 +170,15 @@ source list in the desired priority order rather than selecting that source alon
 | `whois.max_object_bytes` | Raw object text and identities in one WHOIS reply, 64 KiB–512 MiB. Default 96 MiB. The reply must also finish within `io_timeout_seconds` of lookup time. |
 | `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. GraphQL object lookups have a separate 2 MiB materialization budget; WHOIS uses `whois.max_object_bytes`. |
 
+When upgrading from 0.1.5 or earlier, check the idle limits. `io_timeout_seconds`
+used to limit the idle wait as well:
+
+- If it is below 30, an idle WHOIS client now keeps its connection slot longer, up to
+  1,000 seconds with `!t`. Set `max_connections_per_ip` so one address cannot hold
+  every slot, or lower `whois.max_idle_timeout_seconds`.
+- If it is above 30, the idle wait drops to 30 seconds. Set
+  `whois.idle_timeout_seconds` to the old value to keep it.
+
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 
 To export one source, use a private directory and a new filename:
