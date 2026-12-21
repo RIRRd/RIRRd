@@ -1159,7 +1159,8 @@ fn execute_inner(
         Query::Status(requested) => source_status(store, client, requested.as_deref()),
         Query::Template(class) => Ok(crate::rpsl::template(&class).map_or_else(
             || error_frame(false, &format!("Unknown object class: {class}")),
-            |template| format!("{template}\n\n\n"),
+            // IRRd ends the last template line before adding the RIPE terminator.
+            |template| format!("{template}\n\n\n\n"),
         )),
         Query::Nrtm3 { source, start, end } => {
             let Some((end, operations)) = store.nrtm3_journal(
@@ -1605,7 +1606,9 @@ fn parse_query_text(line: &str, flags: LineFlags) -> Option<Query> {
             let sources = requested
                 .split(',')
                 .map(|source| {
-                    (source.len() <= 32 && crate::rpsl::generic_name(source))
+                    // IRRd reports the empty name in a bare !J as unknown.
+                    let empty = source.is_empty() && line.starts_with("!J");
+                    (empty || source.len() <= 32 && crate::rpsl::generic_name(source))
                         .then(|| source.to_ascii_uppercase())
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -2843,13 +2846,42 @@ mod tests {
                 .is::<crate::storage::QueryMaterializationLimit>()
         );
 
-        let (_, template) = query("-t route")?;
-        assert!(template.starts_with(
-            "route:          [mandatory]  [single]    [primary/look-up key]\ndescr:          [optional]   [multiple]  []\norigin:         [mandatory]  [single]    [primary key]\n"
-        ), "{template}");
-        assert!(template.contains(
-            "\nmember-of:      [optional]   [multiple]  [look-up key, weak references route-set]\n"
-        ));
+        let template = [
+            "route:          [mandatory]  [single]    [primary/look-up key]",
+            "descr:          [optional]   [multiple]  []",
+            "origin:         [mandatory]  [single]    [primary key]",
+            "holes:          [optional]   [multiple]  []",
+            "member-of:      [optional]   [multiple]  [look-up key, weak references route-set]",
+            "inject:         [optional]   [multiple]  []",
+            "aggr-bndry:     [optional]   [single]    []",
+            "aggr-mtd:       [optional]   [single]    []",
+            "export-comps:   [optional]   [single]    []",
+            "components:     [optional]   [single]    []",
+            "admin-c:        [optional]   [multiple]  [look-up key, strong references role/person]",
+            "tech-c:         [optional]   [multiple]  [look-up key, strong references role/person]",
+            "geoidx:         [optional]   [multiple]  []",
+            "roa-uri:        [optional]   [single]    []",
+            "remarks:        [optional]   [multiple]  []",
+            "notify:         [optional]   [multiple]  []",
+            "mnt-by:         [mandatory]  [multiple]  [look-up key, strong references mntner]",
+            "changed:        [optional]   [multiple]  []",
+            "source:         [mandatory]  [single]    []",
+        ]
+        .join("\n");
+        assert_eq!(
+            query("-t route")?,
+            (StatusCode::OK, format!("{template}\n"))
+        );
+        assert_eq!(
+            execute(
+                Query::Template("route".into()),
+                &store,
+                &["TEST".into()],
+                &[],
+                &client
+            )?,
+            format!("{template}\n\n\n\n")
+        );
         assert_eq!(
             query("-t poem")?,
             (StatusCode::BAD_REQUEST, "Unknown object class: poem".into())
@@ -2885,7 +2917,9 @@ mod tests {
         assert!(other["last_update"].is_null());
         let all: serde_json::Value = serde_json::from_str(&query("!J-*")?.1)?;
         assert_eq!(all.as_object().unwrap().len(), 3);
-        assert_eq!(query("!J")?.0, StatusCode::BAD_REQUEST);
+        let unnamed = "{\n    \"\": {\n        \"error\": \"Unknown source\"\n    }\n}";
+        assert_eq!(query("!J")?, (StatusCode::OK, unnamed.into()));
+        assert_eq!(query("!jTEST,")?.0, StatusCode::BAD_REQUEST);
         Ok(())
     }
 
