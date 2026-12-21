@@ -76,6 +76,15 @@ uses the same reader. Wire bytes and decoded object sizes have separate bounds.
 Malformed default UTF-8 rolls back the complete update and its cursor.
 RIPE documents Latin-1 for its NRTMv3 interface even when the selected baseline
 is a UTF-8 export: [interface encoding](https://docs.db.ripe.net/RIPE-Database-Structure/Character-Encoding/).
+The journal may replace unsupported characters with question marks. To check
+for lost text or missing records, import the latest UTF-8 dump separately,
+advance both copies to a common NRTMv3 serial, then compare complete public
+exports. Equal counts can hide changes to descriptions or remarks. Rebuild
+from the verified UTF-8 publication if the mirror lost characters. A value
+first seen in a lossy journal may require the next UTF-8 publication to verify.
+NRTMv4 has its own session and version sequence. Keep those positions separate
+from NRTMv3 serials.
+
 Known idle replies are matched exactly, including the older PANIX wording;
 arbitrary warnings or appended error/data lines do not count as successful polls.
 
