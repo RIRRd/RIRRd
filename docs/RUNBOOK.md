@@ -154,7 +154,7 @@ source list in the desired priority order rather than selecting that source alon
 | `http_max_connections` | Concurrent connections on the HTTP listener, 1–4096; default 256. Further connections wait in the accept queue. A request that stalls for longer than twice `io_timeout_seconds` plus 10 seconds is closed; idle keep-alive connections are not timed. |
 | `max_connections` | Concurrent client limit, 1–4096. |
 | `max_connections_per_ip` | Concurrent WHOIS limit per client, at most the global limit. A client is one IPv4 address or one IPv6 /64. When omitted, the limit is a quarter of `max_connections` (at least 1) and does not apply to loopback peers; an explicit value applies to every peer that is not exempt. A refused connection receives `%% ERROR: Too many connections` and is counted in `rirrd_whois_rejected_total`. |
-| `whois_session_seconds` | Lifetime of one WHOIS connection, 1–86400 seconds; default 600. It is checked between queries, so a running query still gets its reply. Commands without a reply, such as `!!`, do not restart the idle timeout. |
+| `whois_session_seconds` | Lifetime of one WHOIS connection, 1–86400 seconds; default 600. No query is read after it, pipelined or not; a query already running still gets its reply, which must be written within 5 seconds of the lifetime. Commands without a reply, such as `!!`, do not restart the idle timeout. |
 | `log_level` | Optional `tracing` filter such as `warn` or `info,rust_irrd::whois=debug`; default `info`. The `RUST_LOG` environment variable takes precedence. |
 | `connection_limit_exempt_ips` | Optional list of up to 256 exact IPv4 or IPv6 addresses exempt from the per-IP limit. The global limit still applies. |
 | `io_timeout_seconds` | Deadline per read, lookup or write, 1–300 seconds. |
@@ -171,8 +171,9 @@ the remaining connections are aborted. Keep the supervisor's stop timeout above
 validates all of it. These keys then apply without a restart:
 `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
 `http_public_policy` (`rate_per_second`, `burst` and `max_response_bytes`) and
-`log_level`. Open WHOIS sessions keep the limits and access lists they started
-with, for at most `whois_session_seconds`. If the file is invalid, or any other
+`log_level`. Open WHOIS sessions are not closed and keep the access lists they
+started with, for at most `whois_session_seconds`; they count against the
+reloaded per-client limit. If the file is invalid, or any other
 key differs from the running configuration, nothing is applied, the daemon
 keeps serving with its current settings and logs the keys that need a restart.
 

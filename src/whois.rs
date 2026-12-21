@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -40,10 +40,22 @@ const MAX_RESULTS: usize = 16;
 const MAX_SESSION_QUERIES: usize = 1024;
 const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Time to finish writing a reply once the session lifetime has passed.
+const SESSION_WRITE_GRACE: Duration = Duration::from_secs(5);
 
 struct ConnectionPermit {
     _global: OwnedSemaphorePermit,
-    _peer: Option<OwnedSemaphorePermit>,
+    _peer: Option<PeerSlot>,
+}
+
+/// One open session of a client. The count outlives a reload, so a changed
+/// limit is compared with the sessions the client already holds.
+struct PeerSlot(Arc<AtomicUsize>);
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Access {
@@ -86,7 +98,7 @@ fn limit_key(ip: IpAddr) -> IpAddr {
 
 fn admit(
     slots: &Arc<Semaphore>,
-    peers: &mut HashMap<IpAddr, Weak<Semaphore>>,
+    peers: &mut HashMap<IpAddr, Weak<AtomicUsize>>,
     ip: IpAddr,
     per_ip: Option<usize>,
     capacity: usize,
@@ -98,19 +110,21 @@ fn admit(
     let mut peer = None;
     if let Some(limit) = per_ip {
         let ip = limit_key(ip);
-        let slots = peers.get(&ip).and_then(Weak::upgrade).unwrap_or_else(|| {
+        let open = peers.get(&ip).and_then(Weak::upgrade).unwrap_or_else(|| {
             if peers.len() >= capacity {
-                peers.retain(|_, slots| slots.strong_count() > 0);
+                peers.retain(|_, open| open.strong_count() > 0);
             }
-            let slots = Arc::new(Semaphore::new(limit));
-            peers.insert(ip, Arc::downgrade(&slots));
-            slots
+            let open = Arc::new(AtomicUsize::new(0));
+            peers.insert(ip, Arc::downgrade(&open));
+            open
         });
-        let Ok(permit) = slots.try_acquire_owned() else {
+        // Only the accept loop adds, so the check cannot race another admit.
+        if open.load(Ordering::Relaxed) >= limit {
             REJECTED_PER_IP.fetch_add(1, Ordering::Relaxed);
             return None;
-        };
-        peer = Some(permit);
+        }
+        open.fetch_add(1, Ordering::Relaxed);
+        peer = Some(PeerSlot(open));
     }
     Some(ConnectionPermit {
         _global: global,
@@ -509,8 +523,6 @@ pub async fn serve_reloadable(
                 if live.has_changed().unwrap_or(false) {
                     limits = live.borrow_and_update().clone();
                     current = access(&limits);
-                    // New per-IP semaphores take the reloaded limit.
-                    peers.clear();
                 }
                 let ip = address.ip().to_canonical();
                 // The derived default must not throttle a local proxy or monitor.
@@ -567,12 +579,17 @@ async fn handle(
     let mut classes = Vec::new();
     let mut idle = deadline;
     let mut line = Vec::new();
-    // Checked between queries only, so a running lookup still gets its reply.
+    // Absolute: a running lookup still gets its reply, within a short grace.
     let session_end = Instant::now() + session;
     // Restarted by a written reply. Reply-less commands such as `!!` cannot
     // hold the slot by resetting the idle clock.
     let mut read_by = Instant::now() + idle;
     for _ in 0..MAX_SESSION_QUERIES {
+        // The timeout below polls the read first, so a pipelined line which
+        // is already buffered would otherwise be served after the lifetime.
+        if Instant::now() >= session_end {
+            return;
+        }
         line.clear();
         let mut bounded = (&mut input).take(MAX_QUERY_BYTES + 1);
         let read = tokio::select! {
@@ -688,8 +705,12 @@ async fn handle(
                 }
             }
         };
+        // A slow reader cannot stretch the session by one write deadline per
+        // pipelined reply.
+        let now = Instant::now();
+        let write_by = (now + deadline).min(session_end.max(now) + SESSION_WRITE_GRACE);
         if !matches!(
-            timeout(deadline, write.write_all(response.as_bytes())).await,
+            timeout_at(write_by, write.write_all(response.as_bytes())).await,
             Ok(Ok(()))
         ) || !persistent
             || line.len() as u64 > MAX_QUERY_BYTES
@@ -2453,6 +2474,23 @@ mod tests {
         assert!(admit(&slots, &mut peers, mapped, Some(1), 2).is_some());
         assert!(admit(&slots, &mut peers, "127.0.0.3".parse().unwrap(), Some(1), 2).is_some());
         assert!(peers.len() <= 2);
+    }
+
+    #[test]
+    fn a_changed_peer_limit_counts_the_sessions_already_open() {
+        let slots = Arc::new(Semaphore::new(8));
+        let mut peers = HashMap::new();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut admit = |limit| admit(&slots, &mut peers, ip, Some(limit), 8);
+        let held = [admit(2).unwrap(), admit(2).unwrap()];
+        // As after a reload: the same, a raised and a lowered limit.
+        assert!(admit(2).is_none());
+        let third = admit(3).unwrap();
+        assert!(admit(3).is_none());
+        drop(third);
+        assert!(admit(1).is_none());
+        drop(held);
+        assert!(admit(1).is_some());
     }
 
     #[test]

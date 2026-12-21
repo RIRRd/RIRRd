@@ -95,19 +95,32 @@ impl Drop for Server {
 }
 
 fn workspace(settings: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    workspace_with(settings, "aut-num: AS64496\nsource: TEST\n", &[])
+}
+
+fn workspace_with(
+    settings: &str,
+    objects: &str,
+    import_options: &[&str],
+) -> (tempfile::TempDir, std::path::PathBuf) {
     let workspace = tempfile::tempdir().unwrap();
     let config = workspace.path().join("irrd.toml");
     fs::write(&config, settings).unwrap();
     let fixture = workspace.path().join("fixture.rpsl");
-    fs::write(&fixture, "aut-num: AS64496\nsource: TEST\n").unwrap();
+    fs::write(&fixture, objects).unwrap();
     let import = Command::new(env!("CARGO_BIN_EXE_rust-irrd"))
         .arg("--config")
         .arg(&config)
         .args(["import", "snapshot", "--source", "TEST", "--file"])
         .arg(&fixture)
+        .args(import_options)
         .output()
         .unwrap();
-    assert!(import.status.success());
+    assert!(
+        import.status.success(),
+        "{}",
+        String::from_utf8_lossy(&import.stderr)
+    );
     (workspace, config)
 }
 
@@ -172,8 +185,17 @@ fn sighup_reloads_validated_limits_and_sigusr1_is_harmless() {
     fs::write(&config, &raised).unwrap();
     server.signal("HUP");
     server.log("configuration reloaded");
-    let _first = session(address).unwrap();
+    // The session opened before the reload counts against the new limit.
     let _second = session(address).unwrap();
+    assert!(session(address).is_none());
+    // Reloads without a limit change grant nothing either.
+    fs::write(
+        &config,
+        raised.replace("\"info\"", "\"warn,rust_irrd=info\""),
+    )
+    .unwrap();
+    server.signal("HUP");
+    server.log("configuration reloaded");
     assert!(session(address).is_none());
 
     // Open sessions do not hold a graceful stop.
@@ -216,6 +238,50 @@ fn whois_slots_expire_despite_reply_less_commands_and_session_activity() {
         (Duration::from_millis(2500)..Duration::from_secs(6)).contains(&active),
         "{active:?}"
     );
+}
+
+#[test]
+fn pipelined_queries_and_slow_readers_do_not_outlive_the_session() {
+    let object = format!(
+        "aut-num: AS64496\n{}source: TEST\n",
+        "remarks: a reply large enough to fill the socket buffers\n".repeat(5000)
+    );
+    let settings =
+        base("io_timeout_seconds = 30\nwhois_session_seconds = 1\nmax_connections_per_ip = 1\n")
+            .replace("bytes = 4096", "bytes = 1048576");
+    let (_workspace, config) = workspace_with(&settings, &object, &[]);
+    let server = Server::start(&config);
+    let address = server.address("WHOIS listening");
+    let pipeline = format!("!!\n{}", "!maut-num,AS64496\n".repeat(1000));
+
+    // A client which reads nothing blocks a reply write. That write ends a
+    // short grace after the lifetime, not after the 30-second I/O deadline.
+    let mut stalled = connect(address);
+    stalled.write_all(pipeline.as_bytes()).unwrap();
+    let started = Instant::now();
+    while session(address).is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "slot still held"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(started.elapsed() > Duration::from_secs(1));
+
+    // Buffered queries are not served past the lifetime to a slow reader.
+    thread::sleep(Duration::from_millis(1500));
+    let mut slow = connect(address);
+    slow.write_all(pipeline.as_bytes()).unwrap();
+    let started = Instant::now();
+    let mut reply = vec![0; 64 * 1024];
+    while started.elapsed() < Duration::from_secs(20) {
+        match slow.read(&mut reply) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let served = started.elapsed();
+    assert!(served < Duration::from_secs(10), "{served:?}");
 }
 
 #[test]

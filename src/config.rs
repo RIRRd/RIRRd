@@ -112,7 +112,7 @@ pub struct Config {
     pub max_connections: usize,
     /// Defaults to a quarter of `max_connections` for non-loopback peers.
     pub max_connections_per_ip: Option<usize>,
-    /// Absolute lifetime of one WHOIS connection, checked between queries.
+    /// Absolute lifetime of one WHOIS connection; no query is read after it.
     #[serde(default = "default_whois_session_seconds")]
     pub whois_session_seconds: u64,
     /// `tracing` filter directives; `RUST_LOG` takes precedence when set.
