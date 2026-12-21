@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- The NRTMv3 server answers `-g SOURCE:3:N-LAST` with the first 1,024 operations or 4 MiB when the backlog is larger, naming the last serial served in the header. A mirror that fell far behind now resumes in batches instead of receiving the same range error on every poll. Explicit ranges over the limit are still refused.
 - Scheduled NRTMv3 catch-up remembers the serial range that fitted, fetches the next batch at once and gives each request its own deadline. A reply that is too slow is narrowed like one that is too large.
 - A failed NRTMv3 poll logs its reason, including the upstream's error line. `/ui/mirrors.json` adds a fixed `last_error` category.
 - **Configuration** — `allow_serial_gaps = true` on an NRTMv3 mirror accepts upstreams that omit serials. Such a source keeps no downstream journal. The default stays strict.
