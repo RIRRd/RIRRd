@@ -1791,6 +1791,12 @@ impl Store {
                     (vec![change], Credentials::Signature(verified))
                 }
             };
+            // Signatures were verified over the submitted bytes above.
+            for change in &mut changes {
+                if let Change::Upsert(object) = change {
+                    crate::authoritative_validation::strip_generated(object);
+                }
+            }
             let deleted_identities: HashSet<_> = changes
                 .iter()
                 .filter_map(|change| match change {

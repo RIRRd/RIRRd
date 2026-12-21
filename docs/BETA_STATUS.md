@@ -97,8 +97,8 @@ of validation. An operator can require a current publication for authoritative
 route writes on selected sources using `authoritative_rpki_sources`. For queries,
 `rpkiRovFilter` reports the configured policy on physical sources. Alias
 flags are nullable as in IRRd 4.5.6.
-Supplied `rpki-ov-state` attributes are stripped from public output and rejected
-in authoritative updates. A configured server generates WHOIS route
+Supplied `rpki-ov-state` attributes are stripped from public output and dropped
+from submitted routes before validation, as in IRRd. A configured server generates WHOIS route
 status from a fresh validator view, and supports explicit GraphQL status filters;
 unavailable validation is distinct from `not_found`. See the
 [query contract](compatibility/RPKI_QUERY_STATUS.md).

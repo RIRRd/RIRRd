@@ -69,6 +69,38 @@ struct Attribute<'a> {
     raw: Cow<'a, str>,
 }
 
+/// IRRd regenerates `last-modified` and discards a route's `rpki-ov-state` on
+/// submission; both exist only in rendered output. Drop the submitted copies
+/// with their continuations before validation, so a fetched object can be
+/// edited and sent back and no client-supplied value is ever stored.
+pub(crate) fn strip_generated(object: &mut Object) {
+    let route = matches!(object.class.as_str(), "route" | "route6");
+    let generated = |line: &str| {
+        line.split_once(':').is_some_and(|(name, _)| {
+            name.eq_ignore_ascii_case("last-modified")
+                || (route && name.eq_ignore_ascii_case("rpki-ov-state"))
+        })
+    };
+    // The first line is the class attribute and fixes the identity.
+    if !object.text.lines().skip(1).any(generated) {
+        return;
+    }
+    let mut text = String::with_capacity(object.text.len());
+    let mut dropping = false;
+    for (index, segment) in object.text.split_inclusive('\n').enumerate() {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        // Comments never end an attribute: they and any continuation after
+        // them go with the dropped line.
+        if !line.starts_with([' ', '\t', '+', '#', '%']) {
+            dropping = index > 0 && generated(line);
+        }
+        if !dropping {
+            text.push_str(segment);
+        }
+    }
+    object.text = text;
+}
+
 /// Validate a new or replacement authoritative object.
 pub fn validate(object: &Object) -> Result<()> {
     let (required, optional): (&[&str], &[&str]) = match object.class.as_str() {
@@ -987,7 +1019,6 @@ mod tests {
         for malformed in [
             PERSON.replace("phone: +1 555 0100\n", ""),
             PERSON.replace("phone:", "random-attr:"),
-            PERSON.replace("phone:", "last-modified:"),
             PERSON.replace("phone: +1 555 0100", "phone:"),
             PERSON.replace("test.operator+irr", "test..operator"),
             PERSON.replace("20240229", "20230229"),
@@ -1001,6 +1032,48 @@ mod tests {
 
         let unsupported = object("filter-set: FLTR-EXAMPLE\nsource: EXAMPLE\n");
         assert!(validate(&unsupported).is_err());
+    }
+
+    #[test]
+    fn generated_attributes_are_dropped_before_validation_and_never_stored() -> Result<()> {
+        let stamp = "last-modified: 2020-01-01T00:00:00Z\n";
+        // Unstripped, the generated line is still outside every class schema.
+        let mut person = object(&PERSON.replace("source:", &format!("{stamp}source:")));
+        assert!(validate(&person).is_err());
+        strip_generated(&mut person);
+        assert_eq!(person.text, PERSON);
+        validate(&person)?;
+
+        let mut route = object(&format!(
+            "{ROUTE}rpki-ov-state: valid\n# note\n+ folded\nLast-Modified: forged\n\tfolded\nremarks: kept\n"
+        ));
+        strip_generated(&mut route);
+        assert_eq!(route.text, format!("{ROUTE}remarks: kept\n"));
+        validate(&route)?;
+        // Only routes carry a generated ROV state; elsewhere it stays unknown.
+        let mut other = object(&format!("{PERSON}rpki-ov-state: valid\n"));
+        strip_generated(&mut other);
+        assert!(other.text.contains("rpki-ov-state") && validate(&other).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let store = crate::storage::Store::open(&dir.path().join("generated.redb"))?;
+        let hash = bcrypt::hash("generated", 4)?;
+        let mntner = object(&format!(
+            "mntner: EXAMPLE-MNT\nauth: BCRYPT-PW {hash}\nmnt-by: EXAMPLE-MNT\nsource: EXAMPLE\n"
+        ));
+        let sources = ["EXAMPLE".to_owned()];
+        store.replace_authoritative_source("EXAMPLE", [Ok(mntner)], Some(1))?;
+        let submitted = PERSON
+            .replace("SECONDARY-MNT", "EXAMPLE-MNT")
+            .replace("source:", &format!("{stamp}source:"));
+        store.apply_authoritative(
+            "EXAMPLE",
+            vec![crate::authoritative::Change::Upsert(object(&submitted))],
+            &["generated".to_owned()],
+        )?;
+        let stored = store.first("person", "TEST1-EXAMPLE", &sources)?.unwrap();
+        assert_eq!(stored.text, submitted.replace(stamp, ""));
+        Ok(())
     }
 
     #[test]
