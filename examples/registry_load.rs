@@ -304,7 +304,7 @@ fn main() -> Result<()> {
         ensure!(!all.times.is_empty(),"no completed benchmark samples");
         all.times.sort_unstable();
         let percentile=|p:f64| all.times[((all.times.len() as f64*p).ceil() as usize).saturating_sub(1)] as f64/1_000_000.0;
-        println!("{}",json!({"mode":format!("{:?}",options.mode),"connections":format!("{:?}",options.connections),"clients":options.clients,"keys":options.keys,"warmup_seconds":options.warmup,"requested_seconds":options.seconds,"wall_seconds":seconds,"attempted":all.times.len(),"successful":all.successful,"errors":all.errors,"queries_per_second":all.successful as f64/seconds,"response_body_bytes":all.bytes,"p50_ms":percentile(0.5),"p95_ms":percentile(0.95),"p99_ms":percentile(0.99),"max_ms":percentile(1.0)}));
+        println!("{}",json!({"mode":format!("{:?}",options.mode),"connections":format!("{:?}",options.connections),"clients":options.clients,"keys":options.keys,"warmup_seconds":options.warmup,"requested_seconds":options.seconds,"wall_seconds":seconds,"attempted":all.times.len(),"successful":all.successful,"errors":all.errors,"queries_per_second":all.successful as f64/seconds,"response_body_bytes":all.bytes,"p50_ms":percentile(0.5),"p95_ms":percentile(0.95),"p99_ms":percentile(0.99),"p999_ms":percentile(0.999),"max_ms":percentile(1.0)}));
         ensure!(all.errors.is_empty(),"benchmark had errors; this profile is not valid for a success comparison");
         Ok(())
     })
