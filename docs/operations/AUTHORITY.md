@@ -108,8 +108,9 @@ entry:
 `type` is `create` or `modify` for a rejected POST, taken from the public
 view, so `failed_create`, `failed_modify` and `failed_delete` sum to
 `failed`. It is null for an unparsable object, mixed sources, an
-unwritable source or a refused override, and as in IRRd such objects are
-in no breakdown. `submitted_object_text` and `new_object_text` are set
+unwritable source or a refused override, and for a rejected POST that
+arrives while another submission holds the single write slot. As in IRRd
+such objects are in no breakdown. `submitted_object_text` and `new_object_text` are set
 only for accepted creates and modifies and use the public rendering, without
 credentials. Rejected text is never echoed. `new_object_text` is null for
 `key-cert`, whose generated attributes are added at commit. Malformed JSON,

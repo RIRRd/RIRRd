@@ -528,10 +528,15 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
 /// Report a rejected batch for a writable source. A POST line becomes a create
 /// or a modify from the public view alone: suspended, filtered and absent
 /// objects stay indistinguishable. Without a view the type stays unknown.
+/// The lookups run under the write slot, so rejected requests never queue
+/// unbounded registry reads; a busy slot leaves the type unknown as well.
 async fn failed(state: &HttpState, source: String, mut lines: Vec<Line>) -> Response {
-    if lines.iter().any(|line| line.action.is_none()) {
+    if lines.iter().any(|line| line.action.is_none())
+        && let Ok(slot) = state.write_slot.clone().try_acquire_owned()
+    {
         let store = state.store.clone();
         let classified = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let sources = [source];
             let found = store.public_query_view().and_then(|view| {
                 view.run(|| {
@@ -739,6 +744,21 @@ mod tests {
             assert!(object["submitted_object_text"].is_null());
         }
         assert!(!report.to_string().contains("pasted-secret"));
+        // A busy write slot bounds classification: the report stays untyped.
+        let busy = state.write_slot.clone().try_acquire_owned()?;
+        let untyped = person("BAD-TEST").replace("phone:", "bogus:");
+        let report = post(
+            &state,
+            "POST",
+            batch(std::slice::from_ref(&untyped), password),
+        )
+        .await?;
+        assert_eq!(report["objects"][0]["error_messages"], json!([INVALID]));
+        assert!(report["objects"][0]["type"].is_null());
+        assert_eq!(report["summary"]["failed_create"], 0);
+        drop(busy);
+        let report = post(&state, "POST", batch(&[untyped], password)).await?;
+        assert_eq!(report["summary"]["failed_create"], 1);
 
         let report = post(&state, "POST", batch(&[person("ONE-TEST")], password)).await?;
         assert_eq!(report["summary"]["successful_create"], 1);
