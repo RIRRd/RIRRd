@@ -333,7 +333,11 @@ pub(super) fn collect(
     Ok(result)
 }
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
 #[derive(Serialize)]
 struct Row<'a> {
@@ -345,22 +349,57 @@ struct Row<'a> {
     expires: i64,
 }
 #[derive(Serialize)]
-struct Providers {
+struct Providers<'a> {
     customer_asid: u32,
-    providers: Vec<u32>,
+    providers: &'a [u32],
     expires: i64,
 }
-fn deadline(info: &PayloadInfo) -> Result<i64> {
-    let signed = info
-        .publish_info()
-        .context("missing signed payload provenance")?;
-    Ok(signed
-        .roa_validity
-        .not_after()
-        .timestamp()
-        .min(signed.chain_validity.not_after().timestamp())
-        .min(signed.point_stale.timestamp()))
+// The library links every object behind one payload, in processing order.
+fn published(info: &PayloadInfo) -> impl Iterator<Item = (&str, i64)> {
+    info.iter().filter_map(|item| {
+        let signed = item.publish_info()?;
+        let end = signed
+            .roa_validity
+            .not_after()
+            .min(signed.chain_validity.not_after())
+            .min(signed.point_stale);
+        Some((signed.tal.name(), end.timestamp()))
+    })
 }
+
+// Several objects can authorize one payload. Keep the longest lifetime under
+// each trust anchor that may sign it, whichever object was processed first.
+fn signers<'a>(
+    objects: impl Iterator<Item = (&'a str, i64)>,
+    permits: impl Fn(&str) -> Result<bool>,
+) -> Result<BTreeMap<&'a str, i64>> {
+    let mut anchors = BTreeMap::new();
+    for (ta, expires) in objects {
+        if permits(ta)? {
+            let end = anchors.entry(ta).or_insert(i64::MIN);
+            *end = expires.max(*end);
+        }
+    }
+    Ok(anchors)
+}
+
+type ProviderSets<'a> = (BTreeMap<&'a [u32], i64>, BTreeSet<&'a str>);
+fn provider_sets(
+    objects: &[points::Aspa],
+    permits: impl Fn(&str) -> Result<bool>,
+) -> Result<ProviderSets<'_>> {
+    let mut sets = BTreeMap::new();
+    let mut anchors = BTreeSet::new();
+    for aspa in objects {
+        for (ta, expires) in signers(std::iter::once((aspa.tal.name(), aspa.expires)), &permits)? {
+            let end = sets.entry(aspa.providers.as_slice()).or_insert(expires);
+            *end = expires.max(*end);
+            anchors.insert(ta);
+        }
+    }
+    Ok((sets, anchors))
+}
+
 fn validate(dir: &Path, cache: &Path, threads: usize, external_ports: bool) -> Result<Run> {
     let boundaries = constraints::load(dir)?;
     let mut outside_constraints = 0;
@@ -389,63 +428,72 @@ fn validate(dir: &Path, cache: &Path, threads: usize, external_ports: bool) -> R
         .ignite()
         .map_err(|_| anyhow::anyhow!("could not start repository workers"))?;
     let report = ValidationReport::new(&c);
-    let table = points::Associations::default();
+    let tables = points::Tables::default();
     let mut pass = validator
-        .start(points::Audit(&report, &table), false)
+        .start(points::Audit(&report, &tables), false)
         .map_err(|_| anyhow::anyhow!("repository validation start"))?;
     pass.process()
         .map_err(|_| anyhow::anyhow!("RPKI validation failed"))?;
     pass.cleanup()
         .map_err(|_| anyhow::anyhow!("RPKI cache maintenance failed"))?;
     let mut metrics = pass.done();
-    let fetch = FetchStats::from_metrics(&metrics, table)?;
+    let fetch = FetchStats::from_metrics(&metrics, tables.associations)?;
     let valid = report.into_snapshot(&LocalExceptions::empty(), &mut metrics);
+    let customers = tables
+        .aspas
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("incomplete ASPA audit"))?;
     let mut counts = BTreeMap::<&str, (usize, usize)>::new();
+    let boundary = |ta: &str| boundaries.get(ta).context("unknown TAL");
     let mut data = b"{\"roas\":[".to_vec();
     for (origin, info) in valid.origins() {
-        let ta = info.tal_name().context("missing trust anchor")?;
-        if !boundaries
-            .get(ta)
-            .context("unknown TAL")?
-            .permits(origin.prefix.addr(), origin.prefix.prefix_len())
-        {
+        let anchors = signers(published(info), |ta| {
+            Ok(boundary(ta)?.permits(origin.prefix.addr(), origin.prefix.prefix_len()))
+        })?;
+        let Some((&ta, &expires)) = anchors.iter().max_by_key(|(_, end)| **end) else {
             outside_constraints += 1;
             continue;
-        }
+        };
         let row = Row {
             asn: origin.asn.into_u32(),
             prefix: format!("{}/{}", origin.prefix.addr(), origin.prefix.prefix_len()),
             max_length: origin.prefix.resolved_max_len(),
             ta,
-            expires: deadline(info)?,
+            expires,
         };
         if data.last() != Some(&b'[') {
             data.push(b',');
         }
         serde_json::to_writer(&mut data, &row)?;
-        counts.entry(ta).or_default().0 += 1;
+        for ta in anchors.into_keys() {
+            counts.entry(ta).or_default().0 += 1;
+        }
     }
     data.extend_from_slice(b"],\"aspas\":[");
-    for (aspa, info) in valid.aspas() {
-        let ta = info.tal_name().context("missing ASPA trust anchor")?;
-        if !boundaries
-            .get(ta)
-            .context("unknown TAL")?
-            .customer(aspa.customer.into_u32())
-        {
+    // The snapshot decides which customers are usable, but merges providers.
+    // Emit one record per object so each provider keeps its own lifetime.
+    for (aspa, _) in valid.aspas() {
+        let customer = aspa.customer.into_u32();
+        let objects = customers.get(&customer).context("missing ASPA object")?;
+        let (records, anchors) = provider_sets(objects, |ta| Ok(boundary(ta)?.customer(customer)))?;
+        if records.is_empty() {
             outside_constraints += 1;
             continue;
         }
-        let row = Providers {
-            customer_asid: aspa.customer.into_u32(),
-            providers: aspa.providers.iter().map(|p| p.into_u32()).collect(),
-            expires: deadline(info)?,
-        };
-        if data.last() != Some(&b'[') {
-            data.push(b',');
+        for (providers, expires) in records {
+            if data.last() != Some(&b'[') {
+                data.push(b',');
+            }
+            let row = Providers {
+                customer_asid: customer,
+                providers,
+                expires,
+            };
+            serde_json::to_writer(&mut data, &row)?;
         }
-        serde_json::to_writer(&mut data, &row)?;
-        counts.entry(ta).or_default().1 += 1;
+        for ta in anchors {
+            counts.entry(ta).or_default().1 += 1;
+        }
     }
     data.extend_from_slice(
         format!("],\"metadata\":{{\"generated\":{}}}}}", metrics.timestamp()).as_bytes(),
@@ -474,6 +522,48 @@ fn validate(dir: &Path, cache: &Path, threads: usize, external_ports: bool) -> R
 mod tests {
     use super::*;
     use points::notification_key;
+    use routinator::rpki::repository::tal::TalInfo;
+
+    #[test]
+    fn merged_origins_keep_the_longest_permitted_lifetime_in_any_order() -> Result<()> {
+        let rows = [("small", 100), ("small", 900), ("large", 500)];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let objects = || order.iter().map(|i| rows[*i]);
+            let select = |denied: &str| signers(objects(), |ta| Ok(ta != denied));
+            assert_eq!(
+                select("")?,
+                BTreeMap::from([("small", 900), ("large", 500)])
+            );
+            assert_eq!(select("small")?, BTreeMap::from([("large", 500)]));
+            let unknown = signers(objects(), |_| anyhow::bail!("unknown TAL"));
+            assert!(unknown.is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merged_aspas_keep_one_lifetime_per_object_and_drop_denied_signers() -> Result<()> {
+        let object = |ta: &str, providers: &[u32], expires| points::Aspa {
+            providers: providers.to_vec(),
+            tal: TalInfo::from_name(ta.into()).into_arc(),
+            expires,
+        };
+        let mut objects = vec![
+            object("a", &[0], 300),
+            object("a", &[1, 2], 100),
+            object("a", &[1, 2], 200),
+            object("b", &[3], 900),
+        ];
+        for _ in 0..2 {
+            let (sets, anchors) = provider_sets(&objects, |ta| Ok(ta == "a"))?;
+            let expected: [(&[u32], i64); 2] = [(&[0], 300), (&[1, 2], 200)];
+            assert_eq!(sets, BTreeMap::from(expected));
+            assert_eq!(anchors, BTreeSet::from(["a"]));
+            assert!(provider_sets(&objects, |_| Ok(false))?.0.is_empty());
+            objects.reverse();
+        }
+        Ok(())
+    }
 
     #[test]
     fn http_success_requires_a_completed_rrdp_update() {
