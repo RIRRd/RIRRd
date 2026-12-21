@@ -281,6 +281,59 @@ async fn age_out_disconnects_synchronized_routers_and_recovers_in_a_new_session(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_coverage_loss_reaches_queries_and_routers_once() -> Result<()> {
+    let lab = Lab::start(3600).await?;
+    let built = now() - 10;
+    let rows = |n| (0..n).map(|n| (n, None));
+    let full = Lab::export(built, rows(10));
+    lab.put("vrps.json", &full)?;
+    lab.until(|l| l.vrps() == 10).await?;
+    let mut router = Router::connect(lab.cfg.rtr_listen.unwrap()).await?;
+    assert_eq!(lab.converge(&mut router).await?, 0);
+    lab.publish(rows(5))?;
+    lab.until(|l| l.store.rpki_reloads.rejected() == Some("coverage_loss"))
+        .await?;
+    lab.put("vrps.json", &full)?;
+    lab.until(|l| l.store.rpki_reloads.rejected().is_none())
+        .await?;
+    assert_eq!(lab.converge(&mut router).await?, 0);
+
+    let mut cfg = lab.cfg.clone();
+    cfg.accept_coverage_loss = true;
+    let refresh = || {
+        let data = Lab::export(now(), rows(5)).into_bytes();
+        let publication = prepare_publication(&cfg, data, json!({}))?;
+        replace_export(&cfg, lab.dir.path(), publication)
+    };
+    // Without a recorded acknowledgement the server would refuse the export.
+    let note = accepted_loss_path(&cfg);
+    std::fs::create_dir(&note)?;
+    assert!(refresh().is_err());
+    assert_eq!(std::fs::read_to_string(&cfg.export)?, full);
+    std::fs::remove_dir(&note)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg.export, std::fs::Permissions::from_mode(0o640))?;
+        |path: &Path| path.metadata().map(|m| m.permissions().mode() & 0o777)
+    };
+    assert_eq!(refresh()?["accepted_coverage_loss"], built);
+    assert_eq!(std::fs::read_to_string(&note)?, built.to_string());
+    #[cfg(unix)]
+    assert_eq!(mode(&note)?, 0o640);
+    lab.until(|l| l.vrps() == 5 && l.store.rpki_reloads.rejected().is_none())
+        .await?;
+    assert_eq!(lab.converge(&mut router).await?, 1);
+
+    // The acknowledgement does not cover the next loss.
+    lab.publish(rows(2))?;
+    lab.until(|l| l.store.rpki_reloads.rejected() == Some("coverage_loss"))
+        .await?;
+    assert_eq!((lab.vrps(), lab.converge(&mut router).await?), (5, 1));
+    lab.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_retries_an_untimely_export_as_soon_as_the_clock_permits() -> Result<()> {
     let lab = Lab::start(3600).await?;
     let built = now() + 304;

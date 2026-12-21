@@ -1312,6 +1312,11 @@ fn refresh(cfg: &Config) -> Result<Value> {
     } else {
         validate_repositories(cfg)?
     };
+    replace_export(cfg, parent, publication)
+}
+
+// The caller holds the publication lock.
+fn replace_export(cfg: &Config, parent: &Path, publication: Publication) -> Result<Value> {
     let Publication {
         data,
         summary: mut result,
