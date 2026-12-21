@@ -381,6 +381,15 @@ fn accounts_enforce_narrowing_authority_and_recursive_hot_revocation() {
 
 #[test]
 fn accounts_invalidate_after_same_text_maintainer_write_and_source_rebase() {
+    exercise_account_invalidation(false);
+}
+
+#[test]
+fn compact_conversion_preserves_live_tokens_and_invalidates_stale_bindings() {
+    exercise_account_invalidation(true);
+}
+
+fn exercise_account_invalidation(convert: bool) {
     let dir = tempfile::tempdir().unwrap();
     let config = registry(dir.path());
     let admin = Operator::new(&config, "admin", "test registry operator");
@@ -399,6 +408,25 @@ fn accounts_invalidate_after_same_text_maintainer_write_and_source_rebase() {
         (grant, token["api_key"].as_str().unwrap().to_owned())
     };
     let (grant, token) = link();
+    if convert {
+        // Keep the ACL and issued token while switching the offline registry.
+        let converted = dir.path().join("compact.redb");
+        success(
+            cli(&config)
+                .args(["database", "to-compact", "--file"])
+                .arg(&converted)
+                .output()
+                .unwrap(),
+        );
+        let path = dir.path().join("registry.redb");
+        fs::rename(&path, dir.path().join("native.redb")).unwrap();
+        fs::rename(converted, path).unwrap();
+        let stats = success(cli(&config).args(["database", "stats"]).output().unwrap());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stats).unwrap()["compact"],
+            true
+        );
+    }
     {
         let (_server, address) = Server::start(&config);
         let lock = fs::OpenOptions::new()
@@ -436,9 +464,12 @@ fn accounts_invalidate_after_same_text_maintainer_write_and_source_rebase() {
             .output()
             .unwrap(),
     );
-    let (_server, address) = Server::start(&config);
-    token_submit(address, &fresh, &[CONTACT], false, "failed");
-    submit(address, &[CONTACT], &[OWNER], false, "successful_create");
+    {
+        let (_server, address) = Server::start(&config);
+        token_submit(address, &fresh, &[CONTACT], false, "failed");
+        submit(address, &[CONTACT], &[OWNER], false, "successful_create");
+    }
+    success(cli(&config).args(["database", "verify"]).output().unwrap());
 }
 
 #[test]

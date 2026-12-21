@@ -85,6 +85,7 @@ pub(crate) struct Pinned {
     policy: Arc<Policy>,
     transaction: Arc<ReadTransaction>,
     remaining: AtomicUsize,
+    prefixes: std::sync::OnceLock<ReadTable<PrefixIndexKey, ()>>,
     pub(crate) include_scope: bool,
     pub(crate) include_suppressed: bool,
 }
@@ -98,6 +99,7 @@ impl Pinned {
         Self {
             policy,
             transaction,
+            prefixes: Default::default(),
             remaining: AtomicUsize::new(2_000_000),
             include_scope,
             include_suppressed,
@@ -142,7 +144,12 @@ impl Pinned {
         }
         let (prefix, _) = key.rsplit_once("AS").context("invalid indexed route")?;
         let p = RoutePrefix::parse(class, prefix)?;
-        let index = self.transaction.open_table(PREFIXES)?;
+        let index = if let Some(table) = self.prefixes.get() {
+            table
+        } else {
+            let table = super::leaf::read_table(&self.transaction, PREFIXES)?;
+            self.prefixes.get_or_init(|| table)
+        };
         for (higher, _) in self
             .policy
             .priorities

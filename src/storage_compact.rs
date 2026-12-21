@@ -42,19 +42,22 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    fn len(&self) -> usize {
+    pub(in crate::storage) fn len(&self) -> usize {
         self.slots.len()
     }
-    fn key(&self, i: usize) -> &[u8] {
+    pub(in crate::storage) fn key(&self, i: usize) -> &[u8] {
         self.slots[i].key(&self.arena)
     }
-    fn value(&self, i: usize) -> &[u8] {
+    pub(in crate::storage) fn value(&self, i: usize) -> &[u8] {
         self.slots[i].value(&self.arena)
     }
-    fn memory(&self) -> usize {
+    pub(in crate::storage) fn data_len(&self) -> usize {
+        self.arena.len()
+    }
+    pub(in crate::storage) fn memory(&self) -> usize {
         self.arena.capacity() + self.slots.capacity() * size_of::<Slot>()
     }
-    fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    pub(in crate::storage) fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         let start = self.arena.len();
         let split = start + key.len();
         let end = split + value.len();
@@ -72,7 +75,7 @@ impl Run {
         Ok(())
     }
 
-    fn compare<K: Key>(&self, i: usize, multi: bool) -> Ordering {
+    pub(in crate::storage) fn compare<K: Key>(&self, i: usize, multi: bool) -> Ordering {
         let order = K::compare(self.key(i - 1), self.key(i));
         if multi && order.is_eq() {
             self.value(i - 1).cmp(self.value(i))
@@ -81,7 +84,11 @@ impl Run {
         }
     }
 
-    fn sort<K: Key + 'static>(&mut self, multi: bool, allow_duplicate: bool) -> Result<()> {
+    pub(in crate::storage) fn sort<K: Key + 'static>(
+        &mut self,
+        multi: bool,
+        allow_duplicate: bool,
+    ) -> Result<()> {
         let data = &self.arena;
         let cmp = |a: &Slot, b: &Slot| {
             let order = K::compare(a.key(data), b.key(data));
@@ -155,14 +162,14 @@ impl Image {
 
 // Compress common tuple prefixes before the deflater. Lengths and offsets
 // are always relative to a single run. Empty values are legal for set indexes.
-fn put_size(dst: &mut Vec<u8>, mut n: usize) {
+pub(in crate::storage) fn put_size(dst: &mut Vec<u8>, mut n: usize) {
     while n >= 128 {
         dst.push(n as u8 | 128);
         n >>= 7;
     }
     dst.push(n as u8);
 }
-fn get_size(src: &mut &[u8]) -> Result<usize> {
+pub(in crate::storage) fn get_size(src: &mut &[u8]) -> Result<usize> {
     let mut n = 0u64;
     for shift in (0..=28).step_by(7) {
         let b = take(src, 1)?[0];
@@ -177,14 +184,14 @@ fn get_size(src: &mut &[u8]) -> Result<usize> {
     }
     bail!("bad compact length")
 }
-fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+pub(in crate::storage) fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (a, b) = src
         .split_at_checked(n)
         .context("truncated compact database")?;
     *src = b;
     Ok(a)
 }
-fn common(a: &[u8], b: &[u8]) -> usize {
+pub(in crate::storage) fn common(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
     while i + 8 <= n && a[i..i + 8] == b[i..i + 8] {
@@ -226,7 +233,11 @@ fn pack(run: &Run) -> Result<Vec<u8>> {
 
 // Never pass user-controlled lengths or invalid UTF-8 to redb's infallible
 // tuple codec. Header words describe all components except the last.
-fn checked_key(mut key: &[u8], layout: &[usize], source: &str) -> Result<()> {
+pub(in crate::storage) fn checked_key(
+    mut key: &[u8],
+    layout: &[usize],
+    source: &str,
+) -> Result<()> {
     let mut lens = take(&mut key, 4 * (layout.len() - 1))?;
     for (i, width) in layout.iter().enumerate() {
         let size = if lens.is_empty() {
@@ -540,6 +551,7 @@ macro_rules! reader {
         pub(super) fn $method(&self, read: &ReadTransaction) -> Result<ReadTable<$key, $value>> {
             match &self.compact {
                 Some(image) => Ok(ReadTable::Packed(image.$field.clone())),
+                None if self.leaf => Ok(ReadTable::Leaf(leaf::Read::open(read, $def.name())?)),
                 None => Ok(ReadTable::Native(read.open_table($def)?)),
             }
         }
@@ -555,12 +567,14 @@ impl Store {
     pub(super) fn exact_table(&self, read: &ReadTransaction) -> Result<ReadMulti<ExactKey>> {
         match &self.compact {
             Some(image) => Ok(ReadMulti::Packed(image.exact.clone())),
+            None if self.leaf => Ok(ReadMulti::Leaf(leaf::Read::open(read, EXACT.name())?)),
             None => Ok(ReadMulti::Native(read.open_multimap_table(EXACT)?)),
         }
     }
     pub(super) fn origins_table(&self, read: &ReadTransaction) -> Result<ReadMulti<IdentityKey>> {
         match &self.compact {
             Some(image) => Ok(ReadMulti::Packed(image.origins.clone())),
+            None if self.leaf => Ok(ReadMulti::Leaf(leaf::Read::open(read, ORIGINS.name())?)),
             None => Ok(ReadMulti::Native(read.open_multimap_table(ORIGINS)?)),
         }
     }

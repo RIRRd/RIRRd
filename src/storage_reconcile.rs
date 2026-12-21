@@ -261,7 +261,7 @@ impl Store {
                     .is_none(),
                 "snapshot reconciliation cannot retain a downstream journal"
             );
-            let records = read.open_table(OBJECTS)?;
+            let records = super::leaf::read_table(&read, OBJECTS)?;
             let mut seen = staged.open_table(SEEN)?;
             let mut puts = staged.open_table(PUTS)?;
             let mut deletes = staged.open_table(DELETES)?;
@@ -399,7 +399,7 @@ impl Store {
                     .is_none(),
                 "snapshot reconciliation cannot retain a downstream journal"
             );
-            let mut records = write.open_table(OBJECTS)?;
+            let mut records = super::WriteTable::open(&write, OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             for entry in diff.open_table(PUTS)?.iter()? {
                 ensure!(should_continue(), "snapshot reconciliation cancelled");

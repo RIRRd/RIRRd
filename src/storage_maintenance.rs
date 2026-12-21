@@ -114,6 +114,126 @@ mod tests {
     }
 
     #[test]
+    fn conversion_preserves_text_times_and_metadata_across_repack() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = seeded(&dir.path().join("source.redb"))?;
+        let route = crate::rpsl::parse_snapshot(
+            "route: 192.0.2.0/24\norigin: AS64496\ndescr: Café   du port\nmnt-by: A-MNT\nsource: ALT\n"
+        ).unwrap();
+        source.replace_prepared_source("ALT", [SnapshotRecord::prepare(route.clone())])?;
+        let auth = crate::rpsl::parse("aut-num: AS64497\nsource: LOCAL\n").unwrap();
+        source.replace_authoritative_source("LOCAL", [Ok(auth)], Some(100))?;
+        let path = dir.path().join("leaves.redb");
+        assert_eq!(source.to_compact(&path)?, (3, 3));
+        assert!(source.to_compact(&path).is_err());
+        let converted = Store::open_existing(&path)?;
+        assert!(converted.is_compact());
+        assert_eq!(converted.verify()?, 3);
+        for name in ["ALT", "LOCAL", "TEST"] {
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            source.export_source(name, &mut expected)?;
+            converted.export_source(name, &mut actual)?;
+            assert_eq!(expected, actual);
+        }
+        let read = converted.db.begin_read()?;
+        let original = source.db.begin_read()?;
+        for table in [object_times::DEFAULTS, AUTH_NRTM3_SERIALS] {
+            for entry in original.open_table(table)?.iter()? {
+                let (key, value) = entry?;
+                assert_eq!(
+                    read.open_table(table)?.get(key.value())?.unwrap().value(),
+                    value.value()
+                );
+            }
+        }
+        for entry in original.open_table(object_times::TABLE)?.iter()? {
+            let (key, value) = entry?;
+            assert_eq!(
+                read.open_table(object_times::TABLE)?
+                    .get(key.value())?
+                    .unwrap()
+                    .value(),
+                value.value()
+            );
+        }
+        leaf::builder::verify(&read, "ALT", [Ok(route.clone().into())], None)?;
+        assert!(leaf::builder::verify(&read, "ALT", std::iter::empty(), None).is_err());
+        let mut changed = route;
+        changed.text.push_str("remarks: changed\n");
+        assert!(leaf::builder::verify(&read, "ALT", [Ok(changed.into())], None).is_err());
+
+        let repacked = dir.path().join("packed.redb");
+        assert_eq!(converted.repack(&repacked, 1024 * 1024)?.objects, 3);
+        let reopened = Store::open_existing(&repacked)?;
+        assert!(reopened.is_compact());
+        assert_eq!(
+            logical_hash(&read)?,
+            logical_hash(&reopened.db.begin_read()?)?
+        );
+        drop(reopened);
+        let archive = dir.path().join("leaf.backup");
+        let restored = dir.path().join("restored.redb");
+        let length = crate::backup::create(&repacked, &archive, 1024 * 1024)?;
+        assert_eq!(
+            crate::backup::restore(&archive, &restored, 1024 * 1024)?,
+            length
+        );
+        let restored = Store::open_existing(&restored)?;
+        assert!(restored.is_compact());
+        assert_eq!(
+            logical_hash(&read)?,
+            logical_hash(&restored.db.begin_read()?)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_verification_rejects_text_with_a_different_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("leaves.redb");
+        let source = seeded(&dir.path().join("source.redb"))?;
+        source.to_compact(&path)?;
+        let store = Store::open_existing(&path)?;
+        assert_eq!(store.verify()?, 1);
+        // Keep the external key and every index row untouched. Both changed
+        // bodies are well-formed RPSL with exactly the same inverse fields.
+        for body in [
+            "aut-num: AS64497\nsource: TEST\n",
+            "aut-num: AS64496\nsource: OTHER\n",
+        ] {
+            let write = store.db.begin_write()?;
+            {
+                let mut objects = WriteTable::open(&write, OBJECTS)?;
+                assert!(
+                    objects
+                        .insert(("TEST", "aut-num", "AS64496"), body)?
+                        .is_some()
+                );
+            }
+            write.commit()?;
+            assert!(store.verify().is_err(), "accepted mismatched RPSL: {body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_rejects_inconsistent_counts_without_publishing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = seeded(&dir.path().join("source.redb"))?;
+        let write = source.db.begin_write()?;
+        write
+            .open_table(CLASS_COUNTS)?
+            .insert(("TEST", "aut-num"), 2)?;
+        write.commit()?;
+        let output = dir.path().join("leaves.redb");
+        assert!(source.to_compact(&output).is_err());
+        assert!(!output.exists());
+        assert_eq!(source.object_count()?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn repack_rejects_unknown_tables_savepoints_and_corrupt_indexes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = seeded(&dir.path().join("source.redb"))?;
@@ -351,6 +471,48 @@ fn hash_multimap<K: redb::Key + 'static, V: redb::Key + 'static>(
     Ok(1)
 }
 
+// Preserve the native v1 hash order and use the same table inventory
+// for schema checks, hashing, repacking and conversion.
+macro_rules! metadata {
+    ($visit:ident) => {
+        $visit!(
+            SERIALS,
+            MIRROR_FILTERS,
+            AUTH_NRTM3_SERIALS,
+            NRTM4_STATE,
+            JOURNAL,
+            AUTH_AUDIT,
+            PROTECTED_NAMES,
+            suspension::ARCHIVE,
+            projection::MARKER,
+            mail::RECEIPTS
+        );
+    };
+}
+macro_rules! normal_tables {
+    ($visit:ident, $leaf:expr) => {
+        if $leaf {
+            $visit!(leaf::FORMAT);
+            for definition in leaf::definitions() {
+                $visit!(definition);
+            }
+            $visit!(object_times::TABLE, object_times::DEFAULTS);
+        } else {
+            $visit!(
+                OBJECTS,
+                object_times::TABLE,
+                object_times::DEFAULTS,
+                PREFIXES,
+                INETNUM_COVER,
+                AS_BLOCK_COVER,
+                INVERSE
+            );
+        }
+        $visit!(CLASS_COUNTS);
+        metadata!($visit);
+    };
+}
+
 #[cfg(test)]
 fn logical_hash(read: &ReadTransaction) -> Result<(usize, String)> {
     logical_hash_with_cancel(read, None)
@@ -367,28 +529,14 @@ fn logical_hash_with_cancel(
     macro_rules! table { ($($definition:expr),*) => {
         $(tables += hash_table(read, $definition, &mut hash, cancel)?;)*
     }; }
-    table!(
-        OBJECTS,
-        object_times::TABLE,
-        object_times::DEFAULTS,
-        PREFIXES,
-        INETNUM_COVER,
-        AS_BLOCK_COVER,
-        INVERSE,
-        CLASS_COUNTS,
-        SERIALS,
-        MIRROR_FILTERS,
-        AUTH_NRTM3_SERIALS,
-        NRTM4_STATE,
-        JOURNAL,
-        AUTH_AUDIT,
-        PROTECTED_NAMES,
-        suspension::ARCHIVE,
-        projection::MARKER,
-        mail::RECEIPTS
-    );
-    tables += hash_multimap(read, EXACT, &mut hash, cancel)?;
-    tables += hash_multimap(read, ORIGINS, &mut hash, cancel)?;
+    let leaf = read
+        .list_tables()?
+        .any(|table| table.name() == leaf::FORMAT.name());
+    normal_tables!(table, leaf);
+    if !leaf {
+        tables += hash_multimap(read, EXACT, &mut hash, cancel)?;
+        tables += hash_multimap(read, ORIGINS, &mut hash, cancel)?;
+    }
     let digest = hash
         .finalize()
         .iter()
@@ -411,6 +559,7 @@ pub struct TableUsage {
 
 #[derive(serde::Serialize)]
 pub struct StorageUsage {
+    compact: bool,
     page_size: usize,
     allocated_pages: u64,
     stored_bytes: u64,
@@ -438,6 +587,137 @@ fn table_usage(
 }
 
 impl Store {
+    fn check_repack_schema(&self, read: &ReadTransaction) -> Result<()> {
+        ensure!(
+            self.compact.is_none(),
+            "immutable images cannot be repacked"
+        );
+        let mut normal = HashSet::<String>::new();
+        macro_rules! register { ($($definition:expr),*) => {
+            $(normal.insert($definition.name().to_owned());)*
+        }; }
+        normal_tables!(register, self.leaf);
+        ensure!(
+            read.list_tables()?
+                .all(|table| normal.contains(table.name())),
+            "repack refuses unknown application tables"
+        );
+        ensure!(
+            read.list_multimap_tables()?
+                .all(|table| !self.leaf && [EXACT.name(), ORIGINS.name()].contains(&table.name())),
+            "repack refuses unknown multimap tables"
+        );
+        let check = self.db.begin_write()?;
+        ensure!(
+            check.list_persistent_savepoints()?.next().is_none(),
+            "repack refuses persistent savepoints"
+        );
+        check.abort()?;
+        Ok(())
+    }
+
+    /// Convert a pinned native snapshot into a separately published writable
+    /// leaf database. Rebuild indexes using the original unmodified text.
+    pub fn to_compact(&self, output: &Path) -> Result<(u64, u64)> {
+        ensure!(!self.leaf, "database is already in compressed leaf format");
+        crate::backup::require_absent(output)?;
+        let read = self.db.begin_read()?;
+        self.check_repack_schema(&read)?;
+        let original = read.open_table(OBJECTS)?;
+        // The Windows backup staging handle denies reopening by path. A
+        // normal private tempfile permits Store::open_compact on this file.
+        #[cfg(windows)]
+        let stage = tempfile::NamedTempFile::new_in(
+            output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        #[cfg(not(windows))]
+        let stage = crate::backup::stage_for(output)?;
+        let target = Store::open_compact(stage.path())?;
+        let mut objects = 0u64;
+        let mut sources = 0u64;
+        let mut rows = original
+            .iter()?
+            .map(|row| -> Result<SnapshotRecord> {
+                let (key, text) = row?;
+                let (source, class, key) = key.value();
+                Ok(Object {
+                    source: source.to_owned(),
+                    class: class.to_owned(),
+                    key: key.to_owned(),
+                    text: text.value().to_owned(),
+                }
+                .into())
+            })
+            .peekable();
+        while let Some(first) = rows.next() {
+            let first = first?;
+            let source = first.object.source.clone();
+            let rest = std::iter::from_fn(|| {
+                rows.next_if(|entry| match entry {
+                    Ok(record) => record.object.source == source,
+                    Err(_) => true,
+                })
+            });
+            let batch = std::iter::once(Ok(first)).chain(rest);
+            // Keep transactions bounded by source. The final metadata commit
+            // syncs this private staging database before publication.
+            let mut write = target.db.begin_write()?;
+            write.set_durability(Durability::None);
+            let (count, skipped) = leaf::builder::build(&write, &source, batch)
+                .with_context(|| format!("converting source {source}"))?;
+            write.commit()?;
+            warn_skipped_lookup_values(&source, skipped);
+            objects = objects
+                .checked_add(count)
+                .context("object count overflow")?;
+            sources += 1;
+        }
+        ensure!(
+            objects == original.len()?,
+            "converted object count mismatch"
+        );
+
+        let mut write = target.db.begin_write()?;
+        write.set_durability(Durability::Immediate);
+        // CLASS_COUNTS was derived while sorting. It must agree with any
+        // existing counts, including the exact set of (source, class) keys.
+        match read.open_table(CLASS_COUNTS) {
+            Ok(before) => {
+                let after = write.open_table(CLASS_COUNTS)?;
+                ensure!(
+                    before.len()? == after.len()?,
+                    "converted class count mismatch"
+                );
+                for row in before.iter()? {
+                    let (key, count) = row?;
+                    ensure!(
+                        after.get(key.value())?.map(|n| n.value()) == Some(count.value()),
+                        "converted class count mismatch"
+                    );
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => (),
+            Err(error) => return Err(error.into()),
+        }
+        let mut hash = Sha256::new();
+        macro_rules! copy { ($($definition:expr),*) => {
+            $(copy_table(&read, &write, $definition, &mut hash, None)?;)*
+        }; }
+        copy!(object_times::TABLE, object_times::DEFAULTS);
+        metadata!(copy);
+        write.commit()?;
+        ensure!(
+            target.object_count()? == objects,
+            "converted database count mismatch"
+        );
+        drop(target);
+        crate::backup::publish(stage, output)?;
+        Ok((objects, sources))
+    }
+
     pub fn repack(&self, output: &Path, cache_bytes: usize) -> Result<RepackReport> {
         self.repack_with_cancel(output, cache_bytes, None)
     }
@@ -451,43 +731,19 @@ impl Store {
         check_cancelled(cancel)?;
         crate::backup::require_absent(output)?;
         let read = self.db.begin_read()?;
-        let normal = [
-            OBJECTS.name(),
-            object_times::TABLE.name(),
-            object_times::DEFAULTS.name(),
-            PREFIXES.name(),
-            INETNUM_COVER.name(),
-            AS_BLOCK_COVER.name(),
-            INVERSE.name(),
-            CLASS_COUNTS.name(),
-            SERIALS.name(),
-            MIRROR_FILTERS.name(),
-            AUTH_NRTM3_SERIALS.name(),
-            NRTM4_STATE.name(),
-            JOURNAL.name(),
-            AUTH_AUDIT.name(),
-            PROTECTED_NAMES.name(),
-            suspension::ARCHIVE.name(),
-            projection::MARKER.name(),
-            mail::RECEIPTS.name(),
-        ];
-        ensure!(
-            read.list_tables()?
-                .all(|table| normal.contains(&table.name())),
-            "repack refuses unknown application tables"
-        );
-        ensure!(
-            read.list_multimap_tables()?
-                .all(|table| [EXACT.name(), ORIGINS.name()].contains(&table.name())),
-            "repack refuses unknown multimap tables"
-        );
-        let check = self.db.begin_write()?;
-        ensure!(
-            check.list_persistent_savepoints()?.next().is_none(),
-            "repack refuses persistent savepoints"
-        );
-        check.abort()?;
-        let objects = read.open_table(OBJECTS)?.len()?;
+        self.check_repack_schema(&read)?;
+        let objects = if self.leaf {
+            // One physical leaf can hold many logical objects.
+            let mut count = 0u64;
+            for entry in read.open_table(CLASS_COUNTS)?.iter()? {
+                count = count
+                    .checked_add(entry?.1.value())
+                    .context("object count overflow")?;
+            }
+            count
+        } else {
+            read.open_table(OBJECTS)?.len()?
+        };
         // Hash the stable source snapshot in canonical order while copying it,
         // before dispersing each batch. The independently read final artifact
         // must match this digest and pass the complete semantic verifier.
@@ -502,28 +758,11 @@ impl Store {
                 .create_file(stage.as_file().try_clone()?)?;
             let write = db.begin_write()?;
             macro_rules! copy { ($($definition:expr),*) => { $(tables += copy_table(&read, &write, $definition, &mut hash, cancel)?;)* }; }
-            copy!(
-                OBJECTS,
-                object_times::TABLE,
-                object_times::DEFAULTS,
-                PREFIXES,
-                INETNUM_COVER,
-                AS_BLOCK_COVER,
-                INVERSE,
-                CLASS_COUNTS,
-                SERIALS,
-                MIRROR_FILTERS,
-                AUTH_NRTM3_SERIALS,
-                NRTM4_STATE,
-                JOURNAL,
-                AUTH_AUDIT,
-                PROTECTED_NAMES,
-                suspension::ARCHIVE,
-                projection::MARKER,
-                mail::RECEIPTS
-            );
-            tables += copy_multimap(&read, &write, EXACT, &mut hash, cancel)?;
-            tables += copy_multimap(&read, &write, ORIGINS, &mut hash, cancel)?;
+            normal_tables!(copy, self.leaf);
+            if !self.leaf {
+                tables += copy_multimap(&read, &write, EXACT, &mut hash, cancel)?;
+                tables += copy_multimap(&read, &write, ORIGINS, &mut hash, cancel)?;
+            }
             ensure!(
                 tables == read.list_tables()?.count() + read.list_multimap_tables()?.count(),
                 "repack cannot account for every source table"
@@ -582,6 +821,7 @@ impl Store {
         let stats = write.stats()?;
         write.abort()?;
         Ok(StorageUsage {
+            compact: self.is_compact(),
             page_size: stats.page_size(),
             allocated_pages: stats.allocated_pages(),
             stored_bytes: stats.stored_bytes(),

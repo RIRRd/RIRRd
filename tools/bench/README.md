@@ -14,11 +14,20 @@ Add `--before /path/to/previous/rust-irrd` for an earlier writable baseline.
 Use `--scratch /path/to/directory` to select an existing directory on the
 filesystem you want to measure. The default is the system temporary directory.
 
-The script generates one synthetic 100,000-object snapshot, rotates the order
-of the writable database and immutable `--compact` image, and uses a new
-directory for each import. Each run must import and independently verify all
-100,000 objects. Errors stop the comparison with a nonzero exit status.
-Temporary databases are discarded after verification.
+The script generates one synthetic 100,000-object snapshot and rotates the
+order of the following modes. Each import starts in a fresh directory.
+
+| JSON variant | Snapshot import option | Intended use |
+| --- | --- | --- |
+| `writable` | Default | Standard writable registry |
+| `compact-writable` | `--compact` | Compressed writable registry with multiple sources and updates |
+| `compact-read-only` | `--compact-read-only` | Immutable image of one static source |
+| `before-writable` | Default on `--before` binary | Optional baseline |
+
+Each run must import and independently verify all 100,000 objects. The script
+also checks the candidate's storage format outside the timed steps. Errors
+stop the comparison with a nonzero exit status. Temporary databases are
+discarded after verification.
 
 The JSON includes binary and fixture hashes, runs and medians. Compare
 `import_seconds` for the CLI timer and `wall_seconds` for the entire import
@@ -26,12 +35,11 @@ process. Verification runs separately. File sizes measure the closed database
 before verification. `logical_bytes` is the file length. `allocated_bytes`
 counts allocated blocks where supported and is null otherwise. Compression
 and shared extents can change the physical space charged by the filesystem.
-The compact image serves one static source and does not accept updates.
 Keep the filesystem, CPU allocation and background load consistent across runs.
 
 ### Example measurements
 
-On 20 December 2026, a Linux x86-64 VM ran the command above with a 0.1.3
+On 20 December 2026, a Linux x86-64 VM ran the earlier benchmark with a 0.1.3
 baseline and candidate [eb93a07](https://github.com/RIRRd/RIRRd/commit/eb93a07).
 The processes shared four allowed CPUs, a 64 MiB writable cache and the same
 ext4 filesystem. A separate registry was rebuilding in the background.
@@ -42,12 +50,13 @@ Each verification checked all 100,000 objects.
 | --- | ---: | ---: | ---: | ---: |
 | 0.1.3 writable | 2.595 s | 0.779 s | 135,278,592 | 112,058,368 |
 | Candidate writable | 1.978 s | 0.554 s | 67,907,584 | 63,287,296 |
-| Candidate compact | 0.497 s | 0.497 s | 1,923,542 | 1,925,120 |
+| Candidate read-only image | 0.497 s | 0.497 s | 1,923,542 | 1,925,120 |
 
-The synthetic fixture has many repeated fields and ordered keys. Imports of
-real registries can differ substantially. The [compact format](../../docs/operations/COMPACT_SNAPSHOTS.md)
-trades startup work and resident memory for a smaller file. Use the writable
-rows to compare deployments that need ongoing updates.
+That candidate predates writable compact storage. Its compact result corresponds
+to the current `--compact-read-only` mode. Use the writable rows when comparing
+deployments that accept updates. The fixture has repeated fields and ordered
+keys, so real registries can differ substantially. See [compact storage](../../docs/operations/COMPACT_SNAPSHOTS.md)
+for operating details.
 
 ## Docker scale tests
 

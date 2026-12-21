@@ -116,6 +116,19 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    pub(super) fn clear_source(&mut self, source: &str) -> Result<()> {
+        if self
+            .transaction
+            .list_tables()?
+            .any(|t| t.name() == TABLE.name())
+        {
+            let upper = format!("{source}\0");
+            self.table()?
+                .retain_in((source, "", "")..(upper.as_str(), "", ""), |_, _| false)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn remove(&mut self, identity: Identity<'_>) -> Result<()> {
         self.table()?.remove(identity)?;
         Ok(())
@@ -415,9 +428,24 @@ mod tests {
 
     #[test]
     fn nrtm4_snapshots_deltas_and_metadata_only_commits_are_distinct() -> Result<()> {
+        exercise_nrtm4(false)
+    }
+
+    #[test]
+    fn compact_nrtm4_snapshots_deltas_and_rollback_survive_reopen() -> Result<()> {
+        exercise_nrtm4(true)
+    }
+
+    fn exercise_nrtm4(compact: bool) -> Result<()> {
         use crate::nrtm4_state::fixture_state;
         let dir = tempfile::tempdir()?;
-        let store = Store::open(&dir.path().join("mirror.redb"))?;
+        let path = dir.path().join("mirror.redb");
+        let store = if compact {
+            Store::open_compact(&path)?
+        } else {
+            Store::open(&path)?
+        };
+        let sources = [String::from("TEST")];
         let first = aut("TEST", 64496, "ORIGINAL")?;
         let changed = aut("TEST", 64496, "UPDATED")?;
         let second = aut("TEST", 64497, "SECOND")?;
@@ -434,6 +462,10 @@ mod tests {
                 Ok(Nrtm4Record::Snapshot(second.clone())),
             ],
         )?;
+        drop(store);
+        let store = Store::open_existing(&path)?;
+        assert_eq!(store.is_compact(), compact);
+        assert_eq!(store.nrtm4_state("TEST")?.as_ref(), Some(&a));
         assert!(stamp(&store, &second)?.is_some());
         mark(&store, FIRST, ORIGINAL)?;
         store.apply_nrtm4("TEST", Some(&a), &a, false, [])?;
@@ -447,10 +479,26 @@ mod tests {
                     false,
                     [
                         Ok(Nrtm4Record::AddModify(changed.clone())),
+                        Ok(Nrtm4Record::Delete {
+                            class: second.class.clone(),
+                            key: second.key.clone(),
+                        }),
                         Err(anyhow::anyhow!("late failure"))
                     ]
                 )
                 .is_err()
+        );
+        drop(store);
+        let store = Store::open_existing(&path)?;
+        assert_eq!(store.nrtm4_state("TEST")?.as_ref(), Some(&a));
+        assert_eq!(store.verify()?, 2);
+        assert_eq!(
+            store.exact(&first.key, &sources, 2)?,
+            std::slice::from_ref(&first)
+        );
+        assert_eq!(
+            store.exact(&second.key, &sources, 2)?,
+            std::slice::from_ref(&second)
         );
         assert_eq!(stamp(&store, &first)?, Some(render(ORIGINAL)?));
         store.apply_nrtm4(
@@ -466,11 +514,40 @@ mod tests {
                 }),
             ],
         )?;
+        drop(store);
+        let store = Store::open_existing(&path)?;
+        assert_eq!(store.nrtm4_state("TEST")?.as_ref(), Some(&b));
+        assert_eq!(
+            store.exact(&first.key, &sources, 2)?,
+            std::slice::from_ref(&changed)
+        );
+        assert!(store.exact(&second.key, &sources, 2)?.is_empty());
         assert_ne!(
             stamp(&store, &changed)?.context("missing delta time")?,
             render(ORIGINAL)?
         );
         assert!(stamp(&store, &second)?.is_none());
+        // A failed session replacement must also roll back the source clear.
+        let next = fixture_state("TEST", "a63e738c-d269-4772-a4e3-bf7ce2f1843d", 1);
+        assert!(
+            store
+                .apply_nrtm4(
+                    "TEST",
+                    Some(&b),
+                    &next,
+                    true,
+                    [
+                        Ok(Nrtm4Record::Snapshot(second.clone())),
+                        Err(anyhow::anyhow!("incomplete snapshot")),
+                    ]
+                )
+                .is_err()
+        );
+        drop(store);
+        let store = Store::open_existing(&path)?;
+        assert_eq!(store.nrtm4_state("TEST")?.as_ref(), Some(&b));
+        assert_eq!(store.exact(&first.key, &sources, 2)?, [changed]);
+        assert!(store.exact(&second.key, &sources, 2)?.is_empty());
         assert_eq!(store.verify()?, 1);
         Ok(())
     }

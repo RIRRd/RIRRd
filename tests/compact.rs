@@ -43,7 +43,11 @@ fn cli(root: &Path) -> Command {
 }
 
 fn import(root: &Path) -> Output {
-    cli(root).args(IMPORT).arg("--compact").output().unwrap()
+    cli(root)
+        .args(IMPORT)
+        .arg("--compact-read-only")
+        .output()
+        .unwrap()
 }
 
 fn count(output: Output) -> u64 {
@@ -283,7 +287,12 @@ fn rejected_snapshots_leave_no_partial_files_or_overwrites() {
     assert_eq!(count(import(root)), 9);
     let original = fs::read(root.join(IMAGE)).unwrap();
     fs::write(root.join("input"), "aut-num: AS64499\nsource: TEST\n").unwrap();
-    for args in [&["--compact"][..], &[], &["--reconcile"]] {
+    for args in [
+        &["--compact-read-only"][..],
+        &["--compact"],
+        &[],
+        &["--reconcile"],
+    ] {
         refused(cli(root).args(IMPORT).args(args).output().unwrap());
         assert_eq!(fs::read(root.join(IMAGE)).unwrap(), original);
     }

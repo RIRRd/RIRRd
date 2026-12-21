@@ -5,7 +5,8 @@
 ## Unreleased
 
 - Writable snapshot imports fill gaps in partially occupied pages and share one timestamp per bulk load. Edits retain individual timestamps. Short index keys avoid heap allocations.
-- [Compact snapshots](docs/operations/COMPACT_SNAPSHOTS.md) can serve one static source from a compressed, indexed file. The indexes expand into memory at startup.
+- [Writable compact storage](docs/operations/COMPACT_SNAPSHOTS.md) supports multiple sources, transactional NRTMv3 and NRTMv4 changes, reconciliation and authoritative submissions. Convert an offline copy with `database to-compact --file PATH`.
+- **CLI change** — `import snapshot --compact` now creates a writable registry. Use `--compact-read-only` for the previous single-source image format. Existing images remain readable.
 
 ## [0.1.3](docs/releases/v0.1.3.md) · 20 December 2026
 
