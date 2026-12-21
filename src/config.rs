@@ -366,6 +366,18 @@ impl Config {
                 level.len() <= 256 && tracing_subscriber::EnvFilter::try_new(level).is_ok(),
                 "log_level must be valid tracing filter directives of at most 256 bytes"
             );
+            // A bare word which is not a level is read as a target name, and
+            // naming a target turns every other one off.
+            ensure!(
+                level.split(',').map(str::trim).all(|directive| {
+                    directive.is_empty()
+                        || directive.contains('=')
+                        || ["off", "error", "warn", "info", "debug", "trace"]
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(directive))
+                }),
+                "log_level directives without '=' must be off, error, warn, info, debug or trace"
+            );
         }
         if let Some(http) = config.http_listen {
             ensure!(

@@ -2529,6 +2529,8 @@ fn small_host_controls_fail_before_open_and_persist_with_a_small_cache() {
         "http_max_connections = 0",
         "whois_session_seconds = 0",
         "log_level = \"info=\"",
+        "log_level = \"inof\"",
+        "log_level = \"info,rust_irrd\"",
         "max_blocking_threads = 257",
         "http_sources = []",
         "http_sources = [\"OTHER\"]",
