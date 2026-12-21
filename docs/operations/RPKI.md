@@ -150,7 +150,9 @@ validation remain mandatory.
   longest lifetime under a trust anchor allowed to sign it. ASPA providers
   keep the lifetime of their own objects.
 - The server decodes a rejected file again when the file or the served view
-  changes, and otherwise every five minutes. `rirrd_rpki_reload_failures_total`
+  changes, and otherwise every five minutes. If only the clock was the reason,
+  such as a record expiring during the load, it retries on the next reload
+  interval on which the file can be valid. `rirrd_rpki_reload_failures_total`
   counts failed attempts. `rirrd_rpki_reload_rejected` is present with a
   `reason` of `coverage_loss`, `invalid` or `unreadable` until a reload succeeds.
 - The server retains the last usable snapshot on reload failure. `valid_until`

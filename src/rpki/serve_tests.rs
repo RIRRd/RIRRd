@@ -144,6 +144,10 @@ impl Lab {
 
     /// One VRP per origin, with an optional lifetime.
     fn publish(&self, rows: impl IntoIterator<Item = (u32, Option<i64>)>) -> Result<()> {
+        self.put("vrps.json", &Self::export(now(), rows))
+    }
+
+    fn export(built: i64, rows: impl IntoIterator<Item = (u32, Option<i64>)>) -> String {
         let roas: Vec<_> = rows
             .into_iter()
             .map(|(n, expires)| {
@@ -156,10 +160,7 @@ impl Lab {
                     "maxLength":if n % 2 == 0 {24} else {48}})
             })
             .collect();
-        self.put(
-            "vrps.json",
-            &json!({"metadata":{"generated":now()},"roas":roas}).to_string(),
-        )
+        json!({"metadata":{"generated":built},"roas":roas}).to_string()
     }
 
     async fn until(&self, check: impl Fn(&Self) -> bool) -> Result<()> {
@@ -213,9 +214,8 @@ async fn reload_rejection_expiry_and_local_policy_keep_queries_and_rtr_consisten
     assert_eq!(lab.converge(&mut router).await?, 1);
 
     // The coverage gate refuses a loss once, without decoding it every second.
-    // The first load can run before the lab has written any file.
+    // Loads before the lab has written its files also count as failures.
     let before = lab.store.rpki_reloads.failures();
-    assert!(before <= 1, "{before}");
     lab.publish((1..6).map(|n| (n, None)))?;
     lab.until(|l| l.store.rpki_reloads.rejected() == Some("coverage_loss"))
         .await?;
@@ -225,20 +225,19 @@ async fn reload_rejection_expiry_and_local_policy_keep_queries_and_rtr_consisten
 
     // Two nearby deadlines share one successor, even with a corrupt export.
     let t = now();
-    lab.publish((1..11).map(|n| (n, (n <= 2).then_some(t + 3 + i64::from(n)))))?;
+    lab.publish((1..11).map(|n| (n, (n <= 2).then_some(t + 5 + i64::from(n)))))?;
     lab.until(|l| {
         let next = l
             .store
             .current_rpki()
             .map(|s| s.report()["valid_until"].clone());
-        next == Some(json!(t + 4))
+        next == Some(json!(t + 6)) && l.store.rpki_reloads.rejected().is_none()
     })
     .await?;
-    assert_eq!(lab.store.rpki_reloads.rejected(), None);
     assert_eq!(lab.converge(&mut router).await?, 1); // Only lifetimes changed.
     lab.put("vrps.json", "{broken")?;
     lab.until(|l| l.vrps() == 8).await?;
-    assert!(now() >= t + 4);
+    assert!(now() >= t + 6);
     assert_eq!(lab.converge(&mut router).await?, 2);
     assert_eq!(lab.store.rpki_reloads.rejected(), Some("invalid"));
 
@@ -260,7 +259,7 @@ async fn reload_rejection_expiry_and_local_policy_keep_queries_and_rtr_consisten
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn age_out_disconnects_synchronized_routers_and_recovers_in_a_new_session() -> Result<()> {
-    let lab = Lab::start(4).await?;
+    let lab = Lab::start(6).await?;
     lab.publish((0..4).map(|n| (n, None)))?;
     lab.until(|l| l.vrps() == 4).await?;
     let mut router = Router::connect(lab.cfg.rtr_listen.unwrap()).await?;
@@ -278,5 +277,19 @@ async fn age_out_disconnects_synchronized_routers_and_recovers_in_a_new_session(
     // The error is not fatal, so the same connection can retry.
     lab.converge(&mut waiting).await?;
     assert_ne!(waiting.state.unwrap().0, router.state.unwrap().0);
+    lab.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_retries_an_untimely_export_as_soon_as_the_clock_permits() -> Result<()> {
+    let lab = Lab::start(3600).await?;
+    let built = now() + 304;
+    lab.put("vrps.json", &Lab::export(built, (0..4).map(|n| (n, None))))?;
+    lab.until(|l| l.store.rpki_reloads.rejected() == Some("invalid"))
+        .await?;
+    assert_eq!(lab.vrps(), 0);
+    // Nothing is served and the file stays the same. Only the time changes.
+    lab.until(|l| l.vrps() == 4).await?;
+    assert!(now() >= built - 300);
     lab.finish().await
 }

@@ -179,8 +179,15 @@ fn parse(config: &Config, bytes: &[u8], slurm: Option<&[u8]>, instant: i64) -> R
         .built_unix
         .context("RPKI metadata.generated or metadata.buildtime required")?;
     ensure!(
-        built > instant - i64::from(config.max_age_seconds) && built <= instant + 300,
-        "expired or future-dated RPKI publication"
+        built > instant - i64::from(config.max_age_seconds),
+        "expired RPKI publication"
+    );
+    ensure!(
+        built <= instant + 300,
+        Untimely {
+            reason: "future-dated RPKI publication",
+            ready: built - 300,
+        }
     );
     ensure!(!data.roas.is_empty(), "refusing empty RPKI publication");
     data.health.check(config.max_unsynced_repositories)?;
@@ -827,10 +834,20 @@ pub(crate) fn read_snapshot(cfg: &Config) -> Result<Snapshot> {
 }
 
 fn decode_snapshot(cfg: &Config, bytes: Vec<u8>) -> Result<Snapshot> {
-    let export = parse(cfg, &bytes, read_slurm(cfg)?.as_deref(), now())?;
+    decode_at(cfg, bytes, now())
+}
+
+fn decode_at(cfg: &Config, bytes: Vec<u8>, instant: i64) -> Result<Snapshot> {
+    let export = parse(cfg, &bytes, read_slurm(cfg)?.as_deref(), instant)?;
     drop(bytes);
     let snapshot = Snapshot::build(export, cfg.max_age_seconds)?;
-    ensure!(snapshot.current(), "RPKI payload expired during loading");
+    ensure!(
+        snapshot.current(),
+        Untimely {
+            reason: "RPKI payload expired during loading",
+            ready: snapshot.expires,
+        }
+    );
     Ok(snapshot)
 }
 
@@ -1165,6 +1182,19 @@ impl std::fmt::Display for CoverageLoss {
 }
 impl std::error::Error for CoverageLoss {}
 
+// Only the clock refused this input. The same file can load from `ready` on.
+#[derive(Debug)]
+struct Untimely {
+    reason: &'static str,
+    ready: i64,
+}
+impl std::fmt::Display for Untimely {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+impl std::error::Error for Untimely {}
+
 fn check_replacement(old: &Snapshot, new: &Snapshot) -> Result<()> {
     ensure!(new.built >= old.built, "refusing older RPKI publication");
     let (vrps, counts) = old.coverage_under(&new.policy, now());
@@ -1277,16 +1307,17 @@ fn refresh(cfg: &Config) -> Result<Value> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let _lock = lock(&cfg.export.with_extension("json.lock"))?;
+    let publication = if let Some(url) = &cfg.roa_url {
+        prepare_publication(cfg, download(url)?, json!({"mode":"https"}))?
+    } else {
+        validate_repositories(cfg)?
+    };
     let Publication {
         data,
         summary: mut result,
         snapshot: new,
         accepted,
-    } = if let Some(url) = &cfg.roa_url {
-        prepare_publication(cfg, download(url)?, json!({"mode":"https"}))?
-    } else {
-        validate_repositories(cfg)?
-    };
+    } = publication;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(&data)?;
     file.as_file().sync_all()?;
@@ -1440,7 +1471,7 @@ fn unreadable(error: &anyhow::Error) -> bool {
 }
 
 // Decoding a rejected file again usually repeats the same answer. Only the
-// served view or the clock (for a future-dated file) can change it.
+// served view or the clock can change it, and `Untimely` says when.
 const REJECTED_RETRY: Duration = Duration::from_secs(300);
 struct Rejected {
     version: Version,
@@ -1449,11 +1480,16 @@ struct Rejected {
 }
 
 impl Rejected {
-    fn new(version: Version, active: &Option<Arc<Snapshot>>) -> Self {
+    fn new(version: Version, active: &Option<Arc<Snapshot>>, error: &anyhow::Error) -> Self {
+        let wait = error
+            .downcast_ref::<Untimely>()
+            .map_or(REJECTED_RETRY, |e| {
+                expiry_delay(e.ready).min(REJECTED_RETRY)
+            });
         Self {
             version,
             base: active.as_ref().map(Arc::downgrade),
-            retry: Instant::now() + REJECTED_RETRY,
+            retry: Instant::now() + wait,
         }
     }
     fn stands(&self, active: &Option<Arc<Snapshot>>) -> bool {
@@ -1561,7 +1597,10 @@ pub(crate) async fn serve(
                         .map(|_| (snapshot.rtr_values(), snapshot.aspas.clone()));
                     ensure!(
                         snapshot.current(),
-                        "RPKI payloads expired before activation"
+                        Untimely {
+                            reason: "RPKI payloads expired before activation",
+                            ready: snapshot.expires,
+                        }
                     );
                     let deadlines = snapshot.deadlines();
                     registry.publish_rpki(Some(snapshot));
@@ -1591,7 +1630,7 @@ pub(crate) async fn serve(
             Err(error) => {
                 tracing::warn!(%error,"RPKI reload deferred");
                 store.rpki_reloads.record(Some(&error));
-                rejected = identity.map(|version| Rejected::new(version, &rotation.active));
+                rejected = identity.map(|version| Rejected::new(version, &rotation.active, &error));
             }
         }
         let mut wait = Duration::from_secs(u64::from(reload_seconds));
@@ -1904,6 +1943,31 @@ mod tests {
         assert!(!loss_accepted(&cfg, t, t + 1)); // A later loss is protected again.
         std::fs::write(accepted_loss_path(&cfg), "all")?;
         assert!(!loss_accepted(&cfg, old.built, t));
+        Ok(())
+    }
+
+    #[test]
+    fn only_clock_dependent_rejections_are_retried_early() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = config(dir.path());
+        let t = now();
+        let mut data = publication(64496, t);
+        std::fs::write(&cfg.export, data.to_string())?;
+        let stands = |error| Rejected::new(version(&cfg).unwrap(), &None, &error).stands(&None);
+        // The first row's deadline passes between the cutoff and the last check.
+        data["roas"][0]["expires"] = t.into();
+        let bytes = data.to_string().into_bytes();
+        let error = decode_at(&cfg, bytes.clone(), t - 1).err().unwrap();
+        assert_eq!(error.to_string(), "RPKI payload expired during loading");
+        assert!(!stands(error));
+        assert_eq!(decode_snapshot(&cfg, bytes)?.vrps, 2);
+        // A future date is final until the clock reaches it.
+        let error = install(&cfg, publication(64496, t + 400)).err().unwrap();
+        assert_eq!(error.downcast_ref::<Untimely>().unwrap().ready, t + 100);
+        assert!(stands(error));
+        assert!(stands(CoverageLoss("lost").into()));
+        let error = install(&cfg, publication(64496, t - 90000)).err().unwrap();
+        assert!(!error.is::<Untimely>() && stands(error));
         Ok(())
     }
 
