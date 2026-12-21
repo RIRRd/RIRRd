@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Dense snapshot updates prepare compact blocks before locking the registry for writes. Other sources can keep following NRTM during preparation.
 - New and repacked writable compact databases reserve less space for allocation maps. Offline compaction reports the actual closed file size.
 
 - Writable snapshot imports fill gaps in partially occupied pages and share one timestamp per bulk load. Edits retain individual timestamps. Short index keys avoid heap allocations.

@@ -101,6 +101,13 @@ apparent length separately since redb reserves room for future writes.
 See the [benchmark instructions](../../tools/bench/README.md) and
 [small-host guide](SMALL_HOSTS.md).
 
+For snapshot-only feeds with at least 512 changes affecting one third or
+more of the previous and incoming identities combined (counting each key
+once), reconciliation builds replacement blocks before taking the write
+lock. Allow scratch space for one extra compressed source and its sort runs.
+The commit rechecks the source and leaves other feeds and their cursors
+intact. NRTM repairs continue to use the incremental path.
+
 ## File size and upgrades
 
 New writable compact files use 256 MiB allocation regions. Each region grows
