@@ -30,7 +30,7 @@ for x86-64 or ARM64, or [run a local example](docs/RUNBOOK.md#local-evaluation) 
 | I want to… | Start here |
 | :--- | :--- |
 | Look up objects | [WHOIS and GraphQL](docs/operations/API_COMMANDS.md) · [Query examples](docs/operations/PUBLIC_ROUTER_QUERIES.md) |
-| Run a mirror | [Small hosts](docs/operations/SMALL_HOSTS.md) · [Compact snapshots](docs/operations/COMPACT_SNAPSHOTS.md) · [NRTMv3](docs/RUNBOOK.md#offline-nrtmv3-mirroring) · [NRTMv4](docs/RUNBOOK.md#nrtmv4-verification-and-mirroring) · [Monitoring](docs/operations/MONITORING.md) |
+| Run a mirror | [Small hosts](docs/operations/SMALL_HOSTS.md) · [Compact storage](docs/operations/COMPACT_SNAPSHOTS.md) · [NRTMv3](docs/RUNBOOK.md#offline-nrtmv3-mirroring) · [NRTMv4](docs/RUNBOOK.md#nrtmv4-verification-and-mirroring) · [Monitoring](docs/operations/MONITORING.md) |
 | Build routing policy | [Prefix lists](docs/operations/NATIVE_PREFIX_LISTS.md) · [BIRD and FRR](docs/operations/ROUTER_INTEGRATION.md) · [BGP observations](docs/operations/BGP_OBSERVATIONS.md) |
 | Validate origins | [RPKI and RTR](docs/operations/RPKI.md) · [Publisher health](https://irrd.tools/v1/rpki/status) |
 | Manage an authoritative source | [Operator setup](docs/operations/OPERATOR_PILOT.md) · [Accounts](docs/compatibility/ACCOUNT_PORTAL.md) · [Submissions](docs/RUNBOOK.md#authoritative-submissions) |

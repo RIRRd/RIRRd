@@ -128,8 +128,8 @@ fn refresh(
 ) -> Result<Value> {
     let view = input.public_query_view()?;
     view.visibility.require_snapshot()?;
-    let raw = view.transaction.open_table(OBJECTS)?;
-    let old = output.db.begin_read()?.open_table(OBJECTS)?;
+    let raw = input.objects_table(&view.transaction)?;
+    let old = output.objects_table(&output.db.begin_read()?)?;
     let mut write = output.db.begin_write()?;
     write.set_durability(Durability::Immediate);
     write.open_table(MARKER)?.insert("input", identity)?;
@@ -137,7 +137,7 @@ fn refresh(
     {
         let mut serials = write.open_table(AUTH_NRTM3_SERIALS)?;
         let mut delta = Changes {
-            objects: write.open_table(OBJECTS)?,
+            objects: super::WriteTable::open(&write, OBJECTS)?,
             indexes: WriteIndexes::open(&write)?,
             journal: write.open_table(JOURNAL)?,
             serial: 0,

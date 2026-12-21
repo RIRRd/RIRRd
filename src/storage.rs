@@ -41,8 +41,11 @@ pub(crate) mod suspension;
 #[path = "storage_compact.rs"]
 pub(crate) mod compact;
 use compact::tables::{ObjectLookup, ReadMulti, ReadTable};
+#[path = "storage_leaf.rs"]
+mod leaf;
 #[path = "storage_maintenance.rs"]
 mod maintenance;
+use leaf::{WriteMulti, WriteTable};
 #[path = "storage_policy.rs"]
 pub(crate) mod policy;
 #[path = "storage_projection.rs"]
@@ -111,7 +114,7 @@ type RangeCoverKey<'a> = (&'a str, u32, u8, u32, &'a str);
 type InverseKey = TextTuple<5>;
 type JournalKey = (&'static str, u64);
 type JournalValue = (bool, &'static str, &'static str, &'static str);
-type ObjectWriteTable<'txn> = Table<'txn, IdentityKey, &'static str>;
+type ObjectWriteTable<'txn> = WriteTable<'txn, IdentityKey, &'static str>;
 type AuditValue = (u64, &'static str, &'static str, &'static str);
 
 // Identity is (source, class, key). The exact index maps (source, key) to classes.
@@ -372,6 +375,7 @@ pub struct AuditEntry {
 }
 
 pub struct Store {
+    leaf: bool,
     compact: Option<Arc<compact::Catalog>>,
     pub(crate) mail: std::sync::OnceLock<Arc<crate::mail_intake::Settings>>,
     pub(crate) bgp: std::sync::OnceLock<crate::bgp::BgpView>,
@@ -428,6 +432,10 @@ impl Store {
             .with_context(|| format!("open {}", path.display()))?;
         {
             let read = db.begin_read()?;
+            if leaf::detected(&read)? {
+                drop(read);
+                return Self::from_database(db);
+            }
             read.open_table(OBJECTS)
                 .context("missing or invalid registry objects table")?;
             read.open_multimap_table(EXACT)
@@ -437,6 +445,9 @@ impl Store {
     }
 
     fn initialize(db: Database) -> Result<Self> {
+        if leaf::detected(&db.begin_read()?)? {
+            return Self::from_database(db);
+        }
         let mut write = db.begin_write()?;
         write.set_durability(Durability::Immediate);
         {
@@ -539,7 +550,7 @@ impl Store {
             }
         }
         write.commit()?;
-        Ok(Self::from_database(db))
+        Self::from_database(db)
     }
 
     /// Open without creating the file or initializing its application tables.
@@ -556,12 +567,14 @@ impl Store {
             .set_cache_size(cache_bytes)
             .open(path)
             .with_context(|| format!("open {}", path.display()))?;
-        Ok(Self::from_database(db))
+        Self::from_database(db)
     }
 
     /// Wrap an already opened redb handle without initializing registry tables.
-    pub(crate) fn from_database(db: Database) -> Self {
-        Self {
+    pub(crate) fn from_database(db: Database) -> Result<Self> {
+        let leaf = leaf::detected(&db.begin_read()?)?;
+        Ok(Self {
+            leaf,
             db,
             compact: None,
             shared_read: Default::default(),
@@ -581,7 +594,7 @@ impl Store {
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             snapshot_comparisons: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-        }
+        })
     }
 
     // Only immutable redb handles are shared. Request policy, expiry, deadlines
@@ -870,7 +883,17 @@ impl Store {
     }
 
     pub fn object_count(&self) -> Result<u64> {
-        self.objects_table(self.read_transaction()?.as_ref())?.len()
+        let read = self.read_transaction()?;
+        if self.leaf {
+            let mut total = 0u64;
+            for row in read.open_table(CLASS_COUNTS)?.iter()? {
+                total = total
+                    .checked_add(row?.1.value())
+                    .context("object count overflow")?;
+            }
+            return Ok(total);
+        }
+        self.objects_table(&read)?.len()
     }
 
     /// Persist a verified snapshot cursor after a complete no-new-updates reply.
@@ -938,7 +961,7 @@ impl Store {
                 );
                 return Ok(());
             }
-            let records = write.open_table(OBJECTS)?;
+            let records = WriteTable::open(&write, OBJECTS)?;
             let nonempty = check_source_classes(
                 &records,
                 &source,
@@ -1063,7 +1086,7 @@ impl Store {
                     serials.insert(source.as_str(), serial)?;
                 }
             }
-            let mut records = write.open_table(OBJECTS)?;
+            let mut records = WriteTable::open(&write, OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             write.open_table(JOURNAL)?.retain_in(
                 (source.as_str(), 0)..=(source.as_str(), u64::MAX),
@@ -1072,31 +1095,61 @@ impl Store {
 
             suspension::check_rebase(&write, &source)?;
             clear_source_objects(&mut records, &mut indexes, &source, || true)?;
-            indexes
-                .updated
-                .begin_replacement(&source, matches!(mode, SourceReplacement::Stream))?;
-            // Only replacement has an insert-only phase. Flush counts before
-            // publishing, in the same transaction as every object and index.
-            let mut counts = HashMap::<String, u64>::new();
-            for object in objects {
-                let SnapshotRecord { object, attributes } = object?.into();
-                if matches!(mode, SourceReplacement::Authoritative { .. })
-                    && object.class == "key-cert"
-                {
-                    key_lifecycle::check_existing(&write, &object)?;
+            if self.leaf {
+                set_changes = indexes.changes;
+                let mut updated = indexes.updated;
+                drop((
+                    records,
+                    indexes.exact,
+                    indexes.origins,
+                    indexes.prefixes,
+                    indexes.inverse,
+                    indexes.inetnum_cover,
+                    indexes.as_block_cover,
+                    indexes.class_counts,
+                ));
+                updated.begin_replacement(&source, true)?;
+                (count, skipped_lookup_values) = leaf::builder::build(
+                    &write,
+                    &source,
+                    objects.into_iter().map(|obj| {
+                        let record: SnapshotRecord = obj?.into();
+                        if matches!(mode, SourceReplacement::Authoritative { .. })
+                            && record.object.class == "key-cert"
+                        {
+                            key_lifecycle::check_existing(&write, &record.object)?;
+                        }
+                        Ok(record)
+                    }),
+                )?;
+                updated.finish_replacement(&source, count != 0)?;
+            } else {
+                indexes
+                    .updated
+                    .begin_replacement(&source, matches!(mode, SourceReplacement::Stream))?;
+                // Only replacement has an insert-only phase. Flush counts before
+                // publishing, in the same transaction as every object and index.
+                let mut counts = HashMap::<String, u64>::new();
+                for object in objects {
+                    let SnapshotRecord { object, attributes } = object?.into();
+                    if matches!(mode, SourceReplacement::Authoritative { .. })
+                        && object.class == "key-cert"
+                    {
+                        key_lifecycle::check_existing(&write, &object)?;
+                    }
+                    insert_snapshot_record(&mut records, &source, &object)?;
+                    skipped_lookup_values += indexes.insert_fields(&object, attributes)?;
+                    let pending = counts.entry(object.class).or_default();
+                    *pending = pending.checked_add(1).context("object count overflow")?;
+                    if counts.len() >= 32 {
+                        indexes.flush_counts(&source, &mut counts)?;
+                    }
+                    count += 1;
                 }
-                insert_snapshot_record(&mut records, &source, &object)?;
-                skipped_lookup_values += indexes.insert_fields(&object, attributes)?;
-                let pending = counts.entry(object.class).or_default();
-                *pending = pending.checked_add(1).context("object count overflow")?;
-                if counts.len() >= 32 {
-                    indexes.flush_counts(&source, &mut counts)?;
-                }
-                count += 1;
+                indexes.flush_counts(&source, &mut counts)?;
+                indexes.updated.finish_replacement(&source, count != 0)?;
+                set_changes = indexes.changes;
             }
-            indexes.flush_counts(&source, &mut counts)?;
-            indexes.updated.finish_replacement(&source, count != 0)?;
-            set_changes = indexes.changes;
         }
         self.commit_source_write(&source, write, set_changes)?;
         warn_skipped_lookup_values(&source, skipped_lookup_values);
@@ -1192,7 +1245,7 @@ impl Store {
             reject_authoritative_source(&write, &source)?;
             let mut serials = write.open_table(SERIALS)?;
             let mut journal = write.open_table(JOURNAL)?;
-            let mut records = write.open_table(OBJECTS)?;
+            let mut records = WriteTable::open(&write, OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             let recorded = serials.get(source.as_str())?.map(|serial| serial.value());
             let mut filters = write.open_table(MIRROR_FILTERS)?;
@@ -1316,7 +1369,7 @@ impl Store {
     pub fn source_serial(&self, source: &str) -> Result<Option<u64>> {
         let source = canonical_source(source)?;
         let read = self.read_transaction()?;
-        read.open_table(OBJECTS)
+        self.objects_table(&read)
             .context("missing or invalid registry objects table")?;
         read_serial(&read, SERIALS, &source)
     }
@@ -1326,7 +1379,7 @@ impl Store {
     pub fn source_local_serial(&self, source: &str) -> Result<Option<u64>> {
         let source = canonical_source(source)?;
         let read = self.read_transaction()?;
-        read.open_table(OBJECTS)
+        self.objects_table(&read)
             .context("missing or invalid registry objects table")?;
         read_serial(&read, AUTH_NRTM3_SERIALS, &source)
     }
@@ -1335,7 +1388,7 @@ impl Store {
     pub fn nrtm4_state(&self, source: &str) -> Result<Option<CommittedState>> {
         let source = canonical_source(source)?;
         let read = self.read_transaction()?;
-        read.open_table(OBJECTS)
+        self.objects_table(&read)
             .context("missing or invalid registry objects table")?;
         let state = match read.open_table(NRTM4_STATE) {
             Ok(table) => table,
@@ -1436,12 +1489,52 @@ impl Store {
                 ensure!(replace, "initial NRTMv4 apply requires a snapshot");
             }
 
-            let mut objects = write.open_table(OBJECTS)?;
+            let mut objects = WriteTable::open(&write, OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             if replace {
                 clear_source_objects(&mut objects, &mut indexes, &source, &active)?;
             }
-            let mut snapshot_phase = replace;
+            let mut records = records.into_iter().peekable();
+            let bulk = replace && self.leaf;
+            if bulk {
+                // Bulk-load just the snapshot prefix. Subsequent deltas in the
+                // same notification must see it before the trust state advances.
+                drop((objects, indexes));
+                let mut updated = object_times::Writer::new(&write);
+                updated.begin_replacement(&source, true)?;
+                let mut excluded = 0u64;
+                let snapshot = std::iter::from_fn(|| {
+                    loop {
+                        if !active() {
+                            return Some(Err(anyhow::anyhow!("NRTMv4 apply cancelled")));
+                        }
+                        match records.peek()? {
+                            Ok(Nrtm4Record::Snapshot(_)) => {
+                                let Some(Ok(Nrtm4Record::Snapshot(obj))) = records.next() else {
+                                    unreachable!()
+                                };
+                                return Some(Ok(SnapshotRecord::from(obj)));
+                            }
+                            Ok(Nrtm4Record::ExcludedRipeExtension(
+                                crate::nrtm4_records::FileKind::Snapshot,
+                            )) if source == "RIPE" => {
+                                excluded += 1;
+                                records.next();
+                            }
+                            _ => return None,
+                        }
+                    }
+                });
+                let (n, skipped) = leaf::builder::build(&write, &source, snapshot)?;
+                updated.finish_replacement(&source, n != 0)?;
+                count = n + excluded;
+                skipped_lookup_values = skipped;
+                objects = WriteTable::open(&write, OBJECTS)?;
+                indexes = WriteIndexes::open(&write)?;
+                indexes.changes.touch("as-set");
+                indexes.changes.touch("route");
+            }
+            let mut snapshot_phase = replace && !bulk;
             for record in records {
                 ensure!(active(), "NRTMv4 apply cancelled");
                 let record = record?;
@@ -1635,7 +1728,7 @@ impl Store {
                 serials.get(source.as_str())?.is_none(),
                 "cannot write to a source with a committed NRTM serial"
             );
-            let mut records = write.open_table(OBJECTS)?;
+            let mut records = WriteTable::open(&write, OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             if let Some(envelope) = intake {
                 mail::reserve(&write, &source, envelope)?;
@@ -1891,7 +1984,7 @@ impl Store {
         ensure!(limit <= 1000, "authoritative history limit exceeds 1000");
         let source = canonical_source(source)?;
         let read = self.read_transaction()?;
-        read.open_table(OBJECTS)
+        self.objects_table(&read)
             .context("missing or invalid registry objects table")?;
         let audit = match read.open_table(AUTH_AUDIT) {
             Ok(table) => table,
@@ -2584,6 +2677,23 @@ impl Store {
     fn verify_with_cancel(&self, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<u64> {
         maintenance::check_cancelled(cancel)?;
         let read = self.read_transaction()?;
+        let indexed = if self.leaf {
+            leaf::verify(&read, cancel)?
+        } else {
+            self.verify_native(&read, cancel)?
+        };
+        suspension::verify(&read, cancel)?;
+        mail::verify(&read)?;
+        verify_journal(&read)?;
+        verify_mirror_filters(&read)?;
+        verify_nrtm4_state(&read)?;
+        Ok(indexed)
+    }
+    fn verify_native(
+        &self,
+        read: &ReadTransaction,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<u64> {
         let records = read.open_table(OBJECTS)?;
         let exact = read.open_multimap_table(EXACT)?;
         let origins = read.open_multimap_table(ORIGINS)?;
@@ -2666,10 +2776,10 @@ impl Store {
         let mut indexed_attributes = 0;
         let mut indexed_inetnum_blocks = 0;
         let mut indexed_as_blocks = 0;
-        object_times::verify_defaults(&read)?;
+        object_times::verify_defaults(read)?;
         // Merge the optional sparse timestamp index in object key order.
         // Older rows have no local write time. Orphaned timestamps are invalid.
-        let times = object_times::read(&read)?;
+        let times = object_times::read(read)?;
         let mut entries = times
             .as_ref()
             .map(|table| table.iter())
@@ -2768,11 +2878,6 @@ impl Store {
             Err(redb::TableError::TableDoesNotExist(_)) => {}
             Err(error) => return Err(error.into()),
         }
-        suspension::verify(&read, cancel)?;
-        mail::verify(&read)?;
-        verify_journal(&read)?;
-        verify_mirror_filters(&read)?;
-        verify_nrtm4_state(&read)?;
         Ok(indexed)
     }
 }
@@ -2838,7 +2943,7 @@ impl SetReader {
         } else {
             let table = match &self.compact {
                 Some(c) => ReadTable::Packed(c.inverse.clone()),
-                None => ReadTable::Native(self.read.open_table(INVERSE)?),
+                None => leaf::read_table(&self.read, INVERSE)?,
             };
             self.inverse.get_or_init(|| table)
         };
@@ -2909,7 +3014,7 @@ impl SetReader {
         } else {
             let table = match &self.compact {
                 Some(c) => ReadMulti::Packed(c.origins.clone()),
-                None => ReadMulti::Native(self.read.open_multimap_table(ORIGINS)?),
+                None => leaf::read_multi(&self.read, ORIGINS)?,
             };
             self.origins.get_or_init(|| table)
         };
@@ -2945,7 +3050,7 @@ fn verify_mirror_filters(read: &ReadTransaction) -> Result<()> {
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let records = read.open_table(OBJECTS)?;
+    let records = leaf::read_table(read, OBJECTS)?;
     let journal = read.open_table(JOURNAL)?;
     for entry in filters.iter()? {
         let (source, policy) = entry?;
@@ -3012,8 +3117,28 @@ fn write_source_records(
 /// The primary key groups each source's objects by class. Seek past each class
 /// rather than reading every object body to validate a mirror's retained scope.
 /// This reads actual object keys, independently of the cached class counts.
+trait ObjectRange {
+    fn object_range<'a>(
+        &self,
+        bounds: impl std::ops::RangeBounds<Identity<'a>> + 'a,
+    ) -> Result<compact::tables::Rows<'_, IdentityKey, &'static str>>;
+}
+macro_rules! object_range {
+    ($t:ty) => {
+        impl ObjectRange for $t {
+            fn object_range<'a>(
+                &self,
+                bounds: impl std::ops::RangeBounds<Identity<'a>> + 'a,
+            ) -> Result<compact::tables::Rows<'_, IdentityKey, &'static str>> {
+                self.range(bounds)
+            }
+        }
+    };
+}
+object_range!(ReadTable<IdentityKey,&'static str>);
+object_range!(ObjectWriteTable<'_>);
 fn check_source_classes(
-    records: &impl ReadableTable<IdentityKey, &'static str>,
+    records: &impl ObjectRange,
     source: &str,
     accepts: impl Fn(&str) -> bool,
     message: &str,
@@ -3023,8 +3148,8 @@ fn check_source_classes(
     let mut nonempty = false;
     loop {
         let class = {
-            let mut range =
-                records.range((source, lower_class.as_str(), "")..(upper.as_str(), "", ""))?;
+            let mut range = records
+                .object_range((source, lower_class.as_str(), "")..(upper.as_str(), "", ""))?;
             let Some((identity, _)) = range.next().transpose()? else {
                 break;
             };
@@ -3202,12 +3327,12 @@ fn verify_journal(read: &ReadTransaction) -> Result<()> {
 struct WriteIndexes<'txn> {
     updated: object_times::Writer<'txn>,
     changes: crate::sets::cache::Changes,
-    exact: MultimapTable<'txn, ExactKey, &'static str>,
-    origins: MultimapTable<'txn, IdentityKey, &'static str>,
-    prefixes: Table<'txn, PrefixIndexKey, ()>,
-    inverse: Table<'txn, InverseKey, ()>,
-    inetnum_cover: Table<'txn, CoverIndexKey, ()>,
-    as_block_cover: Table<'txn, CoverIndexKey, ()>,
+    exact: WriteMulti<'txn, ExactKey>,
+    origins: WriteMulti<'txn, IdentityKey>,
+    prefixes: WriteTable<'txn, PrefixIndexKey, ()>,
+    inverse: WriteTable<'txn, InverseKey, ()>,
+    inetnum_cover: WriteTable<'txn, CoverIndexKey, ()>,
+    as_block_cover: WriteTable<'txn, CoverIndexKey, ()>,
     class_counts: Table<'txn, ExactKey, u64>,
 }
 
@@ -3216,12 +3341,12 @@ impl<'txn> WriteIndexes<'txn> {
         Ok(Self {
             updated: object_times::Writer::new(write),
             changes: Default::default(),
-            exact: write.open_multimap_table(EXACT)?,
-            origins: write.open_multimap_table(ORIGINS)?,
-            prefixes: write.open_table(PREFIXES)?,
-            inverse: write.open_table(INVERSE)?,
-            inetnum_cover: write.open_table(INETNUM_COVER)?,
-            as_block_cover: write.open_table(AS_BLOCK_COVER)?,
+            exact: WriteMulti::open(write, EXACT)?,
+            origins: WriteMulti::open(write, ORIGINS)?,
+            prefixes: WriteTable::open(write, PREFIXES)?,
+            inverse: WriteTable::open(write, INVERSE)?,
+            inetnum_cover: WriteTable::open(write, INETNUM_COVER)?,
+            as_block_cover: WriteTable::open(write, AS_BLOCK_COVER)?,
             class_counts: write.open_table(CLASS_COUNTS)?,
         })
     }
@@ -3472,7 +3597,7 @@ impl<'txn> WriteIndexes<'txn> {
 }
 
 fn narrowest_cover_key(
-    table: &Table<'_, CoverIndexKey, ()>,
+    table: &WriteTable<'_, CoverIndexKey, ()>,
     source: &str,
     address: u32,
     query_length: u8,
@@ -3593,6 +3718,24 @@ fn clear_source_objects(
 ) -> Result<()> {
     // Appending the smallest character gives the exclusive end of this source's range.
     let next_source = format!("{source}\0");
+    let WriteTable::Native(records) = records else {
+        ensure!(active(), "source replacement cancelled");
+        records.clear(source)?;
+        indexes.exact.clear(source)?;
+        indexes.origins.clear(source)?;
+        indexes.prefixes.clear(source)?;
+        indexes.inverse.clear(source)?;
+        indexes.inetnum_cover.clear(source)?;
+        indexes.as_block_cover.clear(source)?;
+        indexes
+            .class_counts
+            .retain_in((source, "")..(next_source.as_str(), ""), |_, _| false)?;
+        indexes.updated.clear_source(source)?;
+        indexes.changes.touch("as-set");
+        indexes.changes.touch("route");
+        ensure!(active(), "source replacement cancelled");
+        return Ok(());
+    };
     let old_records = records
         .extract_from_if((source, "", "")..(next_source.as_str(), "", ""), |_, _| {
             true
@@ -3875,12 +4018,12 @@ pub(crate) fn read_query_object(
 }
 
 fn read_object(
-    records: &impl ReadableTable<IdentityKey, &'static str>,
+    records: &impl ObjectLookup,
     source: &str,
     class: &str,
     key: &str,
 ) -> Result<Option<Object>> {
-    Ok(records.get((source, class, key))?.map(|text| Object {
+    Ok(records.text_at((source, class, key))?.map(|text| Object {
         source: source.to_owned(),
         class: class.to_owned(),
         key: key.to_owned(),
@@ -4913,14 +5056,14 @@ mod tests {
 
     fn route_parent(store: &Store, route: &Object) -> Result<Option<Object>> {
         let write = store.db.begin_write()?;
-        let records = write.open_table(OBJECTS)?;
+        let records = WriteTable::open(&write, OBJECTS)?;
         let indexes = WriteIndexes::open(&write)?;
         indexes.route_parent(&records, route)
     }
 
     fn allocation_parent(store: &Store, object: &Object) -> Result<Option<Object>> {
         let write = store.db.begin_write()?;
-        let records = write.open_table(OBJECTS)?;
+        let records = WriteTable::open(&write, OBJECTS)?;
         let indexes = WriteIndexes::open(&write)?;
         indexes.allocation_parent(&records, object)
     }
@@ -5520,7 +5663,7 @@ mod tests {
         // Keep all ordinary indexes coherent, but violate only the mirror policy.
         let write = store.db.begin_write()?;
         {
-            let mut records = write.open_table(OBJECTS)?;
+            let mut records = WriteTable::open(&write, OBJECTS)?;
             let mut indexes = WriteIndexes::open(&write)?;
             insert_snapshot_object(
                 &mut records,

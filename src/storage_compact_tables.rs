@@ -7,16 +7,19 @@ use std::ops::{Bound, Range, RangeBounds};
 
 pub(crate) enum ReadTable<K: Key + 'static, V: Value + 'static> {
     Native(redb::ReadOnlyTable<K, V>),
+    Leaf(leaf::Read),
     Packed(Arc<Run>),
 }
 
 pub(crate) enum ReadMulti<K: Key + 'static> {
     Native(redb::ReadOnlyMultimapTable<K, &'static str>),
+    Leaf(leaf::Read),
     Packed(Arc<Run>),
 }
 
 pub(crate) enum Guard<'a, V: Value + 'static> {
     Native(redb::AccessGuard<'a, V>),
+    Leaf(Arc<Run>, usize, bool),
     Packed(&'a [u8]),
 }
 
@@ -24,6 +27,9 @@ impl<V: Value + 'static> Guard<'_, V> {
     pub(crate) fn value(&self) -> V::SelfType<'_> {
         match self {
             Self::Native(value) => value.value(),
+            Self::Leaf(run, i, key) => {
+                V::from_bytes(if *key { run.key(*i) } else { run.value(*i) })
+            }
             Self::Packed(bytes) => V::from_bytes(bytes),
         }
     }
@@ -32,7 +38,7 @@ impl<V: Value + 'static> Guard<'_, V> {
 /// Skip keys less than the bound and, for a strict lower bound or inclusive
 /// upper bound, the equal keys as well. Numeric and tuple encodings do not
 /// have bytewise sort order. Use the same comparator as the original table.
-fn seek<K: Key>(run: &Run, key: &[u8], after_equal: bool) -> usize {
+pub(in crate::storage) fn seek<K: Key>(run: &Run, key: &[u8], after_equal: bool) -> usize {
     let (mut left, mut right) = (0, run.len());
     while left < right {
         let mid = left + (right - left) / 2;
@@ -63,6 +69,7 @@ fn edge<'a, K: Key + 'static>(run: &Run, b: Bound<&K::SelfType<'a>>, end: bool) 
 impl<K: Key + 'static, V: Value + 'static> ReadTable<K, V> {
     pub(crate) fn get<'a>(&self, key: K::SelfType<'a>) -> Result<Option<Guard<'_, V>>> {
         Ok(match self {
+            Self::Leaf(t) => return t.get::<K, V>(key),
             Self::Native(table) => table.get(key)?.map(Guard::Native),
             Self::Packed(run) => {
                 let key = K::as_bytes(&key);
@@ -75,9 +82,10 @@ impl<K: Key + 'static, V: Value + 'static> ReadTable<K, V> {
 
     pub(crate) fn range<'a>(
         &self,
-        bounds: impl RangeBounds<K::SelfType<'a>>,
+        bounds: impl RangeBounds<K::SelfType<'a>> + 'a,
     ) -> Result<Rows<'_, K, V>> {
         Ok(match self {
+            Self::Leaf(t) => return t.range::<K, V>(bounds),
             Self::Native(table) => Rows::Native(table.range(bounds)?),
             Self::Packed(run) => {
                 let start = edge::<K>(run, bounds.start_bound(), false);
@@ -94,6 +102,7 @@ impl<K: Key + 'static, V: Value + 'static> ReadTable<K, V> {
 
     pub(crate) fn len(&self) -> Result<u64> {
         Ok(match self {
+            Self::Leaf(t) => t.len()?,
             Self::Native(t) => t.len()?,
             Self::Packed(run) => run.len() as u64,
         })
@@ -101,6 +110,7 @@ impl<K: Key + 'static, V: Value + 'static> ReadTable<K, V> {
 }
 
 pub(crate) enum Rows<'a, K: Key + 'static, V: Value + 'static> {
+    Leaf(Box<leaf::Cursor<'a>>),
     Native(redb::Range<'a, K, V>),
     Packed(&'a Run, Range<usize>),
 }
@@ -109,6 +119,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> Iterator for Rows<'a, K, V> {
     type Item = Result<(Guard<'a, K>, Guard<'a, V>)>;
     fn next(&mut self) -> Option<Self::Item> {
         Some(match self {
+            Self::Leaf(c) => return c.step::<K, V>(false),
             Self::Native(iter) => iter
                 .next()?
                 .map(|(k, v)| (Guard::Native(k), Guard::Native(v)))
@@ -124,6 +135,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> Iterator for Rows<'a, K, V> {
 impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Rows<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
         Some(match self {
+            Self::Leaf(c) => return c.step::<K, V>(true),
             Self::Native(iter) => iter
                 .next_back()?
                 .map(|(k, v)| (Guard::Native(k), Guard::Native(v)))
@@ -139,6 +151,7 @@ impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Rows<'_, K, V
 impl<K: Key + 'static> ReadMulti<K> {
     pub(crate) fn get<'a>(&self, key: K::SelfType<'a>) -> Result<Values<'_>> {
         Ok(match self {
+            Self::Leaf(t) => return t.values::<K>(key),
             Self::Native(table) => {
                 let iter = table.get(key)?;
                 Values::Native(iter.len(), iter)
@@ -167,34 +180,27 @@ impl<K: Key + 'static> ReadMulti<K> {
 // iterator would add a heap allocation to every exact and origin lookup.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Values<'a> {
+    Leaf(Box<leaf::Cursor<'a>>),
     Native(u64, redb::MultimapValue<'a, &'static str>),
     Packed(&'a Run, Range<usize>),
-}
-
-impl Values<'_> {
-    // redb 2.6.3's reverse iterator doesn't decrement its remaining count.
-    // Count successful reads in both directions for the same observable API.
-    pub(crate) fn len(&self) -> u64 {
-        match self {
-            Self::Native(remaining, _) => *remaining,
-            Self::Packed(_, rows) => rows.len() as u64,
-        }
-    }
 }
 
 impl<'a> Iterator for Values<'a> {
     type Item = Result<Guard<'a, &'static str>>;
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
-            Self::Native(_, iter) => iter.size_hint(),
-            Self::Packed(..) => {
-                let n = self.len() as usize;
+            // redb 2.6 does not decrement the length on reverse reads.
+            Self::Native(n, _) => (*n as usize, Some(*n as usize)),
+            Self::Leaf(..) => (0, None),
+            Self::Packed(_, rows) => {
+                let n = rows.len();
                 (n, Some(n))
             }
         }
     }
     fn next(&mut self) -> Option<Self::Item> {
         Some(match self {
+            Self::Leaf(c) => return c.next_value(false),
             Self::Native(remaining, iter) => iter
                 .next()?
                 .map(|value| {
@@ -210,6 +216,7 @@ impl<'a> Iterator for Values<'a> {
 impl DoubleEndedIterator for Values<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         Some(match self {
+            Self::Leaf(c) => return c.next_value(true),
             Self::Native(remaining, iter) => iter
                 .next_back()?
                 .map(|value| {
@@ -369,12 +376,12 @@ mod tests {
             ReadMulti::Packed(Arc::new(run)),
         ] {
             let mut values = table.get(key)?;
-            assert_eq!(values.len(), 3);
+            assert_eq!(values.size_hint().0, 3);
             assert_eq!(values.next().unwrap()?.value(), "one");
             assert_eq!(values.next_back().unwrap()?.value(), "two");
-            assert_eq!(values.len(), 1);
+            assert_eq!(values.size_hint().0, 1);
             assert_eq!(values.next().unwrap()?.value(), "three");
-            assert_eq!(values.len(), 0);
+            assert_eq!(values.size_hint().0, 0);
             assert!(values.next().is_none() && values.next_back().is_none());
             assert_eq!(
                 table.get(("TEST", "AS-FOO"))?.next().unwrap()?.value(),

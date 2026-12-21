@@ -1,0 +1,1007 @@
+//! Transactional compact storage. A redb key is the inclusive upper bound of
+//! one source-local leaf. Splits, index changes, serials and journal entries
+//! share one redb write transaction. There is no delta file to replay.
+use super::*;
+use compact::{
+    Run, checked_key, common, get_size, put_size,
+    tables::{Guard, Rows, seek},
+    take,
+};
+use redb::{Key, Value};
+use std::ops::{Bound, Range, RangeBounds};
+
+#[path = "storage_leaf_builder.rs"]
+pub(super) mod builder;
+
+type Bytes = &'static [u8];
+type Def = TableDefinition<'static, Bytes, Bytes>;
+type Pages<'a> = Table<'a, Bytes, Bytes>;
+pub(super) const FORMAT: TableDefinition<u8, u8> = TableDefinition::new("rirrd_compact_v2");
+const TEXT: u8 = 0;
+const EXACT_IDX: u8 = 1;
+const INVERSE_IDX: u8 = 2;
+const PREFIX: u8 = 3;
+const ORIGIN: u8 = 4;
+const INET: u8 = 5;
+const BLOCK: u8 = 6;
+const TARGET: usize = 160 << 10;
+const MAX: usize = 64 << 20;
+
+pub(super) fn definitions() -> [Def; 7] {
+    // Deliberately reuse the logical names with incompatible redb types.
+    // An old executable must reject this database, even on a write-open.
+    [
+        "objects_v1",
+        "exact_v1",
+        "inverse_v1",
+        "route_prefixes_v1",
+        "origins_v1",
+        "inetnum_cover_v1",
+        "as_block_cover_v1",
+    ]
+    .map(TableDefinition::new)
+}
+fn def(kind: u8) -> Def {
+    definitions()[kind as usize]
+}
+fn multi(kind: u8) -> bool {
+    matches!(kind, EXACT_IDX | ORIGIN)
+}
+pub(super) fn detected(read: &ReadTransaction) -> Result<bool> {
+    let table = match read.open_table(FORMAT) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        table.len()? == 1 && table.get(1)?.is_some_and(|v| v.value() == 1),
+        "unknown writable compact version"
+    );
+    for t in definitions() {
+        read.open_table(t)?;
+    }
+    read.open_table(CLASS_COUNTS)?;
+    Ok(true)
+}
+fn writable(write: &WriteTransaction) -> Result<bool> {
+    Ok(write.list_tables()?.any(|t| t.name() == FORMAT.name()))
+}
+impl Store {
+    pub fn is_compact(&self) -> bool {
+        self.leaf
+    }
+    pub fn open_compact(path: &Path) -> Result<Self> {
+        Self::open_compact_with_cache(
+            path,
+            crate::config::DEFAULT_DATABASE_CACHE_MIB * 1024 * 1024,
+        )
+    }
+    pub fn open_compact_with_cache(path: &Path, cache_bytes: usize) -> Result<Self> {
+        ensure!(
+            !path.try_exists()? || path.metadata()?.len() == 0,
+            "compact creation requires an empty file"
+        );
+        let db = Database::builder()
+            .set_cache_size(cache_bytes)
+            .create(path)?;
+        let w = db.begin_write()?;
+        ensure!(
+            w.list_tables()?.next().is_none() && w.list_multimap_tables()?.next().is_none(),
+            "database already initialized"
+        );
+        w.open_table(CLASS_COUNTS)?;
+        w.open_table(SERIALS)?;
+        w.open_table(MIRROR_FILTERS)?;
+        w.open_table(AUTH_NRTM3_SERIALS)?;
+        w.open_table(NRTM4_STATE)?;
+        w.open_table(JOURNAL)?;
+        w.open_table(AUTH_AUDIT)?;
+        w.open_table(PROTECTED_NAMES)?;
+        for t in definitions() {
+            w.open_table(t)?;
+        }
+        w.open_table(FORMAT)?.insert(1, 1)?;
+        w.commit()?;
+        Self::from_database(db)
+    }
+}
+// Match tuple ordering even on binary numeric fields, embedded zeros and
+// query bounds ending in NUL. Valid source names are nonempty ASCII.
+fn field(out: &mut Vec<u8>, s: &str) {
+    for b in s.bytes() {
+        out.push(b);
+        if b == 0 {
+            out.push(255);
+        }
+    }
+    out.extend([0, 0]);
+}
+fn fence(kind: u8, key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(key.len() + 32);
+    match kind {
+        TEXT | ORIGIN => {
+            let (s, c, k) = IdentityKey::from_bytes(key);
+            for x in [s, c, k] {
+                field(&mut b, x);
+            }
+        }
+        EXACT_IDX => {
+            let (s, k) = ExactKey::from_bytes(key);
+            field(&mut b, s);
+            field(&mut b, k);
+        }
+        INVERSE_IDX => {
+            let (s, f, v, c, k) = InverseKey::from_bytes(key);
+            for x in [s, f, v, c, k] {
+                field(&mut b, x);
+            }
+        }
+        PREFIX => {
+            let (s, c, n, l, a) = PrefixIndexKey::from_bytes(key);
+            field(&mut b, s);
+            field(&mut b, c);
+            b.extend(n.to_be_bytes());
+            b.push(l);
+            b.extend(a.to_be_bytes());
+        }
+        INET | BLOCK => {
+            let (s, n, l, a, k) = CoverIndexKey::from_bytes(key);
+            field(&mut b, s);
+            b.extend(n.to_be_bytes());
+            b.push(l);
+            b.extend(a.to_be_bytes());
+            field(&mut b, k);
+        }
+        _ => unreachable!(),
+    }
+    if multi(kind) {
+        b.extend(value);
+    }
+    b
+}
+fn source_of(key: &[u8]) -> Result<&str> {
+    let end = key
+        .iter()
+        .position(|&b| b == 0)
+        .context("missing compact source")?;
+    ensure!(
+        end > 0 && key.get(end + 1) == Some(&0),
+        "invalid compact source"
+    );
+    Ok(std::str::from_utf8(&key[..end])?)
+}
+fn limits(source: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut first = Vec::new();
+    field(&mut first, source);
+    let mut after = first.clone();
+    *after.last_mut().unwrap() = 1;
+    (first, after)
+}
+
+// Ordered keys often differ by a small numeric increment. Keep the common
+// prefix, then byte differences for the suffix. For unrelated text, preserve
+// literals so the compressor can find repeated RPSL fields across many rows.
+fn encode_field(raw: &mut Vec<u8>, last: &mut Vec<u8>, bytes: &[u8], key: bool) {
+    let shared = common(last, bytes);
+    let tail = &bytes[shared..];
+    let delta = last.len() == bytes.len()
+        && tail.len() <= 4096
+        && (key
+            || tail.len() < 32
+            || last[shared..]
+                .iter()
+                .zip(tail)
+                .take(32)
+                .filter(|(x, y)| x == y)
+                .count()
+                >= 16);
+    put_size(raw, (shared << 1) | usize::from(delta));
+    put_size(raw, tail.len());
+    if delta {
+        let paired = (last.len() - shared).min(tail.len());
+        raw.extend(
+            tail[..paired]
+                .iter()
+                .zip(&last[shared..shared + paired])
+                .map(|(a, b)| a.wrapping_sub(*b)),
+        );
+        raw.extend_from_slice(&tail[paired..]);
+    } else {
+        raw.extend_from_slice(tail);
+    }
+    last.truncate(shared);
+    last.extend_from_slice(tail);
+}
+fn decode_field(raw: &mut &[u8], last: &mut Vec<u8>) -> Result<()> {
+    let tag = get_size(raw)?;
+    let shared = tag >> 1;
+    let tail = get_size(raw)?;
+    ensure!(
+        shared <= last.len() && tail <= MAX - shared,
+        "invalid compact prefix"
+    );
+    let data = take(raw, tail)?;
+    if tag & 1 == 1 {
+        last.resize(shared + tail, 0);
+        for (to, byte) in last[shared..].iter_mut().zip(data) {
+            *to = to.wrapping_add(*byte);
+        }
+    } else {
+        last.truncate(shared);
+        last.extend_from_slice(data);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Encoder {
+    raw: Vec<u8>,
+    last: Vec<u8>,
+    end_value: Vec<u8>,
+    count: usize,
+    bytes: usize,
+}
+impl Encoder {
+    fn push(&mut self, kind: u8, key: &[u8], value: &[u8]) -> Result<()> {
+        encode_field(&mut self.raw, &mut self.last, key, true);
+        if kind == TEXT || multi(kind) {
+            encode_field(&mut self.raw, &mut self.end_value, value, false);
+        }
+        self.bytes += key.len() + value.len();
+        self.count += 1;
+        ensure!(
+            self.raw.len() <= MAX && self.bytes <= MAX,
+            "oversize compact record"
+        );
+        Ok(())
+    }
+    fn flush(
+        &mut self,
+        pages: &mut Pages<'_>,
+        kind: u8,
+        compressor: &mut zstd::bulk::Compressor<'_>,
+    ) -> Result<()> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let key = fence(kind, &self.last, &self.end_value);
+        let mut payload = Vec::with_capacity(self.raw.len() / 3 + 32);
+        put_size(&mut payload, self.count);
+        put_size(&mut payload, self.raw.len());
+        payload.extend(compressor.compress(&self.raw)?);
+        ensure!(
+            pages.insert(key.as_slice(), payload.as_slice())?.is_none(),
+            "duplicate compact fence"
+        );
+        self.raw.clear();
+        self.last.clear();
+        self.end_value.clear();
+        self.count = 0;
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+struct LeafSink<'a> {
+    pages: Pages<'a>,
+    kind: u8,
+    encoder: Encoder,
+    compressor: zstd::bulk::Compressor<'static>,
+}
+impl<'a> LeafSink<'a> {
+    fn new(write: &'a WriteTransaction, kind: u8) -> Result<Self> {
+        Ok(Self {
+            pages: write.open_table(def(kind))?,
+            kind,
+            encoder: Encoder::default(),
+            compressor: zstd::bulk::Compressor::new(5)?,
+        })
+    }
+    fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.encoder.push(self.kind, key, value)?;
+        if self.encoder.bytes >= TARGET {
+            self.encoder
+                .flush(&mut self.pages, self.kind, &mut self.compressor)?;
+        }
+        Ok(())
+    }
+    fn finish(mut self) -> Result<()> {
+        self.encoder
+            .flush(&mut self.pages, self.kind, &mut self.compressor)
+    }
+}
+fn decode<K: Key>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
+    let source = source_of(upper)?;
+    let layout: &[usize] = match kind {
+        TEXT | ORIGIN => &[0; 3],
+        EXACT_IDX => &[0; 2],
+        INVERSE_IDX => &[0; 5],
+        PREFIX => &[0, 0, 16, 1, 4],
+        INET | BLOCK => &[0, 4, 1, 4, 0],
+        _ => unreachable!(),
+    };
+    let n = get_size(&mut data)?;
+    let len = get_size(&mut data)?;
+    ensure!(
+        n > 0 && n <= MAX / 16 && len <= MAX,
+        "invalid compact page header"
+    );
+    let buf = zstd::bulk::decompress(data, len)?;
+    ensure!(buf.len() == len, "short compact page");
+    let mut raw = buf.as_slice();
+    let mut run = Run::default();
+    let mut key = Vec::new();
+    let mut bytes = 0usize;
+    let mut val = Vec::new();
+    for i in 0..n {
+        decode_field(&mut raw, &mut key)?;
+        if kind == TEXT || multi(kind) {
+            decode_field(&mut raw, &mut val)?;
+        }
+        bytes += key.len() + val.len();
+        ensure!(bytes <= MAX, "compact page expansion exceeded");
+        checked_key(&key, layout, source)?;
+        if kind == TEXT || multi(kind) {
+            std::str::from_utf8(&val)?;
+        } else {
+            ensure!(val.is_empty(), "invalid compact unit");
+        }
+        run.push(&key, &val)?;
+        if i > 0 {
+            ensure!(
+                run.compare::<K>(i, multi(kind)).is_lt(),
+                "unordered compact page"
+            );
+        }
+    }
+    ensure!(
+        raw.is_empty() && fence(kind, run.key(n - 1), run.value(n - 1)) == upper,
+        "incorrect compact page fence"
+    );
+    Ok(run)
+}
+
+// Cache keys include the exact stored bytes. Transactions from different
+// files and old pinned readers can never observe a newer version of a row.
+struct Cached {
+    kind: u8,
+    upper: Vec<u8>,
+    data: Vec<u8>,
+    run: Arc<Run>,
+}
+thread_local! {
+    static CACHE:RefCell<std::collections::VecDeque<Cached>>=const{ RefCell::new(std::collections::VecDeque::new()) };
+}
+fn page<K: Key>(kind: u8, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
+    CACHE.with_borrow_mut(|c| {
+        if let Some(i) = c
+            .iter()
+            .position(|p| p.kind == kind && p.upper == upper && p.data == data)
+        {
+            let hit = c.remove(i).unwrap();
+            let run = hit.run.clone();
+            c.push_front(hit);
+            return Ok(run);
+        }
+        check_query_deadline()?;
+        let run = Arc::new(decode::<K>(kind, upper, data)?);
+        if run.memory() + upper.len() + data.len() <= 2 << 20 {
+            c.push_front(Cached {
+                kind,
+                upper: upper.to_vec(),
+                data: data.to_vec(),
+                run: run.clone(),
+            });
+            c.truncate(8);
+        }
+        Ok(run)
+    })
+}
+type Physical<'a> = redb::Range<'a, Bytes, Bytes>;
+type Slice = (Arc<Run>, Range<usize>);
+pub(crate) struct Cursor<'a> {
+    pages: Physical<'a>,
+    kind: u8,
+    start: Option<(Vec<u8>, bool)>,
+    end: Option<(Vec<u8>, bool)>,
+    head: Option<Slice>,
+    tail: Option<Slice>,
+}
+impl Cursor<'_> {
+    pub(super) fn next_value<'a>(
+        &mut self,
+        reverse: bool,
+    ) -> Option<Result<Guard<'a, &'static str>>> {
+        match self.kind {
+            EXACT_IDX => self
+                .step::<ExactKey, &'static str>(reverse)?
+                .map(|(_, v)| v),
+            ORIGIN => self
+                .step::<IdentityKey, &'static str>(reverse)?
+                .map(|(_, v)| v),
+            _ => unreachable!(),
+        }
+        .into()
+    }
+    pub(super) fn step<'a, K: Key + 'static, V: Value + 'static>(
+        &mut self,
+        reverse: bool,
+    ) -> Option<Result<(Guard<'a, K>, Guard<'a, V>)>> {
+        let (current, other) = if reverse {
+            (&mut self.tail, &mut self.head)
+        } else {
+            (&mut self.head, &mut self.tail)
+        };
+        loop {
+            if let Some((run, range)) = current
+                && let Some(i) = if reverse {
+                    range.next_back()
+                } else {
+                    range.next()
+                }
+            {
+                return Some(Ok((
+                    Guard::Leaf(run.clone(), i, true),
+                    Guard::Leaf(run.clone(), i, false),
+                )));
+            }
+            let next = if reverse {
+                self.pages.next_back()
+            } else {
+                self.pages.next()
+            };
+            let Some(row) = next else {
+                *current = Some(other.take()?);
+                continue;
+            };
+            let (upper, data) = match row {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e.into())),
+            };
+            let run = match page::<K>(self.kind, upper.value(), data.value()) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let a = self
+                .start
+                .as_ref()
+                .map_or(0, |(k, skip)| seek::<K>(&run, k, *skip));
+            let b = self
+                .end
+                .as_ref()
+                .map_or(run.len(), |(k, skip)| seek::<K>(&run, k, *skip));
+            *current = Some((run, a..b));
+        }
+    }
+}
+fn bound<'a, K: Key + 'static>(b: Bound<&K::SelfType<'a>>, end: bool) -> Option<(Vec<u8>, bool)> {
+    match b {
+        Bound::Unbounded => None,
+        Bound::Included(v) => Some((K::as_bytes(v).as_ref().to_vec(), end)),
+        Bound::Excluded(v) => Some((K::as_bytes(v).as_ref().to_vec(), !end)),
+    }
+}
+fn cursor<'a, 'b, K: Key + 'static>(
+    table: &'a impl ReadableTable<Bytes, Bytes>,
+    kind: u8,
+    bounds: impl RangeBounds<K::SelfType<'b>> + 'b,
+) -> Result<Box<Cursor<'a>>> {
+    let start = bound::<K>(bounds.start_bound(), false);
+    let end = bound::<K>(bounds.end_bound(), true);
+    let first = start.as_ref().map(|(k, _)| fence(kind, k, &[]));
+    // Include the leaf straddling the upper edge. Its individual keys are
+    // trimmed after decoding. A UTF-8 multimap value always sorts below FF.
+    let last = if let Some((k, inclusive)) = &end {
+        let key = fence(kind, k, if *inclusive { &[255] } else { &[] });
+        table
+            .range(key.as_slice()..)?
+            .next()
+            .transpose()?
+            .map(|(k, _)| k.value().to_vec())
+    } else {
+        None
+    };
+    let pages = table.range::<&[u8]>((
+        first.as_deref().map_or(Bound::Unbounded, Bound::Included),
+        last.as_deref().map_or(Bound::Unbounded, Bound::Included),
+    ))?;
+    Ok(Box::new(Cursor {
+        pages,
+        kind,
+        start,
+        end,
+        head: None,
+        tail: None,
+    }))
+}
+fn source_rows<K: Key + 'static>(
+    read: &ReadTransaction,
+    source: &str,
+    kind: u8,
+) -> Result<Rows<'static, K, Bytes>> {
+    let (a, b) = limits(source);
+    let pages = read
+        .open_table(def(kind))?
+        .range(a.as_slice()..b.as_slice())?;
+    Ok(Rows::Leaf(Box::new(Cursor {
+        pages,
+        kind,
+        start: None,
+        end: None,
+        head: None,
+        tail: None,
+    })))
+}
+fn get<'a, K: Key + 'static, V: Value + 'static>(
+    table: &impl ReadableTable<Bytes, Bytes>,
+    kind: u8,
+    key: K::SelfType<'_>,
+) -> Result<Option<Guard<'a, V>>> {
+    let raw = K::as_bytes(&key);
+    let lower = fence(kind, raw.as_ref(), &[]);
+    let Some((upper, data)) = table.range(lower.as_slice()..)?.next().transpose()? else {
+        return Ok(None);
+    };
+    let run = page::<K>(kind, upper.value(), data.value())?;
+    let i = seek::<K>(&run, raw.as_ref(), false);
+    Ok(
+        (i < run.len() && K::compare(run.key(i), raw.as_ref()).is_eq())
+            .then(|| Guard::Leaf(run, i, false)),
+    )
+}
+
+pub(crate) struct Read {
+    table: redb::ReadOnlyTable<Bytes, Bytes>,
+    kind: u8,
+}
+impl Read {
+    pub(super) fn open(read: &ReadTransaction, name: &str) -> Result<Self> {
+        let kind = kind_for(name);
+        Ok(Self {
+            table: read.open_table(def(kind))?,
+            kind,
+        })
+    }
+    pub(super) fn get<'a, K: Key + 'static, V: Value + 'static>(
+        &self,
+        key: K::SelfType<'_>,
+    ) -> Result<Option<Guard<'a, V>>> {
+        get::<K, V>(&self.table, self.kind, key)
+    }
+    pub(super) fn range<'b, K: Key + 'static, V: Value + 'static>(
+        &self,
+        bounds: impl RangeBounds<K::SelfType<'b>> + 'b,
+    ) -> Result<Rows<'_, K, V>> {
+        Ok(Rows::Leaf(cursor::<K>(&self.table, self.kind, bounds)?))
+    }
+    pub(super) fn values<K: Key + 'static>(
+        &self,
+        key: K::SelfType<'_>,
+    ) -> Result<compact::tables::Values<'_>> {
+        let raw = K::as_bytes(&key);
+        let lower = K::from_bytes(raw.as_ref());
+        let upper = K::from_bytes(raw.as_ref());
+        Ok(compact::tables::Values::Leaf(cursor::<K>(
+            &self.table,
+            self.kind,
+            lower..=upper,
+        )?))
+    }
+    pub(super) fn len(&self) -> Result<u64> {
+        let mut count = 0;
+        for entry in self.table.iter()? {
+            let (_, v) = entry?;
+            count += get_size(&mut v.value())? as u64;
+        }
+        Ok(count)
+    }
+}
+fn kind_for(name: &str) -> u8 {
+    definitions()
+        .iter()
+        .position(|t| t.name() == name)
+        .expect("unknown compact table") as u8
+}
+
+pub(super) struct Writer<'a> {
+    pages: Pages<'a>,
+    kind: u8,
+}
+impl<'a> Writer<'a> {
+    fn open(write: &'a WriteTransaction, name: &str) -> Result<Self> {
+        let kind = kind_for(name);
+        Ok(Self {
+            pages: write.open_table(def(kind))?,
+            kind,
+        })
+    }
+    fn clear(&mut self, source: &str) -> Result<()> {
+        let (a, b) = limits(source);
+        self.pages
+            .retain_in(a.as_slice()..b.as_slice(), |_, _| false)?;
+        Ok(())
+    }
+    fn edit<K: Key + 'static, V: Value + 'static>(
+        &mut self,
+        key: K::SelfType<'_>,
+        value: &[u8],
+        delete: bool,
+    ) -> Result<Option<Guard<'static, V>>> {
+        let kind = self.kind;
+        let raw = K::as_bytes(&key);
+        let k = raw.as_ref();
+        let lower = fence(kind, k, value);
+        let (first, after) = limits(source_of(&lower)?);
+        let existing = {
+            let next = self
+                .pages
+                .range(lower.as_slice()..after.as_slice())?
+                .next()
+                .transpose()?;
+            let item = match next {
+                Some(row) => Some(row),
+                None if delete => return Ok(None),
+                None => self
+                    .pages
+                    .range(first.as_slice()..after.as_slice())?
+                    .next_back()
+                    .transpose()?,
+            };
+            item.map(|(upper, data)| -> Result<_> {
+                Ok((
+                    upper.value().to_vec(),
+                    page::<K>(kind, upper.value(), data.value())?,
+                ))
+            })
+            .transpose()?
+        };
+        let Some((old, run)) = existing else {
+            let mut encoder = Encoder::default();
+            encoder.push(kind, k, value)?;
+            encoder.flush(&mut self.pages, kind, &mut zstd::bulk::Compressor::new(1)?)?;
+            return Ok(None);
+        };
+        let compare = |i| {
+            K::compare(run.key(i), k).then_with(|| {
+                if multi(kind) {
+                    run.value(i).cmp(value)
+                } else {
+                    Ordering::Equal
+                }
+            })
+        };
+        let mut pos = seek::<K>(&run, k, false);
+        if multi(kind) {
+            let mut end = seek::<K>(&run, k, true);
+            while pos < end {
+                let mid = (pos + end) / 2;
+                if run.value(mid) < value {
+                    pos = mid + 1;
+                } else {
+                    end = mid;
+                }
+            }
+        }
+        let found = pos < run.len() && compare(pos).is_eq();
+        let previous = found.then(|| Guard::Leaf(run.clone(), pos, false));
+        if (delete && !found) || (!delete && found && run.value(pos) == value) {
+            return Ok(previous);
+        }
+        // Leave headroom on both halves after a split. Repeated inserts at
+        // the start of a full leaf must not create a series of one-row tails.
+        let removed = if found {
+            run.key(pos).len() + run.value(pos).len()
+        } else {
+            0
+        };
+        let added = if delete { 0 } else { k.len() + value.len() };
+        let bytes = run.data_len() - removed + added;
+        let split = if bytes > TARGET + TARGET / 4 {
+            bytes.div_ceil(2)
+        } else {
+            usize::MAX
+        };
+        self.pages.remove(old.as_slice())?;
+        let mut compressor = zstd::bulk::Compressor::new(1)?;
+        let mut encoder = Encoder::default();
+        for i in 0..=run.len() {
+            if i == pos && !delete {
+                encoder.push(kind, k, value)?;
+            }
+            if i < run.len() && !(i == pos && found) {
+                encoder.push(kind, run.key(i), run.value(i))?;
+            }
+            if encoder.bytes >= split {
+                encoder.flush(&mut self.pages, kind, &mut compressor)?;
+            }
+        }
+        encoder.flush(&mut self.pages, kind, &mut compressor)?;
+        Ok(previous)
+    }
+}
+pub(super) enum WriteTable<'a, K: Key + 'static, V: Value + 'static> {
+    Native(Table<'a, K, V>),
+    Leaf(Writer<'a>),
+}
+impl<'a, K: Key + 'static, V: Value + 'static> WriteTable<'a, K, V> {
+    pub(super) fn open(write: &'a WriteTransaction, t: TableDefinition<'_, K, V>) -> Result<Self> {
+        Ok(if writable(write)? {
+            Self::Leaf(Writer::open(write, t.name())?)
+        } else {
+            Self::Native(write.open_table(t)?)
+        })
+    }
+    pub(super) fn get(&self, k: K::SelfType<'_>) -> Result<Option<Guard<'_, V>>> {
+        match self {
+            Self::Native(t) => Ok(t.get(k)?.map(Guard::Native)),
+            Self::Leaf(t) => get::<K, V>(&t.pages, t.kind, k),
+        }
+    }
+    pub(super) fn range<'b>(
+        &self,
+        bounds: impl RangeBounds<K::SelfType<'b>> + 'b,
+    ) -> Result<Rows<'_, K, V>> {
+        match self {
+            Self::Native(t) => Ok(Rows::Native(t.range(bounds)?)),
+            Self::Leaf(t) => Ok(Rows::Leaf(cursor::<K>(&t.pages, t.kind, bounds)?)),
+        }
+    }
+    pub(super) fn insert(
+        &mut self,
+        k: K::SelfType<'_>,
+        v: V::SelfType<'_>,
+    ) -> Result<Option<Guard<'_, V>>> {
+        match self {
+            Self::Native(t) => Ok(t.insert(k, v)?.map(Guard::Native)),
+            Self::Leaf(t) => t.edit::<K, V>(k, V::as_bytes(&v).as_ref(), false),
+        }
+    }
+    pub(super) fn remove(&mut self, k: K::SelfType<'_>) -> Result<Option<Guard<'_, V>>> {
+        match self {
+            Self::Native(t) => Ok(t.remove(k)?.map(Guard::Native)),
+            Self::Leaf(t) => t.edit::<K, V>(k, &[], true),
+        }
+    }
+    pub(super) fn clear(&mut self, source: &str) -> Result<()> {
+        match self {
+            Self::Native(_) => anyhow::bail!("expected compact table"),
+            Self::Leaf(w) => w.clear(source),
+        }
+    }
+}
+impl ObjectLookup for ObjectWriteTable<'_> {
+    fn text_at(&self, id: Identity<'_>) -> Result<Option<Guard<'_, &'static str>>> {
+        self.get(id)
+    }
+}
+pub(super) enum WriteMulti<'a, K: Key + 'static> {
+    Native(MultimapTable<'a, K, &'static str>),
+    Leaf(Writer<'a>),
+}
+impl<'a, K: Key + 'static> WriteMulti<'a, K> {
+    pub(super) fn open(
+        write: &'a WriteTransaction,
+        t: MultimapTableDefinition<'_, K, &'static str>,
+    ) -> Result<Self> {
+        Ok(if writable(write)? {
+            Self::Leaf(Writer::open(write, t.name())?)
+        } else {
+            Self::Native(write.open_multimap_table(t)?)
+        })
+    }
+    pub(super) fn insert(&mut self, k: K::SelfType<'_>, v: &str) -> Result<bool> {
+        match self {
+            Self::Native(t) => Ok(t.insert(k, v)?),
+            Self::Leaf(t) => Ok(t.edit::<K, Bytes>(k, v.as_bytes(), false)?.is_some()),
+        }
+    }
+    pub(super) fn remove(&mut self, k: K::SelfType<'_>, v: &str) -> Result<bool> {
+        match self {
+            Self::Native(t) => Ok(t.remove(k, v)?),
+            Self::Leaf(t) => Ok(t.edit::<K, Bytes>(k, v.as_bytes(), true)?.is_some()),
+        }
+    }
+    pub(super) fn clear(&mut self, source: &str) -> Result<()> {
+        match self {
+            Self::Native(_) => anyhow::bail!("expected compact multimap"),
+            Self::Leaf(w) => w.clear(source),
+        }
+    }
+}
+pub(super) fn read_table<K: Key + 'static, V: Value + 'static>(
+    read: &ReadTransaction,
+    t: TableDefinition<'_, K, V>,
+) -> Result<ReadTable<K, V>> {
+    Ok(if detected(read)? {
+        ReadTable::Leaf(Read::open(read, t.name())?)
+    } else {
+        ReadTable::Native(read.open_table(t)?)
+    })
+}
+pub(super) fn read_multi<K: Key + 'static>(
+    read: &ReadTransaction,
+    t: MultimapTableDefinition<'_, K, &'static str>,
+) -> Result<ReadMulti<K>> {
+    Ok(if detected(read)? {
+        ReadMulti::Leaf(Read::open(read, t.name())?)
+    } else {
+        ReadMulti::Native(read.open_multimap_table(t)?)
+    })
+}
+
+// Re-derive the complete set of indexes one source at a time. Ordered merge
+// verification also detects dangling and duplicate entries without doing a
+// random page decompression per inverse attribute on a full registry.
+pub(super) fn verify(read: &ReadTransaction, cancel: Option<&AtomicBool>) -> Result<u64> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut required = BTreeSet::new();
+    let mut declared = BTreeMap::new();
+    for row in read.open_table(CLASS_COUNTS)?.iter()? {
+        let (id, count) = row?;
+        let (source, class) = id.value();
+        ensure!(
+            canonical_source(source)? == source && !class.is_empty() && count.value() > 0,
+            "invalid compact class count"
+        );
+        required.insert(source.to_owned());
+        declared.insert((source.to_owned(), class.to_owned()), count.value());
+    }
+    for t in definitions() {
+        for page in read.open_table(t)?.iter()? {
+            maintenance::check_cancelled(cancel)?;
+            let (upper, _) = page?;
+            ensure!(
+                required.contains(source_of(upper.value())?),
+                "unexpected source in compact index"
+            );
+        }
+    }
+    object_times::verify_defaults(read)?;
+    let times = object_times::read(read)?;
+    let mut times = times
+        .as_ref()
+        .map(|t| t.iter())
+        .transpose()?
+        .into_iter()
+        .flatten();
+    let mut next_time = times.next().transpose()?;
+    let mut total = 0;
+    for source in required {
+        let mut prev = None;
+        let rows = source_rows::<IdentityKey>(read, &source, TEXT)?.map(|row| -> Result<_> {
+            maintenance::check_cancelled(cancel)?;
+            let (identity, value) = row?;
+            let (s, class, key) = identity.value();
+            if let Some((k, t)) = &next_time
+                && k.value() == (s, class, key)
+            {
+                object_times::validate(t.value())?;
+                next_time = times.next().transpose()?;
+            }
+            let id = (class.to_owned(), key.to_owned());
+            ensure!(
+                prev.as_ref().is_none_or(|p| p < &id),
+                "unordered compact object table"
+            );
+            let n = declared
+                .get_mut(&(source.clone(), class.to_owned()))
+                .context("missing compact class count")?;
+            *n = n.checked_sub(1).context("wrong compact class count")?;
+            prev = Some(id);
+            total += 1;
+            let parsed =
+                crate::rpsl::parse_snapshot_owned(std::str::from_utf8(value.value())?.to_owned())
+                    .map_err(anyhow::Error::msg)?;
+            ensure!(
+                (
+                    parsed.source.as_str(),
+                    parsed.class.as_str(),
+                    parsed.key.as_str()
+                ) == (s, class, key),
+                "compact object identity mismatch"
+            );
+            Ok(SnapshotRecord::from(parsed))
+        });
+        builder::verify(read, &source, rows, cancel)?;
+    }
+    ensure!(
+        next_time.is_none(),
+        "timestamp points to a missing registry object"
+    );
+    ensure!(
+        declared.values().all(|n| *n == 0),
+        "incorrect compact class counts"
+    );
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_and_binary_fields_round_trip_and_reject_bad_prefixes() -> Result<()> {
+        for key in [true, false] {
+            let mut prev = vec![];
+            let mut decoded = vec![];
+            for value in [
+                b"longer\0".as_slice(),
+                b"ab",
+                b"ab",
+                b"\xff",
+                b"\x00",
+                b"",
+                b"ab\0c",
+                b"ab\0d",
+            ] {
+                let mut raw = vec![];
+                encode_field(&mut raw, &mut prev, value, key);
+                let mut input = &raw[..];
+                decode_field(&mut input, &mut decoded)?;
+                assert!(input.is_empty());
+                assert_eq!(decoded, value);
+                raw.pop();
+                assert!(decode_field(&mut &raw[..], &mut decoded).is_err());
+            }
+            assert!(decode_field(&mut &[250, 1, 0][..], &mut decoded).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_origin_streams_both_ways_and_preserves_old_views() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("origins.redb");
+        let db = Store::open_compact(&path)?;
+        let id = ("TEST", "route", "AS64496");
+        let w = db.db.begin_write()?;
+        let mut sink = LeafSink::new(&w, ORIGIN)?;
+        let raw = IdentityKey::as_bytes(&id);
+        for i in 0..16000 {
+            sink.push(
+                raw.as_ref(),
+                format!("10.{:03}.{:03}.0/24", i / 256, i % 256).as_bytes(),
+            )?;
+        }
+        sink.finish()?;
+        w.commit()?;
+        let old = db.db.begin_read()?;
+        assert!(old.open_table(def(ORIGIN))?.len()? > 2);
+        let original = db.origins_table(&old)?;
+        let mut values = original.get(id)?;
+        let w = db.db.begin_write()?;
+        {
+            let mut changes = WriteMulti::open(&w, ORIGINS)?;
+            assert!(changes.remove(id, "10.000.000.0/24")?);
+            assert!(changes.remove(id, "10.015.127.0/24")?);
+            assert!(!changes.remove(id, "10.015.127.0/24")?);
+            assert!(!changes.insert(id, "192.0.2.0/24")?);
+            assert!(changes.insert(id, "192.0.2.0/24")?);
+            assert!(!changes.insert(("TEST", "route", "AS64500"), "198.51.100.0/24")?);
+        }
+        w.commit()?;
+        let latest = db.origins_table(&db.db.begin_read()?)?;
+        let rows = latest
+            .get(id)?
+            .map(|r| Ok(r?.value().to_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 15999);
+        assert_eq!(rows.first().unwrap(), "10.000.001.0/24");
+        assert_eq!(rows.last().unwrap(), "192.0.2.0/24");
+        assert!(rows.windows(2).all(|w| w[0] < w[1]));
+        assert!(!rows.iter().any(|s| s == "10.015.127.0/24"));
+        for i in 0..8000 {
+            assert_eq!(
+                values.next().unwrap()?.value(),
+                format!("10.{:03}.{:03}.0/24", i / 256, i % 256)
+            );
+            let j = 15999 - i;
+            assert_eq!(
+                values.next_back().unwrap()?.value(),
+                format!("10.{:03}.{:03}.0/24", j / 256, j % 256)
+            );
+        }
+        assert!(values.next().is_none() && values.next_back().is_none());
+        Ok(())
+    }
+}

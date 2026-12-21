@@ -43,7 +43,7 @@ impl Store {
         let empty_projection = projection && serial == 0;
         if empty_projection {
             let upper = format!("{source}\0");
-            let objects = read.open_table(OBJECTS)?;
+            let objects = super::leaf::read_table(&read, OBJECTS)?;
             ensure!(
                 objects
                     .range((source, "", "")..(upper.as_str(), "", ""))?
@@ -65,7 +65,7 @@ impl Store {
 impl Publication<'_> {
     pub(crate) fn snapshot(&self, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
         let upper = format!("{}\0", self.source);
-        let records = self.read.open_table(OBJECTS)?;
+        let records = leaf::read_table(&self.read, OBJECTS)?;
         for row in records.range((self.source, "", "")..(upper.as_str(), "", ""))? {
             let (identity, text) = row?;
             let (_, class, key) = identity.value();

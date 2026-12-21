@@ -50,7 +50,7 @@ pub(super) fn verify(read: &ReadTransaction, cancel: Option<&AtomicBool>) -> Res
         Err(e) => return Err(e.into()),
     };
     check_capacity(&archive)?;
-    let active = read.open_table(OBJECTS)?;
+    let active = super::leaf::read_table(read, OBJECTS)?;
     for row in archive.iter()? {
         maintenance::check_cancelled(cancel)?;
         let (key, text) = row?;
@@ -163,7 +163,7 @@ impl Store {
                 .get(src)?
                 .context("source has no authoritative baseline")?
                 .value();
-            let mut records = write.open_table(OBJECTS)?;
+            let mut records = super::WriteTable::open(&write, OBJECTS)?;
             let mut archive = write.open_table(ARCHIVE)?;
             let mut indexes = WriteIndexes::open(&write)?;
             let mut journal = write.open_table(JOURNAL)?;
@@ -517,7 +517,7 @@ mod tests {
         .unwrap();
         let tx = db.db.begin_write()?;
         {
-            let mut objects = tx.open_table(OBJECTS)?;
+            let mut objects = WriteTable::open(&tx, OBJECTS)?;
             let mut indexes = WriteIndexes::open(&tx)?;
             upsert_object(
                 &mut objects,

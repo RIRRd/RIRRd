@@ -400,6 +400,11 @@ enum DatabaseCommand {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Copy an offline registry into a new writable compact database.
+    ToCompact {
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Read the committed object count; this does not verify index integrity.
     Count {
         /// Include committed per-source/class counts; still not an integrity check.
@@ -431,9 +436,12 @@ enum ConfigCommand {
 #[derive(Subcommand)]
 enum ImportCommand {
     Snapshot {
-        /// Create a new immutable indexed database for one static source.
-        #[arg(long, conflicts_with_all = ["reconcile","authoritative_restore"])]
+        /// Create a writable compact registry or require an existing compact registry.
+        #[arg(long, conflicts_with = "reconcile")]
         compact: bool,
+        /// Create a standalone read-only image for a single static source.
+        #[arg(long, conflicts_with_all = ["compact", "reconcile", "authoritative_restore"])]
+        compact_read_only: bool,
         #[arg(long)]
         source: String,
         #[arg(long)]
@@ -752,6 +760,18 @@ fn main() -> Result<()> {
             println!("{report}");
         }
         Command::Database {
+            command: DatabaseCommand::ToCompact { file },
+        } => {
+            backup::require_absent(&file)?;
+            let store =
+                Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?;
+            let (objects, sources) = store.to_compact(&file)?;
+            println!(
+                "{}",
+                serde_json::json!({"objects": objects, "sources": sources})
+            );
+        }
+        Command::Database {
             command: DatabaseCommand::Count { by_class },
         } => {
             let store = if packed {
@@ -800,6 +820,7 @@ fn main() -> Result<()> {
             command:
                 ImportCommand::Snapshot {
                     compact,
+                    compact_read_only,
                     source,
                     file,
                     authoritative_restore,
@@ -842,7 +863,7 @@ fn main() -> Result<()> {
             };
             let start = Instant::now();
             let records = import::snapshot(&file, config.max_snapshot_bytes)?;
-            if compact {
+            if compact_read_only {
                 let objects = storage::compact::create(&config, &source, records)?;
                 println!(
                     "{}",
@@ -850,8 +871,34 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            let store = if repair_nrtm3_serial.is_some() {
-                Store::open_existing_with_cache(&config.database, config.database_cache_bytes())?
+            // Publish the first compact import only after the transaction commits.
+            // Reopening the staging path requires a shareable handle on Windows.
+            let stage = if compact && !config.database.try_exists()? {
+                backup::require_absent(&config.database)?;
+                let directory = config
+                    .database
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                Some(
+                    tempfile::NamedTempFile::new_in(directory)
+                        .context("creating compact registry staging file")?,
+                )
+            } else {
+                None
+            };
+            let store = if let Some(file) = &stage {
+                Store::open_compact_with_cache(file.path(), config.database_cache_bytes())?
+            } else if compact || repair_nrtm3_serial.is_some() {
+                let store = Store::open_existing_with_cache(
+                    &config.database,
+                    config.database_cache_bytes(),
+                )?;
+                ensure!(
+                    !compact || store.is_compact(),
+                    "existing database is not compact, use database to-compact to create a separate copy"
+                );
+                store
             } else {
                 Store::open_with_cache(&config.database, config.database_cache_bytes())?
             };
@@ -879,6 +926,10 @@ fn main() -> Result<()> {
             } else {
                 import::replace(&store, &source, records)?
             };
+            drop(store);
+            if let Some(file) = stage {
+                backup::publish(file, &config.database).context("publishing compact registry")?;
+            }
             let mut result = serde_json::json!({
                 "source": source, "objects": objects, "elapsed_seconds": start.elapsed().as_secs_f64()
             });

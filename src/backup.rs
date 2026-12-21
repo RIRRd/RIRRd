@@ -183,7 +183,7 @@ pub(crate) fn lock_existing_file(file: &File, cache_bytes: usize) -> Result<Stor
     let db = redb::Database::builder()
         .set_cache_size(cache_bytes)
         .create_file(file.try_clone()?)?;
-    Ok(Store::from_database(db))
+    Store::from_database(db)
 }
 
 pub(crate) fn publish(stage: NamedTempFile, path: &Path) -> Result<()> {

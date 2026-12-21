@@ -43,15 +43,17 @@ def run_json(command, cwd):
     return value, elapsed
 
 
-def measure(binary, compact, folder, snapshot, fixture):
+def measure(binary, variant, folder, snapshot, fixture):
     if digest(snapshot) != fixture['sha256']:
         raise ValueError('fixture changed before import')
     config = folder / 'irrd.toml'
     config.write_text(CONFIG, encoding='ascii')
     cli = [binary, '--config', config]
     args = ['import', 'snapshot', '--source', 'PERF', '--file', snapshot]
-    if compact:
+    if variant == 'compact-writable':
         args.append('--compact')
+    elif variant == 'compact-read-only':
+        args.append('--compact-read-only')
     imported, wall = run_json(cli + args, folder)
     if imported.get('source') != 'PERF' or imported.get('objects') != fixture['objects']:
         raise ValueError(f'unexpected import result: {imported}')
@@ -66,6 +68,14 @@ def measure(binary, compact, folder, snapshot, fixture):
     verified, verify_wall = run_json(cli + ['database', 'verify'], folder)
     if verified.get('objects') != fixture['objects']:
         raise ValueError(f'unexpected verification result: {verified}')
+    # Guard against accidentally comparing an old read-only image as writable.
+    if variant == 'compact-read-only':
+        if imported.get('format') != 'compact-v1':
+            raise ValueError('missing read-only image marker')
+    elif variant != 'before-writable':
+        stats, _ = run_json(cli + ['database', 'stats'], folder)
+        if stats.get('compact') is not (variant == 'compact-writable'):
+            raise ValueError(f'unexpected database format for {variant}')
     return dict(import_seconds=seconds, wall_seconds=wall, verify_seconds=verify_wall,
                 logical_bytes=stat.st_size,
                 allocated_bytes=stat.st_blocks * 512 if hasattr(stat, 'st_blocks') else None)
@@ -82,7 +92,7 @@ def main():
         parser.error('--trials must be positive')
 
     candidate = args.candidate.resolve(strict=True)
-    variants = {'writable': candidate, 'compact': candidate}
+    variants = dict.fromkeys(('writable', 'compact-writable', 'compact-read-only'), candidate)
     if args.before:
         variants['before-writable'] = args.before.resolve(strict=True)
     hashes = {name: digest(binary) for name, binary in variants.items()}
@@ -99,7 +109,7 @@ def main():
             for name in order:
                 print(f'Trial {trial}/{args.trials} {name}', file=sys.stderr, flush=True)
                 with tempfile.TemporaryDirectory(dir=root) as empty:
-                    metrics = measure(variants[name], name == 'compact', Path(empty), snapshot, fixture)
+                    metrics = measure(variants[name], name, Path(empty), snapshot, fixture)
                 rows.append(dict(trial=trial, variant=name, verified_objects=fixture['objects'],
                                  **metrics))
             order = order[1:] + order[:1]

@@ -36,8 +36,13 @@ impl Store {
         let read = self.read_transaction()?;
         let serial = read_serial(&read, AUTH_NRTM3_SERIALS, source)?
             .context("missing authoritative source serial")?;
-        let object = read_object(&read.open_table(OBJECTS)?, source, "mntner", maintainer)?
-            .context("missing source maintainer")?;
+        let object = read_object(
+            &super::leaf::read_table(&read, OBJECTS)?,
+            source,
+            "mntner",
+            maintainer,
+        )?
+        .context("missing source maintainer")?;
         ensure!(
             authenticates_existing(
                 &object,
@@ -56,7 +61,7 @@ impl Store {
     pub(crate) fn portal_serial(&self, object: &crate::rpsl::Object, action: &str) -> Result<u64> {
         let read = self.read_transaction()?;
         let current = read_object(
-            &read.open_table(OBJECTS)?,
+            &super::leaf::read_table(&read, OBJECTS)?,
             &object.source,
             &object.class,
             &object.key,
@@ -168,7 +173,7 @@ pub(super) fn verify(
 /// Use the same maintainer identity and uninterrupted history for the editor
 /// lookup and the eventual transaction. The caller holds the ACL lock.
 fn check_binding<'a>(
-    records: &impl ReadableTable<super::IdentityKey, &'static str>,
+    records: &impl super::ObjectLookup,
     source: &str,
     serial: u64,
     access: &'a Access,
@@ -243,7 +248,7 @@ impl Store {
             "invalid lookup key"
         );
         let read = self.read_transaction()?;
-        let records = read.open_table(OBJECTS)?;
+        let records = super::leaf::read_table(&read, OBJECTS)?;
         let serial =
             read_serial(&read, AUTH_NRTM3_SERIALS, source)?.context("missing source serial")?;
         if let Some((maintainer, binding)) = check_binding(&records, source, serial, access)? {

@@ -1,51 +1,122 @@
-# Serving a compact snapshot
+# Compact registry storage
 
-A compact database holds one static source. It suits a lookup service that
-publishes a complete snapshot at a time. Use the default writable database for
-multiple registries, NRTM, accounts, submissions and reconciliation.
+| Mode | Create with | Updates | Best fit |
+| --- | --- | --- | --- |
+| Standard | Plain `import snapshot` on a new path | All | Frequent random writes |
+| Writable compact | `import snapshot --compact` or `database to-compact` | All | Multiple sources on a disk-constrained host |
+| Read-only image | `import snapshot --compact-read-only` | Replace the file | One static source that fits in RAM |
 
-## Build and verify
+**The meaning of `--compact` has changed.** Older versions used it for an
+immutable image. Change scripts that build those images to use
+`--compact-read-only`. Existing images remain readable. A writable compact
+database requires a version of RIRRd that supports the new table layout.
+Older binaries will reject its table types.
 
-Choose a new database path in `snapshot.toml` and replace `TEST` with the
-source in the input. Keep the directory private. The file contains the full
-RPSL text, including sensitive attributes.
+## Start a writable registry
+
+Choose an unused path and keep the directory private. The registry contains
+the original RPSL, including sensitive attributes. A small `registry.toml`
+for two local input files looks like this.
 
 ~~~toml
-database = "test-001.irr"
-sources = ["TEST"]
+database = "registry.redb"
+sources = ["TEST", "EXAMPLE"]
 listen = "127.0.0.1:8043"
 http_listen = "127.0.0.1:8080"
 max_snapshot_bytes = 134217728
 ~~~
 
 ~~~sh
-rust-irrd --config snapshot.toml config check
-rust-irrd --config snapshot.toml import snapshot --source TEST --file test.rpsl.gz --compact
+rust-irrd --config registry.toml config check
+rust-irrd --config registry.toml import snapshot --source TEST --file test.rpsl.gz --compact
+rust-irrd --config registry.toml import snapshot --source EXAMPLE --file example.rpsl
+rust-irrd --config registry.toml database verify
+rust-irrd --config registry.toml database count --by-class
+rust-irrd --config registry.toml database stats
+rust-irrd --config registry.toml server
+~~~
+
+The first compact import publishes the file after a successful commit.
+Later commands detect the format automatically. Passing `--compact` again
+also checks that the target is a writable compact database. A normal
+snapshot import **replaces** the named source. Use the configured mirror
+or reconciliation procedure for a feed with an established serial.
+
+The same [NRTMv3](../RUNBOOK.md#offline-nrtmv3-mirroring) and
+[NRTMv4](../RUNBOOK.md#nrtmv4-verification-and-mirroring) commands work
+with either writable format. Compact storage preserves the separation
+between mirrored and authoritative sources. It does not enable write access
+or grant permissions. Keep the existing maintainer credentials, account
+database, access policies and private keys under their respective controls.
+
+## Convert an existing database
+
+1. Take a consistent backup or a closed copy. Keep the original and the
+   matching external account and configuration files for rollback.
+2. Point `offline.toml` at the closed copy. Run the commands below using
+   a new destination. Set `candidate.toml` to the new database with matching
+   sources and private test listeners. Keep automatic updates disabled
+   while comparing the two snapshots.
+
+~~~sh
+rust-irrd --config offline.toml database verify
+rust-irrd --config offline.toml database to-compact --file /srv/rirrd/candidate.redb
+rust-irrd --config candidate.toml database verify
+rust-irrd --config candidate.toml database count --by-class
+rust-irrd --config candidate.toml database stats
+~~~
+
+3. Compare counts, source serials, trust state, representative queries and
+   private exports. Test the new instance on separate ports. Catch up any
+   changes since the backup and check that no source regresses before
+   switching traffic. Avoid simultaneous authoritative writers. A rollback
+   after new authoritative changes requires preserving those commits.
+
+Conversion rebuilds indexes from each stored object, copies registry
+metadata including journals, timestamps, suspensions and audit history,
+and refuses to overwrite an existing output. External files such as the
+account database stay separate. The new source count includes sources with
+objects. Metadata for empty sources is retained.
+
+## Space and performance
+
+Writable storage groups sorted objects and indexes into source-local
+compressed blocks. A change rewrites affected blocks and commits them with
+the journal, timestamps and serials in the same redb transaction. Readers
+retain their pinned view. Frequent random updates can cost more CPU than
+the standard storage layout.
+
+Imports, conversions and verification sort one source at a time. The seven
+sort buffers have a combined 448 MiB target before spilling. Allocator
+capacity, merge buffers, compression, parsing, worker caches and the redb
+cache add to memory usage. Use a private, writable, **disk-backed** `TMPDIR`
+on Linux. Allow for the largest source's uncompressed index runs, the new
+database and any exports. An interrupted process can leave a staging file.
+Inspect its ownership and confirm that the operation ended before cleanup.
+
+In `database stats`, `compact: true` identifies the writable format. Table
+entry counts describe physical blocks in the compressed tables. Use
+`database count --by-class` for objects. Compare allocated bytes and
+apparent length separately since redb reserves room for future writes.
+See the [benchmark instructions](../../tools/bench/README.md) and
+[small-host guide](SMALL_HOSTS.md).
+
+## Serve a read-only image
+
+Use a fresh database path in a configuration with only one static source.
+For example, with a single source named TEST, run
+
+~~~sh
+rust-irrd --config snapshot.toml import snapshot --source TEST --file test.rpsl.gz --compact-read-only
 rust-irrd --config snapshot.toml database verify
-rust-irrd --config snapshot.toml database count --by-class
 rust-irrd --config snapshot.toml server
 ~~~
 
-The importer accepts plain or gzip input. It parses the source, builds and
-sorts the indexes, compresses the rows and publishes one file. Duplicate keys,
-malformed objects, exhausted budgets and an existing destination abort the
-import. Run `database verify` before promotion. It parses the stored RPSL again
-and checks every index. The checksum detects accidental corruption. Obtain
-snapshots through a trusted channel and verify their provenance separately.
-
-## Refresh safely
-
-Build and verify a second file under a new name. Start a separate reader
-on unused ports, test your queries and switch traffic when ready. Keep the
-old instance available for rollback. Open readers keep their original view.
-The daemon recognises the file format by its header and needs no input file
-or writable sidecar. WHOIS, GraphQL, source status, history and snapshot export
-remain available. To return to a writable deployment, export a private
-snapshot and import it under a fresh database path without `--compact`.
-Keep private exports away from the public web root. Use `--public` to redact
-credentials when sharing an export.
-
-## Capacity and limitations
+Refresh by building and verifying a new file on a separate path. Static
+images cannot accept submissions, mirror updates, source preferences or
+reconciliation. To migrate an image, export a private snapshot and import
+it into a fresh writable registry. Keep private exports away from the web
+root and use `--public` to redact credentials when sharing an export.
 
 The sorted tables are expanded into RAM on each startup. Their combined
 row and byte storage is limited to 512 MiB. The builder accounts for reserved
@@ -54,8 +125,3 @@ limit and the configured snapshot input limit also apply. Compression buffers,
 object parsing, the server and the OS need additional RAM. Verification can
 hold two copies of the indexes. Measure peak memory and restart time with
 your own input. The writable database cache setting does not cap these tables.
-
-Only one snapshot-only source is supported. Write commands, mirror feeds,
-authoritative services, online reconciliation and source preferences are
-incompatible with this format. Independent RPKI commands remain available.
-Use [the small-host guide](SMALL_HOSTS.md) for a continuously updated registry.
