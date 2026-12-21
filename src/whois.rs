@@ -133,6 +133,7 @@ enum Query {
     },
     Nrtm3 {
         source: String,
+        version: u32,
         start: u64,
         end: Option<u64>,
     },
@@ -1015,7 +1016,16 @@ fn execute_inner(
         )?)),
         Query::Nrtm3Sources => nrtm3_sources(store, client),
         Query::SerialRange(requested) => source_serial_ranges(store, client, requested.as_deref()),
-        Query::Nrtm3 { source, start, end } => {
+        Query::Nrtm3 {
+            source,
+            version,
+            start,
+            end,
+        } => {
+            // IRRd serves versions 1 and 3 and names any other in its error.
+            if !matches!(version, 1 | 3) {
+                return Ok(format!("%% ERROR: Invalid NRTM version: {version}\n\n\n"));
+            }
             let Some((end, operations)) = store.nrtm3_journal(
                 &source,
                 start,
@@ -1026,13 +1036,18 @@ fn execute_inner(
             else {
                 return Ok("% Warning: there are no newer updates available\n\n\n".to_owned());
             };
-            let mut reply = format!("%START Version: 3 {source} {start}-{end}\n\n");
+            let mut reply = format!("%START Version: {version} {source} {start}-{end}\n\n");
             for operation in operations {
                 let command = match operation.kind {
                     crate::nrtm3::Kind::Add => "ADD",
                     crate::nrtm3::Kind::Delete => "DEL",
                 };
-                writeln!(reply, "{command} {}\n", operation.serial)?;
+                if version == 1 {
+                    // Version 1 operations are implicitly numbered from the header.
+                    writeln!(reply, "{command}\n")?;
+                } else {
+                    writeln!(reply, "{command} {}\n", operation.serial)?;
+                }
                 for line in operation.object.public_text().lines() {
                     writeln!(reply, "{line}")?;
                 }
@@ -1395,10 +1410,16 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
 }
 
 fn parse_journal_query(argument: &str) -> Option<Query> {
-    let (source, range) = argument.split_once(":3:")?;
+    let (source, rest) = argument.split_once(':')?;
+    let (version, range) = rest.split_once(':')?;
     if source.len() > 32 || !crate::rpsl::generic_name(source) {
         return None;
     }
+    // Any numeric version parses, so an unsupported one gets IRRd's NRTM error.
+    if version.is_empty() || version.len() > 4 || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let version = version.parse().ok()?;
     let (start, end) = range.split_once('-')?;
     let serial = |value: &str| {
         value
@@ -1419,6 +1440,7 @@ fn parse_journal_query(argument: &str) -> Option<Query> {
     }
     Some(Query::Nrtm3 {
         source: source.to_ascii_uppercase(),
+        version,
         start,
         end,
     })
@@ -2257,6 +2279,7 @@ mod tests {
         let replication = execute(
             Query::Nrtm3 {
                 source: "TEST".into(),
+                version: 3,
                 start: 1,
                 end: Some(1),
             },
@@ -2565,6 +2588,34 @@ max_snapshot_bytes = 4096
         Ok(())
     }
 
+    #[test]
+    fn journal_queries_carry_their_nrtm_version() {
+        for (argument, expected) in [
+            ("TEST:3:1-LAST", Some((3, 1, None))),
+            ("test:1:2-5", Some((1, 2, Some(5)))),
+            ("TEST:2:1-LAST", Some((2, 1, None))),
+            ("TEST:x:1-LAST", None),
+            ("TEST::1-LAST", None),
+            ("TEST:3:5-2", None),
+            ("TEST:3:0-LAST", None),
+            ("TEST:3", None),
+        ] {
+            let parsed = parse_journal_query(argument).map(|query| match query {
+                Query::Nrtm3 {
+                    source,
+                    version,
+                    start,
+                    end,
+                } => {
+                    assert_eq!(source, "TEST");
+                    (version, start, end)
+                }
+                _ => unreachable!(),
+            });
+            assert_eq!(parsed, expected, "{argument}");
+        }
+    }
+
     #[tokio::test]
     async fn advertises_nrtm3_ranges_with_per_peer_acl_and_ripe_framing() -> Result<()> {
         use crate::nrtm3::{Kind, Operation};
@@ -2625,6 +2676,23 @@ TEST = ["127.0.0.0/8"]
                 "OTHER:3:N:31-31\nEMPTY:3:N:Unknown\nTEST:3:X:41-42\n\n\n",
             ),
             ("-g OTHER:3:31-LAST\r\n", "%% ERROR: Access denied\n\n\n"),
+            ("-g OTHER:1:31-LAST\r\n", "%% ERROR: Access denied\n\n\n"),
+            (
+                "-g TEST:3:42-LAST\r\n",
+                "%START Version: 3 TEST 42-42\n\nADD 42\n\naut-num: AS64496\nsource: TEST\n\n%END TEST\n\n\n",
+            ),
+            (
+                "-g TEST:1:41-42\r\n",
+                "%START Version: 1 TEST 41-42\n\nADD\n\naut-num: AS64496\nsource: TEST\n\nADD\n\naut-num: AS64496\nsource: TEST\n\n%END TEST\n\n\n",
+            ),
+            (
+                "-g TEST:2:41-LAST\r\n",
+                "%% ERROR: Invalid NRTM version: 2\n\n\n",
+            ),
+            (
+                "-g TEST:x:41-LAST\r\n",
+                "% Invalid or unsupported query\r\n",
+            ),
             (
                 "!jtest,other,missing\n",
                 "A52\nTEST:Y:0-42\nOTHER:Y:0-31\nMISSING:X:Database unknown\nC\n",

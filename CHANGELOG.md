@@ -8,6 +8,7 @@
 - A failed NRTMv3 poll logs its reason, including the upstream's error line. `/ui/mirrors.json` adds a fixed `last_error` category.
 - **Configuration** — `allow_serial_gaps = true` on an NRTMv3 mirror accepts upstreams that omit serials. Such a source keeps no downstream journal. The default stays strict.
 - **Configuration** — `nrtm3_serve` entries can be CIDR prefixes as well as single addresses.
+- `-g SOURCE:1:…` returns NRTM version 1 framing, and other versions return `%% ERROR: Invalid NRTM version`.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
 
