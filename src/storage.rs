@@ -157,11 +157,18 @@ pub struct ReconcileReport {
 }
 
 type ObjectReader = ReadTable<IdentityKey, &'static str>;
+type OriginIndex = ReadMulti<IdentityKey>;
+
+#[derive(Default)]
+struct QueryTables {
+    objects: std::sync::OnceLock<Arc<ObjectReader>>,
+    origins: std::sync::OnceLock<Arc<OriginIndex>>,
+}
 
 #[derive(Clone)]
 struct SharedRead {
     transaction: Arc<ReadTransaction>,
-    objects: Arc<std::sync::OnceLock<Arc<ObjectReader>>>,
+    tables: Arc<QueryTables>,
 }
 
 /// One immutable redb snapshot for an entire logical query. It is registry
@@ -172,7 +179,7 @@ struct SharedRead {
 pub(crate) struct QueryView {
     visibility: crate::rov_filter::Visibility,
     rpki: Option<Arc<crate::rpki::Snapshot>>,
-    objects: Arc<std::sync::OnceLock<Arc<ObjectReader>>>,
+    tables: Arc<QueryTables>,
     set_revision: Option<crate::sets::cache::Revision>,
     registry: Arc<RwLock<()>>,
     transaction: Arc<ReadTransaction>,
@@ -606,7 +613,7 @@ impl Store {
         }
         let read = SharedRead {
             transaction: Arc::new(self.db.begin_read()?),
-            objects: Default::default(),
+            tables: Default::default(),
         };
         Ok(match slot {
             Some(slot) => slot.get_or_init(|| read).clone(),
@@ -632,7 +639,7 @@ impl Store {
             rpki: self.current_rpki(),
             registry: self.query_gate.clone(),
             transaction: transaction.transaction,
-            objects: transaction.objects,
+            tables: transaction.tables,
             set_revision,
             #[cfg(test)]
             lifetime: Arc::new(()),
@@ -763,21 +770,35 @@ impl Store {
 
     /// Only share a table with the transaction that opened it. Reads outside
     /// a query scope have independent lifetimes and must not populate a slot.
-    fn object_reader(&self, read: &Arc<ReadTransaction>) -> Result<Arc<ObjectReader>> {
+    fn query_table<T>(
+        &self,
+        read: &Arc<ReadTransaction>,
+        slot: impl FnOnce(&QueryTables) -> &std::sync::OnceLock<Arc<T>>,
+        open: impl FnOnce(&Self, &ReadTransaction) -> Result<T>,
+    ) -> Result<Arc<T>> {
         QUERY_VIEW.with(|active| {
             let active = active.borrow();
             let Some(view) = active
                 .as_ref()
                 .filter(|v| Arc::ptr_eq(read, &v.transaction))
             else {
-                return Ok(Arc::new(self.objects_table(read)?));
+                return Ok(Arc::new(open(self, read)?));
             };
-            if let Some(table) = view.objects.get() {
+            let slot = slot(&view.tables);
+            if let Some(table) = slot.get() {
                 return Ok(table.clone());
             }
-            let table = Arc::new(self.objects_table(read)?);
-            Ok(view.objects.get_or_init(|| table).clone())
+            let table = Arc::new(open(self, read)?);
+            Ok(slot.get_or_init(|| table).clone())
         })
+    }
+
+    fn object_reader(&self, read: &Arc<ReadTransaction>) -> Result<Arc<ObjectReader>> {
+        self.query_table(read, |t| &t.objects, Self::objects_table)
+    }
+
+    fn origin_reader(&self, read: &Arc<ReadTransaction>) -> Result<Arc<OriginIndex>> {
+        self.query_table(read, |t| &t.origins, Self::origins_table)
     }
 
     fn read_transaction(&self) -> Result<Arc<ReadTransaction>> {
@@ -2276,8 +2297,8 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let records = self.objects_table(&read)?;
-        let origins = self.origins_table(&read)?;
+        let records = self.object_reader(&read)?;
+        let origins = self.origin_reader(&read)?;
         let mut routes = Vec::new();
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
@@ -2288,9 +2309,14 @@ impl Store {
                         continue;
                     }
                     let key = format!("{}{origin}", prefix.value());
-                    let route =
-                        read_query_object(&records, source, class, &key, &mut remaining_bytes)?
-                            .context("route origin index points to a missing route")?;
+                    let route = read_query_object(
+                        records.as_ref(),
+                        source,
+                        class,
+                        &key,
+                        &mut remaining_bytes,
+                    )?
+                    .context("route origin index points to a missing route")?;
                     routes.push(route);
                     if routes.len() == limit {
                         return Ok(routes);
@@ -2654,7 +2680,7 @@ impl Store {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
-        let origins = self.origins_table(&read)?;
+        let origins = self.origin_reader(&read)?;
         // Values are already unique and ordered inside one source. A common
         // single-source query needs neither a hash set nor duplicate strings.
         if let [source] = sources {
@@ -2705,7 +2731,7 @@ impl Store {
         visit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let read = self.read_transaction()?;
-        let origins = self.origins_table(&read)?;
+        let origins = self.origin_reader(&read)?;
         visit_prefixes(&origins, class, origin, sources, &self.visibility(), visit)
     }
 
@@ -2953,8 +2979,6 @@ pub(crate) struct SetReader {
     inverse: std::cell::OnceCell<ReadTable<InverseKey, ()>>,
     origins: std::cell::OnceCell<OriginIndex>,
 }
-
-type OriginIndex = ReadMulti<IdentityKey>;
 
 impl SetReader {
     /// Extract a set's lookup fields directly from borrowed storage text. Large
@@ -6916,14 +6940,40 @@ mod tests {
             new.run(|| store.first("person", "ONE", &sources))?
                 .is_some()
         );
-        let reader = new.objects.get().unwrap().clone();
+        let reader = new.tables.objects.get().unwrap().clone();
         assert_eq!(new.run(count)?, 1);
-        assert!(Arc::ptr_eq(&reader, new.objects.get().unwrap()));
+        assert!(Arc::ptr_eq(&reader, new.tables.objects.get().unwrap()));
         assert!(
             old.run(|| store.first("person", "ONE", &sources))?
                 .is_none()
         );
         assert_eq!(old.run(count)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_origin_table_is_pinned_to_the_read_transaction() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let sources = ["TEST".to_owned()];
+        let find = || store.origin_prefixes("route", "AS64496", &sources, 8);
+        store.replace_source("TEST", [Ok(object("TEST", "route", "192.0.2.0/24AS64496"))])?;
+        let before = store.query_view()?;
+        assert_eq!(before.run(find)?, ["192.0.2.0/24"]);
+        let same = store.query_view()?;
+        assert_eq!(same.run(find)?, ["192.0.2.0/24"]);
+        assert!(Arc::ptr_eq(
+            before.tables.origins.get().unwrap(),
+            same.tables.origins.get().unwrap()
+        ));
+        store.replace_source("TEST", [Ok(object("TEST", "route", "192.0.2.0/24AS64497"))])?;
+        let after = store.query_view()?;
+        assert!(after.run(find)?.is_empty());
+        assert_eq!(before.run(find)?, ["192.0.2.0/24"]);
+        assert!(!Arc::ptr_eq(
+            before.tables.origins.get().unwrap(),
+            after.tables.origins.get().unwrap()
+        ));
         Ok(())
     }
 
