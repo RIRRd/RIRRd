@@ -11,6 +11,7 @@
 - A failed `accept` on the WHOIS port no longer stops the daemon. The listener retries, and the packaged systemd unit raises the open-file limit to 65,536.
 - `SIGHUP` and `SIGUSR1` no longer stop the daemon. Each is logged and ignored; configuration changes still need a restart. [Signals](docs/RUNBOOK.md#signals)
 - `!a`, `!g` and other commands without a required parameter return IRRd's error text. bgpq4 uses the bare `!a` reply to choose server-side set expansion.
+- The NRTMv3 server answers `-g SOURCE:3:N-LAST` with the first 1,024 operations or 4 MiB when the backlog is larger, naming the last serial served in the header. A mirror that fell behind within the retained journal can catch up in batches. Explicit ranges over the limit are still refused.
 
 ## [0.1.4](docs/releases/v0.1.4.md) · 21 December 2026
 

@@ -1057,6 +1057,8 @@ fn execute_inner(
         Query::Nrtm3Sources => nrtm3_sources(store, client),
         Query::SerialRange(requested) => source_serial_ranges(store, client, requested.as_deref()),
         Query::Nrtm3 { source, start, end } => {
+            // `N-LAST` is clamped to these caps; the header names the last
+            // serial served and the mirror resumes after it on its next poll.
             let Some((end, operations)) = store.nrtm3_journal(
                 &source,
                 start,
@@ -2391,6 +2393,93 @@ mod tests {
             frame_objects(&[object], true, None),
             "A30\naut-num: AS64496\nsource: TEST\nC\n"
         );
+    }
+
+    #[test]
+    fn nrtm3_last_is_clamped_so_a_mirror_far_behind_resumes_in_batches() -> Result<()> {
+        use crate::nrtm3::{Kind, Operation};
+
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("registry.redb"))?;
+        let object = |serial: u64, padding: usize| {
+            crate::rpsl::parse(&format!(
+                "aut-num: AS{serial}\nremarks: {}\nsource: TEST\n",
+                "x".repeat(padding)
+            ))
+            .map_err(anyhow::Error::msg)
+        };
+        store.replace_source("TEST", [object(1, 1)])?;
+        // 80 operations of about 60 KiB exceed the 4 MiB reply cap, and the
+        // 1030 small ones after them exceed the 1024-operation cap.
+        let last = 1111;
+        store.apply_nrtm3(
+            "TEST",
+            (2, last),
+            Some(1),
+            (2..=last).map(|serial| {
+                Ok(Operation {
+                    kind: Kind::Add,
+                    serial,
+                    object: object(serial, if serial < 82 { 60_000 } else { 1 })
+                        .map_err(|error| error.to_string())?,
+                })
+            }),
+        )?;
+        let client = Client {
+            access: Arc::new(Access {
+                sources: vec!["TEST".into()].into(),
+                aliases: SourceAliases::new(),
+                defaults: vec!["TEST".into()].into(),
+                nrtm3: HashMap::new(),
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let poll = |start, end| {
+            execute(
+                Query::Nrtm3 {
+                    source: "TEST".into(),
+                    start,
+                    end,
+                },
+                &store,
+                &["TEST".into()],
+                &[],
+                &client,
+            )
+        };
+        let mut next = 2;
+        let mut batches = Vec::new();
+        loop {
+            let reply = poll(next, None)?;
+            if reply.starts_with("% Warning: there are no newer updates") {
+                break;
+            }
+            // The header range is exactly what the body holds, as RIRRd's own
+            // strict client and IRRd's cursor both require.
+            let transcript =
+                crate::nrtm3::Reader::new(reply.trim_end().as_bytes(), "TEST", u64::MAX)
+                    .map_err(anyhow::Error::msg)?;
+            let (first, end) = transcript.range();
+            assert_eq!(first, next);
+            let operations = transcript
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(operations.len() as u64, end - first + 1);
+            assert!(reply.len() <= MAX_NRTM_TEXT_BYTES + 64 * 1024);
+            batches.push(operations.len());
+            next = end + 1;
+        }
+        assert_eq!(next, last + 1);
+        assert!(batches.len() > 2 && batches[0] < 80, "{batches:?}");
+        assert!(batches.contains(&MAX_NRTM_OPERATIONS), "{batches:?}");
+        assert_eq!(batches.iter().sum::<usize>() as u64, last - 1);
+        // An explicit range over a cap is still refused rather than truncated.
+        assert!(poll(2, Some(last)).is_err());
+        assert!(poll(2, Some(81)).is_err());
+        Ok(())
     }
 
     #[test]
