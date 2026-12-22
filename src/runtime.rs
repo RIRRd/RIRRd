@@ -495,6 +495,8 @@ mod tests {
         (client, String::from_utf8_lossy(&reply[..n]).into_owned())
     }
 
+    // Windows takes a whole reply over loopback at once, whatever the reader does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_trickling_reader_cannot_keep_shared_capacity() {
         use crate::storage::{QueryControl, settle_reply};

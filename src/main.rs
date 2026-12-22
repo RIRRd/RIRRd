@@ -557,6 +557,7 @@ impl ConfigFiles {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 enum Signal {
     Stop,
     Reload,
