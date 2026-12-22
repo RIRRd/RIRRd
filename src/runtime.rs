@@ -25,6 +25,8 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
+use crate::storage::{Delivery, QueryControl};
+
 #[cfg(test)]
 thread_local! {
     /// How many of the next dedicated jobs asked for on this thread do not start.
@@ -92,7 +94,7 @@ pub fn dedicated<T: Send + 'static>(
 /// besides the pause its client may take.
 const SCARCE_REPLY_SECONDS: usize = 300;
 /// Slowest reader of such a reply over HTTP, as `min_write_bytes_per_second`.
-const SCARCE_READER_RATE: usize = 64 * 1024;
+const SCARCE_READER_RATE: u32 = 64 * 1024;
 
 /// Bytes a second that deliver a reply of `len` bytes within that time.
 pub fn scarce_reply_rate(len: usize) -> u32 {
@@ -109,14 +111,14 @@ struct Gate {
     busy: AtomicBool,
     /// Handlers returned; each gives the response a fresh deadline.
     served: AtomicUsize,
-    /// When the client must have read a response that holds shared capacity,
-    /// the connection deadline not included.
-    deliver_by: Mutex<Option<Instant>>,
+    /// The last response which held shared capacity, the connection deadline
+    /// not included. Hyper starts no pipelined request before it is written.
+    delivery: Mutex<Option<Delivery>>,
 }
 
 impl Gate {
-    fn deliver_by(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
-        self.deliver_by.lock().unwrap_or_else(|e| e.into_inner())
+    fn delivery(&self) -> std::sync::MutexGuard<'_, Option<Delivery>> {
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -201,8 +203,7 @@ pub async fn in_flight(request: Request, next: Next) -> Response {
         return next.run(request).await;
     };
     let _handling = Handling(gate.clone());
-    *gate.deliver_by() = None;
-    let delivery = gate.clone();
+    let response_gate = gate.clone();
     let request = request.map(|body| {
         if body.is_end_stream() {
             gate.busy.store(true, Ordering::Relaxed);
@@ -210,16 +211,13 @@ pub async fn in_flight(request: Request, next: Next) -> Response {
         Body::new(Received { body, gate })
     });
     let response = next.run(request).await;
-    if response
-        .extensions()
-        .get::<crate::storage::QueryControl>()
-        .is_some_and(crate::storage::QueryControl::holds_capacity)
+    if let Some(control) = response.extensions().get::<QueryControl>()
+        && control.holds_capacity()
     {
         // Rendered in full, so only the client decides how long this takes.
         let len = response.body().size_hint().lower() as usize;
-        let rate = SCARCE_READER_RATE.max(scarce_reply_rate(len) as usize);
-        let time = Duration::from_secs_f64(len as f64 / rate as f64);
-        *delivery.deliver_by() = Some(Instant::now() + time);
+        let rate = SCARCE_READER_RATE.max(scarce_reply_rate(len));
+        *response_gate.delivery() = Some(control.delivery(Instant::now().into(), len, rate));
     }
     response
 }
@@ -340,19 +338,32 @@ impl AsyncRead for Connection {
 
 impl AsyncWrite for Connection {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_vectored(cx, &[io::IoSlice::new(buf)])
+    }
+    // Without this Hyper copies a whole response into its own buffer, and the
+    // response gives back shared capacity before it is delivered.
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         // A client which reads a little now and then never stalls.
         let late = self
             .gate
-            .deliver_by()
-            .is_some_and(|by| Instant::now() >= by + self.deadline);
+            .delivery()
+            .as_ref()
+            .is_some_and(|delivery| delivery.late(self.deadline));
         if late || self.expired(cx) {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
-        let written = Pin::new(&mut self.tcp).poll_write(cx, buf);
+        let written = Pin::new(&mut self.tcp).poll_write_vectored(cx, bufs);
         match written {
             Poll::Ready(Ok(n)) if n > 0 => self.armed = false,
             Poll::Pending if !self.armed => {
@@ -501,9 +512,11 @@ mod tests {
             );
             let held = if request.uri() == "/held" { LEN } else { 0 };
             control.run(|| settle_reply(held)).unwrap();
+            // Like a lookup, so that the request is read before the response.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
             let mut response = Response::new(Body::from(vec![b'x'; LEN]));
             response.extensions_mut().insert(control);
-            response
+            crate::public_http::retain_query_control(response)
         };
         let app = axum::Router::new()
             .route("/{name}", axum::routing::get(answer))
@@ -515,17 +528,26 @@ mod tests {
             )
             .await
         });
-        for (path, whole) in [("held", false), ("free", true)] {
-            let get = format!("GET /{path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+        // The third client pipelines a request, which Hyper could read before
+        // the first response is written as the request body was left unread.
+        for (path, body, whole) in [
+            ("held", "connection: close\r\n\r\n", false),
+            ("free", "connection: close\r\n\r\n", true),
+            (
+                "held",
+                "content-length: 4\r\n\r\nbodyGET /free HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+                false,
+            ),
+        ] {
+            let get = format!("GET /{path} HTTP/1.1\r\nhost: x\r\n{body}");
             let started = Instant::now();
             let (mut client, _) = request(address, get.as_bytes()).await;
             let gate = gates()[&client.local_addr().unwrap()].clone();
-            let by = *gate.deliver_by();
             // 256 seconds at the slowest rate; pretend that they have passed.
-            assert_eq!(by.is_some(), !whole);
-            if let Some(by) = by {
-                assert!((250..260).contains(&(by - started).as_secs()));
-                *gate.deliver_by() = Some(started - Duration::from_secs(1));
+            assert_eq!(gate.delivery().is_some(), !whole);
+            if let Some(delivery) = gate.delivery().as_mut() {
+                assert!((250..260).contains(&(delivery.by - started.into_std()).as_secs()));
+                delivery.by = started.into_std() - Duration::from_secs(1);
             }
             // Never pauses for as long as the connection deadline.
             let (mut chunk, mut total) = (vec![0; 512 * 1024], 0);

@@ -117,15 +117,15 @@ pub(crate) struct Names {
     /// Never held while pages are compared or decoded, so searches with a warm
     /// cache do not queue for each other.
     cache: Mutex<Cache>,
-    /// Held by the one search that adds summaries.
+    /// Held while a search adds the summary of one page.
     build: Mutex<()>,
 }
 
-/// One search over a store's summaries.
-struct Search<'a> {
+/// One search over a store's summaries. A query over several sources is one
+/// search, so that its own pages do not displace each other.
+pub(crate) struct Search<'a> {
     names: &'a Names,
     number: u64,
-    building: Option<MutexGuard<'a, ()>>,
 }
 
 impl Names {
@@ -144,7 +144,6 @@ impl Names {
         Search {
             names: self,
             number: cache.search,
-            building: None,
         }
     }
 
@@ -173,7 +172,7 @@ impl Search<'_> {
 
     /// The current summary of a page, built by `make` unless it is known.
     fn segment(
-        &mut self,
+        &self,
         key: &[u8],
         data: &[u8],
         make: impl FnOnce() -> Result<Segment>,
@@ -181,12 +180,10 @@ impl Search<'_> {
         if let Some(segment) = self.reuse(key, data) {
             return Ok(segment);
         }
-        if self.building.is_none() {
-            // Kept for the rest of this search, so a cold cache is filled once.
-            self.building = Some(self.names.build()?);
-            if let Some(segment) = self.reuse(key, data) {
-                return Ok(segment);
-            }
+        // Until the page is kept, so that it is built once.
+        let _building = self.names.build()?;
+        if let Some(segment) = self.reuse(key, data) {
+            return Ok(segment);
         }
         let segment = make()?.finish();
         self.names
@@ -266,10 +263,15 @@ fn walk(table: &ReadTable<InverseKey, ()>, source: &str, most: &mut usize) -> Re
 }
 
 impl Store {
+    pub(crate) fn name_search(&self) -> Search<'_> {
+        self.names.search()
+    }
+
     /// Current summaries of the contact names of `sources`, in source order.
     fn name_segments(
         &self,
         read: &ReadTransaction,
+        search: &Search<'_>,
         sources: &[String],
     ) -> Result<Vec<(usize, Arc<Segment>)>> {
         let table = self.inverse_table(read)?;
@@ -281,7 +283,6 @@ impl Store {
             }
             return Ok(segments);
         }
-        let mut search = self.names.search();
         for (number, source) in sources.iter().enumerate() {
             let ReadTable::Leaf(leaves) = &table else {
                 // An immutable image never changes, so its source is the key.
@@ -333,6 +334,7 @@ impl Store {
     pub(crate) fn search_contact_names(
         &self,
         read: &ReadTransaction,
+        search: &Search<'_>,
         sources: &[String],
         needle: &str,
         visit: &mut dyn FnMut(&str, &'static str, &str) -> Result<bool>,
@@ -340,7 +342,7 @@ impl Store {
         if needle.is_empty() || needle.contains('\n') {
             return Ok(());
         }
-        for (number, segment) in self.name_segments(read, sources)? {
+        for (number, segment) in self.name_segments(read, search, sources)? {
             let source = sources[number].as_str();
             if segment.search(needle, &mut |class, key| visit(source, class, key))? {
                 break;
@@ -365,7 +367,8 @@ impl Store {
         let mut seen = HashSet::new();
         let mut matches = Vec::new();
         let mut over = false;
-        self.search_contact_names(&read, sources, value, &mut |source, class, key| {
+        let search = self.name_search();
+        self.search_contact_names(&read, &search, sources, value, &mut |source, class, key| {
             if key == value
                 || !(classes.is_empty() || classes.iter().any(|c| c == class))
                 || !visibility.object_at(source, class, key)?
@@ -416,10 +419,17 @@ mod tests {
     fn found(store: &Store, needle: &str) -> Result<Vec<String>> {
         let mut keys = Vec::new();
         let read = store.read_transaction()?;
-        store.search_contact_names(&read, &["TEST".into()], needle, &mut |_, class, key| {
-            keys.push(format!("{class} {key}"));
-            Ok(false)
-        })?;
+        let search = store.name_search();
+        store.search_contact_names(
+            &read,
+            &search,
+            &["TEST".into()],
+            needle,
+            &mut |_, class, key| {
+                keys.push(format!("{class} {key}"));
+                Ok(false)
+            },
+        )?;
         Ok(keys)
     }
 
@@ -506,6 +516,47 @@ mod tests {
         assert_eq!(ask(60_000)?, ["person P299-TEST"]);
         let _building = store.names.build()?;
         assert_eq!(ask(60_000)?, ["person P299-TEST"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_builds_one_page_at_a_time() -> Result<()> {
+        let names = Names::default();
+        let search = names.search();
+        search.segment(b"a", b"data", || Ok(Segment::default()))?;
+        // The search goes on, and others may add their pages meanwhile.
+        assert!(names.build.try_lock().is_ok());
+        // Neither does a second source displace the pages of the first.
+        let half = || {
+            let names = "x".repeat(CACHE_BYTES / 2);
+            Ok(Segment {
+                names,
+                ..Default::default()
+            })
+        };
+        search.segment(b"b", b"data", half)?;
+        assert!(search.segment(b"c", b"data", half).is_err());
+        assert!(names.cache().find(b"b", 1).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_graphql_query_over_several_sources_is_one_search() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open_compact(&directory.path().join("names.redb"))?;
+        let sources = ["TEST", "OTHER"].map(String::from);
+        for source in &sources {
+            let text = format!("person: Jo Doe\nnic-hdl: P1-TEST\nsource: {source}\n");
+            store.replace_source(source, [Ok(crate::rpsl::parse(&text).unwrap())])?;
+        }
+        let options = graphql::Filters {
+            text: Some(graphql::TextSearch::Name("DOE".into())),
+            ..Default::default()
+        };
+        let before = store.names.cache().search;
+        let found = store.graphql_objects(None, &sources, &[], &[], &options, 10)?;
+        assert_eq!(found.len(), 2);
+        assert_eq!(store.names.cache().search, before + 1);
         Ok(())
     }
 

@@ -185,9 +185,9 @@ pub(crate) static REJECTED_GLOBAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static REJECTED_PER_IP: AtomicU64 = AtomicU64::new(0);
 pub(crate) static REJECTED_ACCESS: AtomicU64 = AtomicU64::new(0);
 
-// One IPv6 /64 is one client, as for the HTTP limiter. Only the limit uses
+// One IPv6 /64 is one client, as for the HTTP limiter. Only limits use
 // this key; NRTMv3 access lists are matched against the peer's own address.
-fn limit_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn limit_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
         ip => ip,
@@ -294,6 +294,15 @@ impl Query {
             }
             Self::Route { irrd, .. } | Self::Inverse { irrd, .. } => *irrd,
             _ => true,
+        }
+    }
+
+    /// Replies with whole objects, or their key fields.
+    fn returns_objects(&self) -> bool {
+        match self {
+            Self::Route { origins_only, .. } => !origins_only,
+            Self::Text { .. } | Self::Object { .. } | Self::Inverse { .. } => true,
+            _ => false,
         }
     }
 }
@@ -908,25 +917,33 @@ async fn handle(
                 }
             }
         };
-        let scarce = response_control
-            .as_ref()
-            .is_some_and(crate::storage::QueryControl::holds_capacity);
-        if !write_response(
-            &mut write,
-            response.as_bytes(),
-            deadline,
-            if scarce {
-                min_rate.max(crate::runtime::scarce_reply_rate(response.len()))
-            } else {
-                min_rate
-            },
-            session_end,
-            &mut stopped,
-        )
-        .await
-            || !persistent
-            || line.len() as u64 > MAX_QUERY_BYTES
+        let mut rate = min_rate;
+        let mut delivery = None;
+        if let Some(control) = &response_control
+            && control.holds_capacity()
         {
+            rate = rate.max(crate::runtime::scarce_reply_rate(response.len()));
+            delivery = Some(control.delivery(Instant::now().into(), response.len(), rate));
+        }
+        let missed = async {
+            match &delivery {
+                Some(delivery) => delivery.missed(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        let complete = tokio::select! {
+            biased;
+            complete = write_response(
+                &mut write,
+                response.as_bytes(),
+                deadline,
+                rate,
+                session_end,
+                &mut stopped,
+            ) => complete,
+            () = missed => false,
+        };
+        if !complete || !persistent || line.len() as u64 > MAX_QUERY_BYTES {
             return;
         }
         drop(response_control);
@@ -1326,6 +1343,9 @@ fn execute_resolved(
     let irrd = query.uses_irrd_framing();
     // Mirrors are admitted by an access list, and their batches are small.
     let mirror = matches!(&query, Query::Nrtm3 { .. });
+    if query.returns_objects() {
+        crate::storage::reply_with_objects();
+    }
     let result = execute_inner(query, store, sources, excluded, client).and_then(|response| {
         crate::storage::settle_reply(if mirror { 0 } else { response.len() })?;
         Ok(response)
@@ -3109,6 +3129,63 @@ mod tests {
             }),
         )?;
         Ok(Arc::new(store))
+    }
+
+    #[tokio::test]
+    async fn only_replies_with_objects_count_against_their_share() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open_compact(
+            &directory.path().join("registry.redb"),
+        )?);
+        let members: Vec<_> = (0..30_000).map(|n| format!("AS{}", 100_000 + n)).collect();
+        let set = format!(
+            "as-set: AS-LONG\nmembers: {}\nsource: TEST\n",
+            members.join(",")
+        );
+        store.replace_source(
+            "TEST",
+            [crate::rpsl::parse_snapshot(&set).map_err(anyhow::Error::msg)],
+        )?;
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let client = Client {
+            access: Arc::new(Access {
+                sources: sources.clone(),
+                aliases: Default::default(),
+                defaults: sources.clone(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+        };
+        let slots = Arc::new(Semaphore::new(1));
+        for (line, objects) in [
+            ("!iAS-LONG", false),
+            ("AS-LONG", true),
+            ("!mas-set,AS-LONG", true),
+        ] {
+            let query = parse_query(format!("{line}\n").as_bytes()).unwrap();
+            let permit = admit(&slots, &mut HashMap::new(), client.peer, None, 1).unwrap();
+            let time = Duration::from_secs(60);
+            let (reply, _permit, _control) = lookup(
+                query,
+                store.clone(),
+                sources.clone(),
+                Arc::from([]),
+                client.clone(),
+                time,
+                permit,
+            )
+            .await
+            .unwrap();
+            let held = if objects { reply.len() } else { 0 };
+            assert!(reply.len() > 256 * 1024, "{line}: {}", reply.len());
+            assert_eq!(store.replies.used(), reply.len(), "{line}");
+            assert_eq!(store.replies.objects(), held, "{line}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

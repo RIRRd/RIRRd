@@ -121,9 +121,15 @@ that for a moment to put the objects in order, and keeps the size of the reply u
 read the reply. Replies up to 256 KiB need no reservation. Several replies to one
 address (or IPv6 /64) may hold a quarter of the pool, a single one may hold more,
 and loopback clients share only the pool. HTTP WHOIS clients count as one address.
+Replies with whole objects together hold at most three quarters of the pool, unless
+there is only one. The rest stays free for set and origin replies (`!a`, `!i`, `!g`).
+A large reply must be read within five minutes plus `io_timeout_seconds`. While other
+replies hold more than a quarter of the pool, one above an eighth of it must be read
+at 1 MiB per second on average, or its connection is closed.
 At most four lookups that pass 4,096 objects collect at the same time, or a quarter
 of `max_blocking_threads` if that is less, so small queries find a free worker.
-While all of these are taken, a lookup already gives up after 1,024 objects.
+While four broad lookups run at once, every other lookup stops at its 1,025th object
+and answers that capacity is busy. Set and origin expansions are not counted here.
 A lookup that does not fit answers `Large query capacity busy; retry later` at once
 (HTTP status 503); one that could never fit answers `Too many results`. NRTMv3
 replies to admitted mirrors are exempt.

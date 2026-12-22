@@ -311,6 +311,7 @@ impl Filters {
             read,
             classes,
             work,
+            names: store.name_search(),
         };
         for source in sources {
             let done = if !self.ip.is_empty() {
@@ -358,6 +359,7 @@ struct Index<'a> {
     read: &'a ReadTransaction,
     classes: &'a [String],
     work: &'a std::cell::Cell<usize>,
+    names: names::Search<'a>,
 }
 
 impl Index<'_> {
@@ -475,6 +477,7 @@ impl Index<'_> {
         let sources = [source.to_owned()];
         self.store.search_contact_names(
             self.read,
+            &self.names,
             &sources,
             value,
             &mut |source, class, key| {

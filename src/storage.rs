@@ -113,7 +113,7 @@ pub(crate) use queries::{InverseFilter, QueryScanLimit};
 
 #[path = "storage_replies.rs"]
 mod replies;
-pub(crate) use replies::{Replies, charge_reply, settle_reply};
+pub(crate) use replies::{Replies, charge_reply, reply_with_objects, settle_reply};
 
 #[path = "storage_index_text.rs"]
 mod index_text;
@@ -314,6 +314,19 @@ impl QueryControl {
             || self.state.heavy.lock().expect("query lease").is_some()
     }
 
+    /// Time its client to read this reply of `len` bytes from `start` on,
+    /// with at least `rate` bytes a second.
+    pub(crate) fn delivery(&self, start: Instant, len: usize, rate: u32) -> Delivery {
+        let meter = self.state.meter.as_ref();
+        let hurried =
+            meter.and_then(|meter| meter.lock().unwrap_or_else(|e| e.into_inner()).hurried());
+        Delivery {
+            reply: Arc::downgrade(&self.state),
+            by: start + Duration::from_secs_f64(len as f64 / f64::from(rate)),
+            hurried: hurried.map(|time| start + time),
+        }
+    }
+
     pub(crate) fn cancel_on_drop(&self) -> CancelQuery {
         CancelQuery(self.clone())
     }
@@ -328,6 +341,37 @@ impl QueryControl {
         let _restore = Restore(QUERY_CONTROL.with(|active| active.replace(Some(self.clone()))));
         check_query_deadline()?;
         work()
+    }
+}
+
+/// When the client of a reply must have read it.
+pub(crate) struct Delivery {
+    /// Gone once the reply is delivered.
+    reply: std::sync::Weak<QueryState>,
+    pub(crate) by: Instant,
+    /// Applies instead while the reply keeps too much from others.
+    hurried: Option<Instant>,
+}
+
+impl Delivery {
+    pub(crate) fn late(&self, grace: Duration) -> bool {
+        let now = Instant::now();
+        let Some(reply) = self.reply.upgrade() else {
+            return false;
+        };
+        now >= self.by + grace
+            || self.hurried.is_some_and(|by| now >= by + grace)
+                && reply
+                    .meter
+                    .as_ref()
+                    .is_some_and(|meter| meter.lock().unwrap_or_else(|e| e.into_inner()).short())
+    }
+
+    /// Return when the client is late.
+    pub(crate) async fn missed(&self, grace: Duration) {
+        while !self.late(grace) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 }
 
