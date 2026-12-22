@@ -42,6 +42,7 @@ authoritative_sources = ["TEST"]
 listen = "127.0.0.1:0"
 http_listen = "127.0.0.1:0"
 http_authoritative_updates = true
+status_access_list = ["127.0.0.1"]
 max_connections = 8
 io_timeout_seconds = 10
 max_snapshot_bytes = 268435456
@@ -243,6 +244,13 @@ impl Server {
         ]
     }
 
+    fn status_page(&self) -> String {
+        exchange(
+            self.http.unwrap(),
+            b"GET /v1/status/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+    }
+
     fn signal(&self, name: &str) {
         let status = Command::new("kill")
             .args([format!("-{name}"), self.child.id().to_string()])
@@ -270,7 +278,7 @@ fn exchange(address: SocketAddr, request: &[u8]) -> String {
     let mut socket = TcpStream::connect(address).unwrap();
     socket.set_read_timeout(Some(DEADLINE)).unwrap();
     socket.write_all(request).unwrap();
-    if !request.starts_with(b"POST") {
+    if request.starts_with(b"!") {
         socket.shutdown(std::net::Shutdown::Write).unwrap();
     }
     let mut response = String::new();
@@ -293,11 +301,17 @@ fn both_variants_follow_the_interval_and_the_serial_survives_restart() {
     let registry = Registry::new(settings, 0);
     let mut server = registry.start();
     let first = server.log("RPSL export published");
+    server.log("RPSL export published");
+    let page = server.status_page();
+    let line = page.lines().find(|line| line.starts_with("TEST ")).unwrap();
+    let serial = first["serial"].as_u64().unwrap();
+    assert!(line.ends_with(&format!("  {serial}")), "{page}");
+    assert!(page.contains(&format!("Last export at serial number: {serial}\n")));
+    assert!(page.contains("Last export at serial number: None\n"));
     assert_eq!(
         (&first["source"], &first["objects"]),
         (&json!("TEST"), &json!(1))
     );
-    server.log("RPSL export published");
     let serial = registry.serial("public");
     assert!(serial > 40);
     assert_eq!(first["serial"], serial);
@@ -406,6 +420,26 @@ fn writes_and_interruptions_during_a_long_export_keep_data_and_serial_paired() {
     assert_eq!(registry.serial("public"), serial + 1);
     assert!(registry.data("public").contains("nic-hdl: ONE-TEST\n"));
     server.stop();
+}
+
+#[test]
+fn an_export_which_would_use_the_reserve_is_refused_while_serving() {
+    let settings = "[exports.TEST]\ndestination = \"ROOT/public\"\ninterval_seconds = 1\nmin_free_bytes = 1125899906842624\n";
+    let registry = Registry::new(settings, 0);
+    let mut server = registry.start();
+    for _ in 0..2 {
+        let failure = server.log("RPSL export failed; retrying at the next interval");
+        assert!(
+            failure["error"]
+                .as_str()
+                .unwrap()
+                .contains("min_free_bytes")
+        );
+    }
+    assert!(server.whois("!mmntner,TEST-MNT\n").contains("TEST-MNT"));
+    assert_eq!(server.reported(), None);
+    server.stop();
+    assert!(registry.files("public").is_empty());
 }
 
 #[test]

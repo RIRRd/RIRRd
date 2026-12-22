@@ -38,6 +38,7 @@ struct Filter {
     // Always visible, even without a validator view.
     excluded: Arc<HashSet<String>>,
     checks: AtomicUsize,
+    limit: usize,
 }
 
 impl Visibility {
@@ -47,6 +48,20 @@ impl Visibility {
                 snapshot,
                 excluded,
                 checks: AtomicUsize::new(0),
+                limit: MAX_ROUTE_CHECKS,
+            })),
+            None,
+        )
+    }
+
+    /// As `filtered`, for a scan of one whole source outside any query.
+    pub fn complete(snapshot: Option<Arc<Snapshot>>, excluded: Arc<HashSet<String>>) -> Self {
+        Self(
+            Some(Arc::new(Filter {
+                snapshot,
+                excluded,
+                checks: AtomicUsize::new(0),
+                limit: usize::MAX,
             })),
             None,
         )
@@ -130,7 +145,7 @@ impl Filter {
         // Charge even rejected candidates before deduplication or the output
         // limit. A suppressed run cannot turn a small lookup into a full scan.
         ensure!(
-            self.checks.fetch_add(1, Ordering::Relaxed) < MAX_ROUTE_CHECKS,
+            self.checks.fetch_add(1, Ordering::Relaxed) < self.limit,
             QueryScanLimit
         );
         match validator.status(prefix, origin.parse()?) {

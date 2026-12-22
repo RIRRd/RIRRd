@@ -226,7 +226,9 @@ fn report(page: &Page) -> Result<String> {
                 routes,
                 aut_nums,
                 known(newest(status)),
-                String::new(),
+                status
+                    .last_export
+                    .map_or_else(String::new, |serial| serial.to_string()),
             ],
         );
     }
@@ -279,7 +281,7 @@ fn detail(
          Newest serial seen: {}\n    \
          Oldest local journal serial number: {}\n    \
          Newest local journal serial number: {}\n    \
-         Last export at serial number: None\n    \
+         Last export at serial number: {}\n    \
          Newest serial number mirrored: {}\n    \
          NRTMv4 client: current session: {}\n    \
          NRTMv4 client: current version: {}\n    \
@@ -294,6 +296,7 @@ fn detail(
         known(newest(status)),
         known(status.journal.map(|(oldest, _)| oldest)),
         known(status.journal.map(|(_, newest)| newest)),
+        known(status.last_export),
         known(status.serial),
         known(status.nrtm4.as_ref().map(|(session, _)| session)),
         known(status.nrtm4.as_ref().map(|(_, version)| version)),

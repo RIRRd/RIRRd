@@ -193,6 +193,12 @@ pub(crate) struct QueryView {
     lifetime: Arc<()>,
 }
 
+pub(crate) struct VisibleExport {
+    pub(crate) objects: u64,
+    pub(crate) hidden: u64,
+    pub(crate) serial: Option<u64>,
+}
+
 thread_local! {
     static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
 }
@@ -3014,9 +3020,7 @@ impl Store {
         Ok((count, serial))
     }
 
-    /// Stream one source from one read snapshot with the publication serial of
-    /// that snapshot. An empty source writes nothing and reports zero objects.
-    pub(crate) fn export_snapshot(
+    fn export_snapshot(
         &self,
         source: &str,
         public: bool,
@@ -3025,8 +3029,68 @@ impl Store {
         let source = canonical_source(source)?;
         let read = self.read_transaction()?;
         let serial = publication_serial(&read, &source)?;
-        let count = write_source_records(self, &read, &source, output, public)?;
+        let count = write_source_records(self, &read, &source, output, public, |_, _| Ok(true))?;
         Ok((count, serial))
+    }
+
+    /// False while origin validation filters this source and no unexpired
+    /// validator view is loaded: the visible set is then unknown.
+    pub(crate) fn export_ready(&self, source: &str) -> bool {
+        !self.rpki_rov_filter
+            || self.rpki_excluded.contains(source)
+            || self.current_rpki().is_some()
+    }
+
+    /// Pin the registry, validator view and suppression policy for a scheduled
+    /// export. The scan has no query budget: it visits every object once.
+    pub(crate) fn export_view(&self, source: &str) -> Result<QueryView> {
+        let mut view = self.query_view()?;
+        if self.rpki_rov_filter {
+            ensure!(
+                view.rpki.is_some() || self.rpki_excluded.contains(source),
+                crate::rov_filter::Unavailable
+            );
+            view.visibility = crate::rov_filter::Visibility::complete(
+                view.rpki.clone(),
+                self.rpki_excluded.clone(),
+            );
+        }
+        if let Some(policy) = &self.query_policy {
+            let pinned =
+                policy::Pinned::new(policy.clone(), view.transaction.clone(), false, false);
+            view.visibility.1 = Some(Arc::new(pinned.unbounded()));
+        }
+        Ok(view)
+    }
+
+    /// Stream the objects of one source which public queries can see, with
+    /// the serial of the same snapshot. `check` runs before every object.
+    pub(crate) fn export_visible(
+        &self,
+        view: &QueryView,
+        source: &str,
+        public: bool,
+        output: impl Write,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<VisibleExport> {
+        let source = canonical_source(source)?;
+        view.run(|| {
+            let read = self.read_transaction()?;
+            let serial = publication_serial(&read, &source)?;
+            let mut hidden = 0;
+            let visible = |class: &str, key: &str| {
+                check()?;
+                let visible = view.visibility.object_at(&source, class, key)?;
+                hidden += u64::from(!visible);
+                Ok(visible)
+            };
+            let objects = write_source_records(self, &read, &source, output, public, visible)?;
+            Ok(VisibleExport {
+                objects,
+                hidden,
+                serial,
+            })
+        })
     }
 
     /// Check index coverage and retained journal metadata.
@@ -3449,12 +3513,17 @@ fn write_source_records(
     source: &str,
     mut output: impl Write,
     public: bool,
+    mut visible: impl FnMut(&str, &str) -> Result<bool>,
 ) -> Result<u64> {
     let next_source = format!("{source}\0");
     let records = store.objects_table(read)?;
     let mut count = 0;
     for entry in records.range((source, "", "")..(next_source.as_str(), "", ""))? {
-        let (_, text) = entry?;
+        let (identity, text) = entry?;
+        let (_, class, key) = identity.value();
+        if !visible(class, key)? {
+            continue;
+        }
         let raw = text.value();
         let text = if public {
             crate::rpsl::public_text(raw)

@@ -105,6 +105,11 @@ impl Pinned {
             include_suppressed,
         }
     }
+    /// For a scan of one whole source outside any query.
+    pub(super) fn unbounded(mut self) -> Self {
+        self.remaining = AtomicUsize::new(usize::MAX);
+        self
+    }
     fn charge(&self) -> Result<()> {
         check_query_deadline()?;
         self.remaining
