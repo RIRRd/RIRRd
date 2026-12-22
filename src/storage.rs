@@ -41,6 +41,9 @@ pub(crate) mod suspension;
 #[path = "storage_compact.rs"]
 pub(crate) mod compact;
 use compact::tables::{ObjectLookup, ReadMulti, ReadTable};
+#[cfg(test)]
+#[path = "storage_exact_tests.rs"]
+mod exact_tests;
 #[path = "storage_leaf.rs"]
 mod leaf;
 #[path = "storage_maintenance.rs"]
@@ -2062,6 +2065,9 @@ impl Store {
     }
 
     /// Read one retained contiguous interval and its ending serial from a single snapshot.
+    /// An open-ended request (`end` of `None`) is clamped to the caps and reports
+    /// the last serial actually read, so a mirror far behind resumes in batches.
+    /// An explicit range over a cap is an error.
     /// Returned operation text is raw and can contain sensitive attributes.
     pub fn nrtm3_journal(
         &self,
@@ -2079,7 +2085,8 @@ impl Store {
         if end.is_none() && committed.checked_add(1) == Some(start) {
             return Ok(None);
         }
-        let end = end.unwrap_or(committed);
+        let open_ended = end.is_none();
+        let mut end = end.unwrap_or(committed);
         ensure!(
             start <= end && end <= committed,
             "NRTMv3 journal range unavailable"
@@ -2088,8 +2095,14 @@ impl Store {
             start > committed.saturating_sub(NRTM3_RETAINED_OPERATIONS),
             "NRTMv3 journal range unavailable"
         );
-        let count = usize::try_from(end - start + 1)?;
-        ensure!(count <= max_entries, "NRTMv3 journal entry limit exceeded");
+        if open_ended {
+            // Always serve at least one operation so the requester advances.
+            end = end.min(start.saturating_add(max_entries.max(1) as u64 - 1));
+        }
+        ensure!(
+            end - start < max_entries.max(1) as u64 && (open_ended || max_entries > 0),
+            "NRTMv3 journal entry limit exceeded"
+        );
         let journal = read
             .open_table(JOURNAL)
             .context("NRTMv3 journal unavailable")?;
@@ -2103,9 +2116,15 @@ impl Store {
                 "NRTMv3 journal range unavailable"
             );
             let (is_add, class, key, text) = value.value();
-            remaining_bytes = remaining_bytes
-                .checked_sub(text.len())
-                .context("NRTMv3 journal byte limit exceeded")?;
+            remaining_bytes = match remaining_bytes.checked_sub(text.len()) {
+                Some(remaining) => remaining,
+                None if open_ended && !operations.is_empty() => {
+                    end = serial - 1;
+                    break;
+                }
+                None if open_ended => 0,
+                None => anyhow::bail!("NRTMv3 journal byte limit exceeded"),
+            };
             operations.push(Operation {
                 kind: if is_add { Kind::Add } else { Kind::Delete },
                 serial,
@@ -2118,7 +2137,7 @@ impl Store {
             });
         }
         ensure!(
-            operations.len() == count,
+            operations.len() as u64 == end - start + 1,
             "NRTMv3 journal range unavailable"
         );
         Ok(Some((end, operations)))
@@ -2196,11 +2215,12 @@ impl Store {
         // A single requested class supplies the entire primary key. Preserve
         // key/source order, duplicate handling and the aggregate byte limit.
         if let [class] = classes {
+            let points = leaf::sparse::Objects(&records, sources.len() > 1);
             for key in keys {
                 for source in sources {
                     check_query_deadline()?;
                     if let Some(object) = read_visible_object(
-                        records.as_ref(),
+                        &points,
                         source,
                         class,
                         &key,
@@ -2330,6 +2350,44 @@ impl Store {
         Ok(routes)
     }
 
+    /// Resolve only small, positive first-source hits for a new TCP request.
+    /// Keep routes on the worker so validation annotations use a pinned view.
+    /// A miss cannot establish the precedence of any later source.
+    pub(crate) fn try_cached_first(
+        &self,
+        class: &str,
+        key: &str,
+        sources: &[String],
+    ) -> Option<Object> {
+        let source = sources.first()?;
+        if self.rpki_rov_filter
+            || self.query_policy.is_some()
+            || matches!(class, "route" | "route6")
+            || source.len() + class.len() + key.len() > 256
+        {
+            return None;
+        }
+        // Borrow the shared snapshot only long enough to pin the page.
+        // publish_write invalidates this slot under the matching write lock.
+        let guard = {
+            let slot = self.shared_read.try_read().ok()?;
+            let ReadTable::Leaf(table) = slot.get()?.tables.objects.get()?.as_ref() else {
+                return None;
+            };
+            table.cached_text((source, class, key))?
+        };
+        let mut budget = MAX_QUERY_OBJECT_BYTES;
+        materialize_query_object(
+            source,
+            class,
+            key,
+            guard.value(),
+            &mut budget,
+            ExactFields::Complete,
+        )
+        .ok()
+    }
+
     /// Find the first object of the specified class and canonical key in source order.
     pub fn first(&self, class: &str, key: &str, sources: &[String]) -> Result<Option<Object>> {
         let visibility = self.visibility();
@@ -2338,10 +2396,11 @@ impl Store {
         }
         let read = self.read_transaction()?;
         let records = self.object_reader(&read)?;
+        let points = leaf::sparse::Objects(&records, sources.len() > 1);
         let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
         for source in sources {
             if let Some(object) = read_visible_object(
-                records.as_ref(),
+                &points,
                 source,
                 class,
                 key,
@@ -2705,19 +2764,20 @@ impl Store {
         let mut remaining_scans = 2_000_000usize;
         for source in sources {
             // A source's first visible entry may come after many invalid registrations.
-            for prefix in origins.get((source.as_str(), class, origin))? {
-                check_query_deadline()?;
-                remaining_scans = remaining_scans.checked_sub(1).ok_or(QueryScanLimit)?;
-                let prefix = prefix?;
-                if visibility.route_at(source, class, prefix.value(), origin)?
-                    && !seen.contains(prefix.value())
-                    && seen.insert(prefix.value().to_owned())
-                {
-                    prefixes.push(prefix.value().to_ascii_lowercase());
-                    if prefixes.len() == limit {
-                        return Ok(prefixes);
+            let full =
+                leaf::sparse::visit_origin(&origins, (source.as_str(), class, origin), |prefix| {
+                    check_query_deadline()?;
+                    remaining_scans = remaining_scans.checked_sub(1).ok_or(QueryScanLimit)?;
+                    if visibility.route_at(source, class, prefix, origin)?
+                        && !seen.contains(prefix)
+                        && seen.insert(prefix.to_owned())
+                    {
+                        prefixes.push(prefix.to_ascii_lowercase());
                     }
-                }
+                    Ok(prefixes.len() == limit)
+                })?;
+            if full {
+                return Ok(prefixes);
             }
         }
         Ok(prefixes)
@@ -6220,16 +6280,27 @@ mod tests {
         assert!(store.nrtm3_journal("TEST", 2, Some(4), 2, bytes).is_err());
         assert!(store.nrtm3_journal("TEST", 5, None, 2, bytes).is_err());
         assert!(store.nrtm3_journal("TEST", 1, None, 3, bytes).is_err());
+        // LAST is clamped to either cap and reports the serial actually read;
+        // the next request resumes after it. One operation is always served.
+        for (entries, bytes) in [(1, bytes), (2, bytes - 1), (0, 0)] {
+            let (end, operations) = store
+                .nrtm3_journal("TEST", 2, None, entries, bytes)?
+                .unwrap();
+            assert_eq!((end, &operations[..]), (2, &expected[..1]));
+        }
+        let (end, operations) = store.nrtm3_journal("TEST", 3, None, 1, 0)?.unwrap();
+        assert_eq!((end, &operations[..]), (3, &expected[1..]));
+        // An explicit range over a cap stays an error.
         assert!(
             store
-                .nrtm3_journal("TEST", 2, None, 1, bytes)
+                .nrtm3_journal("TEST", 2, Some(3), 1, bytes)
                 .unwrap_err()
                 .to_string()
                 .contains("entry limit")
         );
         assert!(
             store
-                .nrtm3_journal("TEST", 2, None, 2, bytes - 1)
+                .nrtm3_journal("TEST", 2, Some(3), 2, bytes - 1)
                 .unwrap_err()
                 .to_string()
                 .contains("byte limit")

@@ -23,7 +23,7 @@ With `http_listen` configured, open `/ui/` on that loopback listener. The bundle
 read-only dashboard queries the same local WHOIS/GraphQL APIs, shows source and
 replication status, and displays optional `[node]` name/location/sponsor labels.
 No Node process or external page assets are required. Missing freshness remains
-unreported. Check each source's actual age. 0.1.4 provides a
+unreported. Check each source's actual age. 0.1.5 provides a
 [private authority and account UI](operations/AUTHORITY.md) on a
 separate opt-in listener. The public community service hosts a read-only registry at irrd.tools.
 Its node directory and submission service are deployed separately from the daemon.
@@ -64,9 +64,9 @@ python3 tools/testing/run.py --profile web --out /tmp/rirrd-web
 
 ## Install on Linux
 
-[0.1.4 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.4) support Linux x86-64
+[0.1.5 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.5) support Linux x86-64
 and ARM64. See [installation and configuration](operations/GETTING_STARTED.md).
-For 0.1.4, [authenticate the installer](releases/v0.1.4.md#download-and-verify)
+For 0.1.5, [authenticate the installer](releases/v0.1.5.md#download-and-verify)
 before running it. It verifies provenance for the package and checksum manifest
 against the release workflow and tag, then checks the package SHA-256 digest.
 Use `--download-only` for inspection. Service startup is always explicit.
@@ -157,6 +157,15 @@ source list in the desired priority order rather than selecting that source alon
 | `io_timeout_seconds` | Deadline per read, lookup or write, 1–300 seconds. |
 | `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. Public object lookups have a separate 2 MiB materialization budget. |
 
+### Signals
+
+`SIGTERM` and `SIGINT` shut the daemon down. `SIGHUP` and `SIGUSR1` are handled
+before the database opens: each writes one `Signal ignored` warning to the log
+and changes nothing. Reload is not supported in this release, so restart the
+daemon to apply configuration changes. Logs go to standard error, so there is no
+log file to reopen. Closing the terminal of a daemon started in the foreground
+no longer stops it; use `SIGTERM` or `SIGINT`.
+
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 
 To export one source, use a private directory and a new filename:
@@ -192,7 +201,7 @@ With `http_listen` enabled, send a URL-encoded WHOIS command in the `q` paramete
 ## GraphQL
 
 Set `http_listen = "127.0.0.1:8080"` in TOML and send JSON by POST to
-`/graphql/` with a `query` field. 0.1.4 supports the
+`/graphql/` with a `query` field. 0.1.5 supports the
 [IRRd 4.5.6 query schema](compatibility/GRAPHQL_456.md), including
 all 19 RPSL classes, resource and status filters, contact traversal and
 bounded pages. `asnPrefixes` and `asSetPrefixes` return routing prefixes.
@@ -249,7 +258,7 @@ The registry retains up to 4,096 recently applied operations per source. To serv
 EXAMPLE = ["127.0.0.1", "::1"]
 ```
 
-Peers can request `-g EXAMPLE:3:42-LAST` or give an explicit end serial. Responses allow at most 1,024 operations and 4 MiB of raw object text per request. Use an explicit range when catching up in chunks. The server checks the source-specific peer list independently of the connection's WHOIS source selection. Journal text uses the same credential redaction as public WHOIS. Snapshot replacement and source purge clear retained journal history.
+Peers can request `-g EXAMPLE:3:42-LAST` or give an explicit end serial. Responses allow at most 1,024 operations and 4 MiB of raw object text per request. A `LAST` request with a larger backlog is answered with the first operations that fit, and the `%START` header names the last serial served; the mirror resumes after it on its next poll. An explicit range over either limit is refused. The server checks the source-specific peer list independently of the connection's WHOIS source selection. Journal text uses the same credential redaction as public WHOIS. Snapshot replacement and source purge clear retained journal history.
 
 Authoritative submissions add local operations in the same transaction as the registry change. `source status` reports their cursor as `local_serial`. A trusted snapshot replacement or purge creates a gap in the serial history so peers requesting across it must reload a snapshot. To bootstrap a peer, use `export snapshot --source EXAMPLE --public --file example.rpsl` and give the peer the `serial` reported by the command along with that file.
 

@@ -689,6 +689,10 @@ max_snapshot_bytes = 4096
         "aut-num: AS64496\r\ndescr: Original object\r\nsource: TEST\r\n\r\n"
     );
     assert_eq!(whois(address, b"AS64497\r\n"), "% No entries found\r\n");
+    assert_eq!(
+        whois(address, b"!!\n!a\n!a4\n!a6\n!g\n!s\n!q\n"),
+        "F Missing required set name for A query\nF Missing required set name for A query\nF Missing required set name for A query\nF Missing parameter for g query\nF Missing parameter for s query\n"
+    );
     let body = "aut-num: AS64496\ndescr: Original object\nsource: TEST\n";
     assert_eq!(
         whois(address, b"!maut-num,AS64496\n"),
@@ -3818,4 +3822,192 @@ rpki_rov_filter = true
         publish(64496);
         wait(&|| get(browse).contains("192.0.2.0/24AS64496"));
     }
+}
+
+/// Lower or restore the descriptor limit of a running server.
+#[cfg(target_os = "linux")]
+fn set_soft_limit(server: &Server, soft: libc::rlim_t) -> libc::rlim_t {
+    let mut old = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both pointers reference initialized limits for our own child.
+    unsafe {
+        let pid = server.child.id() as libc::pid_t;
+        assert_eq!(
+            libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &mut old),
+            0
+        );
+        let new = libc::rlimit {
+            rlim_cur: soft,
+            ..old
+        };
+        assert_eq!(
+            libc::prlimit(pid, libc::RLIMIT_NOFILE, &new, std::ptr::null_mut()),
+            0
+        );
+    }
+    old.rlim_cur
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn whois_listener_survives_file_descriptor_exhaustion() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    fs::write(&config, "database = \"test.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nmax_connections = 4\nio_timeout_seconds = 2\nmax_snapshot_bytes = 4096\n").unwrap();
+    let snapshot = workspace.path().join("snapshot.rpsl");
+    fs::write(&snapshot, "aut-num: AS64496\nsource: TEST\n").unwrap();
+    successful(
+        cli(&config)
+            .args(["import", "snapshot", "--source", "TEST", "--file"])
+            .arg(snapshot)
+            .output()
+            .unwrap(),
+    );
+    let (mut server, address) = Server::start(&config);
+    // Descriptors below the lowered limit stay usable, but none is free.
+    let previous = set_soft_limit(&server, 3);
+    let mut waiting = TcpStream::connect_timeout(&address, IO_DEADLINE).unwrap();
+    waiting.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+    waiting.write_all(b"!v\n").unwrap();
+    thread::sleep(Duration::from_millis(700));
+    assert!(server.child.try_wait().unwrap().is_none());
+    set_soft_limit(&server, previous);
+    let mut reply = String::new();
+    waiting.read_to_string(&mut reply).unwrap();
+    assert!(reply.contains("rust-irrd"), "{reply}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn snapshot_control_survives_file_descriptor_exhaustion() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    let private = workspace.path().join("control");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(
+        &private,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let socket = private.join("snapshot.sock");
+    fs::write(&config, format!("database = \"test.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nmax_connections = 4\nio_timeout_seconds = 2\nmax_snapshot_bytes = 4096\nsnapshot_control_socket = \"{}\"\nsnapshot_control_reserve_bytes = 1048576\n", socket.display())).unwrap();
+    let snapshot = workspace.path().join("snapshot.rpsl");
+    fs::write(&snapshot, "aut-num: AS64496\nsource: TEST\n").unwrap();
+    successful(
+        cli(&config)
+            .args(["import", "snapshot", "--source", "TEST", "--file"])
+            .arg(&snapshot)
+            .output()
+            .unwrap(),
+    );
+    let (mut server, address) = Server::start(&config);
+
+    let previous = set_soft_limit(&server, 3);
+    fs::write(&snapshot, "aut-num: AS64497\nsource: TEST\n").unwrap();
+    let waiting = cli(&config)
+        .args(["source", "reconcile-snapshot", "--source", "TEST"])
+        .args(["--timeout-seconds", "30", "--file"])
+        .arg(&snapshot)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(700));
+    assert!(server.child.try_wait().unwrap().is_none());
+    set_soft_limit(&server, previous);
+    let report: Value =
+        serde_json::from_slice(&successful(waiting.wait_with_output().unwrap())).unwrap();
+    assert_eq!(report["inserted"], 1);
+    assert!(whois(address, b"!maut-num,AS64497\n").contains("AS64497"));
+
+    // Shutdown does not wait for the shortage to pass.
+    set_soft_limit(&server, 3);
+    let _waiting = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    thread::sleep(Duration::from_millis(400));
+    // SAFETY: the signal goes to our own child, which has not been reaped.
+    assert_eq!(
+        unsafe { libc::kill(server.child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let deadline = Instant::now() + IO_DEADLINE;
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "shutdown was delayed");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success());
+}
+
+#[test]
+#[cfg(unix)]
+fn hangup_and_user_signals_are_logged_and_leave_the_daemon_serving() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    fs::write(&config, "database = \"test.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nmax_connections = 4\nio_timeout_seconds = 2\nmax_snapshot_bytes = 4096\n").unwrap();
+    let snapshot = workspace.path().join("snapshot.rpsl");
+    fs::write(&snapshot, "aut-num: AS64496\nsource: TEST\n").unwrap();
+    successful(
+        cli(&config)
+            .args(["import", "snapshot", "--source", "TEST", "--file"])
+            .arg(snapshot)
+            .output()
+            .unwrap(),
+    );
+    let mut server = Server {
+        child: cli(&config)
+            .arg("server")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        log_reader: None,
+    };
+    let stderr = server.child.stderr.take().unwrap();
+    let (sender, logs) = mpsc::channel();
+    server.log_reader = Some(thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Ok(log) = serde_json::from_str::<Value>(&line) {
+                let _ = sender.send(log["fields"].clone());
+            }
+        }
+    }));
+    let next = |prefix: &str| {
+        loop {
+            let fields = logs
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|_| panic!("no log event {prefix:?}"));
+            if fields["message"].as_str().unwrap().starts_with(prefix) {
+                return fields;
+            }
+        }
+    };
+    let address = next("WHOIS listening")["address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let pid = server.child.id() as libc::pid_t;
+    let send = |signal| {
+        // SAFETY: the process is our own child and has not been reaped.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    };
+    for (signal, name) in [
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGUSR1, "SIGUSR1"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
+        send(signal);
+        assert_eq!(
+            next("Signal ignored: reload is not supported")["signal"],
+            name
+        );
+        assert!(server.child.try_wait().unwrap().is_none());
+        assert!(whois(address, b"!maut-num,AS64496\n").contains("AS64496"));
+    }
+    send(libc::SIGTERM);
+    assert!(server.child.wait().unwrap().success());
 }

@@ -58,6 +58,74 @@ deployments that accept updates. The fixture has repeated fields and ordered
 keys, so real registries can differ substantially. See [compact storage](../../docs/operations/COMPACT_SNAPSHOTS.md)
 for operating details.
 
+## Multi-source lookups of unseen keys
+
+`negative_churn.py` needs only release binaries and Python 3.11 or newer. It
+imports a deterministic 21-source, 210,429-object synthetic registry into a
+writable compact database with each binary and serves it on loopback with
+`MALLOC_ARENA_MAX=4`. One client sends pipelined batches of 512 queries, each
+batch on a new persistent session, and validates and hashes every reply.
+
+```sh
+cargo build --release --locked
+python3 tools/bench/negative_churn.py --binary before=/path/to/previous/rust-irrd \
+  --binary candidate=target/release/rust-irrd --trials 3 > "$HOME/rirrd-churn.json"
+```
+
+| Profile | Queries |
+| --- | --- |
+| `reproducer` | Eight batches of new absent ASNs, alternating `!maut-num` and `!g`. Every 64th query is `!maut-num` for AS13335, AS15169, AS6939 or AS3356 in turn, so each control repeats twice per batch |
+| `churn-clustered` | New absent `aut-num`, `route` and `as-set` keys and origins that sort after every stored key of their class |
+| `churn-scattered` | New absent keys that fall between stored keys all over the key space |
+| `repeat-hits` | The same 512 stored keys and origins in every batch |
+| `unseen-hits` | Stored keys and origins that are never repeated |
+
+The fixture stores the four control `aut-num` objects, with one route each,
+in its largest source. `--profile` limits a run to the named profiles and can
+be repeated.
+
+The JSON gives every batch time and hit count, the reply digest, the server's
+RSS, PSS and anonymous memory when idle and after every batch, read outside
+the timed section, and its peak RSS (`VmHWM`) at the end. Each run and its
+reply digest are also printed to standard error. The script fails if any two
+runs of one profile return different bytes. Sources are queried with the
+smallest registries first, so most hits follow misses in other sources. A
+session accepts 1,024 queries, which bounds the batch size. A server that
+ignores `SIGTERM` for 30 seconds is killed, and a terminated script stops its
+server and removes its fixture. See the
+[recorded comparison](../../docs/benchmarks/NEGATIVE_CHURN_2026_12_21.md).
+
+### A server that is already running
+
+`--connect HOST:PORT` sends the identical batches to a running server and
+whatever data it holds. Nothing is generated, imported, started or stopped.
+Use it to compare two builds on a real database.
+
+```sh
+python3 tools/bench/negative_churn.py --connect 127.0.0.1:43 --pid "$(pidof rust-irrd)" \
+  --profile reproducer --trials 1 > "$HOME/rirrd-churn-before.json"
+```
+
+- `--pid` is optional. Memory is reported only if `/proc/PID/smaps_rollup`
+  of that process is readable, which needs the same host and usually the same
+  user or root. Peak RSS then covers the whole life of the process.
+- Hit counts are recorded but not checked, as the data is not known. The
+  four reproducer controls are well-known public ASNs that a mirror of the
+  large registries usually holds. The other profiles ask for private-use
+  ASNs and synthetic prefixes, so on real data `repeat-hits` and
+  `unseen-hits` measure misses as well.
+- The server is not restarted between runs, so every trial continues with
+  the next batch numbers. To send keys that this server has not seen since
+  its last commit, pass the next free batch number as `--offset`. A mirror
+  update between two runs starts a new snapshot and discards what the server
+  had learned.
+- Reply digests are per run and are not compared by the script. Run both
+  builds with the same arguments against the same data and compare the
+  `reply_sha256` values run by run. Data that changes between the two runs
+  can change a digest without any fault.
+- The queries are ordinary WHOIS lookups, but 4,096 of them per reproducer
+  run arrive as fast as the server answers. Ask the operator first.
+
 ## Docker scale tests
 
 This optional, root-only controller uses a **disposable** `rirrd-scale` Docker
