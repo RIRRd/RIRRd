@@ -25,7 +25,7 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - **Configuration** — `whois_access_list` restricts TCP WHOIS to listed addresses and prefixes, like IRRd's `server.whois.access_list`. Unset, the listener stays open.
 - `GET /v1/status/` returns IRRd's text status page. It is closed to everyone until `status_access_list` admits the client. [Access lists and the status page](docs/RUNBOOK.md#access-lists-and-the-status-page)
 - Both lists reload on `SIGHUP`.
-- `tools/convert_irrd_config.py` converts `irrd.yaml` to RIRRd TOML and reports every setting, including the unsupported ones. [Converting](docs/RUNBOOK.md#converting-an-irrd-configuration)
+- `tools/convert_irrd_config.py` converts `irrd.yaml` to RIRRd TOML and reports every setting, including the unsupported ones. IRRd export settings become `[exports.SOURCE]`; create the directories first. [Converting](docs/RUNBOOK.md#converting-an-irrd-configuration)
 
 ### Runtime, signals and reload
 
@@ -41,7 +41,7 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - A failed NRTMv3 poll logs its reason, including the upstream's error line. `/ui/mirrors.json` adds a fixed `last_error` category.
 - **Configuration** — `allow_serial_gaps = true` on an NRTMv3 mirror accepts upstreams that omit serials. Such a source keeps no downstream journal. The default stays strict.
 - **Configuration** — `nrtm3_serve` entries can be CIDR prefixes as well as single addresses.
-- **Configuration** — `[exports.SOURCE]` writes `source.db.gz` and `SOURCE.CURRENTSERIAL` from the running daemon on a timer, like IRRd's `export_destination` and `export_timer`. It is off by default. Credentials are removed unless `destination_unfiltered` is set. `!j`, `!J` and GraphQL `serialLastExport` report the last exported serial. [Scheduled exports](docs/operations/SCHEDULED_EXPORTS.md)
+- **Configuration** — `[exports.SOURCE]` writes `source.db.gz` and `SOURCE.CURRENTSERIAL` from the running daemon on a timer, like IRRd's `export_destination` and `export_timer`. It is off by default. Credentials are removed unless `destination_unfiltered` is set. Objects hidden by the configured origin validation filter, scope or route preference are left out, and an export waits while that validation has no current data. `min_free_bytes` (default 2 GiB) stops an export before it uses the space reserve. `!j`, `!J`, GraphQL `serialLastExport` and the status page report the last exported serial. [Scheduled exports](docs/operations/SCHEDULED_EXPORTS.md)
 - `-g SOURCE:1:…` returns NRTM version 1 framing, and other versions return `%% ERROR: Invalid NRTM version`.
 
 ### RPKI

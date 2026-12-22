@@ -15,11 +15,15 @@ interval_seconds = 7200
 | `destination` | `export_destination` | Existing directory for redacted exports. Files are mode 0644. |
 | `destination_unfiltered` | `export_destination_unfiltered` | Existing directory for exports with the stored text, including password hashes. Files are mode 0640. |
 | `interval_seconds` | `export_timer` | Time between two exports, 1 to 604,800 seconds. The default is 3,600. |
+| `min_free_bytes` | none | Free space an export must leave on the file system of its directory, 1 MiB to 1 PiB. The default is 2 GiB. |
 
 Each source needs at least one destination. Paths are absolute, and the daemon
 does not create directories. `config check` and startup reject a missing
 directory, and an unfiltered directory that is the same as, or below, any
 filtered one. Changes need a restart.
+
+`tools/convert_irrd_config.py` converts the IRRd settings. Create the
+directories before you start RIRRd with its output.
 
 ## Files
 
@@ -39,14 +43,42 @@ replaced.
 
 The redacted variant removes what public WHOIS removes: complete `auth`
 attributes, private key blocks and supplied `rpki-ov-state` fields. IRRd keeps
-the `auth` lines with dummy hashes instead. Exports carry every stored object.
-Unlike IRRd, they include routes that origin validation, the scope filter or
-route preference hide from queries, as the NRTMv3 journal does. Publish from a
-[public projection](PUBLIC_VIEWS.md) to leave those out. Suspended objects are
-not exported.
+the `auth` lines with dummy hashes instead.
 
 Use the unfiltered variant only to move or duplicate a registry you operate.
 Keep its directory private.
+
+## Hidden objects
+
+As in IRRd, both variants leave out objects which RIRRd hides from public
+queries. This follows the configured policy:
+
+- With `rpki_rov_filter = true`, routes that origin validation finds invalid,
+  except in `rpki_excluded_sources`. With the filter off, RPKI is report-only
+  and invalid routes are exported. IRRd always hides them once RPKI is enabled.
+- With `query_scope`, routes and `aut-num` objects outside the scope, except in
+  its `exempt_sources`.
+- With `route_object_preference`, routes which overlap a route from a source of
+  higher preference.
+
+Suspended objects are never exported. The log counts the objects left out as
+`hidden`.
+
+One export uses the RPKI data that was current when it started, for all objects
+and both variants. While `rpki_rov_filter` is on and no current RPKI data is
+loaded, exports of the affected sources wait and the previous files stay in
+place. The daemon logs `RPSL export waiting for current RPKI data` and exports
+within seconds of the data arriving. This is normal for a moment at startup.
+
+The NRTMv3 journal does not follow these policies. IRRd records an object that
+becomes hidden or visible as a journal entry; RIRRd does not. A mirror that
+continues from an export therefore still receives changes to hidden objects,
+and learns only from a later export that an unchanged object became visible or
+hidden. To serve a journal that follows visibility, publish from a
+[public projection](PUBLIC_VIEWS.md).
+
+The offline `export snapshot` command is different: it writes every stored
+object of the source, whatever the policy hides.
 
 ## Schedule and failures
 
@@ -67,9 +99,13 @@ from `CURRENTSERIAL`, so keep that file in place.
 
 ## Capacity
 
-Memory use does not depend on the size of the source. Leave room for a second
-copy of the largest `.db.gz` file while it is being replaced. Do not let the
-exports fill the file system that holds the database.
+Memory use does not depend on the size of the source. The new `.db.gz` file
+exists beside the old one until it is complete. An export does not start unless
+a file as large as the previous one would leave `min_free_bytes` free, and it
+checks again before every 16 MiB it writes. When space runs short it removes
+its partial file, keeps the previous files, logs a warning and tries again at
+the next interval. Keep a generous reserve on the file system that holds the
+database.
 
 An export holds a read snapshot for as long as it runs. The database cannot
 reuse pages freed in that time, so its file can grow under heavy writes. The

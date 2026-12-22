@@ -226,7 +226,7 @@ cargo run --locked -- --config examples/irrd.toml export snapshot --source EXAMP
 
 Export reads one committed view, writes raw objects to a temporary file, then publishes it without overwriting an existing file. You can import the snapshot into a new database configured for that source. This source-level round trip carries the stored RPSL, with blank object separators added as needed. Use the full database backup below when you need replication and recovery metadata.
 
-The running daemon can also write compressed exports with a `CURRENTSERIAL` file on a timer. See [scheduled exports](operations/SCHEDULED_EXPORTS.md).
+The running daemon can also write compressed exports with a `CURRENTSERIAL` file on a timer. Unlike this command, they leave out objects hidden from public queries. See [scheduled exports](operations/SCHEDULED_EXPORTS.md).
 
 Use the example on a trusted local machine. Keep database and snapshot files private because stored raw text can contain maintainer credentials. Public WHOIS rendering removes `auth` and supplied `rpki-ov-state` fields.
 When RPKI is configured, a fresh validator view can append
@@ -295,7 +295,8 @@ exit status is 1; review the list and repeat with `--allow-unsupported`. Status
 overwritten. A configured NRTMv4 client key is written beside the output.
 
 The result is a configuration only. It points at an empty database, so import
-your data before starting. Check `--database` and `--rpki-export`, which set the
+your data before starting. Directories in `[exports.SOURCE]` must already exist,
+or `config check` and startup fail. Check `--database` and `--rpki-export`, which set the
 two paths the converter cannot take from IRRd.
 
 ## HTTP WHOIS
