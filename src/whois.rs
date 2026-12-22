@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt::Write as _,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -21,7 +21,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
     time::{Instant, sleep, timeout, timeout_at},
@@ -48,6 +48,11 @@ const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Longest pause of a client reading a reply once the session lifetime has passed.
 const SESSION_WRITE_GRACE: Duration = Duration::from_secs(5);
+/// Kernel send buffer of a session. A full buffer accepts more only after a
+/// large part of it has drained, so an unbounded one, which grows to several
+/// megabytes, makes a slow but steady reader look stalled for many seconds.
+const SEND_BUFFER_BYTES: u32 = 256 * 1024;
+const LISTEN_BACKLOG: u32 = 1024;
 
 struct ConnectionPermit {
     _global: OwnedSemaphorePermit,
@@ -526,6 +531,22 @@ fn lost_connection(error: &std::io::Error) -> bool {
     )
 }
 
+/// Bind the WHOIS listener. Accepted sessions inherit its bounded send
+/// buffer, which `write_response` relies on to tell a slow reader from a
+/// stopped one.
+pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(SEND_BUFFER_BYTES)?;
+    socket.bind(address)?;
+    socket.listen(LISTEN_BACKLOG)
+}
+
 #[cfg(test)]
 pub async fn serve(
     listener: TcpListener,
@@ -829,10 +850,14 @@ async fn handle(
     }
 }
 
-/// Bound each chunk by the stall timeout and the whole reply by a minimum rate.
+/// Bound each pause by the stall timeout and the whole reply by a minimum rate.
 /// The rate matters because a slow reply can hold the large-query lease.
-/// Once the session lifetime has passed, a pause may last only the short
-/// grace: a client that stopped reading gives up its slot, while a reply
+/// A pause is the time in which the socket accepts nothing. The kernel takes
+/// more only once part of its send buffer has drained, so the allowance adds
+/// the time a reader at the minimum rate needs to drain that buffer; without
+/// it a steady reader would be taken for a stopped one.
+/// Once the session lifetime has passed, the short grace replaces the stall
+/// timeout: a client that stopped reading gives up its slot, while a reply
 /// that is still being read completes.
 /// Returns false when the session must end.
 async fn write_response(
@@ -843,12 +868,17 @@ async fn write_response(
     session_end: Instant,
     stopped: &mut watch::Receiver<bool>,
 ) -> bool {
+    let drain = Duration::from_secs_f64(f64::from(SEND_BUFFER_BYTES) / f64::from(min_rate));
     let write = async {
-        for chunk in response.chunks(WRITE_CHUNK_BYTES) {
+        let mut rest = response;
+        while !rest.is_empty() {
+            // Restarted by every byte accepted, not by a completed chunk.
             let now = Instant::now();
-            let by = (now + stall).min(session_end.max(now) + SESSION_WRITE_GRACE);
-            if !matches!(timeout_at(by, output.write_all(chunk)).await, Ok(Ok(()))) {
-                return false;
+            let by = (now + stall).min(session_end.max(now) + SESSION_WRITE_GRACE) + drain;
+            let chunk = &rest[..rest.len().min(WRITE_CHUNK_BYTES)];
+            match timeout_at(by, output.write(chunk)).await {
+                Ok(Ok(sent)) if sent > 0 => rest = &rest[sent..],
+                _ => return false,
             }
         }
         true
@@ -3614,7 +3644,8 @@ max_idle_timeout_seconds = 4
             )
             .await
         );
-        assert!(started.elapsed() < Duration::from_secs(3));
+        // The stall plus the time to drain the send buffer, not the ceiling.
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]
@@ -3635,7 +3666,8 @@ max_idle_timeout_seconds = 4
         let mut stop = stopped.clone();
         assert!(write_response(&mut writer, &body, stall, 64 * 1024, ended, &mut stop).await);
         reading.await.unwrap();
-        // One that reads nothing is dropped after the grace, not the stall.
+        // One that reads nothing is dropped after the grace and the time to
+        // drain the send buffer, not after the stall.
         let (mut writer, _reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
         let started = Instant::now();
         let ended = started - Duration::from_secs(1);
@@ -3645,6 +3677,83 @@ max_idle_timeout_seconds = 4
             (SESSION_WRITE_GRACE..SESSION_WRITE_GRACE * 3).contains(&waited),
             "{waited:?}"
         );
+    }
+
+    /// Send `len` bytes over loopback to a client reading at a steady `rate`.
+    async fn send_to_steady_reader(
+        len: usize,
+        rate: usize,
+        min_rate: u32,
+        stall: Duration,
+        session_end: Instant,
+    ) -> Result<(bool, usize)> {
+        let listener = listen("127.0.0.1:0".parse()?)?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (mut server, _) = listener.accept().await?;
+        let reader = tokio::spawn(async move {
+            let started = Instant::now();
+            let mut buffer = vec![0; rate / 100];
+            let mut total = 0;
+            loop {
+                // Paced by the clock, so a late wake-up does not lower the rate.
+                let due = started.elapsed().as_secs_f64() * rate as f64;
+                if total as f64 >= due {
+                    sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                match client.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return total,
+                    Ok(read) => total += read,
+                }
+            }
+        });
+        let (_stop, mut stopped) = watch::channel(false);
+        let body = vec![b'x'; len];
+        let sent = write_response(
+            &mut server,
+            &body,
+            stall,
+            min_rate,
+            session_end,
+            &mut stopped,
+        )
+        .await;
+        drop(server);
+        Ok((sent, reader.await?))
+    }
+
+    #[tokio::test]
+    async fn a_steady_tcp_reader_above_the_minimum_rate_receives_the_whole_reply() -> Result<()> {
+        // The reply is larger than an unbounded kernel buffer and takes many
+        // stall intervals. The reader never pauses, at 1.5 times the minimum
+        // rate.
+        let len = 6 * 1024 * 1024;
+        let later = Instant::now() + Duration::from_secs(3600);
+        let (sent, received) =
+            send_to_steady_reader(len, 384 * 1024, 256 * 1024, Duration::from_secs(1), later)
+                .await?;
+        assert!(sent, "cut after {received} bytes");
+        assert_eq!(received, len);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "takes a minute: the default rate limit against a 100 KiB/s reader"]
+    async fn a_steady_reader_at_the_default_rate_outlasts_the_session_lifetime() -> Result<()> {
+        let len = 6 * 1024 * 1024;
+        for session in [Duration::from_secs(2), Duration::from_secs(3600)] {
+            let (sent, received) = send_to_steady_reader(
+                len,
+                100 * 1024,
+                64 * 1024,
+                Duration::from_secs(5),
+                Instant::now() + session,
+            )
+            .await?;
+            assert!(sent, "cut after {received} bytes");
+            assert_eq!(received, len);
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -1553,9 +1553,7 @@ async fn serve(
     for (source, mirror) in &config.nrtm4_sync {
         mirror_worker::v4::validate_start(&store, source, mirror)?;
     }
-    let whois = TcpListener::bind(config.listen)
-        .await
-        .context("binding WHOIS")?;
+    let whois = whois::listen(config.listen).context("binding WHOIS")?;
     let http = match config.http_listen {
         Some(address) => Some(
             TcpListener::bind(address)
