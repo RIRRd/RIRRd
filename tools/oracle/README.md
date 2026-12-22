@@ -242,3 +242,10 @@ uses private loopback and runs independently of the WHOIS stack.
 The same lab runs the [downstream client against a Rust publisher](NRTMV4_INTEROP.md)
 with `--rust-publisher`. A separate [public RIPE exercise](NRTMV4_INTEROP.md#repeat-the-public-ripe-test)
 checks the external publication and persisted trust over time.
+
+## Event stream
+
+`compare_event_stream.py` compares the initial download, its `parsed_data`, the
+filters and the WebSocket messages of a creation, a change and a deletion. Its
+header lists the sources and settings both servers need, beyond those in
+`irrd.yaml`. It is not part of the scheduled oracle workflow.

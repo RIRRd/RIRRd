@@ -1,0 +1,71 @@
+as-set:         AS-Events # trailing comment
+members:        AS64500, as064501,as-Other
+members:        AS64502,
+                AS65000:as-child
+mbrs-by-ref:    one-mnt, Two-MNT
+notify:         not an address
+notify:         noc@example.net
+descr:          First, second
+descr:
+mnt-by:         one-mnt, TWO-MNT # both
+mnt-by:         three-mnt
+changed:        noc@example.net 20190701 # with a comment
+changed:        noc@example.net
+source:         query-first
+
+route-set:      RS-Events
+members:        192.0.2.0/24, rs-Other^+, 198.51.100.0/24^25-26
+members:        AS64500, as-Mixed
+mp-members:     2001:DB8::/32, rs-Six
+mnt-by:         ONE-MNT
+source:         QUERY-FIRST
+
+route6:         2001:DB8::/48
+origin:         as064500
+holes:          2001:DB8:0:1::/64, 2001:db8:0:2::/64
+member-of:      rs-events
+admin-c:        any-test
+mnt-by:         ONE-MNT
+source:         QUERY-FIRST
+
+route:          192.0.2.0/24
+origin:         AS64500 # comment
+holes:          192.0.2.0/28
++               ,192.0.2.128/28
+ping-hdl:       PING-test
+pingable:       192.0.2.1
+export-comps:   { 192.0.2.0/25 }
+mnt-by:         ONE-MNT
+last-modified:  2020-01-01T00:00:00Z
+source:         QUERY-FIRST
+
+aut-num:        as064500
+as-name:        as-events-name
+import:         from AS64501 # peer
+                accept ANY
+mp-import:      afi any from AS64501 accept ANY
+member-of:      as-events, AS-Other
+remarks:        one   two
++
++               three
+remarks:        # only a comment
+mnt-by:         ONE-MNT
+source:         QUERY-FIRST
+
+person:         Mixed Case Person
+address:        Line one
+                Line two
+phone:          +1 202 555 0100
+e-mail:         noc@example.net
+nic-hdl:        mixed-Test
+mnt-by:         ONE-MNT
+source:         QUERY-FIRST
+
+inetnum:        192.0.2.0 - 192.0.2.255
+netname:        Example-Net
+country:        gb
+admin-c:        mixed-Test
+status:         ASSIGNED PA
+geofeed:        https://example.net/Geofeed.csv
+mnt-by:         ONE-MNT
+source:         QUERY-FIRST
