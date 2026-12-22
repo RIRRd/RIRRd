@@ -319,15 +319,19 @@ def main():
         differences.append({'query': document, 'scope': 'RIRRd rejects out-of-bounds input accepted by upstream',
                             'reference_data': reference['data']})
 
-    # IRRd 4.5.4 keeps a flags-only -T for the next query; RIRRd follows #1145.
+    # IRRd 4.5.4 keeps a flags-only -T for the next query; 4.5.6 and RIRRd do not.
     lines = ['-k -s '+SOURCES[0]+' -T inetnum', '192.0.2.0/24']
     classes = [sorted(row.split(':', 1)[0] for row in object_text(ripe_session(address, lines)[1]))
                for address in [args.reference_tcp, args.candidate_tcp]]
-    if classes != [['inetnum'], ['inetnum', 'route']]:
+    both = ['inetnum', 'route']
+    if classes != [['inetnum'] if pin.VERSION == '4.5.4' else both, both]:
         raise AssertionError(('Flags-only -T behavior changed', classes))
-    checked['documented_class_filter_differences'] += 1
-    differences.append({'query': lines, 'scope': 'A flags-only -T filters the next query only in IRRd 4.5.4',
-                        'reference_classes': classes[0], 'candidate_classes': classes[1]})
+    if pin.VERSION == '4.5.4':
+        checked['documented_class_filter_differences'] += 1
+        differences.append({'query': lines, 'scope': 'A flags-only -T filters the next query only in IRRd 4.5.4',
+                            'reference_classes': classes[0], 'candidate_classes': classes[1]})
+    else:
+        checked['class_filter_scope'] += 1
 
     report = {
         'oracle': pin.LABEL,
