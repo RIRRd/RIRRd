@@ -1,6 +1,6 @@
 # Development status
 
-[0.1.5](releases/v0.1.5.md) supports read-only public
+[0.1.6](releases/v0.1.6.md) supports read-only public
 evaluation and private authority staging. The compatibility suite checks
 official IRRd 4.5.4 (baseline `8e8080dab744a348b7d0e6efcb53f403301dd075`)
 and [4.5.6](compatibility/GRAPHQL_456.md). Full parity and production
@@ -15,7 +15,7 @@ See the feature matrix for class, authentication, query and mirroring gaps.
 The [compatibility checklist](compatibility/COMPATIBILITY_CHECKLIST.md) lists each IRRd command and interface with its code, tests and remaining gap.
 The multi-source [unseen-key lookup comparison](benchmarks/NEGATIVE_CHURN_2026_12_21.md)
 covers a synthetic registry only. Real-data measurements are pending.
-After 0.1.5, [`SIGHUP` reloads a few settings](RUNBOOK.md#signals); other configuration changes need a restart.
+[`SIGHUP` reloads a few settings](RUNBOOK.md#signals); other configuration changes need a restart.
 
 Active changes go to `dev`. Main and release tags are kept stable. No packages
 or releases are published from development. The self-hosted console remains
@@ -33,7 +33,7 @@ trusted account proofs and a matched recovery set.
 
 ## Optional RPKI
 
-0.1.5 supports repository validation or trusted JSON export ingestion, optional
+0.1.6 supports repository validation or trusted JSON export ingestion, optional
 SLURM, route status and optional invalid-route suppression, origin/ASPA lookup APIs and an explicitly bound
 RTR listener. Without configuration these features are disabled. A request pins
 one validator generation with its registry view. Invalid routes remain visible
@@ -92,7 +92,10 @@ than returning an incomplete intersection. See [API commands](operations/API_COM
 
 Public object lookups check a raw-text/identity budget before allocating owned
 records: 2 MiB for GraphQL and `whois.max_object_bytes` for WHOIS. This is per storage lookup, not a whole-process or GraphQL-request
-memory ceiling. Snapshot import can still retain 8 MiB records, and operator
+memory ceiling. WHOIS replies above 256 KiB additionally share
+`whois.reply_memory_bytes` (default 256 MiB) from collection until delivery, and
+at most four lookups of more than 4,096 objects collect at once; others are told
+to retry. Snapshot import can still retain 8 MiB records, and operator
 exports preserve them. Authoritative submissions retain their 64 KiB record limit.
 Set and object limits return explicit client errors without partial routing lists.
 

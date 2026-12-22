@@ -24,7 +24,10 @@ particular deployment's proxy, DNS or TLS configuration.
 
 The native HTTP compute deadline covers preparing the response. A private client
 that stops reading can retain its response bytes and the single heavy-query lease
-until transport drops the connection. Keep this listener restricted to trusted
+until transport drops the connection. The daemon does that after one connection
+deadline without progress, or when a reply holding shared capacity takes longer than
+that deadline plus its size at 64 KiB/s, at most five minutes. Very large WHOIS
+replies get less time while the reply memory is short. Keep this listener restricted to trusted
 local processes. Public reverse proxies need a finite frontend response-write
 deadline in addition to their upstream header/read deadlines. For Caddy, merge
 this into the existing global options block, choosing a value above the native

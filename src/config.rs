@@ -280,6 +280,8 @@ pub struct WhoisConfig {
     /// Budgets for each object-returning WHOIS reply over TCP and HTTP.
     pub max_objects: usize,
     pub max_object_bytes: usize,
+    /// Memory which the larger WHOIS replies of all clients share.
+    pub reply_memory_bytes: usize,
 }
 
 impl Default for WhoisConfig {
@@ -293,18 +295,12 @@ impl Default for WhoisConfig {
             min_write_bytes_per_second: 64 * 1024,
             max_objects: 262_144,
             max_object_bytes: 96 * 1024 * 1024,
+            reply_memory_bytes: 256 * 1024 * 1024,
         }
     }
 }
 
 impl WhoisConfig {
-    pub(crate) fn object_limits(self) -> crate::storage::ObjectLimits {
-        crate::storage::ObjectLimits {
-            objects: self.max_objects,
-            bytes: self.max_object_bytes,
-        }
-    }
-
     fn validate(self) -> Result<()> {
         ensure!(
             (1..=1000).contains(&self.max_idle_timeout_seconds),
@@ -333,6 +329,10 @@ impl WhoisConfig {
         ensure!(
             (64 * 1024..=512 * 1024 * 1024).contains(&self.max_object_bytes),
             "whois.max_object_bytes must be between 65536 and 536870912"
+        );
+        ensure!(
+            (16 * 1024 * 1024..=64 * 1024 * 1024 * 1024).contains(&self.reply_memory_bytes),
+            "whois.reply_memory_bytes must be between 16777216 and 68719476736"
         );
         Ok(())
     }

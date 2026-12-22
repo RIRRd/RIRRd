@@ -177,9 +177,10 @@ fn status_page_is_closed_until_listed_and_reports_sources() {
             env!("CARGO_PKG_VERSION"),
             "\nListening on 127.0.0.1 port "
         ),
-        "source   total obj      rt obj  aut-num obj        serial  last export\n",
-        "TEST             2           1            1",
-        "TOTAL            2           1            1\n",
+        " source    total obj    rt obj    aut-num obj    serial    last export \n",
+        " TEST              2         1              1 ",
+        " TOTAL             2         1              1 ",
+        "    NRTMv4 server: number of deltas: 0\n",
         "Status for TEST\n-------------------\nLocal information:\n    Authoritative: No\n",
         "    Object class filter: None\n",
         "    Local journal kept: No\n",

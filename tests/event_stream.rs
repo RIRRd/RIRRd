@@ -563,6 +563,17 @@ fn messages_have_the_irrd_fields_and_never_carry_credentials() {
 }
 
 #[test]
+fn a_finished_download_leaves_room_for_the_next() {
+    let limits = "[event_stream]\nmax_connections_per_client = 1\nmax_downloads = 1\n";
+    let registry = Registry::new(&format!("{ALLOWED}{limits}"), &[]);
+    let server = registry.start();
+    for _ in 0..300 {
+        server.initial("");
+    }
+    server.stop();
+}
+
+#[test]
 fn restart_and_reload_tell_the_client_to_start_again() {
     let registry = Registry::new(ALLOWED, &[]);
     let server = registry.start();

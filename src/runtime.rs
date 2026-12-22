@@ -25,6 +25,14 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
+use crate::storage::{Delivery, QueryControl};
+
+#[cfg(test)]
+thread_local! {
+    /// How many of the next dedicated jobs asked for on this thread do not start.
+    pub(crate) static REFUSED_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Dedicated jobs which have not returned. No task or runtime shutdown waits
 /// for their threads, so `settled` does before the process exits.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -51,7 +59,8 @@ pub async fn settled(by: Instant) -> bool {
 
 /// Run a long job on its own named thread. The blocking pool sizes query
 /// concurrency; a repack, reconcile or mirror poll must not take its workers.
-/// A panic or a failed thread start closes the channel.
+/// A panic or a failed thread start closes the channel. Thread shortages pass,
+/// so a service that repeats its job must retry instead of returning.
 pub fn dedicated<T: Send + 'static>(
     name: &str,
     job: impl FnOnce() -> T + Send + 'static,
@@ -61,18 +70,37 @@ pub fn dedicated<T: Send + 'static>(
     RUNNING.fetch_add(1, Ordering::Relaxed);
     // Released when the job returns, panics or its thread fails to start.
     let running = Running;
-    let started = std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            let _running = running;
-            // Same context as a blocking-pool worker for code that needs a handle.
-            let _context = runtime.as_ref().map(|runtime| runtime.enter());
-            let _ = done.send(job());
-        });
+    let thread = std::thread::Builder::new().name(name.into());
+    #[cfg(test)]
+    let thread = if REFUSED_STARTS.with(|left| left.replace(left.get().saturating_sub(1))) > 0 {
+        // More address space than there is: the start fails as in production.
+        thread.stack_size(1 << 60)
+    } else {
+        thread
+    };
+    let started = thread.spawn(move || {
+        let _running = running;
+        // Same context as a blocking-pool worker for code that needs a handle.
+        let _context = runtime.as_ref().map(|runtime| runtime.enter());
+        let _ = done.send(job());
+    });
     if let Err(error) = started {
         tracing::error!(%error, thread = name, "starting maintenance thread failed");
     }
     result
+}
+
+/// Longest delivery of a reply which holds capacity shared with other clients,
+/// besides the pause its client may take.
+const SCARCE_REPLY_SECONDS: usize = 300;
+/// Slowest reader of such a reply over HTTP, as `min_write_bytes_per_second`.
+const SCARCE_READER_RATE: u32 = 64 * 1024;
+
+/// Bytes a second that deliver a reply of `len` bytes within that time.
+pub fn scarce_reply_rate(len: usize) -> u32 {
+    len.div_ceil(SCARCE_REPLY_SECONDS)
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 /// What the request handler of a connection tells its I/O deadline.
@@ -83,6 +111,15 @@ struct Gate {
     busy: AtomicBool,
     /// Handlers returned; each gives the response a fresh deadline.
     served: AtomicUsize,
+    /// The last response which held shared capacity, the connection deadline
+    /// not included. Hyper starts no pipelined request before it is written.
+    delivery: Mutex<Option<Delivery>>,
+}
+
+impl Gate {
+    fn delivery(&self) -> std::sync::MutexGuard<'_, Option<Delivery>> {
+        self.delivery.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 // By peer address, which is what a request knows of its connection. Bounded
@@ -166,13 +203,23 @@ pub async fn in_flight(request: Request, next: Next) -> Response {
         return next.run(request).await;
     };
     let _handling = Handling(gate.clone());
+    let response_gate = gate.clone();
     let request = request.map(|body| {
         if body.is_end_stream() {
             gate.busy.store(true, Ordering::Relaxed);
         }
         Body::new(Received { body, gate })
     });
-    next.run(request).await
+    let response = next.run(request).await;
+    if let Some(control) = response.extensions().get::<QueryControl>()
+        && control.holds_capacity()
+    {
+        // Rendered in full, so only the client decides how long this takes.
+        let len = response.body().size_hint().lower() as usize;
+        let rate = SCARCE_READER_RATE.max(scarce_reply_rate(len));
+        *response_gate.delivery() = Some(control.delivery(Instant::now().into(), len, rate));
+    }
+    response
 }
 
 /// Loopback HTTP listener with a connection cap and a request deadline.
@@ -291,14 +338,32 @@ impl AsyncRead for Connection {
 
 impl AsyncWrite for Connection {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.expired(cx) {
+        self.poll_write_vectored(cx, &[io::IoSlice::new(buf)])
+    }
+    // Without this Hyper copies a whole response into its own buffer, and the
+    // response gives back shared capacity before it is delivered.
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        // A client which reads a little now and then never stalls.
+        let late = self
+            .gate
+            .delivery()
+            .as_ref()
+            .is_some_and(|delivery| delivery.late(self.deadline));
+        if late || self.expired(cx) {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
-        let written = Pin::new(&mut self.tcp).poll_write(cx, buf);
+        let written = Pin::new(&mut self.tcp).poll_write_vectored(cx, bufs);
         match written {
             Poll::Ready(Ok(n)) if n > 0 => self.armed = false,
             Poll::Pending if !self.armed => {
@@ -428,6 +493,75 @@ mod tests {
         // A connection closed by its deadline reads as empty.
         let n = client.read(&mut reply).await.unwrap_or(0);
         (client, String::from_utf8_lossy(&reply[..n]).into_owned())
+    }
+
+    // Windows takes a whole reply over loopback at once, whatever the reader does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trickling_reader_cannot_keep_shared_capacity() {
+        use crate::storage::{QueryControl, settle_reply};
+        const LEN: usize = 16 * 1024 * 1024;
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = Listener::new(tcp, 4, Duration::from_millis(200));
+        // The second answer is as long but holds nothing.
+        let answer = |request: Request| async move {
+            let control = QueryControl::with_objects(
+                Duration::from_secs(60),
+                crate::config::WhoisConfig::default().max_object_bytes,
+                &Default::default(),
+                std::net::Ipv4Addr::LOCALHOST.into(),
+            );
+            let held = if request.uri() == "/held" { LEN } else { 0 };
+            control.run(|| settle_reply(held)).unwrap();
+            // Like a lookup, so that the request is read before the response.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            let mut response = Response::new(Body::from(vec![b'x'; LEN]));
+            response.extensions_mut().insert(control);
+            crate::public_http::retain_query_control(response)
+        };
+        let app = axum::Router::new()
+            .route("/{name}", axum::routing::get(answer))
+            .layer(axum::middleware::from_fn(in_flight));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                axum::serve::ListenerExt::tap_io(listener, |_| ()),
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        // The third client pipelines a request, which Hyper could read before
+        // the first response is written as the request body was left unread.
+        for (path, body, whole) in [
+            ("held", "connection: close\r\n\r\n", false),
+            ("free", "connection: close\r\n\r\n", true),
+            (
+                "held",
+                "content-length: 4\r\n\r\nbodyGET /free HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+                false,
+            ),
+        ] {
+            let get = format!("GET /{path} HTTP/1.1\r\nhost: x\r\n{body}");
+            let started = Instant::now();
+            let (mut client, _) = request(address, get.as_bytes()).await;
+            let gate = gates()[&client.local_addr().unwrap()].clone();
+            // 256 seconds at the slowest rate; pretend that they have passed.
+            assert_eq!(gate.delivery().is_some(), !whole);
+            if let Some(delivery) = gate.delivery().as_mut() {
+                assert!((250..260).contains(&(delivery.by - started.into_std()).as_secs()));
+                delivery.by = started.into_std() - Duration::from_secs(1);
+            }
+            // Never pauses for as long as the connection deadline.
+            let (mut chunk, mut total) = (vec![0; 512 * 1024], 0);
+            while let Ok(read @ 1..) = client.read(&mut chunk).await {
+                total += read;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(total > LEN - 512, whole, "{path}: {total}");
+        }
+        server.abort();
+        assert_eq!(scarce_reply_rate(300), 1);
+        assert_eq!(scarce_reply_rate(96 * 1024 * 1024), 335_545);
     }
 
     #[tokio::test]

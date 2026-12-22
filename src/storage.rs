@@ -11,7 +11,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -110,6 +110,10 @@ enum Submission<'a> {
 #[path = "storage_queries.rs"]
 mod queries;
 pub(crate) use queries::{InverseFilter, QueryScanLimit};
+
+#[path = "storage_replies.rs"]
+mod replies;
+pub(crate) use replies::{Replies, charge_reply, reply_with_objects, settle_reply};
 
 #[path = "storage_index_text.rs"]
 mod index_text;
@@ -232,20 +236,12 @@ impl QueryView {
     }
 }
 
-/// Object-returning WHOIS replies carry their configured budgets. Every other
-/// caller keeps the fixed per-lookup limits.
-#[derive(Clone, Copy)]
-pub(crate) struct ObjectLimits {
-    pub objects: usize,
-    pub bytes: usize,
-}
-
-fn object_limits() -> Option<ObjectLimits> {
-    QUERY_CONTROL.with(|active| active.borrow().as_ref()?.state.objects)
-}
-
+/// Object-returning WHOIS replies carry their configured byte budget. Every
+/// other caller keeps the fixed per-lookup limit.
 fn query_object_bytes() -> usize {
-    object_limits().map_or(MAX_QUERY_OBJECT_BYTES, |limits| limits.bytes)
+    QUERY_CONTROL
+        .with(|active| active.borrow().as_ref()?.state.object_bytes)
+        .unwrap_or(MAX_QUERY_OBJECT_BYTES)
 }
 
 #[derive(Clone)]
@@ -256,7 +252,9 @@ pub(crate) struct QueryControl {
 // The guard, resolver and worker share a single allocation and lifetime.
 struct QueryState {
     deadline: Instant,
-    objects: Option<ObjectLimits>,
+    object_bytes: Option<usize>,
+    /// Present exactly when `object_bytes` is.
+    meter: Option<std::sync::Mutex<replies::Meter>>,
     cancelled: AtomicBool,
     heavy: std::sync::Mutex<Option<Arc<HeavyQueryLease>>>,
 }
@@ -283,21 +281,53 @@ impl std::error::Error for QueryDeadlineExceeded {}
 
 impl QueryControl {
     pub(crate) fn new(timeout: Duration) -> Self {
-        Self::build(timeout, None)
+        Self::build(timeout, None, None)
     }
 
-    pub(crate) fn with_objects(timeout: Duration, limits: ObjectLimits) -> Self {
-        Self::build(timeout, Some(limits))
+    /// `client` is the address the reply counts against in `replies`.
+    pub(crate) fn with_objects(
+        timeout: Duration,
+        object_bytes: usize,
+        replies: &Arc<Replies>,
+        client: std::net::IpAddr,
+    ) -> Self {
+        let meter = replies::Meter::new(replies.clone(), client);
+        Self::build(timeout, Some(object_bytes), Some(meter.into()))
     }
 
-    fn build(timeout: Duration, objects: Option<ObjectLimits>) -> Self {
+    fn build(
+        timeout: Duration,
+        object_bytes: Option<usize>,
+        meter: Option<std::sync::Mutex<replies::Meter>>,
+    ) -> Self {
         Self {
             state: Arc::new(QueryState {
                 deadline: Instant::now() + timeout,
-                objects,
+                object_bytes,
+                meter,
                 cancelled: AtomicBool::new(false),
                 heavy: std::sync::Mutex::new(None),
             }),
+        }
+    }
+
+    /// Whether delivering this reply keeps capacity from other clients.
+    pub(crate) fn holds_capacity(&self) -> bool {
+        let meter = self.state.meter.as_ref();
+        meter.is_some_and(|meter| meter.lock().unwrap_or_else(|e| e.into_inner()).holds())
+            || self.state.heavy.lock().expect("query lease").is_some()
+    }
+
+    /// Time its client to read this reply of `len` bytes from `start` on,
+    /// with at least `rate` bytes a second.
+    pub(crate) fn delivery(&self, start: Instant, len: usize, rate: u32) -> Delivery {
+        let meter = self.state.meter.as_ref();
+        let hurried =
+            meter.and_then(|meter| meter.lock().unwrap_or_else(|e| e.into_inner()).hurried());
+        Delivery {
+            reply: Arc::downgrade(&self.state),
+            by: start + Duration::from_secs_f64(len as f64 / f64::from(rate)),
+            hurried: hurried.map(|time| start + time),
         }
     }
 
@@ -318,9 +348,41 @@ impl QueryControl {
     }
 }
 
+/// When the client of a reply must have read it.
+pub(crate) struct Delivery {
+    /// Gone once the reply is delivered.
+    reply: std::sync::Weak<QueryState>,
+    pub(crate) by: Instant,
+    /// Applies instead while the reply keeps too much from others.
+    hurried: Option<Instant>,
+}
+
+impl Delivery {
+    pub(crate) fn late(&self, grace: Duration) -> bool {
+        let now = Instant::now();
+        let Some(reply) = self.reply.upgrade() else {
+            return false;
+        };
+        now >= self.by + grace
+            || self.hurried.is_some_and(|by| now >= by + grace)
+                && reply
+                    .meter
+                    .as_ref()
+                    .is_some_and(|meter| meter.lock().unwrap_or_else(|e| e.into_inner()).short())
+    }
+
+    /// Return when the client is late.
+    pub(crate) async fn missed(&self, grace: Duration) {
+        while !self.late(grace) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
 // One oversized prefix expansion may run/serialize at a time. Small lookups
 // retain their normal concurrency. The request control owns the lease beyond
-// the blocking worker, including TCP writes and HTTP body consumption.
+// the blocking worker, including HTTP body consumption. A WHOIS reply trades
+// it for a reservation in `Replies` before it is sent.
 static HEAVY_QUERY_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) struct HeavyQueryLease;
 impl Drop for HeavyQueryLease {
@@ -450,6 +512,8 @@ pub struct Store {
     shared_read: std::sync::RwLock<std::sync::OnceLock<SharedRead>>,
     db: Database,
     query_gate: Arc<RwLock<()>>,
+    /// Memory and concurrency shared by the WHOIS replies of every listener.
+    pub(crate) replies: Arc<Replies>,
     legacy_md5_sources: HashSet<String>,
     accounts: Option<(crate::accounts::Config, std::path::PathBuf)>,
     suspension_hash: Option<zeroize::Zeroizing<String>>,
@@ -648,6 +712,7 @@ impl Store {
             compact: None,
             shared_read: Default::default(),
             query_gate: Arc::new(RwLock::new(())),
+            replies: Default::default(),
             set_cache: Default::default(),
             names: Default::default(),
             rpki: Default::default(),
@@ -787,6 +852,11 @@ impl Store {
     /// Sources exempt from origin validation, as IRRd's `rpki_excluded`.
     pub(crate) fn with_rpki_excluded(mut self, sources: HashSet<String>) -> Self {
         self.rpki_excluded = Arc::new(sources);
+        self
+    }
+
+    pub(crate) fn with_replies(mut self, replies: Replies) -> Self {
+        self.replies = Arc::new(replies);
         self
     }
 
@@ -2443,6 +2513,7 @@ impl Store {
     }
 
     /// Find objects containing the exact lookup attribute value in source priority order.
+    #[cfg(test)]
     pub fn inverse(
         &self,
         field: &str,
@@ -2450,58 +2521,96 @@ impl Store {
         sources: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        let mut objects = Vec::new();
+        self.visit_inverse(field, value, sources, &[], limit, &mut |object| {
+            objects.push(object);
+            Ok(())
+        })?;
+        Ok(objects)
+    }
+
+    /// As `inverse`, of the given classes or of all, handing over one object
+    /// at a time so that a large reply need not hold them all.
+    pub(crate) fn visit_inverse(
+        &self,
+        field: &str,
+        value: &str,
+        sources: &[String],
+        classes: &[String],
+        limit: usize,
+        visit: &mut dyn FnMut(Object) -> Result<()>,
+    ) -> Result<()> {
         if limit == 0 || sources.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let field = field.to_ascii_lowercase();
         let value = value.to_uppercase();
         if field == "origin" {
-            return self.routes_by_origin(&value, sources, limit);
+            return self.visit_routes_by_origin(&value, sources, classes, limit, visit);
         }
         let next_value = format!("{value}\0");
+        let next_classes: Vec<_> = classes.iter().map(|class| format!("{class}\0")).collect();
         let visibility = self.visibility();
+        if classes
+            .iter()
+            .any(|class| matches!(class.as_str(), "route" | "route6"))
+        {
+            visibility.require_snapshot()?;
+        }
         let read = self.read_transaction()?;
         let records = self.objects_table(&read)?;
         let inverse = self.inverse_table(&read)?;
-        let mut objects = Vec::new();
+        let mut found = 0;
         let mut remaining_bytes = query_object_bytes();
         for source in sources {
-            let source = source.as_str();
-            let lower = (source, field.as_str(), value.as_str(), "", "");
-            let upper = (source, field.as_str(), next_value.as_str(), "", "");
-            for entry in inverse.range(lower..upper)? {
-                check_query_deadline()?;
-                let (identity, _) = entry?;
-                let (source, _, _, class, key) = identity.value();
-                if !visibility.object_at(source, class, key)? {
-                    continue;
-                }
-                let object = read_query_object(&records, source, class, key, &mut remaining_bytes)?
-                    .context("inverse lookup index points to a missing object")?;
-                objects.push(object);
-                if objects.len() == limit {
-                    return Ok(objects);
+            let (source, field, value) = (source.as_str(), field.as_str(), value.as_str());
+            let every = (source, field, value, "", "")..(source, field, &next_value, "", "");
+            let selected = classes.iter().zip(&next_classes).map(|(class, next)| {
+                (source, field, value, class.as_str(), "")
+                    ..(source, field, value, next.as_str(), "")
+            });
+            for range in selected.chain(classes.is_empty().then_some(every)) {
+                for entry in inverse.range(range)? {
+                    check_query_deadline()?;
+                    let (identity, _) = entry?;
+                    let (source, _, _, class, key) = identity.value();
+                    if !visibility.object_at(source, class, key)? {
+                        continue;
+                    }
+                    visit(
+                        read_query_object(&records, source, class, key, &mut remaining_bytes)?
+                            .context("inverse lookup index points to a missing object")?,
+                    )?;
+                    found += 1;
+                    if found == limit {
+                        return Ok(());
+                    }
                 }
             }
         }
-        Ok(objects)
+        Ok(())
     }
 
-    fn routes_by_origin(
+    fn visit_routes_by_origin(
         &self,
         origin: &str,
         sources: &[String],
+        classes: &[String],
         limit: usize,
-    ) -> Result<Vec<Object>> {
+        visit: &mut dyn FnMut(Object) -> Result<()>,
+    ) -> Result<()> {
         let visibility = self.visibility();
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let records = self.object_reader(&read)?;
         let origins = self.origin_reader(&read)?;
-        let mut routes = Vec::new();
+        let mut found = 0;
         let mut remaining_bytes = query_object_bytes();
         for source in sources {
             for class in ["route", "route6"] {
+                if !classes.is_empty() && !classes.iter().any(|name| name == class) {
+                    continue;
+                }
                 for prefix in origins.get((source.as_str(), class, origin))? {
                     check_query_deadline()?;
                     let prefix = prefix?;
@@ -2517,14 +2626,15 @@ impl Store {
                         &mut remaining_bytes,
                     )?
                     .context("route origin index points to a missing route")?;
-                    routes.push(route);
-                    if routes.len() == limit {
-                        return Ok(routes);
+                    visit(route)?;
+                    found += 1;
+                    if found == limit {
+                        return Ok(());
                     }
                 }
             }
         }
-        Ok(routes)
+        Ok(())
     }
 
     /// Resolve only small, positive first-source hits for a new TCP request.
@@ -2871,6 +2981,7 @@ impl Store {
     }
 
     /// Find routes with the requested prefix relationship in a single read snapshot.
+    #[cfg(test)]
     pub fn routes_matching_prefix(
         &self,
         class: &str,
@@ -2879,14 +2990,36 @@ impl Store {
         sources: &[String],
         limit: usize,
     ) -> Result<Vec<Object>> {
+        let mut routes = Vec::new();
+        self.visit_routes_matching_prefix(class, prefix, mode, sources, limit, &mut |route| {
+            routes.push(route);
+            Ok(())
+        })?;
+        Ok(routes)
+    }
+
+    /// As `routes_matching_prefix`, handing over one route at a time.
+    pub(crate) fn visit_routes_matching_prefix(
+        &self,
+        class: &str,
+        prefix: &str,
+        mode: PrefixMatch,
+        sources: &[String],
+        limit: usize,
+        visit: &mut dyn FnMut(Object) -> Result<()>,
+    ) -> Result<()> {
         if limit == 0 || sources.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
+        // Few routes share one prefix or cover it.
         if mode == PrefixMatch::Exact {
-            return self.routes_at_prefix(class, prefix, sources, limit);
+            let routes = self.routes_at_prefix(class, prefix, sources, limit)?;
+            return routes.into_iter().try_for_each(visit);
         }
         if mode == PrefixMatch::AllCovering {
-            return self.covering_resources(class, prefix, sources, &[class.to_owned()], limit);
+            let classes = [class.to_owned()];
+            let routes = self.covering_resources(class, prefix, sources, &classes, limit)?;
+            return routes.into_iter().try_for_each(visit);
         }
         let prefix = RoutePrefix::parse(class, prefix)?;
         let visibility = self.visibility();
@@ -2894,7 +3027,7 @@ impl Store {
         let read = self.read_transaction()?;
         let records = self.objects_table(&read)?;
         let prefixes = self.prefixes_table(&read)?;
-        let mut routes = Vec::new();
+        let mut found = 0;
         let mut remaining_bytes = query_object_bytes();
         let mut collect = |range: RangeInclusive<PrefixKey<'_>>| -> Result<usize> {
             for entry in prefixes.range(range)? {
@@ -2908,12 +3041,13 @@ impl Store {
                 let object =
                     read_query_object(&records, source, class, &key, &mut remaining_bytes)?
                         .context("route prefix index points to a missing route")?;
-                routes.push(object);
-                if routes.len() == limit {
+                visit(object)?;
+                found += 1;
+                if found == limit {
                     break;
                 }
             }
-            Ok(routes.len())
+            Ok(found)
         };
         let covering = |source, length| {
             let network = prefix.network_at(length);
@@ -2937,7 +3071,7 @@ impl Store {
             }
             PrefixMatch::MoreSpecific => {
                 if prefix.length == prefix.width {
-                    return Ok(routes);
+                    return Ok(());
                 }
                 let last = prefix.network | prefix.host_mask(prefix.length);
                 for source in sources {
@@ -2952,7 +3086,7 @@ impl Store {
                 }
             }
         }
-        Ok(routes)
+        Ok(())
     }
 
     /// Find distinct prefixes in source priority order, sorted within each source.
@@ -4380,8 +4514,6 @@ fn route_index_parts<'a>(class: &str, key: &'a str) -> Result<Option<(&'a str, &
 /// Bound raw object text and owned identities before public query materialization.
 /// Stored snapshot records can be much larger than the public response budget.
 pub(crate) const MAX_QUERY_OBJECT_BYTES: usize = 2 * 1024 * 1024;
-/// Above this, a WHOIS object reply takes the single large-query lease.
-const HEAVY_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Exact metadata queries still pay the full stored-record byte budget.
 /// Identity-only projections never copy potentially sensitive RPSL text.
@@ -4448,12 +4580,13 @@ fn charge_query_object(
     *remaining_bytes = remaining_bytes
         .checked_sub(bytes)
         .ok_or(QueryMaterializationLimit)?;
-    if object_limits()
-        .is_some_and(|limits| limits.bytes.saturating_sub(*remaining_bytes) > HEAVY_OBJECT_BYTES)
-    {
-        acquire_heavy_query()?;
-    }
-    Ok(())
+    charge_reply(1, bytes + replies::ROW_BYTES)
+}
+
+/// A WHOIS reply has copied this object and is about to drop it.
+pub(crate) fn refund_query_object(object: &Object) {
+    let bytes = object.source.len() + object.class.len() + object.key.len() + object.text.len();
+    replies::refund(bytes + replies::ROW_BYTES);
 }
 
 fn materialize_query_object(
@@ -4666,16 +4799,33 @@ mod tests {
         let recovered = contender.run(acquire_heavy_query)?;
         drop(recovered);
         drop(contender);
-        // Same test: the lease is process-wide and tests run in parallel.
+        // A WHOIS reply has given the lease back before it is sent.
+        let whois = QueryControl::with_objects(
+            Duration::from_secs(60),
+            crate::config::WhoisConfig::default().max_object_bytes,
+            &Default::default(),
+            std::net::IpAddr::from([127, 0, 0, 1]),
+        );
+        drop(whois.run(acquire_heavy_query)?);
+        assert!(whois.holds_capacity());
+        whois.run(|| settle_reply(1024 * 1024))?;
+        drop(QueryControl::new(Duration::from_secs(60)).run(acquire_heavy_query)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_metered_lookup_keeps_its_reply_reserved_and_passes_the_lease_on() -> Result<()> {
+        const MIB: usize = 1024 * 1024;
         let directory = tempfile::tempdir()?;
-        let store = Store::open(&directory.path().join("budget.redb"))?;
+        let store = Store::open(&directory.path().join("budget.redb"))?
+            .with_replies(Replies::new(48 * MIB, None));
         store.replace_source(
             "TEST",
             (0..3).map(|index| {
                 crate::rpsl::parse_snapshot(&format!(
                     "aut-num: AS{}\nmnt-by: BIG-MNT\nremarks: {}\nsource: TEST\n",
                     64496 + index,
-                    "x".repeat(7 * 1024 * 1024)
+                    "x".repeat(7 * MIB)
                 ))
                 .map_err(anyhow::Error::msg)
             }),
@@ -4684,24 +4834,31 @@ mod tests {
         let search = |bytes| {
             let control = QueryControl::with_objects(
                 Duration::from_secs(60),
-                ObjectLimits { objects: 10, bytes },
+                bytes,
+                &store.replies,
+                std::net::IpAddr::from([127, 0, 0, 1]),
             );
             let result = control.run(|| store.inverse("mnt-by", "BIG-MNT", &sources, 11));
             (result, control)
         };
-        assert!(
-            search(15 * 1024 * 1024)
-                .0
-                .unwrap_err()
-                .is::<QueryMaterializationLimit>()
-        );
-        // 21 MiB of objects take the lease and hold it until the reply is sent.
-        let (rows, control) = search(64 * 1024 * 1024);
-        assert_eq!(rows?.len(), 3);
-        let (busy, _) = search(64 * 1024 * 1024);
-        assert!(busy.unwrap_err().is::<HeavyQueryBusy>());
+        let (rows, control) = search(15 * MIB);
+        assert!(rows.unwrap_err().is::<QueryMaterializationLimit>());
         drop(control);
-        assert!(search(64 * 1024 * 1024).0.is_ok());
+        let (rows, first) = search(64 * MIB);
+        assert_eq!(rows?.len(), 3);
+        assert_eq!(store.replies.used(), 22 * MIB);
+        let (_, second) = search(64 * MIB);
+        // The third would pass the pool, until a reply has been delivered.
+        assert!(search(64 * MIB).0.unwrap_err().is::<HeavyQueryBusy>());
+        assert_eq!(store.replies.used(), 44 * MIB);
+        drop(second);
+        assert!(search(64 * MIB).0.is_ok());
+        assert!(first.holds_capacity());
+        first.run(|| settle_reply(21 * MIB))?;
+        assert_eq!(store.replies.used(), 21 * MIB);
+        first.run(|| settle_reply(1000))?;
+        assert!(!first.holds_capacity());
+        assert_eq!(store.replies.used(), 0);
         Ok(())
     }
 
