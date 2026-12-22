@@ -21,11 +21,11 @@ max_connections_per_client = 4  # streams and downloads of one IPv4 address or I
 max_downloads = 2               # initial downloads at a time
 download_seconds = 1800         # lifetime of one initial download
 send_timeout_seconds = 30       # time to take one message
-idle_timeout_seconds = 90       # time to subscribe, and to answer a ping
+idle_timeout_seconds = 90       # time to subscribe, and without any reply to pings
 ```
 
 The list reloads on `SIGHUP`, which closes streams of clients it no longer
-admits. The `[event_stream]` table needs a restart. `max_connections` and
+admits and aborts their initial downloads. The `[event_stream]` table needs a restart. `max_connections` and
 `max_downloads` together must be lower than `http_max_connections`.
 
 ## Following the registry
@@ -77,7 +77,9 @@ The sources are `http_sources`, or `sources` when that is not set. Passwords and
 other `auth` lines are removed from both endpoints. Objects hidden by scope,
 route preference or `rpki_rov_filter` are left out. When validator data hides
 or reveals a route, the stream sends a `delete` or an `add_or_update` with
-origin `rpki_status`. While that filter has no validator data, downloads return
+origin `rpki_status`. A route which was hidden all the time is never mentioned,
+not even when it is deleted. A `delete` for an object which is hidden has only
+its source, class and key; `object_text` and `parsed_data` are null. While that filter has no validator data, downloads return
 503 and streams pause.
 
 ## Remote clients
@@ -109,6 +111,7 @@ memory for at most 65,536 commits and 200,000 visibility changes.
 - Serials do not survive a restart, and lost history is an error. IRRd does not detect it.
 - `full_reload` events also carry `serial_global` and an explanation, and are
   sent to clients which subscribe with an earlier serial.
+- A `delete` of a hidden object has no text, and none is sent if the object was not visible before.
 - Changes of visibility have no `serial_nrtm`, because the NRTMv3 journal does not contain them.
 - RPKI pseudo-objects are not offered.
 - A client which is not admitted receives 403 before the WebSocket opens.

@@ -768,3 +768,47 @@ fn a_quiet_stream_outlives_the_http_deadline() {
     server.stop();
     assert_eq!(waiting.closed_after_changes(), 1001);
 }
+
+#[test]
+fn withdrawn_access_ends_a_running_download() {
+    let remarks = "x".repeat(60_000);
+    let large: Vec<_> = (100..900).map(|n| aut_num(n, &remarks)).collect();
+    let registry = Registry::new("", &large);
+    registry.configure(ALLOWED);
+    let server = registry.start();
+    let mut client = connect(server.http);
+    client
+        .write_all(b"GET /v1/event-stream/initial/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    client.read_exact(&mut [0; 12]).unwrap();
+    registry.configure("");
+    server.signal("HUP");
+    let mut received = Vec::new();
+    let mut part = vec![0; 64 * 1024];
+    while let Ok(size @ 1..) = client.read(&mut part) {
+        received.extend_from_slice(&part[..size]);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!received.ends_with(b"0\r\n\r\n"));
+    let ended = server.log("event stream download ended early");
+    assert_eq!(ended["error"], "access denied");
+}
+
+#[test]
+fn changes_do_not_keep_a_vanished_client_connected() {
+    let settings = format!("{ALLOWED}[event_stream]\nidle_timeout_seconds = 2\n");
+    let registry = Registry::new(&settings, &[]);
+    let server = registry.start();
+    let mut vanished = server.open();
+    vanished.send(r#"{"message_type":"subscribe"}"#);
+    // The system accepts these few bytes for a client which never reads them.
+    let closed = (0..100).find_map(|index| {
+        server.create(&format!("V{index}-TEST"));
+        thread::sleep(Duration::from_millis(100));
+        let logs = server.logs.lock().unwrap();
+        logs.try_iter()
+            .find(|fields| fields["message"] == "event stream closed")
+    });
+    let closed = closed.expect("closed while changes continue");
+    assert_eq!(closed["reason"], "ping timeout");
+}

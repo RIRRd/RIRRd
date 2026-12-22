@@ -48,10 +48,20 @@ enum Body {
     Journal {
         serial: u64,
         origin: &'static str,
+        /// Offsets of rows whose route validator data hid at that time,
+        /// ascending. No reader can hold those: hiding a route which readers
+        /// may hold is a flip, and so is revealing one.
+        hidden: Arc<[u32]>,
     },
-    /// Routes which crossed the RPKI invalid boundary, as (class, key).
-    Flips(Arc<[(&'static str, String)]>),
+    /// Routes which crossed the RPKI invalid boundary.
+    Flips(Arc<[Flip]>),
     Reload,
+}
+
+struct Flip {
+    class: &'static str,
+    key: String,
+    hidden: bool,
 }
 
 struct Entry {
@@ -67,6 +77,7 @@ struct Inner {
     base: u64,
     head: u64,
     entries: VecDeque<Entry>,
+    /// Flips and hidden journal rows in `entries`.
     flips: usize,
     states: HashMap<Arc<str>, State>,
     /// Latest full reload of each source: its serial and time.
@@ -82,6 +93,8 @@ pub(crate) struct Log {
     /// Journalled sources can still be invisible for reasons which leave no
     /// journal entry; those are never streamed.
     suppressible: HashSet<String>,
+    /// Sources whose routes validator data can hide.
+    validated: HashSet<String>,
     started: u64,
     head: watch::Sender<u64>,
     inner: Mutex<Inner>,
@@ -116,7 +129,8 @@ pub(crate) enum Event {
         add: bool,
         origin: &'static str,
         at: u64,
-        /// Text is without credentials.
+        /// Text is without credentials. It is empty for a deletion of an
+        /// object which is hidden now: only its identity may be sent.
         object: Object,
     },
     Extended {
@@ -223,7 +237,7 @@ impl Inner {
                 self.reloads.insert(source.clone(), (last, at));
             }
             Body::Flips(flips) => self.flips += flips.len(),
-            Body::Journal { .. } => {}
+            Body::Journal { hidden, .. } => self.flips += hidden.len(),
         }
         self.entries.push_back(Entry {
             first,
@@ -236,9 +250,11 @@ impl Inner {
             let Some(old) = self.entries.pop_front() else {
                 break;
             };
-            if let Body::Flips(flips) = &old.body {
-                self.flips -= flips.len();
-            }
+            self.flips -= match &old.body {
+                Body::Flips(flips) => flips.len(),
+                Body::Journal { hidden, .. } => hidden.len(),
+                Body::Reload => 0,
+            };
             self.base = old.last;
         }
     }
@@ -268,13 +284,19 @@ impl Log {
     /// exact extension of the journal is a reload. This never fails: a problem
     /// here must not reject the write itself.
     pub(super) fn observe(&self, write: &WriteTransaction, source: &str) -> Option<Observed> {
-        let old = *self.inner().states.get(source)?;
+        let (old, view) = {
+            let inner = self.inner();
+            let view = inner.applied.clone();
+            let view = view.filter(|_| self.validated.contains(source));
+            (*inner.states.get(source)?, view)
+        };
         let observed = State::staged(write, source).and_then(|state| {
             let body = match (self.streams(source, &old), self.streams(source, &state)) {
                 (false, false) => None,
-                (true, true) if old.known => {
-                    Some(extension(write, source, &old, &state)?.unwrap_or((1, Body::Reload)))
-                }
+                (true, true) if old.known => Some(
+                    extension(write, source, &old, &state, view.as_deref())?
+                        .unwrap_or((1, Body::Reload)),
+                ),
                 _ => Some((1, Body::Reload)),
             };
             Ok(Observed { state, body })
@@ -321,6 +343,7 @@ fn extension(
     source: &str,
     old: &State,
     new: &State,
+    view: Option<&Snapshot>,
 ) -> Result<Option<(u64, Body)>> {
     let (from, to, authority) = match (old.authority, old.mirror, new.authority, new.mirror) {
         (from, None, Some(to), None) => (from.unwrap_or(0), to, true),
@@ -330,10 +353,7 @@ fn extension(
     if to <= from {
         return Ok(None);
     }
-    let rows = write
-        .open_table(JOURNAL)?
-        .range((source, from + 1)..=(source, to))?
-        .count() as u64;
+    let (rows, hidden) = hidden_rows(&write.open_table(JOURNAL)?, source, from + 1, to, view)?;
     if rows != to - from {
         return Ok(None);
     }
@@ -350,7 +370,45 @@ fn extension(
         "mirror"
     };
     let serial = from + 1;
-    Ok(Some((rows, Body::Journal { serial, origin })))
+    let body = Body::Journal {
+        serial,
+        origin,
+        hidden,
+    };
+    Ok(Some((rows, body)))
+}
+
+/// Count these journal rows and find those whose route a view hides.
+fn hidden_rows(
+    journal: &impl ReadableTable<JournalKey, JournalValue>,
+    source: &str,
+    from: u64,
+    to: u64,
+    view: Option<&Snapshot>,
+) -> Result<(u64, Arc<[u32]>)> {
+    let mut rows = 0;
+    let mut hidden = Vec::new();
+    for row in journal.range((source, from)..=(source, to))? {
+        let (id, row) = row?;
+        rows += 1;
+        if let Some(view) = view {
+            let (_, class, key, _) = row.value();
+            if let Some((prefix, origin)) = journal_route(class, key)?
+                && invalid(view, prefix, origin)
+            {
+                hidden.push((id.value().1 - from) as u32);
+            }
+        }
+    }
+    Ok((rows, hidden.into()))
+}
+
+fn journal_route(class: &str, key: &str) -> Result<Option<(Prefix, u32)>> {
+    let Some((prefix, origin)) = route_index_parts(class, key)? else {
+        return Ok(None);
+    };
+    let prefix = Prefix::parse(prefix).context("invalid journal route")?;
+    Ok(Some((prefix, origin[2..].parse()?)))
 }
 
 fn invalid(view: &Snapshot, prefix: Prefix, origin: u32) -> bool {
@@ -401,6 +459,12 @@ impl Store {
                 State::read(&read, source).with_context(|| format!("reading {source}"))?,
             );
         }
+        let validated = scope
+            .sources
+            .iter()
+            .filter(|source| self.rpki_rov_filter && !self.rpki_excluded.contains(*source))
+            .cloned()
+            .collect();
         let suppressible = scope
             .sources
             .iter()
@@ -415,6 +479,7 @@ impl Store {
         let log = Log {
             scope,
             suppressible,
+            validated,
             started: object_times::now()?,
             head: watch::Sender::new(head),
             inner: Mutex::new(Inner {
@@ -431,16 +496,6 @@ impl Store {
         Ok(self.events.set(Arc::new(log)).is_ok())
     }
 
-    /// Whether routes of some offered source can be hidden by validator data.
-    fn events_validate(&self, log: &Log) -> bool {
-        self.rpki_rov_filter
-            && log
-                .scope
-                .sources
-                .iter()
-                .any(|source| !self.rpki_excluded.contains(source))
-    }
-
     /// Waits for a commit in progress, so call this on a thread that may block.
     pub(crate) fn pin_events(&self) -> Result<Pin> {
         let log = self.events.get().context("event stream not started")?;
@@ -451,8 +506,7 @@ impl Store {
 
     fn pin(&self, log: &Log, inner: &Inner) -> Result<Pin> {
         ensure!(
-            !self.events_validate(log)
-                || (inner.applied.is_some() && self.current_rpki().is_some()),
+            log.validated.is_empty() || (inner.applied.is_some() && self.current_rpki().is_some()),
             NotReady
         );
         Ok(Pin {
@@ -617,9 +671,14 @@ impl Store {
                     source: entry.source.clone(),
                     at: entry.at,
                     body: match &entry.body {
-                        Body::Journal { serial, origin } => Body::Journal {
+                        Body::Journal {
+                            serial,
+                            origin,
+                            hidden,
+                        } => Body::Journal {
                             serial: serial + (first - entry.first),
                             origin,
+                            hidden: hidden.clone(),
                         },
                         Body::Flips(flips) => Body::Flips(flips.clone()),
                         Body::Reload => Body::Reload,
@@ -646,7 +705,11 @@ impl Store {
                     at: part.at,
                     source: part.source.clone(),
                 }),
-                Body::Journal { serial, origin } => {
+                Body::Journal {
+                    serial,
+                    origin,
+                    hidden,
+                } => {
                     if part.start > live && part.first == part.start {
                         events.push(Event::Extended {
                             serial: part.first,
@@ -663,16 +726,23 @@ impl Store {
                             break;
                         }
                         let (add, class, key, text) = row.value();
-                        // Deletions are never withheld for validator reasons:
-                        // the reader may hold the object from a time it was
-                        // visible. Scope does not change while running.
-                        let visible = if add {
-                            visibility.object_at(source, class, key)?
-                        } else {
-                            visibility.selected(source, class, key, false, true, true)?
-                        };
-                        if visible {
-                            let text = crate::rpsl::public_text(text).into_owned();
+                        // Judge a row by the view of its commit, so that an
+                        // addition and its deletion are sent or withheld
+                        // alike. An addition hidden only since then can be
+                        // withheld: its flip or deletion is still to come. The
+                        // reader may hold the object of such a deletion, but
+                        // is told only its identity. Scope does not change
+                        // while running.
+                        let offset = part.first - part.start + position;
+                        let withheld = hidden.binary_search(&(offset as u32)).is_ok()
+                            || !visibility.selected(source, class, key, false, true, true)?;
+                        let visible = !withheld && visibility.object_at(source, class, key)?;
+                        if visible || !(add || withheld) {
+                            let text = if visible {
+                                crate::rpsl::public_text(text).into_owned()
+                            } else {
+                                String::new()
+                            };
                             bytes += text.len();
                             events.push(Event::Change {
                                 serial: part.first + position,
@@ -709,22 +779,29 @@ impl Store {
                     let records = self.objects_table(read)?;
                     let mut stopped = false;
                     for serial in part.first..=part.last {
-                        let (class, key) = &flips[(serial - part.start) as usize];
-                        // Report the present state. If the object is gone, its
-                        // deletion has an event of its own, and any later flip
-                        // is still to come.
-                        let Some(row) = records.get((source, *class, key.as_str()))? else {
-                            continue;
-                        };
+                        let Flip { class, key, hidden } = &flips[(serial - part.start) as usize];
                         if !visibility.selected(source, class, key, false, true, true)? {
                             continue;
                         }
-                        let text = crate::rpsl::public_text(row.value()).into_owned();
+                        // Hiding is always reported, even if the object is gone
+                        // by now: its deletion may have been withheld. For a
+                        // revealed route send the present text. If it is gone
+                        // or hidden again, an event of that is still to come.
+                        let text = if *hidden {
+                            String::new()
+                        } else {
+                            let row = records.get((source, *class, key.as_str()))?;
+                            let Some(row) = row else { continue };
+                            if !visibility.object_at(source, class, key)? {
+                                continue;
+                            }
+                            crate::rpsl::public_text(row.value()).into_owned()
+                        };
                         bytes += text.len();
                         events.push(Event::Change {
                             serial,
                             journal_serial: None,
-                            add: visibility.object_at(source, class, key)?,
+                            add: !hidden,
                             origin: "rpki_status",
                             at: part.at,
                             object: Object {
@@ -757,7 +834,7 @@ impl Store {
         let Some(current) = self.current_rpki() else {
             return false;
         };
-        self.events_validate(log)
+        !log.validated.is_empty()
             && !log
                 .inner()
                 .applied
@@ -776,7 +853,24 @@ impl Store {
             let _commits = self.commits();
             let mut inner = log.inner();
             let Some(old) = inner.applied.clone() else {
-                // Nothing could be read before the first view.
+                // Nothing could be read before the first view, so the changes
+                // until now count as made under it.
+                let read = self.db.begin_read()?;
+                let journal = read.open_table(JOURNAL)?;
+                let mut added = 0;
+                for entry in &mut inner.entries {
+                    let count = entry.last - entry.first;
+                    if let Body::Journal { serial, hidden, .. } = &mut entry.body
+                        && log.validated.contains(&*entry.source)
+                    {
+                        let last = *serial + count;
+                        let view = Some(&*new);
+                        *hidden = hidden_rows(&journal, &entry.source, *serial, last, view)?.1;
+                        added += hidden.len();
+                    }
+                }
+                // The next append applies the limit.
+                inner.flips += added;
                 inner.applied = Some(new);
                 return Ok(());
             };
@@ -792,7 +886,8 @@ impl Store {
             (pin, old, sources)
         };
 
-        type Found = BTreeMap<(&'static str, String), ()>;
+        // By identity: whether the route is hidden now.
+        type Found = BTreeMap<(&'static str, String), bool>;
         // `None`: too many changes for single events.
         let mut found: BTreeMap<Arc<str>, Option<Found>> = BTreeMap::new();
         let covers = covers(old.changed_prefixes(&new));
@@ -829,12 +924,11 @@ impl Store {
                         net,
                         len,
                     };
-                    if len < cover.len
-                        || invalid(&old, prefix, origin) == invalid(&new, prefix, origin)
-                    {
+                    let hidden = invalid(&new, prefix, origin);
+                    if len < cover.len || invalid(&old, prefix, origin) == hidden {
                         continue;
                     }
-                    flips.insert((class, route_key(class, net, len, origin)?), ());
+                    flips.insert((class, route_key(class, net, len, origin)?), hidden);
                     if flips.len() > MAX_FLIPS_PER_UPDATE {
                         overflow = true;
                         break 'covers;
@@ -875,16 +969,15 @@ impl Store {
                 let (_, row) = row?;
                 rows += 1;
                 let (_, class, key, _) = row.value();
-                let Some((prefix, origin)) = route_index_parts(class, key)? else {
+                let Some((prefix, origin)) = journal_route(class, key)? else {
                     continue;
                 };
-                let prefix = Prefix::parse(prefix).context("invalid journal route")?;
-                let origin = origin[2..].parse()?;
                 let class = if prefix.v6 { "route6" } else { "route" };
-                if invalid(&old, prefix, origin) != invalid(&new, prefix, origin)
+                let hidden = invalid(&new, prefix, origin);
+                if invalid(&old, prefix, origin) != hidden
                     && let Some(flips) = slot
                 {
-                    flips.insert((class, key.to_owned()), ());
+                    flips.insert((class, key.to_owned()), hidden);
                 }
             }
             if rows != count {
@@ -897,7 +990,10 @@ impl Store {
                 None => inner.append(source, at, 1, Body::Reload),
                 Some(flips) if flips.is_empty() => {}
                 Some(flips) => {
-                    let flips: Arc<[_]> = flips.into_keys().collect();
+                    let flips: Arc<[_]> = flips
+                        .into_iter()
+                        .map(|((class, key), hidden)| Flip { class, key, hidden })
+                        .collect();
                     inner.append(source, at, flips.len() as u64, Body::Flips(flips));
                 }
             }
@@ -909,7 +1005,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn object(text: &str) -> Object {
@@ -1328,7 +1424,7 @@ mod tests {
         Ok(())
     }
 
-    fn validator(directory: &Path, rows: &[(&str, u32)]) -> Result<Arc<Snapshot>> {
+    pub(crate) fn validator(directory: &Path, rows: &[(&str, u32)]) -> Result<Arc<Snapshot>> {
         let path = directory.join("roas.json");
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let roas: Vec<_> = rows
@@ -1411,21 +1507,145 @@ mod tests {
         assert_eq!(middle, expected);
         assert!(!expected.contains_key("AA route 192.0.2.0/24AS64496"));
 
-        // A deletion is announced although the route is hidden by now.
+        // Nobody holds a hidden route, so its deletion is withheld. A reader
+        // which still held it learns that from the earlier flip.
         mirror(
             &store,
             "AA",
             6,
             &[(Kind::Delete, route("AA", "192.0.2.0/24", 64496))],
         )?;
+        assert!(read(&store, head, u64::MAX)?.is_empty());
         assert_eq!(
-            read(&store, head, u64::MAX)?,
-            ["- AA 192.0.2.0/24AS64496 6 mirror"]
+            read(&store, start, u64::MAX)?,
+            [
+                "- AA 192.0.2.0/24AS64496 none rpki_status",
+                "+ AA 192.0.2.0/24AS64497 none rpki_status",
+            ]
         );
         // Without data nothing is delivered, and nothing is lost.
         store.publish_rpki(None);
         assert!(matches!(store.events_after(head, head)?, Batch::Waiting));
         assert!(!store.events_rpki_pending());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_routes_stay_unmentioned_and_every_reader_ends_consistent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("replay.redb"))?
+            .with_rpki(true)
+            .with_rpki_filter(true);
+        let store = start(store)?;
+        let prefix = "192.0.2.0/24";
+        // No view reveals origin 64499.
+        let views = [64496, 64497, 64498]
+            .map(|asn| validator(dir.path(), &[(prefix, asn), ("203.0.113.0/24", 1)]).unwrap());
+        store.publish_rpki(Some(views[0].clone()));
+        // Changes made before the first view count as made under it.
+        let hidden = || route("AA", prefix, 64499);
+        let before = store.events().unwrap().inner().head;
+        mirror(&store, "AA", 2, &[(Kind::Add, hidden())])?;
+        mirror(&store, "AA", 3, &[(Kind::Delete, hidden())])?;
+        store.follow_rpki(&|| false)?;
+        assert!(read(&store, before, u64::MAX)?.is_empty());
+
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let mut present = HashSet::new();
+        let mut serial = 4;
+        // The first reader is always current; the others lag.
+        let mut readers = vec![snapshot(&store)?];
+        let mut held: HashSet<String> = readers[0].1.keys().cloned().collect();
+        for step in 0..600 {
+            match random(8) {
+                0 => store.publish_rpki(Some(views[random(3) as usize].clone())),
+                1 | 2 => store.follow_rpki(&|| false)?,
+                _ => {
+                    let origin = 64496 + random(4) as u32;
+                    let kind = if present.remove(&origin) {
+                        Kind::Delete
+                    } else {
+                        present.insert(origin);
+                        Kind::Add
+                    };
+                    mirror(&store, "AA", serial, &[(kind, route("AA", prefix, origin))])?;
+                    serial += 1;
+                }
+            }
+            let Batch::Events { events, .. } = store.events_after(readers[0].0, 0)? else {
+                panic!("lost");
+            };
+            for event in events {
+                if let Event::Change { add, object, .. } = event {
+                    let id = format!("AA {} {}", object.class, object.key);
+                    assert!(!object.key.ends_with("AS64499"));
+                    assert!(
+                        add || held.contains(&id),
+                        "step {step}: {id} was never sent"
+                    );
+                    if add {
+                        held.insert(id);
+                    }
+                }
+            }
+            if step % 20 == 0 {
+                readers.push(snapshot(&store)?);
+            }
+            let lagging = random(readers.len() as u64) as usize;
+            for reader in [0, lagging] {
+                let (after, copy) = &mut readers[reader];
+                *after = follow(&store, *after, copy)?;
+            }
+        }
+        store.follow_rpki(&|| false)?;
+        let (head, expected) = snapshot(&store)?;
+        for (after, mut copy) in readers {
+            assert_eq!(follow(&store, after, &mut copy)?, head);
+            assert_eq!(copy, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deletions_of_objects_hidden_by_now_carry_no_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("text.redb"))?
+            .with_rpki(true)
+            .with_rpki_filter(true);
+        let store = start(store)?;
+        let prefix = "192.0.2.0/24";
+        store.publish_rpki(Some(validator(dir.path(), &[(prefix, 64496)])?));
+        store.follow_rpki(&|| false)?;
+        let after = store.pin_events()?.serial;
+        let routes = ["192.0.2.0/24", "198.51.100.0/24"].map(|p| route("AA", p, 64496));
+        mirror(&store, "AA", 2, &routes.clone().map(|r| (Kind::Add, r)))?;
+        mirror(&store, "AA", 4, &routes.map(|r| (Kind::Delete, r)))?;
+        mirror(&store, "AA", 6, &[(Kind::Add, route("AA", prefix, 64496))])?;
+        store.publish_rpki(Some(validator(dir.path(), &[(prefix, 64497)])?));
+        store.follow_rpki(&|| false)?;
+        let Batch::Events { events, .. } = store.events_after(after, u64::MAX)? else {
+            panic!("lost");
+        };
+        let sent: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                Event::Change { object, .. } => (describe(event), !object.text.is_empty()),
+                _ => panic!("unexpected notice"),
+            })
+            .collect();
+        let expected = [
+            ("+ AA 198.51.100.0/24AS64496 3 mirror", true),
+            ("- AA 192.0.2.0/24AS64496 4 mirror", false),
+            ("- AA 198.51.100.0/24AS64496 5 mirror", true),
+            ("- AA 192.0.2.0/24AS64496 none rpki_status", false),
+        ];
+        assert_eq!(sent, expected.map(|(text, full)| (text.to_owned(), full)));
         Ok(())
     }
 

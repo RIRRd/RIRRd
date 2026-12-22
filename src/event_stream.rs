@@ -261,21 +261,22 @@ impl Hub {
         if self.store.events().is_some() {
             return Ok(());
         }
-        let (store, scope) = (
-            self.store.clone(),
-            Scope {
-                sources: self.sources.clone(),
-                authoritative: self.settings.authoritative.clone(),
-            },
-        );
-        let started = runtime::dedicated("rirrd-events", move || store.start_events(scope))
-            .await
-            .context("event stream did not start")??;
-        if started {
-            tracing::info!("event stream started");
-            tokio::spawn(self.clone().follow_rpki());
-        }
-        Ok(())
+        let scope = Scope {
+            sources: self.sources.clone(),
+            authoritative: self.settings.authoritative.clone(),
+        };
+        let (hub, runtime) = (self.clone(), tokio::runtime::Handle::current());
+        // The thread also starts the follower: this request may be cancelled
+        // when its client disconnects, but the order stays.
+        runtime::dedicated("rirrd-events", move || {
+            if hub.store.start_events(scope)? {
+                tracing::info!("event stream started");
+                runtime.spawn(hub.follow_rpki());
+            }
+            Ok(())
+        })
+        .await
+        .context("event stream did not start")?
     }
 
     /// Record routes which validator data hides or reveals.
@@ -372,6 +373,8 @@ struct Output {
     sender: mpsc::Sender<Chunk>,
     runtime: tokio::runtime::Handle,
     shutdown: watch::Receiver<bool>,
+    live: watch::Receiver<Arc<Reloadable>>,
+    client: IpAddr,
     deadline: Instant,
     buffer: Vec<u8>,
 }
@@ -379,6 +382,10 @@ struct Output {
 impl Output {
     fn check(&self) -> Result<()> {
         ensure!(!stopped(&self.shutdown), "server is stopping");
+        ensure!(
+            self.live.borrow().permits_event_stream(self.client),
+            "access denied"
+        );
         ensure!(!self.sender.is_closed(), "client disconnected");
         ensure!(
             Instant::now() < self.deadline,
@@ -389,11 +396,15 @@ impl Output {
 
     fn send(&mut self, chunk: Chunk) -> Result<()> {
         self.check()?;
-        let mut shutdown = self.shutdown.clone();
+        let (mut shutdown, mut live) = (self.shutdown.clone(), self.live.clone());
+        let client = self.client;
         self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stop| *stop) => anyhow::bail!("server is stopping"),
+                Ok(_) = live.wait_for(|live| !live.permits_event_stream(client)) => {
+                    anyhow::bail!("access denied")
+                }
                 sent = timeout_at(self.deadline, self.sender.send(chunk)) => {
                     sent.context("download exceeded event_stream.download_seconds")?
                         .ok().context("client disconnected")
@@ -515,6 +526,8 @@ async fn initial(
         sender,
         runtime: tokio::runtime::Handle::current(),
         shutdown: hub.settings.shutdown.clone(),
+        live: hub.settings.live.clone(),
+        client,
         deadline: Instant::now() + Duration::from_secs(hub.settings.config.download_seconds),
         buffer: Vec::with_capacity(CHUNK + CHUNK / 4),
     };
@@ -578,21 +591,24 @@ fn message(event: Event) -> Result<String> {
             origin,
             at,
             object,
-        } => json!({
-            "message_type": "rpsl_journal",
-            "event_data": {
-                "pk": object.key,
-                "source": object.source,
-                "operation": if add { "add_or_update" } else { "delete" },
-                "object_class": object.class,
-                "serial_global": serial,
-                "serial_nrtm": journal_serial,
-                "origin": origin,
-                "timestamp": iso(at)?,
-                "parsed_data": parsed_data(&object.class, &object.text),
-                "object_text": object.text,
-            },
-        }),
+        } => {
+            let text = Some(object.text.as_str()).filter(|text| !text.is_empty());
+            json!({
+                "message_type": "rpsl_journal",
+                "event_data": {
+                    "pk": object.key,
+                    "source": object.source,
+                    "operation": if add { "add_or_update" } else { "delete" },
+                    "object_class": object.class,
+                    "serial_global": serial,
+                    "serial_nrtm": journal_serial,
+                    "origin": origin,
+                    "timestamp": iso(at)?,
+                    "parsed_data": text.map(|text| parsed_data(&object.class, text)),
+                    "object_text": text,
+                },
+            })
+        }
         Event::Extended { serial, at, source } => notice(
             serial,
             at,
@@ -690,7 +706,7 @@ impl Session {
             let names: Vec<_> = sources.into_iter().map(|(source, _)| source).collect();
             Ok(
                 json!({"message_type": "stream_status", "streamed_sources": names,
-                "last_reload_times": times}),
+                    "last_reload_times": times}),
             )
         };
         let status = status().map_err(failed)?;
@@ -724,15 +740,17 @@ impl Session {
         // Check the serial at once, even when nothing follows it.
         let mut check = true;
         let mut not_before = Instant::now();
-        let mut heard = Instant::now();
-        let mut ping = heard + self.idle / 3;
+        // Only what the client sends shows that it is there: the system can
+        // accept data for a client which is gone.
+        let mut unanswered = None;
+        let mut ping = Instant::now() + self.idle / 3;
         let mut extra = 0;
         loop {
             let ready = check || *head.borrow_and_update() > position;
             tokio::select! {
                 biased;
                 received = self.socket.recv() => {
-                    heard = Instant::now();
+                    unanswered = None;
                     if let Incoming::Text(text) = incoming(received)? {
                         if let Err(error) = subscription(&text) {
                             self.refuse(&error).await?;
@@ -746,7 +764,10 @@ impl Session {
                     }
                 }
                 _ = sleep_until(ping) => {
-                    if heard.elapsed() >= self.idle {
+                    // Counted from the first ping, because none is sent while
+                    // a batch goes out to a slow reader.
+                    let since = *unanswered.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= self.idle * 2 / 3 {
                         return Err(Some(End(POLICY_VIOLATION, "ping timeout")));
                     }
                     self.send(Message::Ping(Bytes::new())).await?;
@@ -769,8 +790,6 @@ impl Session {
                                 self.send(Message::Text(text.into())).await?;
                             }
                             position = next;
-                            // The client has just taken data.
-                            heard = Instant::now();
                         }
                     }
                 }
@@ -865,4 +884,80 @@ async fn stream(
             let _untimed = runtime::Upgraded::new(peer);
             follow(hub, socket, client).await;
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{rpsl::Object, storage::events::tests::validator};
+
+    #[test]
+    fn a_change_without_text_has_only_its_identity() -> Result<()> {
+        let change = |text: &str| -> Result<Value> {
+            let object = Object {
+                source: "TEST".into(),
+                class: "route".into(),
+                key: "192.0.2.0/24AS1".into(),
+                text: text.into(),
+            };
+            let event = Event::Change {
+                serial: 5,
+                journal_serial: None,
+                add: false,
+                origin: "rpki_status",
+                at: 0,
+                object,
+            };
+            Ok(serde_json::from_str::<Value>(&message(event)?)?["event_data"].take())
+        };
+        let data = change("")?;
+        assert_eq!(data["pk"], "192.0.2.0/24AS1");
+        assert_eq!(data["object_class"], "route");
+        let data = data.as_object().unwrap();
+        assert!(data["object_text"].is_null() && data["parsed_data"].is_null());
+        let data = change("route: 192.0.2.0/24\norigin: AS1\nsource: TEST\n")?;
+        assert_eq!(data["parsed_data"]["origin"], "AS1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validator_changes_are_followed_although_the_first_client_left() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("follow.redb"))?
+            .with_rpki(true)
+            .with_rpki_filter(true);
+        let store = Arc::new(store);
+        let config = dir.path().join("irrd.toml");
+        std::fs::write(
+            &config,
+            "database='x'\nsources=['TEST']\nlisten='127.0.0.1:0'\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n",
+        )?;
+        let live = crate::config::Config::load(&config)?.reloadable();
+        let (_live, live) = watch::channel(Arc::new(live));
+        let (_shutdown, shutdown) = watch::channel(false);
+        let settings = Settings {
+            config: Config::default(),
+            live,
+            shutdown,
+            authoritative: HashSet::new(),
+            generated_on: String::new(),
+        };
+        let (_, hub) = router(store.clone(), vec!["TEST".into()], settings, false);
+        // The request is dropped while the order starts.
+        let mut request = Box::pin(hub.start());
+        let _ = futures::poll!(&mut request);
+        drop(request);
+        while store.events().is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        store.publish_rpki(Some(validator(dir.path(), &[("192.0.2.0/24", 1)])?));
+        assert!(store.events_rpki_pending());
+        timeout(Duration::from_secs(60), async {
+            while store.events_rpki_pending() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("nobody follows the validator")
+    }
 }
