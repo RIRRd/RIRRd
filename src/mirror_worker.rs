@@ -239,7 +239,7 @@ pub async fn run(
                 let shutdown = shutdown.clone();
                 // Once applying starts, shutdown waits for commit/rollback:
                 // through this task while it drains, then `runtime::settled`.
-                crate::runtime::dedicated("rirrd-nrtm3", move || {
+                let applied = crate::runtime::dedicated("rirrd-nrtm3", move || {
                     if stopped(&shutdown) {
                         return Ok(None);
                     }
@@ -272,7 +272,14 @@ pub async fn run(
                     }
                 })
                 .await
-                .context("scheduled NRTMv3 apply failed")?
+                .context("scheduled NRTMv3 apply failed")?;
+                // A reply's body is validated only while it is applied, after
+                // the window that fetched it was remembered. A batch that
+                // fails here may be gone or damaged upstream: probe with LAST.
+                if applied.is_err() {
+                    catchup = None;
+                }
+                applied
             }
             Err(error) => Err(error),
         };
@@ -587,7 +594,9 @@ fn sync_with(
                 (!config.object_class_filter.is_empty()).then_some(&config.object_class_filter),
                 || !stopped(shutdown),
             )
-            .map(Some),
+            .map(Some)
+            // As in `run`: a failed apply forgets the learned window.
+            .inspect_err(|_| *catchup = None),
     }
 }
 
@@ -1131,6 +1140,64 @@ mod tests {
         stop.send(true)?;
         tokio::time::timeout(Duration::from_secs(3), worker).await???;
         peer.join().unwrap()?;
+        assert_eq!(store.verify()?, 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_fails_while_applied_resets_the_window_to_a_last_probe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let peer = thread::spawn(move || -> Result<()> {
+            for (query, last) in [("10-LAST", 29), ("10-19", 19), ("10-14", 14), ("10-11", 11)] {
+                request(&listener, &format!("-g TEST:3:{query}\n"))?
+                    .write_all(&catchup_transcript(10, last, 40))?;
+            }
+            // The learned window is requested at once. Its header is valid,
+            // so the fetch succeeds; the body ends before serial 13 and %END.
+            request(&listener, "-g TEST:3:12-13\n")?.write_all(
+                b"%START Version: 3 TEST 12-13\n\nADD 12\n\naut-num: AS64499\nsource: TEST\n\n",
+            )?;
+            // Not 12-13 again, and not the widened 12-15.
+            request(&listener, "-g TEST:3:12-LAST\n")?.write_all(&catchup_transcript(12, 13, 1))?;
+            Ok(())
+        });
+        let (stop, shutdown) = watch::channel(false);
+        let worker = tokio::spawn(run(
+            store.clone(),
+            "TEST".into(),
+            MirrorConfig {
+                endpoint,
+                interval_seconds: 1,
+                base_serial: Some(9),
+                encoding: Default::default(),
+                object_class_filter: Default::default(),
+                allow_serial_gaps: false,
+            },
+            320,
+            Duration::from_secs(3),
+            Arc::new(Semaphore::new(1)),
+            shutdown,
+        ));
+        let mut failed = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while store.source_serial("TEST")? != Some(13) {
+                failed |= store
+                    .mirror_status()
+                    .get("TEST")
+                    .is_some_and(|status| status.last_error == Some("invalid-response"));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(failed, "the truncated batch was not reported");
+        stop.send(true)?;
+        tokio::time::timeout(Duration::from_secs(3), worker).await???;
+        peer.join().unwrap()?;
+        // Nothing of the truncated batch was kept.
         assert_eq!(store.verify()?, 5);
         Ok(())
     }
