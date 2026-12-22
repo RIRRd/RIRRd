@@ -8,7 +8,6 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 
 ### WHOIS
 
-- The packaged systemd unit raises the open-file limit to 65,536, so the WHOIS listener does not run out of descriptors at the largest `max_connections`.
 - Bare WHOIS key lookups and RIPE-style errors use the same LF frame and blank-line terminator as other RIPE replies, so `-k` clients can find the end.
 - Selecting an unknown source with `!s` returns IRRd's error text.
 - WHOIS object queries such as `!o`, `!r…,M` and `-i origin` return up to 262,144 objects and 96 MiB instead of failing above 16 objects or 2 MiB. Set `whois.max_objects` and `whois.max_object_bytes` to change the budgets.
