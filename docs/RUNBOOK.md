@@ -11,7 +11,7 @@ Run shell examples from the repository root.
 - [Full database backup and restore](#full-database-backup-and-restore)
 - [HTTP WHOIS](#http-whois)
 - [GraphQL](#graphql)
-- [Rolling back to 0.1.5](#rolling-back-to-015)
+- [Rolling back to 0.1.6](#rolling-back-to-016)
 - [Index upgrades and source purge](#index-upgrades-and-source-purge)
 - [Offline NRTMv3 mirroring](#offline-nrtmv3-mirroring)
 - [NRTMv4 verification and mirroring](#nrtmv4-verification-and-mirroring)
@@ -24,7 +24,7 @@ With `http_listen` configured, open `/ui/` on that loopback listener. The bundle
 read-only dashboard queries the same local WHOIS/GraphQL APIs, shows source and
 replication status, and displays optional `[node]` name/location/sponsor labels.
 No Node process or external page assets are required. Missing freshness remains
-unreported. Check each source's actual age. 0.1.6 provides a
+unreported. Check each source's actual age. 0.1.7 provides a
 [private authority and account UI](operations/AUTHORITY.md) on a
 separate opt-in listener. The public community service hosts a read-only registry at irrd.tools.
 Its node directory and submission service are deployed separately from the daemon.
@@ -65,9 +65,9 @@ python3 tools/testing/run.py --profile web --out /tmp/rirrd-web
 
 ## Install on Linux
 
-[0.1.6 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.6) support Linux x86-64
+[0.1.7 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.7) support Linux x86-64
 and ARM64. See [installation and configuration](operations/GETTING_STARTED.md).
-For 0.1.6, [authenticate the installer](releases/v0.1.6.md#download-and-verify)
+For 0.1.7, [authenticate the installer](releases/v0.1.7.md#download-and-verify)
 before running it. It verifies provenance for the package and checksum manifest
 against the release workflow and tag, then checks the package SHA-256 digest.
 Use `--download-only` for inspection. Service startup is always explicit.
@@ -371,7 +371,7 @@ With `http_listen` enabled, send a URL-encoded WHOIS command in the `q` paramete
 ## GraphQL
 
 Set `http_listen = "127.0.0.1:8080"` in TOML and send JSON by POST to
-`/graphql/` with a `query` field. 0.1.6 supports the
+`/graphql/` with a `query` field. 0.1.7 supports the
 [IRRd 4.5.6 query schema](compatibility/GRAPHQL_456.md), including
 all 19 RPSL classes, resource and status filters, contact traversal and
 bounded pages. `asnPrefixes` and `asSetPrefixes` return routing prefixes.
@@ -395,12 +395,15 @@ The optional [GraphQL journal](operations/GRAPHQL_JOURNAL.md) exposes
 redacted history for selected authoritative sources on a direct, private
 loopback listener. It is disabled by default.
 
-## Rolling back to 0.1.5
+## Rolling back to 0.1.6
 
-0.1.5 refuses to start with a configuration key it does not know. Before adding
-keys of a later release, such as the `[whois]` table, `sources_default`, `[exports.SOURCE]`,
-`[imports.SOURCE]` or an access list, keep a copy of the file. To roll back, install the 0.1.5 package
-and restore that copy with it. A file without new keys works with both.
+An older release refuses to start with a configuration key or value it does not know.
+0.1.6 does not accept `[imports.SOURCE]`, `[nrtm4_publish.SOURCE]`,
+`[password_hashers]`, `[pgpkey_auth.SOURCE]` or a host name in
+`nrtm3_sync.SOURCE.endpoint`. 0.1.5 also refuses `[whois]`, `sources_default`,
+`[exports.SOURCE]` and the access lists. Keep a copy of the file before adding
+such keys. To roll back, install the older package and restore that copy with
+it. A file without new keys works with both.
 
 ## Index upgrades and source purge
 
