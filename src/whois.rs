@@ -35,8 +35,8 @@ const MAX_ENCODED_HTTP_QUERY_BYTES: usize = MAX_QUERY_BYTES as usize * 3 + 32;
 const MAX_HTTP_LOOKUPS: usize = 8;
 const MAX_RESULTS: usize = 16;
 const MAX_SESSION_QUERIES: usize = 1024;
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
-const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+pub(crate) const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -437,7 +437,7 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
 }
 
 /// These errors end one incoming connection and leave the listener healthy.
-fn lost_connection(error: &std::io::Error) -> bool {
+pub(crate) fn lost_connection(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
     matches!(
         error.kind(),
