@@ -2644,6 +2644,10 @@ impl HttpService {
         }
     }
 
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.address
+    }
+
     pub fn routes(&self, view: HttpView) -> Result<MethodRouter> {
         let HttpView {
             sources,
@@ -2760,7 +2764,6 @@ pub async fn serve_reloadable(
         let current = routes.borrow().clone();
         axum::handler::Handler::call(current, request, ())
     });
-    tracing::info!(address = %listener.local_addr()?, "GraphQL listening");
     // The no-op tap provides peer addresses for any admission listener.
     axum::serve(
         axum::serve::ListenerExt::tap_io(listener, |_| ()),

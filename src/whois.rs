@@ -660,7 +660,6 @@ pub async fn serve_reloadable(
     let mut reported = None::<Instant>;
     let mut warned: Option<Instant> = None;
 
-    tracing::info!(address = %listener.local_addr()?, "WHOIS listening");
     loop {
         tokio::select! {
             biased;

@@ -1780,8 +1780,12 @@ async fn serve(
         ));
         let authoritative = config.authoritative_sources.clone();
         let whois = whois.local_addr()?;
+        let address = service.address();
         let view = Http::view(&live.borrow(), &authoritative, whois);
         let (routes, current) = watch::channel(service.routes(view)?);
+        // Both sockets are bound. Always in this order, for whoever reads the log.
+        tracing::info!(address = %whois, "WHOIS listening");
+        tracing::info!(%address, "GraphQL listening");
         services.spawn(graphql::serve_reloadable(
             http,
             service.clone(),
@@ -1797,6 +1801,7 @@ async fn serve(
             whois,
         })
     } else {
+        tracing::info!(address = %whois.local_addr()?, "WHOIS listening");
         None
     };
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
