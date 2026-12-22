@@ -299,7 +299,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        graphql::{schema_builder, tests::http_mode},
+        graphql::{
+            schema_builder,
+            tests::{http_mode, http_pipelined},
+        },
         storage::Store,
     };
 
@@ -462,7 +465,7 @@ mod tests {
                 r#"{{rpslObjects(rpslPk:["{key}"],objectClass:["as-set"]){{... on RPSLAsSet{{members}}}}}}"#
             )
         };
-        let arguments = "a:1 ".repeat(200);
+        let arguments = "a:1 ".repeat(20);
         let cases = [
             (PLAIN.into(), Stage::Resident, Stage::Resident),
             (list("AS-SHORT"), Stage::Resident, Stage::Resident),
@@ -502,17 +505,22 @@ mod tests {
                 assert_eq!(step("done").unwrap_or(done), done, "{query}");
             }
         }
-        // The amplifying documents never reach validation at all.
-        for query in [conflicts(1024, 0), conflicts(1024, 9)] {
+        // The amplifying documents are not even parsed there, and are refused
+        // before validation. A shorter one leaves once it is parsed.
+        for (query, start) in [
+            (conflicts(1024, 0), Stage::Worker),
+            (conflicts(1024, 9), Stage::Worker),
+            (conflicts(150, 9), Stage::Resident),
+        ] {
             let (_, reply) = http_mode(&schema, Request::new(&query), true).await?;
             assert_eq!(reply["errors"][0]["message"], TOO_COMPLEX);
-            assert_eq!(recorder.take(), [("start", Stage::Resident)]);
+            assert_eq!(recorder.take(), [("start", start)]);
         }
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn one_poll_answers_at_most_one_pipelined_lookup() -> Result<()> {
+    async fn one_poll_answers_at_most_one_pipelined_lookup_in_place() -> Result<()> {
         let (_directory, store, schema, recorder) = fixture()?;
         http_mode(&schema, Request::new(PLAIN), true).await?;
         let view = store.public_query_view()?;
@@ -522,24 +530,23 @@ mod tests {
         let answers = tokio::spawn(async move {
             let mut work = std::pin::pin!(async {
                 for _ in 0..16 {
-                    http_mode(&schema, Request::new(PLAIN), true).await?;
+                    http_pipelined(&schema, Request::new(PLAIN), true).await?;
                 }
                 anyhow::Ok(())
             });
             let mut answers = Vec::new();
             std::future::poll_fn(|cx| {
                 let poll = work.as_mut().poll(cx);
-                let steps = recorder.take();
-                assert!(steps.iter().all(|step| step.1 == Stage::Resident));
-                answers.push(steps.iter().filter(|step| step.0 == "done").count());
+                let mut steps = recorder.take();
+                steps.retain(|step| step.0 == "done" && step.1 == Stage::Resident);
+                answers.push(steps.len());
                 poll
             })
             .await?;
             anyhow::Ok(answers)
         })
         .await??;
-        assert_eq!(answers.iter().sum::<usize>(), 16);
-        assert_eq!(answers[0], 1, "a lone request must not pause");
+        assert_eq!(answers[0], 1, "a lone request stays in place");
         assert!(answers.iter().all(|&count| count <= 1), "{answers:?}");
         Ok(())
     }

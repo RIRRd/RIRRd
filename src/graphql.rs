@@ -113,26 +113,18 @@ async fn query_work<T: Send + 'static>(
 #[derive(Clone, Copy)]
 struct ResidentLookups;
 
-/// Give other connections a turn between requests answered on an I/O task.
-/// Such an answer never suspends, so a client that pipelines would otherwise
-/// keep the thread for every request it has already sent. Tokio lets a task
-/// take 128 steps per poll. The first request of a poll takes 100 of them, so
-/// the next one waits for a new poll. A client that waits for each reply never
-/// pauses.
-async fn pace_io_task() {
-    use tokio::task::{consume_budget, coop::has_budget_remaining};
-    let mut paused = false;
+/// Whether this is the first request its connection's task would answer in
+/// place since the runtime last polled it. Such an answer never suspends, so a
+/// client that pipelines could otherwise keep the thread for every request it
+/// has already sent. Tokio lets a task take 128 steps per poll. The first
+/// request takes 100 of them, and one that finds too few left uses a worker.
+async fn first_of_poll() -> bool {
     std::future::poll_fn(|context| {
-        for _ in 0..100 {
-            if paused && !has_budget_remaining() {
-                break;
-            }
-            if std::pin::pin!(consume_budget()).poll(context).is_pending() {
-                paused = true;
-                return Poll::Pending;
-            }
-        }
-        Poll::Ready(())
+        let first = (0..100).all(|_| {
+            let step = std::pin::pin!(tokio::task::consume_budget());
+            step.poll(context).is_ready()
+        });
+        Poll::Ready(first)
     })
     .await
 }
@@ -143,8 +135,15 @@ async fn pace_io_task() {
 /// variable is not bounded by the length of the query text.
 fn starts_on_io_task(request: &Request) -> bool {
     let query = request.query.as_str();
+    let name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let bytes = query.as_bytes();
     request.variables.is_empty()
         && query.len() <= MAX_IO_TASK_QUERY_BYTES
+        && bytes
+            .split(|byte| !name(byte))
+            .filter(|word| !word.is_empty())
+            .count()
+            <= MAX_IO_TASK_QUERY_WORDS
         && query.match_indices("...").all(|(at, dots)| {
             // Inline fragments appear once, where they are written.
             let next = query[at + dots.len()..].trim_ascii_start();
@@ -157,6 +156,8 @@ fn starts_on_io_task(request: &Request) -> bool {
 
 const MAX_HTTP_BYTES: usize = 16 * 1024;
 const MAX_IO_TASK_QUERY_BYTES: usize = 1024;
+// Parsing cost follows the names, not the bytes. Words in strings count too.
+const MAX_IO_TASK_QUERY_WORDS: usize = 96;
 // Row bytes one request may render on an I/O task, counted once for each
 // selected field that reads them. Every alias of a list attribute splits and
 // encodes the row again, so the size of the rows alone bounds nothing.
@@ -2429,10 +2430,7 @@ async fn execute(
     resident: Option<Extension<ResidentLookups>>,
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
-    let resident = resident.is_some() && starts_on_io_task(&request);
-    if resident {
-        pace_io_task().await;
-    }
+    let resident = resident.is_some() && starts_on_io_task(&request) && first_of_poll().await;
     // The request extension already owns a fresh result budget.
     let request = if let Some(Extension(access)) = access {
         request.data(access)
@@ -2697,6 +2695,8 @@ mod tests {
             "{rpslObjects{__typename ... on RPSLRoute{origin} ...{source}}}"
         ));
         assert!(!starts(&format!("{exact:1025}")));
+        assert!(starts(&format!("{{{}}}", "a ".repeat(96))));
+        assert!(!starts(&format!("{{{}}}", "a ".repeat(97))));
         for query in [
             "{__schema{queryType{name}}}",
             "{__type(name:\"Query\"){name}}",
@@ -2751,6 +2751,16 @@ mod tests {
 
     /// One HTTP operation with `graphql_resident_lookups` on or off.
     pub(super) async fn http_mode(
+        schema: &Schema,
+        request: Request,
+        resident: bool,
+    ) -> Result<(StatusCode, JsonValue)> {
+        // A connection waits for its next request, so each has its own poll.
+        tokio::task::yield_now().await;
+        http_pipelined(schema, request, resident).await
+    }
+
+    pub(super) async fn http_pipelined(
         schema: &Schema,
         request: Request,
         resident: bool,
