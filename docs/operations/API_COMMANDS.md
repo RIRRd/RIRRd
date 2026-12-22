@@ -48,7 +48,7 @@ multiple sources. Use an explicit source or source list for repeatable results.
 An operator can configure [ordered source aliases](SOURCE_ALIASES.md).
 Check which aliases the node supports before using them.
 
-RIRRd 0.1.5 limits traversal to depth 64, 65,536 set lookups and 131,072 origin
+RIRRd 0.1.6 limits traversal to depth 64, 65,536 set lookups and 131,072 origin
 lookups. Single-origin prefix and member lists allow 262,144 items and
 16 MiB. AS-set prefix lists allow 4 million distinct prefixes and 96 MiB.
 Route expansion scans up to 16 million indexed values and 256 MiB. Member
@@ -111,7 +111,7 @@ curl --fail https://irrd.tools/graphql/ -H 'Content-Type: application/json' \
   --data '{"query":"{ rpslObjects(mntBy:[\"EXAMPLE-MNT\"],sources:[\"RIPE\"],objectClass:[\"as-set\"],recordLimit:8) { rpslPk source objectText } }"}'
 ```
 
-RIRRd 0.1.5 accepts `mntBy`, `memberOf`, `mbrsByRef`, `adminC`,
+RIRRd 0.1.6 accepts `mntBy`, `memberOf`, `mbrsByRef`, `adminC`,
 `techC`, `zoneC`, `members`, `mpMembers`, `person`, `role` and `origin`.
 Values within a filter are alternatives. Different filters must all match.
 Combine them with `rpslPk`, source, class, ASN, IP, text and status filters.

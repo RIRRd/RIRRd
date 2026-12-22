@@ -1,10 +1,10 @@
 # Changelog
 
-[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.5](https://github.com/RIRRd/RIRRd/compare/v0.1.5...dev)
+[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.6](https://github.com/RIRRd/RIRRd/compare/v0.1.6...dev)
 
-## Unreleased · for the release after 0.1.5
+## [0.1.6](docs/releases/v0.1.6.md) · 22 December 2026
 
-These changes are on the development branch only. The crate version stays 0.1.5 until that release is cut.
+Several defaults change. Read the [upgrade notes](docs/releases/v0.1.6.md#upgrading) first.
 
 ### WHOIS
 

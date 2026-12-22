@@ -15,9 +15,9 @@ import tomllib
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
-BASE = "v0.1.4"
-MANIFEST = "1290d017a21e6baaab734eb684eb1f78607e15e9e80dac71b55e8d001be7650c"
-PROVENANCE = "8813a948ad0237d6ac4c59f5330bf5db97256e49295da60e873c30145ef36607"
+BASE = "v0.1.5"
+MANIFEST = "ab4b7c249830e60c0b4480077a9f1701daf749224509224eb54537df9a754678"
+PROVENANCE = "3e12354be5031474af867832a70294f865a93dcba35d4fba3436e420c2c54c34"
 ORIGIN = "https://github.com/RIRRd/RIRRd/releases/download/" + BASE + "/"
 NATIVE = {
     "x86_64": ("amd64", "x86_64"),
@@ -73,8 +73,8 @@ def previous(work, cached, deb_arch, rpm_arch):
     subprocess.run([sys.executable, ROOT / "tools/release/check-assets.py", manifest, metadata,
                     "--bundle", bundle, "--tag", BASE], check=True)
     packages = {
-        "deb": f"rust-irrd_0.1.4-1_{deb_arch}.deb",
-        "rpm": f"rust-irrd-0.1.4-1.{rpm_arch}.rpm",
+        "deb": f"rust-irrd_0.1.5-1_{deb_arch}.deb",
+        "rpm": f"rust-irrd-0.1.5-1.{rpm_arch}.rpm",
     }
     for name in packages.values():
         package = obtain(name, ORIGIN + name, 64 * 1024 * 1024)
