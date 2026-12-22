@@ -411,6 +411,15 @@ impl Stream {
         }
     }
 
+    /// The close code, whatever changes come first.
+    fn closed_after_changes(&mut self) -> u16 {
+        loop {
+            if let Message::Close(frame) = self.0.read().unwrap() {
+                return frame.unwrap().code.into();
+            }
+        }
+    }
+
     /// Apply changes until this person object arrives. Serials have no gaps.
     fn follow(&mut self, mut serial: u64, copy: &mut Copy, last: &str) -> u64 {
         loop {
@@ -739,4 +748,23 @@ fn shutdown_does_not_wait_for_streams_or_downloads() {
     assert_eq!(waiting.closed(), 1001);
     server.log("event stream download ended early");
     server.stop();
+}
+
+#[test]
+fn a_quiet_stream_outlives_the_http_deadline() {
+    let registry = Registry::new(ALLOWED, &[]);
+    let text = fs::read_to_string(&registry.config).unwrap();
+    let text = text.replace("io_timeout_seconds = 5", "io_timeout_seconds = 1");
+    fs::write(&registry.config, text).unwrap();
+    let server = registry.start();
+    let mut waiting = server.open();
+    let mut stream = server.open();
+    stream.send(r#"{"message_type":"subscribe"}"#);
+    // Longer than the deadline, and much shorter than the ping interval.
+    thread::sleep(Duration::from_secs(4));
+    waiting.send(r#"{"message_type":"subscribe"}"#);
+    server.create("LATE-TEST");
+    assert_eq!(stream.change()["event_data"]["pk"], "LATE-TEST");
+    server.stop();
+    assert_eq!(waiting.closed_after_changes(), 1001);
 }
