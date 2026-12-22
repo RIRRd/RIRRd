@@ -4,7 +4,7 @@ on:
   workflow_call:
   workflow_dispatch:
   push:
-    branches: [main, dev, 'release/**', 'feature/**', 'fix/**']
+    branches: [main, dev, 'next-**', 'release/**', 'feature/**', 'fix/**']
   pull_request:
     paths:
       - '.github/workflows/upstream-oracle.yml'
