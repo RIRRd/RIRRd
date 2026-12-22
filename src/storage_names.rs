@@ -11,7 +11,7 @@
 use super::*;
 use compact::tables::ReadTable;
 use redb::Value;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 const RUN: usize = 256;
 const BITS: usize = 8192;
@@ -23,6 +23,8 @@ const CACHE_BYTES: usize = 48 << 20;
 const WALK_NAMES: usize = 32_768;
 /// Most objects one WHOIS name search returns.
 const MAX_MATCHES: usize = 4096;
+/// Longest a search waits for another one to fill the cache.
+const BUILD_WAIT: Duration = Duration::from_secs(1);
 const CONTACTS: [&str; 2] = ["person", "role"];
 
 #[derive(Default)]
@@ -111,13 +113,94 @@ impl Segment {
 }
 
 #[derive(Default)]
-pub(crate) struct Names(Mutex<Cache>);
+pub(crate) struct Names {
+    /// Never held while pages are compared or decoded, so searches with a warm
+    /// cache do not queue for each other.
+    cache: Mutex<Cache>,
+    /// Held by the one search that adds summaries.
+    build: Mutex<()>,
+}
+
+/// One search over a store's summaries.
+struct Search<'a> {
+    names: &'a Names,
+    number: u64,
+    building: Option<MutexGuard<'a, ()>>,
+}
+
+impl Names {
+    fn cache(&self) -> MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(|poison| {
+            let mut cache = poison.into_inner();
+            *cache = Cache::default();
+            self.cache.clear_poison();
+            cache
+        })
+    }
+
+    fn search(&self) -> Search<'_> {
+        let mut cache = self.cache();
+        cache.search += 1;
+        Search {
+            names: self,
+            number: cache.search,
+            building: None,
+        }
+    }
+
+    /// Wait for the builder without outliving this query, and only shortly:
+    /// waiting searches must not occupy the query workers.
+    fn build(&self) -> Result<MutexGuard<'_, ()>> {
+        let by = Instant::now() + BUILD_WAIT;
+        loop {
+            match self.build.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poison)) => return Ok(poison.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            check_query_deadline()?;
+            ensure!(Instant::now() < by, HeavyQueryBusy);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Search<'_> {
+    fn reuse(&self, key: &[u8], data: &[u8]) -> Option<Arc<Segment>> {
+        let page = self.names.cache().find(key, self.number)?;
+        (*page.data == *data).then(|| page.segment.clone())
+    }
+
+    /// The current summary of a page, built by `make` unless it is known.
+    fn segment(
+        &mut self,
+        key: &[u8],
+        data: &[u8],
+        make: impl FnOnce() -> Result<Segment>,
+    ) -> Result<Arc<Segment>> {
+        if let Some(segment) = self.reuse(key, data) {
+            return Ok(segment);
+        }
+        if self.building.is_none() {
+            // Kept for the rest of this search, so a cold cache is filled once.
+            self.building = Some(self.names.build()?);
+            if let Some(segment) = self.reuse(key, data) {
+                return Ok(segment);
+            }
+        }
+        let segment = make()?.finish();
+        self.names
+            .cache()
+            .keep(key, data, segment.clone(), self.number)?;
+        Ok(segment)
+    }
+}
 
 #[derive(Default)]
 struct Cache {
     /// Keyed by the upper bound of a leaf page, or by the source of an
     /// immutable image.
-    pages: HashMap<Box<[u8]>, Page>,
+    pages: HashMap<Box<[u8]>, Arc<Page>>,
     bytes: usize,
     search: u64,
 }
@@ -125,33 +208,32 @@ struct Cache {
 struct Page {
     data: Box<[u8]>,
     segment: Arc<Segment>,
-    used: u64,
+    /// The latest search that needed this page.
+    used: AtomicU64,
 }
 
 impl Cache {
-    fn reuse(&mut self, key: &[u8], data: &[u8]) -> Option<Arc<Segment>> {
-        let search = self.search;
-        let page = self.pages.get_mut(key).filter(|page| *page.data == *data)?;
-        page.used = search;
-        Some(page.segment.clone())
+    fn find(&self, key: &[u8], search: u64) -> Option<Arc<Page>> {
+        let page = self.pages.get(key)?;
+        page.used.fetch_max(search, AtomicOrdering::Relaxed);
+        Some(page.clone())
     }
 
-    fn keep(&mut self, key: &[u8], data: &[u8], segment: Arc<Segment>) -> Result<()> {
+    fn keep(&mut self, key: &[u8], data: &[u8], segment: Arc<Segment>, search: u64) -> Result<()> {
         let cost = |key: &[u8], page: &Page| key.len() + page.data.len() + page.segment.bytes();
+        if let Some(old) = self.pages.remove(key) {
+            self.bytes -= cost(key, &old);
+        }
         let page = Page {
             data: data.into(),
             segment,
-            used: self.search,
+            used: search.into(),
         };
-        self.bytes += cost(key, &page);
-        if let Some(old) = self.pages.insert(key.into(), page) {
-            self.bytes -= cost(key, &old);
-        }
-        if self.bytes > CACHE_BYTES {
+        let added = cost(key, &page);
+        if self.bytes + added > CACHE_BYTES {
             // Pages which splits and merges left behind go first.
-            let search = self.search;
             self.pages.retain(|key, page| {
-                let keep = page.used == search;
+                let keep = page.used.load(AtomicOrdering::Relaxed) >= search;
                 if !keep {
                     self.bytes -= cost(key, page);
                 }
@@ -160,7 +242,9 @@ impl Cache {
         }
         // The names of one search do not fit: refuse rather than rebuild
         // them on every query.
-        ensure!(self.bytes <= CACHE_BYTES, QueryScanLimit);
+        ensure!(self.bytes + added <= CACHE_BYTES, QueryScanLimit);
+        self.bytes += added;
+        self.pages.insert(key.into(), page.into());
         Ok(())
     }
 }
@@ -197,25 +281,14 @@ impl Store {
             }
             return Ok(segments);
         }
-        // One builder at a time, so a cold cache is filled once.
-        let mut cache = self.names.0.lock().unwrap_or_else(|poison| {
-            let mut cache = poison.into_inner();
-            *cache = Cache::default();
-            cache
-        });
-        cache.search += 1;
+        let mut search = self.names.search();
         for (number, source) in sources.iter().enumerate() {
             let ReadTable::Leaf(leaves) = &table else {
                 // An immutable image never changes, so its source is the key.
-                let segment = match cache.reuse(source.as_bytes(), &[]) {
-                    Some(segment) => segment,
-                    None => {
-                        let mut all = usize::MAX;
-                        let segment = walk(&table, source, &mut all)?.finish();
-                        cache.keep(source.as_bytes(), &[], segment.clone())?;
-                        segment
-                    }
-                };
+                let segment = search.segment(source.as_bytes(), &[], || {
+                    let mut all = usize::MAX;
+                    walk(&table, source, &mut all)
+                })?;
                 segments.push((number, segment));
                 continue;
             };
@@ -233,23 +306,18 @@ impl Store {
                         }
                         previous.clear();
                         previous.extend_from_slice(upper);
-                        let segment = match cache.reuse(upper, data) {
-                            Some(segment) => segment,
-                            None => {
-                                let rows = leaf::inverse_rows(upper, data)?;
-                                let mut segment = Segment::default();
-                                for i in 0..rows.len() {
-                                    let (found, field, name, _, key) =
-                                        InverseKey::from_bytes(rows.key(i));
-                                    if found == source && CONTACTS.contains(&field) {
-                                        segment.push(name, field == "role", key);
-                                    }
+                        let segment = search.segment(upper, data, || {
+                            let rows = leaf::inverse_rows(upper, data)?;
+                            let mut segment = Segment::default();
+                            for i in 0..rows.len() {
+                                let (found, field, name, _, key) =
+                                    InverseKey::from_bytes(rows.key(i));
+                                if found == source && CONTACTS.contains(&field) {
+                                    segment.push(name, field == "role", key);
                                 }
-                                let segment = segment.finish();
-                                cache.keep(upper, data, segment.clone())?;
-                                segment
                             }
-                        };
+                            Ok(segment)
+                        })?;
                         segments.push((number, segment));
                         Ok(())
                     },
@@ -420,6 +488,47 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(found(&store, "ZYX RENAMED")?, ["person P90000-TEST"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_warm_search_needs_no_builder_and_a_cold_one_waits_within_its_deadline() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open_compact(&directory.path().join("names.redb"))?;
+        store.replace_source("TEST", (0..300).map(|n| Ok(filler(n))))?;
+        let ask = |timeout| {
+            QueryControl::new(Duration::from_millis(timeout)).run(|| found(&store, "NUMBER 299"))
+        };
+        let building = store.names.build()?;
+        assert!(ask(50).unwrap_err().is::<QueryDeadlineExceeded>());
+        assert!(ask(60_000).unwrap_err().is::<HeavyQueryBusy>());
+        drop(building);
+        assert_eq!(ask(60_000)?, ["person P299-TEST"]);
+        let _building = store.names.build()?;
+        assert_eq!(ask(60_000)?, ["person P299-TEST"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_beyond_the_budget_is_not_kept() -> Result<()> {
+        let page = |bytes| {
+            Arc::new(Segment {
+                names: String::with_capacity(bytes),
+                ..Default::default()
+            })
+        };
+        let mut cache = Cache::default();
+        cache.keep(b"left", b"behind", page(CACHE_BYTES / 2), 1)?;
+        cache.keep(b"a", b"data", page(CACHE_BYTES / 2), 2)?;
+        for _ in 0..2 {
+            let refused = cache.keep(b"b", b"data", page(CACHE_BYTES / 2), 2);
+            assert!(refused.unwrap_err().is::<QueryScanLimit>());
+            assert!(cache.bytes <= CACHE_BYTES);
+            assert!(cache.pages.len() == 1 && cache.find(b"a", 2).is_some());
+        }
+        // A new version of a page replaces the old one within the budget.
+        cache.keep(b"a", b"other", page(CACHE_BYTES - 6), 3)?;
+        assert_eq!(cache.bytes, CACHE_BYTES);
         Ok(())
     }
 
