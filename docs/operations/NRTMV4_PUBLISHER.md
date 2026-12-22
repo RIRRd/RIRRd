@@ -92,6 +92,12 @@ publication directory together, is restored to an earlier time. Before starting
 the daemon again, move the contents of the publication directory away. Its
 first publication then starts a new session.
 
+The state remembers up to 1,024 ended sessions. The daemon then starts this list
+again, so its own publication never stops for it. RIRRd clients keep such a
+list too, and one that followed 1,024 ended sessions refuses the next. Load the
+source again there. `rirrd_nrtm4_server_ended_sessions` shows the count: if it
+keeps growing, find the reason in the log.
+
 RIRRd never replaces a notification which another key signed, and stops when
 `public/` holds files it does not know. It reports the reason instead.
 
@@ -112,8 +118,23 @@ A failed publication leaves the published files unchanged, logs `NRTMv4
 publication failed; published files kept` and tries again at the next interval.
 Clients refuse a notification older than 24 hours, so alert well before.
 
+A snapshot that fails is tried again after 2 minutes, then after twice as long
+each time, up to an hour. Meanwhile changes are published on schedule with the
+last good snapshot. This has a limit: after 1,600 versions since that snapshot,
+or once it and the deltas after it exceed `max_snapshot_bytes`, new clients
+could no longer start, and nothing is published until a snapshot succeeds.
+With changes every minute that is about 26 hours after the last snapshot, or 22
+after the first failure with default settings. The log gives the versions left
+as `versions_left`. Alert on `rirrd_nrtm4_server_snapshot_failures`. Without
+any snapshot to continue from, as at the first publication or for a new
+session, nothing can be published before one succeeds.
+
+One object that the NRTMv4 profile does not allow also stops the publication.
+The error names it.
+
 - `/metrics` has `rirrd_nrtm4_server_notification_timestamp_seconds`,
-  `rirrd_nrtm4_server_consecutive_failures`, `rirrd_nrtm4_server_version`,
+  `rirrd_nrtm4_server_consecutive_failures`,
+  `rirrd_nrtm4_server_snapshot_failures`, `rirrd_nrtm4_server_version`,
   `rirrd_nrtm4_server_snapshot_version` and `rirrd_nrtm4_server_serial`.
 - `!J`, GraphQL `databaseStatus` and the [status page](MONITORING.md) report
   session, version, snapshot version and time as IRRd does. The status page
@@ -121,18 +142,48 @@ Clients refuse a notification older than 24 hours, so alert well before.
 
 ### Capacity
 
-Memory use does not depend on the size of the source. One publication runs at
-a time, on its own thread. A publication without changes reads little. If
-objects can be hidden, a change of the RPKI data or of objects reads the
-published keys and all routes, and with `route_object_preference` every
-publication does. Watch `elapsed_seconds` in the log, and raise
-`interval_seconds` for a large source on a slow disk.
+Memory use does not depend on the size of the source. For all sources together,
+one publication of changes and one snapshot can run at a time, each on its own
+thread. Deltas appear first when a new snapshot is due, and a slow or failing
+snapshot does not delay the changes of other sources. The changes of the same
+source wait while its snapshot is written. A publication without changes reads
+little. If objects can be hidden, a change of the RPKI data or of objects reads
+the published keys and all routes, and with `route_object_preference` every
+publication does.
 
-The directory holds up to two days of snapshots and deltas: files stay 24 hours
-after the last notification that named them. Deltas appear first when a new
-snapshot is due, so a slow or failing snapshot does not delay changes. The
-notification always names a set of files which exist and belong together, and
-is replaced last. `max_snapshot_bytes` bounds a snapshot.
+Measured on 22 December 2026 with one source of 2 million synthetic `route`
+objects (370 MiB of RPSL, database 2.0 GiB, `database_cache_mib = 256`), and
+500,000 VRPs for the filter, on a shared host with low CPU priority:
+
+| Publication | Without filter | With `rpki_rov_filter` |
+| --- | --- | --- |
+| First snapshot | 11.6 s | 25.3 s |
+| Delta with one change | 0.01 s | 9.4 s |
+| No change | 0.01 s | 0.01 s |
+| Other RPKI data, 4,985 routes hidden or shown | none | 8.9 s |
+| Peak private memory of the daemon | 240 MiB | 343 MiB |
+| Snapshot file | 135 MiB | 135 MiB, and a 14 MiB key list written for each change |
+
+The memory includes the database cache. The first publication after a snapshot
+or a restart also checks the published files again, which took 0.8 s. The
+database file did not grow, also not with 20 changes per second during the
+snapshot. It can under heavier writes, because pages freed during a snapshot
+are kept until it ends.
+
+Recommended settings:
+
+- Keep `interval_seconds = 60` without a filter. With one, use 300 for a source
+  above about a million routes, or when `elapsed_seconds` in the log exceeds a
+  tenth of the interval.
+- Set `max_snapshot_bytes` to at least twice the uncompressed RPSL of the
+  source. It bounds a snapshot with the deltas after it.
+- Provide 10 times the size of a snapshot file for the directory, besides
+  `min_free_bytes`. Replaced files stay 24 hours after the last notification
+  that named them, which makes seven snapshots at the default frequency. With
+  `snapshot_interval_seconds = 3600` provide 30 times.
+
+The notification always names a set of files which exist and belong together,
+and is replaced last. A publication that fails removes the files it added.
 
 The packaged service can write below `/var/lib/rust-irrd` only, which a web
 server cannot enter. Either bind-mount `public/` for it, or use a directory
@@ -147,7 +198,9 @@ ReadWritePaths=/srv/nrtm4/EXAMPLE
 
 The daemon continues a directory of the command below. The command continues
 one of the daemon while the daemon is stopped, except for a source with hidden
-objects: the command publishes every object, so it needs `--new-session`.
+objects: the command publishes every object, so it needs `--new-session`. It
+also needs that for a copied or restored directory, where the daemon starts a
+new session by itself.
 Files of IRRd cannot be continued. Start with an empty directory, and announce
 the new address and key to clients.
 
