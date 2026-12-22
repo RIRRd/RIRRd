@@ -78,6 +78,8 @@ pub(crate) fn failure_category(error: &anyhow::Error) -> &'static str {
         "requested serial range",
     ]) {
         "serial-gap"
+    } else if has(&["did not run"]) {
+        "not-started"
     } else if io.is_some() {
         "transport"
     } else {
@@ -215,8 +217,15 @@ pub async fn run(
         };
         // Network fetching never holds the query gate. Keep the peer permit
         // through commit so a delayed writer cannot accumulate staged batches.
-        let (prepared, learned, peer_permit) =
-            attempt.await.context("scheduled NRTMv3 fetch failed")?;
+        // A thread that could not start is a failed poll like any other.
+        let (prepared, learned, peer_permit) = match attempt.await {
+            Ok((prepared, learned, permit)) => (prepared, learned, Some(permit)),
+            Err(_) => (
+                Err(anyhow::anyhow!("scheduled NRTMv3 fetch did not run")),
+                None,
+                None,
+            ),
+        };
         catchup = learned;
         if stopped(&shutdown) {
             break;
@@ -272,7 +281,7 @@ pub async fn run(
                     }
                 })
                 .await
-                .context("scheduled NRTMv3 apply failed")?;
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("scheduled NRTMv3 apply did not run")));
                 // A reply's body is validated only while it is applied, after
                 // the window that fetched it was remembered. A batch that
                 // fails here may be gone or damaged upstream: probe with LAST.
@@ -1388,6 +1397,67 @@ mod tests {
         assert_eq!(store.source_serial("TEST")?, None);
         assert_eq!(store.verify()?, 1);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_worker_thread_is_a_failed_poll_and_not_the_end() -> Result<()> {
+        use crate::runtime::REFUSED_STARTS;
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let (asked, mut requested) = tokio::sync::mpsc::unbounded_channel();
+        let (send_reply, reply) = std::sync::mpsc::channel::<()>();
+        let peer = thread::spawn(move || -> Result<()> {
+            for _ in 0..2 {
+                let mut socket = request(&listener, "-g TEST:3:10-LAST\n")?;
+                asked.send(())?;
+                reply.recv_timeout(Duration::from_secs(10))?;
+                socket.write_all(VALID)?;
+            }
+            Ok(())
+        });
+        let (stop, shutdown) = watch::channel(false);
+        // The tests' runtime has one thread, so the counter reaches the worker.
+        REFUSED_STARTS.set(1);
+        let worker = tokio::spawn(run(
+            store.clone(),
+            "TEST".into(),
+            MirrorConfig {
+                encoding: Default::default(),
+                endpoint,
+                interval_seconds: 1,
+                base_serial: Some(9),
+                object_class_filter: Default::default(),
+                allow_serial_gaps: false,
+            },
+            4096,
+            Duration::from_secs(3),
+            Arc::new(Semaphore::new(1)),
+            shutdown,
+        ));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            // The fetch thread did not start, and the next poll asks upstream.
+            requested.recv().await.context("no retry")?;
+            let status = store.mirror_status();
+            assert_eq!(status["TEST"].consecutive_failures, 1);
+            assert_eq!(status["TEST"].last_error, Some("not-started"));
+            // Now the thread that applies the reply does not start.
+            REFUSED_STARTS.set(1);
+            send_reply.send(())?;
+            requested.recv().await.context("no retry")?;
+            assert_eq!(store.mirror_status()["TEST"].consecutive_failures, 2);
+            assert_eq!(store.source_serial("TEST")?, None);
+            send_reply.send(())?;
+            while store.source_serial("TEST")? != Some(10) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        stop.send(true)?;
+        tokio::time::timeout(Duration::from_secs(3), worker).await???;
+        peer.join().unwrap()
     }
 
     #[tokio::test]

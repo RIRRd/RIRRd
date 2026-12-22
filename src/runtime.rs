@@ -25,6 +25,12 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
+#[cfg(test)]
+thread_local! {
+    /// How many of the next dedicated jobs asked for on this thread do not start.
+    pub(crate) static REFUSED_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Dedicated jobs which have not returned. No task or runtime shutdown waits
 /// for their threads, so `settled` does before the process exits.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -51,7 +57,8 @@ pub async fn settled(by: Instant) -> bool {
 
 /// Run a long job on its own named thread. The blocking pool sizes query
 /// concurrency; a repack, reconcile or mirror poll must not take its workers.
-/// A panic or a failed thread start closes the channel.
+/// A panic or a failed thread start closes the channel. Thread shortages pass,
+/// so a service that repeats its job must retry instead of returning.
 pub fn dedicated<T: Send + 'static>(
     name: &str,
     job: impl FnOnce() -> T + Send + 'static,
@@ -61,14 +68,20 @@ pub fn dedicated<T: Send + 'static>(
     RUNNING.fetch_add(1, Ordering::Relaxed);
     // Released when the job returns, panics or its thread fails to start.
     let running = Running;
-    let started = std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            let _running = running;
-            // Same context as a blocking-pool worker for code that needs a handle.
-            let _context = runtime.as_ref().map(|runtime| runtime.enter());
-            let _ = done.send(job());
-        });
+    let thread = std::thread::Builder::new().name(name.into());
+    #[cfg(test)]
+    let thread = if REFUSED_STARTS.with(|left| left.replace(left.get().saturating_sub(1))) > 0 {
+        // More address space than there is: the start fails as in production.
+        thread.stack_size(1 << 60)
+    } else {
+        thread
+    };
+    let started = thread.spawn(move || {
+        let _running = running;
+        // Same context as a blocking-pool worker for code that needs a handle.
+        let _context = runtime.as_ref().map(|runtime| runtime.enter());
+        let _ = done.send(job());
+    });
     if let Err(error) = started {
         tracing::error!(%error, thread = name, "starting maintenance thread failed");
     }

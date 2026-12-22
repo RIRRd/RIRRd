@@ -40,6 +40,7 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - Shutdown drains for at most 20 seconds, within which a started mirror apply or snapshot reconciliation may still commit, and a second signal ends it at once. The HTTP listener closes requests that stall while being received or answered, without timing a running handler, and limits connections with the new `http_max_connections` key (default 256).
 - A full public HTTP rate-limit table no longer rejects every new client. Refilled entries are dropped and the remaining new clients share one bounded budget.
 - Online repack, snapshot reconciliation, NRTMv3 mirror polls, RPKI reloads and health probes run on their own threads, so they no longer take query workers. `max_blocking_threads` now sizes query concurrency only and must be at least 2.
+- A maintenance thread that cannot start no longer ends the daemon. The mirror poll, RPKI reload or snapshot request fails and is retried.
 
 ### NRTM mirroring and export
 
