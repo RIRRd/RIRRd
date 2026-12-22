@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -110,7 +111,9 @@ irrd:
 '''
 
 
-@unittest.skipIf(converter.yaml is None, 'PyYAML is not installed')
+# Linux CI installs PyYAML, so a missing module there fails instead of skipping.
+@unittest.skipIf(converter.yaml is None and not (os.environ.get('GITHUB_ACTIONS') and sys.platform == 'linux'),
+                 'PyYAML is not installed')
 class ConverterTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='rirrd-convert-')
