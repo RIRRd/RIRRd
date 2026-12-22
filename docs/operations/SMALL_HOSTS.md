@@ -23,9 +23,10 @@ verification, compaction, backup/restore and mirror commands. It changes cache
 capacity, not on-disk schema or durability. Worker settings are optional; omitted
 values preserve runtime CPU detection/default blocking-pool behavior.
 
-`worker_threads = 1` suits a host with one CPU. On compact storage, a small
-GraphQL lookup whose objects are already in memory is answered on a runtime
-worker instead of a query worker. With one runtime worker and spare cores,
+`worker_threads = 1` suits a host with one CPU. If `graphql_resident_lookups`
+is set, a small GraphQL lookup on compact storage whose objects are already in
+memory is answered on a runtime worker instead of a query worker. It is off by
+default. With one runtime worker and spare cores,
 these lookups share one thread: the
 [concurrency measurement](../benchmarks/GRAPHQL_CONCURRENCY_2026_12_22.md#other-profiles)
 recorded 14% lower throughput with lower tail latency in that case, and a gain
