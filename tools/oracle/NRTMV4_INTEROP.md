@@ -80,6 +80,18 @@ gzip deltas containing seven journal operations in total.
 For the opposite direction, see the [Rust publisher and IRRd consumer
 check](../../docs/operations/NRTMV4_PUBLISHER.md#repeatable-verification).
 
+The `--rust-daemon` option runs [nrtm4_daemon_case.py](nrtm4_daemon_case.py)
+against the [scheduled publication](../../docs/operations/NRTMV4_PUBLISHER.md#scheduled-publication)
+of a running daemon. First IRRd's own `NRTM4ServerWriter`, `ROAImportRunner` and
+`ScopeFilterUpdateRunner` publish a sequence of steps. The daemon publishes the
+same sequence, and every version must hold the same records. IRRd's
+`NRTM4Client` then follows changes, RPKI data and a key rotation in the running
+daemon, 48 kills with changes waiting, and a source loaded again. A second
+reader checks every notification and all its files in between.
+
+One difference is deliberate and not part of the sequence: IRRd announces the
+deletion of an object which was hidden already, and the daemon does not.
+
 ## Repeat the public RIPE test
 
 Run this separately from the isolated oracle. Use a private empty directory
