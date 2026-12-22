@@ -20,7 +20,8 @@ interval_seconds = 7200
 Each source needs at least one destination. Paths are absolute, and the daemon
 does not create directories. `config check` and startup reject a missing
 directory, and an unfiltered directory that is the same as, or below, any
-filtered one. Changes need a restart.
+filtered one. Changes apply on [`SIGHUP`](../RUNBOOK.md#signals), with the same
+checks; a changed source is exported at once, and files of a removed one stay.
 
 `tools/convert_irrd_config.py` converts the IRRd settings. Create the
 directories before you start RIRRd with its output.

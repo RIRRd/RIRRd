@@ -30,7 +30,8 @@ Nothing is published until a source is listed. Paths are absolute. The source
 needs a complete journal: an authoritative source, or an NRTMv3 mirror without
 a class filter or `allow_serial_gaps`. NRTMv4 mirrors and compact databases are
 refused. `config check` and startup reject unusable directories and keys.
-Changes to these settings need a restart. Changes to the key files do not.
+Changes to these settings apply on [`SIGHUP`](../RUNBOOK.md#signals), and the
+session continues. Changes to the key files need no signal.
 
 ```sh
 umask 077

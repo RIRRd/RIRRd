@@ -25,7 +25,8 @@ idle_timeout_seconds = 90       # time to subscribe, and without any reply to pi
 ```
 
 The list reloads on `SIGHUP`, which closes streams of clients it no longer
-admits and aborts their initial downloads. The `[event_stream]` table needs a restart. `max_connections` and
+admits and aborts their initial downloads. The `[event_stream]` table needs a restart, and so does a
+change of the HTTP-visible sources while the list is set. `max_connections` and
 `max_downloads` together must be lower than `http_max_connections`.
 
 ## Following the registry

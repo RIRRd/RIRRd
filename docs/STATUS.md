@@ -15,7 +15,7 @@ See the feature matrix for class, authentication, query and mirroring gaps.
 The [compatibility checklist](compatibility/COMPATIBILITY_CHECKLIST.md) lists each IRRd command and interface with its code, tests and remaining gap.
 The multi-source [unseen-key lookup comparison](benchmarks/NEGATIVE_CHURN_2026_12_21.md)
 covers a synthetic registry only. Real-data measurements are pending.
-[`SIGHUP` reloads a few settings](RUNBOOK.md#signals); other configuration changes need a restart.
+[`SIGHUP` applies changes](RUNBOOK.md#signals) to sources, mirrors, imports, exports, NRTMv4 publications, access lists and some limits. Other configuration changes need a restart.
 
 Active changes go to `dev`. Main and release tags are kept stable. No packages
 or releases are published from development. The self-hosted console remains

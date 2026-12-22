@@ -33,8 +33,9 @@ serial_url = "https://irr.example.net/MIRROR.CURRENTSERIAL"
 | `object_class_filter` | `object_class_filter` | Keep only these classes. A mirror uses the value in `nrtm3_sync`. |
 
 FTP and plain HTTP are not supported. For those, download with another tool and
-use a `file:///` URL; replace the file by a rename. Changes to `[imports]` need a
-restart. Authoritative sources and NRTMv4 mirrors cannot be listed.
+use a `file:///` URL; replace the file by a rename. Changes to `[imports]` apply on
+[`SIGHUP`](../RUNBOOK.md#signals), which stops a running import of a changed
+source and keeps its present data. Authoritative sources and NRTMv4 mirrors cannot be listed.
 
 `tools/convert_irrd_config.py` converts the IRRd settings.
 
