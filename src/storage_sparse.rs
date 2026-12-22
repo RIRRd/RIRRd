@@ -145,6 +145,13 @@ impl Read {
             upper: upper.value().to_vec(),
         }))
     }
+
+    /// Whether the digest of this leaf now answers a miss of the key. It
+    /// does not if the digest was not recorded, or lists the key by collision.
+    fn proves_absent(&self, upper: &[u8], raw: &[u8]) -> bool {
+        let digests = self.absent.get();
+        digests.is_some_and(|digests| digests.find(upper, raw) == Some(false))
+    }
 }
 
 struct Leaf {
@@ -173,7 +180,7 @@ impl ObjectLookup for Objects<'_> {
 
         // A proven miss is cheap to prove again. Retaining it would only
         // displace values, which cost an expansion to recover.
-        let Some(Leaf { page, .. }) = reader.leaf::<IdentityKey>(raw)? else {
+        let Some(Leaf { page, upper, .. }) = reader.leaf::<IdentityKey>(raw)? else {
             return Ok(None);
         };
         let mut result = Run::default();
@@ -183,6 +190,9 @@ impl ObjectLookup for Objects<'_> {
                 return Ok(Some(Guard::Leaf(page, i, false)));
             }
             result.push(&[], page.value(i))?;
+        } else if reader.proves_absent(&upper, raw) {
+            // The same holds for a miss that the expansion just made provable.
+            return Ok(None);
         }
         let run = Arc::new(result);
         reader.remember_point(raw, run.clone(), TEXT_BYTES);
@@ -254,7 +264,9 @@ pub(in crate::storage) fn visit_origin(
             }
         }
     }
-    if let Some(run) = building {
+    if let Some(run) = building
+        && (run.len() != 0 || !reader.proves_absent(&leaf.upper, raw))
+    {
         reader.remember_point(raw, Arc::new(run), ORIGIN_BYTES);
     }
     Ok(stopped)
@@ -510,6 +522,13 @@ mod tests {
         Ok(())
     }
 
+    fn texts(reader: &ObjectReader) -> &Read {
+        let ReadTable::Leaf(read) = reader else {
+            unreachable!()
+        };
+        read
+    }
+
     #[test]
     fn origins_ending_a_leaf_expand_every_leaf_once() -> Result<()> {
         let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
@@ -575,6 +594,132 @@ mod tests {
         assert_eq!(decodes(), start);
         let digests = inner.absent.get().unwrap().pages.read().unwrap();
         assert_eq!(digests.pages.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn decoded_misses_never_displace_retained_values() -> Result<()> {
+        const LEAVES: usize = MAX_KEYS + 100;
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let names: Vec<[String; 2]> = (0..LEAVES)
+            .map(|i| [format!("AS{i:05}0"), format!("AS{i:05}5")])
+            .collect();
+        let pages: Vec<[(Identity<'_>, &str); 2]> = names
+            .iter()
+            .map(|[a, b]| {
+                [
+                    (("TEST", "route", &a[..]), "a"),
+                    (("TEST", "route", &b[..]), "b"),
+                ]
+            })
+            .collect();
+        let pages: Vec<&[(Identity<'_>, &str)]> = pages.iter().map(|page| &page[..]).collect();
+        leaves(&db, TEXT, &pages)?;
+        leaves(&db, ORIGIN, &pages)?;
+        let read = db.begin_read()?;
+        let reader = ReadTable::Leaf(Read::open(&read, OBJECTS.name())?);
+        let origins = ReadMulti::Leaf(Read::open(&read, ORIGINS.name())?);
+        let ReadMulti::Leaf(inner) = &origins else {
+            unreachable!()
+        };
+        let objects = Objects(&reader, true);
+        let origin = |key: &str| -> Result<Vec<String>> {
+            let mut rows = Vec::new();
+            visit_origin(&origins, ("TEST", "route", key), |prefix| {
+                rows.push(prefix.to_owned());
+                Ok(false)
+            })?;
+            Ok(rows)
+        };
+        let stored = ("TEST", "route", "AS010005");
+        let hit = || -> Result<()> {
+            assert_eq!(objects.text_at(stored)?.unwrap().value(), "b");
+            assert_eq!(origin("AS010005")?, ["b"]);
+            Ok(())
+        };
+        hit()?;
+        let start = decodes();
+        hit()?;
+        assert_eq!(decodes(), start);
+        // One absent key per leaf. Each is decided by expanding its leaf.
+        for round in 0..2 {
+            let start = decodes();
+            for i in 0..LEAVES {
+                let key = format!("AS{i:05}3");
+                assert!(objects.text_at(("TEST", "route", &key))?.is_none());
+                assert!(origin(&key)?.is_empty());
+            }
+            // The stored key's own leaf was already known.
+            assert_eq!(decodes() - start, (1 - round) * 2 * (LEAVES - 1));
+        }
+        let start = decodes();
+        hit()?;
+        assert_eq!(decodes(), start);
+        for read in [texts(&reader), inner] {
+            let points = read.points.get().unwrap().lock().unwrap();
+            assert_eq!(points.rows.len(), 1);
+            assert!(points.rows.values().all(|run| run.len() == 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn misses_listed_by_a_colliding_digest_are_retained() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let names: Vec<String> = (0..3000).map(|i| format!("K{i:04}")).collect();
+        let page: Vec<(Identity<'_>, &str)> = names
+            .iter()
+            .map(|name| (("TEST", "route", &name[..]), "v"))
+            .collect();
+        leaves(&db, TEXT, &[&page])?;
+        leaves(&db, ORIGIN, &[&page])?;
+        let read = db.begin_read()?;
+        let twice =
+            |reader: &ObjectReader, origins: &OriginIndex, key: &str| -> Result<[usize; 2]> {
+                let mut counts = [0; 2];
+                for count in &mut counts {
+                    let start = decodes();
+                    assert!(
+                        Objects(reader, true)
+                            .text_at(("TEST", "route", key))?
+                            .is_none()
+                    );
+                    assert!(!visit_origin(origins, ("TEST", "route", key), |_| Ok(
+                        true
+                    ))?);
+                    *count = decodes() - start;
+                }
+                Ok(counts)
+            };
+
+        // An absent key that shares its digest with a stored key of the
+        // covering leaf expands that leaf. The answer is then retained.
+        let reader = ReadTable::Leaf(Read::open(&read, OBJECTS.name())?);
+        let origins = ReadMulti::Leaf(Read::open(&read, ORIGINS.name())?);
+        let ReadMulti::Leaf(inner) = &origins else {
+            unreachable!()
+        };
+        for read in [texts(&reader), inner] {
+            let digests = read.absent.get_or_init(Default::default);
+            let digest =
+                |key: &str| digests.digest(IdentityKey::as_bytes(&("TEST", "route", key)).as_ref());
+            let listed: HashSet<u32> = names.iter().map(|name| digest(name)).collect();
+            let collision = (0..)
+                .map(|n| format!("C{n}"))
+                .find(|key| listed.contains(&digest(key)))
+                .unwrap();
+            let before = read
+                .points
+                .get()
+                .map_or(0, |points| points.lock().unwrap().rows.len());
+            // Another absent key expands the leaf first and is not retained.
+            assert_eq!(twice(&reader, &origins, "A1")?[1], 0);
+            let counts = twice(&reader, &origins, &collision)?;
+            assert_eq!(counts, [1, 0], "{collision}");
+            assert_eq!(digests.pages.read().unwrap().pages.len(), 1);
+            let points = read.points.get().unwrap().lock().unwrap();
+            assert_eq!(points.rows.len(), before + 1);
+        }
         Ok(())
     }
 
