@@ -29,6 +29,7 @@ use tokio::{
 
 use crate::{
     config::{Compatibility, Config, WhoisConfig},
+    graphql::QueryDefaults,
     query_sources::{self, SourceAliases},
     storage::{
         PrefixMatch, Store,
@@ -135,6 +136,21 @@ impl Settings {
             query_sources::available(sources, aliases).into()
         } else {
             preferred.into()
+        }
+    }
+
+    /// What GraphQL shares with WHOIS. `aliases` are those `sources` can show.
+    pub(crate) fn query_defaults(
+        &self,
+        sources: &[String],
+        aliases: &SourceAliases,
+    ) -> QueryDefaults {
+        let selected = (!self.sources_default.is_empty())
+            .then(|| self.default_selection(sources, aliases))
+            .and_then(|names| query_sources::expand(&names, sources, aliases));
+        QueryDefaults {
+            sources: selected.map(Into::into),
+            ipv4_only_route_set_members: self.compatibility.ipv4_only_route_set_members,
         }
     }
 }
@@ -1314,11 +1330,13 @@ fn execute_inner(
     // Ask for one more than the budget, so an oversized reply fails whole.
     let max_objects = client.access.settings.limits.max_objects;
     let limit = max_objects + 1;
-    let frame = |objects: Vec<crate::rpsl::Object>, irrd, key_fields| {
+    // Route searches, inverse lookups and free text.
+    let frame = |mut objects: Vec<crate::rpsl::Object>, irrd, key_fields| {
         ensure!(
             objects.len() <= max_objects,
             crate::storage::QueryMaterializationLimit
         );
+        sort_as_irrd(&mut objects);
         if key_fields {
             frame_key_fields(&objects, client.access.settings.limits.max_object_bytes)
         } else {
@@ -1465,9 +1483,36 @@ fn execute_inner(
     }
 }
 
+/// IRRd 4.5 lists what a search finds by address, then AS number, then primary
+/// key, whatever the source order. Absent values sort last. Equal keys keep the
+/// selected source order, which IRRd leaves unspecified.
+fn sort_as_irrd(objects: &mut [crate::rpsl::Object]) {
+    let number = |text: &str| text.strip_prefix("AS")?.parse::<u32>().ok();
+    objects.sort_by_cached_key(|object| {
+        let key = object.key.as_str();
+        let first = key.split(['/', ' ', '-']).next().unwrap_or(key);
+        let (address, asn) = match object.class.as_str() {
+            "route" | "route6" => (
+                first.parse::<IpAddr>().ok(),
+                key.rfind("AS").and_then(|at| number(&key[at..])),
+            ),
+            "inetnum" | "inet6num" => (first.parse::<IpAddr>().ok(), None),
+            "aut-num" | "as-block" => (None, number(first)),
+            _ => (None, None),
+        };
+        (
+            address.is_none(),
+            address,
+            asn.is_none(),
+            asn,
+            key.to_owned(),
+        )
+    });
+}
+
 /// An IPv6 address or prefix without a range operator, which is what IRRd's
 /// `ipv4_only_route_set_members` removes.
-fn ipv6_member(member: &str) -> bool {
+pub(crate) fn ipv6_member(member: &str) -> bool {
     let (address, length) = member
         .split_once('/')
         .map_or((member, None), |(address, length)| (address, Some(length)));
@@ -2757,7 +2802,8 @@ mod tests {
         assert_eq!(host.matches("route:").count(), 3);
         let (_, group) = query("-s GROUP,TEST -T ROUTE,route6,route 192.0.2.0/24")?;
         assert_eq!(group.matches("route:").count(), 3);
-        assert!(group.find("OTHER").unwrap() < group.find("TEST").unwrap());
+        // Address, then AS number, before the source order.
+        assert!(group.find("0.0.0.0/0").unwrap() < group.find("OTHER").unwrap());
         assert!(!group.contains("inetnum:"));
 
         let (_, v6) = query("2001:0DB8:0::1")?;
@@ -4388,6 +4434,65 @@ TEST = ["127.0.0.0/8"]
     }
 
     #[tokio::test]
+    async fn searches_list_by_address_then_as_number_then_key_across_sources() -> Result<()> {
+        let objects: &[(&str, &[&str])] = &[
+            (
+                "FIRST",
+                &[
+                    "as-set: AS-DEMO\nmnt-by: DEMO-MNT",
+                    "aut-num: AS64500\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                    "route6: 2001:db8::/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                ],
+            ),
+            (
+                "SECOND",
+                &[
+                    "aut-num: AS9999\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.2/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS9999\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                ],
+            ),
+        ];
+        let reply = converse(
+            "sources=[\"FIRST\",\"SECOND\"]\n",
+            objects,
+            "!!\n-i mnt-by DEMO-MNT\n!q\n",
+        )
+        .await?;
+        let found: Vec<_> = reply
+            .trim()
+            .split("\n\n")
+            .map(|object| {
+                let value = |line: &str| line.split_once(": ").map(|pair| pair.1.to_owned());
+                let lines: Vec<_> = object.lines().filter_map(value).collect();
+                (lines[0].clone(), lines.last().cloned().unwrap_or_default())
+            })
+            .collect();
+        let found: Vec<_> = found
+            .iter()
+            .map(|(key, source)| (key.as_str(), source.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("10.0.0.2/32", "SECOND"),
+                ("10.0.0.10/32", "SECOND"),
+                // The same key in both sources keeps the source order.
+                ("10.0.0.10/32", "FIRST"),
+                ("10.0.0.10/32", "SECOND"),
+                ("2001:db8::/32", "FIRST"),
+                ("AS9999", "SECOND"),
+                ("AS64500", "FIRST"),
+                ("AS-DEMO", "FIRST"),
+            ],
+            "{reply}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn exclusions_and_ripe_route_flags_over_tcp() -> Result<()> {
         let outer = "route: 192.0.0.0/16\norigin: AS64496";
         let exact = "route: 192.0.2.0/24\norigin: AS64496";
@@ -4412,9 +4517,9 @@ TEST = ["127.0.0.0/8"]
             found(&[&format!("{exact}\nsource: TEST")]),
             // Free text for a prefix returns every covering route.
             found(&[
-                &format!("{inner}\nsource: TEST"),
-                &format!("{exact}\nsource: TEST"),
                 &format!("{outer}\nsource: TEST"),
+                &format!("{exact}\nsource: TEST"),
+                &format!("{inner}\nsource: TEST"),
             ]),
             "%% ERROR: Invalid or unsupported query\n\n\n".to_owned(),
         ];
@@ -4478,13 +4583,13 @@ TEST = ["127.0.0.0/8"]
         let second = |text: &str| format!("{text}\nsource: SECOND");
         let maintainer = first("mntner: EXAMPLE");
         let expected = [
-            found(&[&first(autnum), &first(block)]),
+            found(&[&first(block), &first(autnum)]),
             found(&[&first(block)]),
             found(&[&first(autnum)]),
             NO_ENTRIES.to_owned(),
             NO_ENTRIES.to_owned(),
-            // The exact key first, then names in index order.
-            found(&[&maintainer, &first(person), &first(role), &second(person)]),
+            // By primary key, then in source order.
+            found(&[&first(person), &second(person), &maintainer, &first(role)]),
             found(&[&first(person), &second(person)]),
             found(&[&first(role)]),
             found(&[&maintainer]),

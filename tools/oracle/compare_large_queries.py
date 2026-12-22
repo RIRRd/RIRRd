@@ -4,7 +4,9 @@ import argparse
 import oracle_release as pin
 from collections import Counter
 import hashlib
+import ipaddress
 import json
+import re
 from pathlib import Path
 import sys
 from time import monotonic
@@ -16,9 +18,86 @@ from large_query_fixture import (
     SINGLE_ASN, SOURCE, child_name, prefix, records,
 )
 
+def object_rows(body):
+    """Each object of a reply as text, in reply order.
+
+    Upstream pads attribute names and rewrites comma-list spacing.
+    """
+    text = query.normalise(body, True, True).decode().strip()
+    return [re.sub(r'[ \t]*,[ \t]*', ',', block) for block in text.split('\n\n') if block]
+
+
+def identity(row):
+    """(class, key); a route's key includes its origin."""
+    attributes = {}
+    for line in row.splitlines():
+        name, _, value = line.partition(':')
+        attributes.setdefault(name, value.strip())
+    object_class = row.split(':', 1)[0]
+    return object_class, attributes[object_class]+attributes.get('origin', '')
+
+
+def upstream_order(key):
+    """IRRd 4.5 sorts by address, then AS number, then primary key."""
+    object_class, name = key
+    if object_class in ('route', 'route6'):
+        address = ipaddress.ip_address(name.split('/', 1)[0])
+        return 0, address.version, int(address), int(name.rsplit('AS', 1)[1]), name
+    if object_class == 'aut-num':
+        return 1, 0, 0, int(name[2:]), name
+    return 2, 0, 0, 0, name
+
+
+def object_reply(address, command):
+    """The body of one large object reply over TCP."""
+    raw = query.whois(address, f'!!\n!s{SOURCE}\n{command}\n!q\n')
+    if not raw.startswith(b'C\n'):
+        raise ValueError('Source selection failed: '+repr(raw[:100]))
+    body = raw[2:]
+    if not command.startswith('!'):
+        if not body.endswith(b'\n\n\n'):
+            raise ValueError('Incomplete RIPE reply')
+        return body
+    status, _, body = body.partition(b'\n')
+    if status[:1] != b'A' or len(body) != int(status[1:])+2 or not body.endswith(b'\nC\n'):
+        raise ValueError('Incomplete counted reply: '+repr(status[:100]))
+    return body[:-2]
+
+
+def object_cases():
+    """Commands which return thousands of objects, with their complete key sets."""
+    everything, routes4, routes6, single, single6, members = [], [], [], [], [], []
+    for record in records():
+        key = identity(record.strip())
+        everything.append(key)
+        if key[0] == 'route':
+            routes4.append(key)
+        if key[0] == 'route6':
+            routes6.append(key)
+        if key[0] in ('route', 'route6') and key[1].endswith(f'AS{SINGLE_ASN}'):
+            single.append(key)
+            if key[0] == 'route6':
+                single6.append(key)
+        if '\nmember-of: AS-LARGE-INDIRECT\n' in record:
+            members.append(key)
+    # LARGE-MNT maintains all but the one aut-num with another maintainer.
+    maintained = [key for key in everything if key != ('aut-num', 'AS4200999999')]
+    return [
+        ('!oLARGE-MNT', maintained),
+        ('-i mnt-by LARGE-MNT', maintained),
+        (f'-i origin AS{SINGLE_ASN}', single),
+        (f'-T route6 -i origin AS{SINGLE_ASN}', single6),
+        ('-i member-of AS-LARGE-INDIRECT', members),
+        ('-M 10.0.0.0/8', routes4),
+        ('!r10.0.0.0/8,M', routes4),
+        ('-M fd00::/8', routes6),
+        ('!rfd00::/8,M', routes6),
+    ]
+
+
 # Fixtures are bounded independently of production daemon limits. The largest
 # case exceeds the former 256 KiB response budget and still fits below 1 MiB.
-query.LIMIT = 2 * 1024 * 1024
+query.LIMIT = 8 * 1024 * 1024
 
 
 def main():
@@ -82,6 +161,32 @@ def main():
     for name, address in [('reference_tcp', args.reference_tcp), ('candidate_tcp', args.candidate_tcp)]:
         check(name, '!iAS-LARGE,1 excluding first child', remaining,
               lambda: tcp(address, '!iAS-LARGE,1', remaining, excluded))
+
+    # Object replies: the complete text of every object, in IRRd's order.
+    for command, keys in object_cases():
+        ordered = sorted(keys, key=upstream_order)
+        replies = {}
+
+        def reference_objects():
+            replies['reference'] = object_rows(object_reply(args.reference_tcp, command))
+            return [identity(row) for row in replies['reference']]
+
+        def candidate_tcp_objects():
+            found = object_rows(object_reply(args.candidate_tcp, command))
+            if found != replies.get('reference'):
+                raise AssertionError('object text or order differs from the reference')
+            return [identity(row) for row in found]
+
+        def candidate_http_objects():
+            status, body = query.http(args.candidate_http,
+                                      '/v1/whois/?'+urlencode({'q': command, 'sources': SOURCE}))
+            if status != 200 or object_rows(body) != replies.get('reference'):
+                raise AssertionError(f'object text or order differs from the reference: {status}')
+            return [identity(row) for row in object_rows(body)]
+
+        check('reference_tcp_objects', command, ordered, reference_objects)
+        check('candidate_tcp_objects', command, ordered, candidate_tcp_objects)
+        check('candidate_http_objects', command, ordered, candidate_http_objects)
 
     def graph(base, document):
         status, raw = query.http(base, '/graphql/', document)
@@ -197,7 +302,7 @@ def main():
                     'root_ipv4_prefixes': len(v4), 'root_ipv6_prefixes': len(v6),
                     'single_origin_prefixes_per_family': ORIGINS,
                     'authorized_indirect_members': INDIRECT_MEMBERS},
-        'comparison_scope': '59 complete-answer checks with duplicates retained and exact TCP framing; 14 shared GraphQL selection/validation checks; 3 candidate-only aggregate-budget/recovery checks. Synthetic unfiltered source only.',
+        'comparison_scope': '27 checks of large object replies (identical text and order, complete key sets); 59 complete-answer checks with duplicates retained and exact TCP framing; 14 shared GraphQL selection/validation checks; 3 candidate-only aggregate-budget/recovery checks. Synthetic unfiltered source only.',
         'validation_statuses': validation_statuses,
         'validation_scope': 'Invalid scalar child selections must reject with no data. HTTP validation status is reported separately; IRRd uses 400 and RIRRd uses GraphQL errors with 200.',
         'timings': measurements,

@@ -303,9 +303,12 @@ fn both_variants_follow_the_interval_and_the_serial_survives_restart() {
     let first = server.log("RPSL export published");
     server.log("RPSL export published");
     let page = server.status_page();
-    let line = page.lines().find(|line| line.starts_with("TEST ")).unwrap();
+    let line = page
+        .lines()
+        .find(|line| line.starts_with(" TEST "))
+        .unwrap();
     let serial = first["serial"].as_u64().unwrap();
-    assert!(line.ends_with(&format!("  {serial}")), "{page}");
+    assert!(line.trim_end().ends_with(&format!("  {serial}")), "{page}");
     assert!(page.contains(&format!("Last export at serial number: {serial}\n")));
     assert!(page.contains("Last export at serial number: None\n"));
     assert_eq!(

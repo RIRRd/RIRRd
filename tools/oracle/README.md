@@ -206,6 +206,18 @@ reports even when a comparison fails. Raw generated fixtures remain outside Git.
 Two additional HTTP checks verify an aggregate GraphQL alias budget rejects the
 whole oversized response and that a subsequent valid origin query recovers.
 
+`compare_large_queries.py` also compares the text and order of large object
+replies (`!o`, `-i`, `-M`, `!r…,M`) with the reference.
+
+## Status page, access lists and GraphQL defaults
+
+`compare_status_access.py` and `compare_query_defaults.py` need reference
+settings which `irrd.yaml` does not have; each header lists them. Mount an edited
+copy of `irrd.yaml` for these runs. The access lists judge the connecting
+address, so run both daemons and the scripts in the reference container's network
+namespace (`docker run --network container:NAME`), with the candidate on ports
+9043 and 9080. Neither script is part of the scheduled oracle workflow.
+
 ## Two upstream releases
 
 CI runs the same fixtures in separate jobs against 4.5.4 and

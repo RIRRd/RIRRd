@@ -165,9 +165,9 @@ source list in the desired priority order rather than selecting that source alon
 | `log_level` | Optional `tracing` filter such as `warn` or `info,rust_irrd::whois=debug`; default `info`. A directive without `=` must be a level (`off`, `error`, `warn`, `info`, `debug` or `trace`), so a mistyped level is refused instead of silencing the log. The `RUST_LOG` environment variable takes precedence. |
 | `connection_limit_exempt_ips` | Optional list of up to 256 exact IPv4 or IPv6 addresses exempt from the per-IP limit. The global limit still applies. |
 | `io_timeout_seconds` | Deadline per WHOIS lookup, and the longest pause while a client reads a reply, 1–300 seconds. A WHOIS client that stops reading is dropped after this plus the time to read 256 KiB at `whois.min_write_bytes_per_second` (4 seconds by default). A complete WHOIS reply may take longer if the client averages at least that rate. HTTP requests and mirror connections use the same value. |
-| `sources_default` | Sources and aliases, in order, for a WHOIS client that has not used `!s` or `-s`, and after `-a`. Each must be configured. Unset: every source in configured order, then the aliases. GraphQL is not affected. |
+| `sources_default` | Sources and aliases, in order, for a WHOIS client that has not used `!s` or `-s`, and after `-a`. Each must be configured. Unset: every source in configured order, then the aliases. GraphQL queries without `sources` also use it, except `databaseStatus`. |
 | name search | RIPE free text and GraphQL `textSearch` match `person` and `role` names from in-memory summaries of the compact database's inverse pages, at most 48 MiB, built on first use and refreshed only for rewritten pages. No setting and nothing on disk. Without a compact database at most 32,768 names are searched. |
-| `compatibility.ipv4_only_route_set_members` | Leave IPv6 addresses and prefixes without a range operator out of `!i` replies. Default false. |
+| `compatibility.ipv4_only_route_set_members` | Leave IPv6 addresses and prefixes without a range operator out of `!i` replies and GraphQL `recursiveSetMembers`. Default false. |
 | `compatibility.asdot_queries` | Accept ASDOT AS numbers in WHOIS queries. Default true; IRRd's default is false. |
 | `whois.idle_timeout_seconds` | Wait for the next WHOIS line before closing the connection. Default 30. A written reply restarts the wait; commands without a reply, such as `!!`, do not. The wait never extends past `whois.session_seconds`. |
 | `whois.max_idle_timeout_seconds` | Largest idle wait a client can request with `!t`, 1–1000 seconds. Default 1000. Larger requests are accepted and capped. |
@@ -269,8 +269,8 @@ does not cover HTTP, including `/v1/whois/`. Refusals are counted in
 `rirrd_whois_rejected_total{reason="access_list"}`.
 
 `GET /v1/status/` on the HTTP listener is IRRd's text status page: object
-counts, serials, journal and mirror state for each HTTP-visible source, and the
-version. It names configured mirror peers. Unlike the WHOIS list, an unset
+counts, serials, journal and mirror state for each HTTP-visible source, listed
+by name, and the version. It names configured mirror peers. Unlike the WHOIS list, an unset
 `status_access_list` denies everyone with HTTP 403. The page does not query
 upstream servers.
 
