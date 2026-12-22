@@ -2691,8 +2691,19 @@ mod tests {
             "{rpslObjects(rpslPk:[\"AS64496\"],objectClass:[\"aut-num\"]){nope}}".into(),
             "{malformed".into(),
         ];
+        // Direct execution hands every sibling to a worker at once, so the
+        // baseline for more siblings than permits is built from one of them.
+        let one = serde_json::to_value(schema.execute("{databaseStatus{source}}").await)?;
+        let all: serde_json::Map<_, _> = (0..MAX_LOOKUPS + 2)
+            .map(|i| (format!("c{i}"), one["data"]["databaseStatus"].clone()))
+            .collect();
+        assert!(one["errors"].is_null() && one["data"]["databaseStatus"].is_array());
         for query in &queries {
-            let direct = serde_json::to_value(schema.execute(query.as_str()).await)?;
+            let direct = if query.contains("databaseStatus") {
+                json!({ "data": all })
+            } else {
+                serde_json::to_value(schema.execute(query.as_str()).await)?
+            };
             let view = store.public_query_view()?;
             view.run(|| store.first("aut-num", "AS64496", &["TEST".into()]))?;
             let _page = view.pin_exact_for_test(("TEST", "aut-num", "AS64496"))?;
