@@ -363,7 +363,7 @@ def container(user, network, memory):
 
 
 @contextmanager
-def service(user, image, network, memory, volume, command, lifetime):
+def service(user, image, network, memory, volume, command, lifetime=150):
     args = container(user, network, memory) + [
         "--detach", "--tmpfs", f"{volume}:rw,noexec,nosuid,nodev,size=4m,mode=1777",
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777",
