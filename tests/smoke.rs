@@ -3787,7 +3787,8 @@ rpki_rov_filter = true
             assert_eq!(whois(tcp, exact), "D\n");
             let command = format!("!!\n{disable}\n!mroute,192.0.2.0/24AS64496\n!q\n");
             let response = whois(tcp, command.as_bytes());
-            assert!(response.starts_with("C\nA"), "{response}");
+            assert!(response.starts_with("A"), "{response}");
+            assert!(response.contains("\nC\nA"), "{response}");
             assert!(response.contains("rpki-ov-state:  invalid"), "{response}");
             assert_eq!(whois(tcp, exact), "D\n");
             for query in ["!gAS64496", "!6AS64496", "!a4AS-ROOT", "!iRS-DEMO,1"] {
@@ -3797,7 +3798,7 @@ rpki_rov_filter = true
                     "{query} {filtered}"
                 );
                 assert!(
-                    filtered.starts_with("C\n") && !filtered.contains("F "),
+                    filtered.starts_with("A") && !filtered.contains("F "),
                     "{query} {filtered}"
                 );
             }

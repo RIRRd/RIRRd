@@ -52,6 +52,8 @@ routinator = { version = "=0.16.2", default-features = false }
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
+# Paused time, so deadline tests do not depend on how busy the machine is.
+tokio = { version = "1", features = ["test-util"] }
 # Loopback-only HTTPS fixtures use the same rustls already linked by ureq.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rand = "0.10"

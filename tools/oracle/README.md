@@ -191,6 +191,11 @@ a line with only `-T` filters the next query in IRRd 4.5.4 but not in RIRRd. CI 
 report. This corpus covers source selection and query results. Large queries
 have separate tests.
 
+The same script compares `-l`, `-M`, `-r`, `-F`, `-K`, free text for AS numbers
+and contact names, `-V`, `-t` for every class, `-q sources`, `!J`, `!e-lc` and the
+`!fno-*` replies, 527 assertions in all with IRRd 4.5.4. It also asserts that
+IRRd refuses ASDOT numbers while `compatibility.asdot_queries` is unset.
+
 `large_query_fixture.py` adds a separate 27,562-object `LARGE` source with 1,300
 child sets, 5,200 origins, 15,600 root prefixes and authorized/unauthorized indirect
 membership. `compare_large_queries.py` checks all results against the complete

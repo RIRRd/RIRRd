@@ -8,6 +8,12 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 
 ### WHOIS
 
+- RIPE free text works like IRRd and GraphQL `textSearch`: an AS number also returns every containing `as-block`, and other text also matches `person` and `role` names, up to 4,096 contacts. Past that, an exact primary key still answers with a comment that name results are omitted. Name search needs a compact database once a registry holds more than 32,768 contacts.
+- GraphQL `textSearch` uses the same per-page name summaries, so a name that matches little no longer fails on large registries.
+- **Configuration** — `sources_default` sets which sources, in which order, answer a WHOIS client that has not used `!s` or `-s`; `-a` returns to it. Unset keeps the previous behaviour.
+- **Configuration** — `[compatibility]` `ipv4_only_route_set_members = true` leaves IPv6 prefixes out of `!i`. `asdot_queries = false` refuses ASDOT numbers; the default stays true, unlike IRRd.
+- `!fno-rpki-filter`, `!fno-scope-filter` and `!fno-route-preference-filter` answer with IRRd's sentence instead of a bare `C`.
+- Client names from `!n` and `-V` are logged at debug level, bounded and escaped.
 - Bare WHOIS key lookups and RIPE-style errors use the same LF frame and blank-line terminator as other RIPE replies, so `-k` clients can find the end.
 - Selecting an unknown source with `!s` returns IRRd's error text.
 - WHOIS object queries such as `!o`, `!r…,M` and `-i origin` return up to 262,144 objects and 96 MiB instead of failing above 16 objects or 2 MiB. Set `whois.max_objects` and `whois.max_object_bytes` to change the budgets.

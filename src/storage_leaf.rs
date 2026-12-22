@@ -474,6 +474,11 @@ fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) 
     Ok(run)
 }
 
+/// Decode one inverse page without keeping it in the shared page cache.
+pub(super) fn inverse_rows(upper: &[u8], data: &[u8]) -> Result<Run> {
+    decode::<InverseKey, false>(INVERSE_IDX, upper, data)
+}
+
 // Reuse decoded pages across blocking workers. An eight-entry per-thread
 // cache thrashes even for a repeated lookup across 21 sources. The hash
 // selects a shard only. A hit requires the entire fence and stored bytes,
@@ -983,6 +988,32 @@ impl Read {
             self.kind,
             lower..=upper,
         )?))
+    }
+    /// The stored pages, still compressed, which hold the keys of one source
+    /// from `low` up to `high`.
+    pub(super) fn pages<'b>(
+        &self,
+        low: <InverseKey as Value>::SelfType<'b>,
+        high: <InverseKey as Value>::SelfType<'b>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.kind == INVERSE_IDX,
+            "name pages require the inverse index"
+        );
+        let low = fence(self.kind, InverseKey::as_bytes(&low).as_ref(), &[]);
+        let high = fence(self.kind, InverseKey::as_bytes(&high).as_ref(), &[]);
+        for entry in self.table.range(low.as_slice()..)? {
+            let (upper, data) = entry?;
+            if !same_source(upper.value(), &low)? {
+                break;
+            }
+            visit(upper.value(), data.value())?;
+            if upper.value() >= high.as_slice() {
+                break;
+            }
+        }
+        Ok(())
     }
     pub(super) fn len(&self) -> Result<u64> {
         let mut count = 0;

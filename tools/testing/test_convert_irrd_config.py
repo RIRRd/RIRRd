@@ -61,6 +61,7 @@ irrd:
     prefixes: [10.0.0.0/8]
     asns: [23456, 64496-64511]
   sources_default: [LOCAL, MIRROR, NEWMIRROR]
+  compatibility: {ipv4_only_route_set_members: true}
   source_aliases: {BOTH: [MIRROR, LOCAL]}
   sources:
     LOCAL:
@@ -171,6 +172,10 @@ class ConverterTest(unittest.TestCase):
         self.assertEqual(config['max_connections'], 50)
         self.assertEqual(config['sources'], ['LOCAL', 'MIRROR', 'NEWMIRROR'])
         self.assertEqual(config['source_aliases'], {'BOTH': ['MIRROR', 'LOCAL']})
+        self.assertEqual(config['sources_default'], ['LOCAL', 'MIRROR', 'NEWMIRROR'])
+        # IRRd leaves ASDOT off when unset, so the conversion says so.
+        self.assertEqual(config['compatibility'],
+                         {'asdot_queries': False, 'ipv4_only_route_set_members': True})
         admitted = ['127.0.0.1', '::1', '192.0.2.0/24']
         self.assertEqual(config['whois_access_list'], admitted)
         self.assertEqual(config['status_access_list'], admitted)
@@ -209,7 +214,7 @@ class ConverterTest(unittest.TestCase):
         unsupported = self.section(report, 'Unsupported')
         for path in ('readonly_standby', 'made_up_setting', '<redacted>', 'access_lists.broken',
                      'server.whois.access_list', 'server.http.event_stream_access_list',
-                     'compatibility.asdot_queries', 'email.footer', 'rpki.roa_source',
+                     'email.footer', 'rpki.roa_source',
                      'sources.MIRROR.nrtm_host', 'sources.MIRROR.nrtm_dummified_attributes',
                      'sources.MIRROR.unknown_key', 'sources.lower'):
             self.assertIn(f'  {path}: ', unsupported)
@@ -221,6 +226,7 @@ class ConverterTest(unittest.TestCase):
         self.assertNotIn('status_access_list', config)
         self.assertNotIn('rpki', config)
         self.assertNotIn('nrtm3_sync', config)
+        self.assertEqual(config['compatibility'], {'asdot_queries': True})
 
     def test_export_settings_convert_per_source_and_bad_ones_are_refused(self):
         code, report, _ = self.run_tool('''

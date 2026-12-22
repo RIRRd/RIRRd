@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt::Write as _,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -28,9 +28,12 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, WhoisConfig},
+    config::{Compatibility, Config, WhoisConfig},
     query_sources::{self, SourceAliases},
-    storage::{PrefixMatch, Store},
+    storage::{
+        PrefixMatch, Store,
+        graphql::{Filters, TextSearch},
+    },
 };
 
 const MAX_QUERY_BYTES: u64 = 512;
@@ -43,9 +46,14 @@ pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 pub(crate) const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
 const QUERY_TIMED_OUT: &str = "Query timed out";
+/// A RIPE comment ahead of exact key results whose name search was refused.
+const NAMES_OMITTED: &str =
+    "%  Name search results are omitted: the search exceeds this server's limits.\n\n";
 const NO_ENTRIES: &str = "%  No entries found for the selected source(s).\n\n\n";
 const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Characters of a client name (`!n`, `-V`) written to the debug log.
+const MAX_LOGGED_AGENT: usize = 128;
 /// Longest pause of a client reading a reply once the session lifetime has passed.
 const SESSION_WRITE_GRACE: Duration = Duration::from_secs(5);
 /// Kernel send buffer of a session. A full buffer accepts more only after a
@@ -83,6 +91,8 @@ pub struct Settings {
     limits: WhoisConfig,
     authoritative: Arc<HashSet<String>>,
     class_filters: Arc<HashMap<String, Vec<String>>>,
+    compatibility: Compatibility,
+    sources_default: Arc<[String]>,
 }
 
 impl Settings {
@@ -106,6 +116,25 @@ impl Settings {
             limits: config.whois,
             authoritative: Arc::new(config.authoritative_sources.clone()),
             class_filters: Arc::new(class_filters),
+            compatibility: config.compatibility,
+            sources_default: config.sources_default.clone().into(),
+        }
+    }
+
+    /// The selection of a client which has not used `!s` or `-s`. A listener
+    /// limited to some sources keeps only the defaults it serves, and falls
+    /// back to everything it serves when it serves none of them.
+    fn default_selection(&self, sources: &[String], aliases: &SourceAliases) -> Arc<[String]> {
+        let preferred: Vec<_> = self
+            .sources_default
+            .iter()
+            .filter(|name| query_sources::known(name, sources, aliases))
+            .cloned()
+            .collect();
+        if preferred.is_empty() {
+            query_sources::available(sources, aliases).into()
+        } else {
+            preferred.into()
         }
     }
 }
@@ -281,7 +310,7 @@ pub fn http_router_with_aliases(
     deadline: Duration,
 ) -> Router {
     let aliases = query_sources::visible(&sources, &aliases);
-    let defaults = query_sources::available(&sources, &aliases).into();
+    let defaults = settings.default_selection(&sources, &aliases);
     let state = HttpWhois {
         client: Client {
             access: Arc::new(Access {
@@ -404,6 +433,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
 
 fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCode, String)> {
     let configured = &client.access.sources;
+    let asdot = client.access.settings.compatibility.asdot_queries;
     let mut sources = client.access.defaults.clone();
     let mut persistent = false;
     let mut flags = LineFlags::default();
@@ -414,23 +444,20 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
         )
     };
     let no_content = || (StatusCode::NO_CONTENT, String::new());
-    let Some(prepared) = ripe_modifiers(
-        query,
-        configured,
-        &client.access.aliases,
-        &mut sources,
-        &mut persistent,
-        &mut flags,
-    ) else {
+    let Some(prepared) = ripe_modifiers(query, client, &mut sources, &mut persistent, &mut flags)
+    else {
         return Ok(invalid());
     };
     if let Some(command) = session_command(prepared) {
+        if let SessionCommand::Identify(agent) = command {
+            log_agent(client.peer, agent);
+        }
         return Ok(match command {
             SessionCommand::MissingParameter(message) => (StatusCode::BAD_REQUEST, message),
             SessionCommand::ListSources => (StatusCode::OK, sources.join(",")),
             SessionCommand::Persistent
             | SessionCommand::ListExclusions
-            | SessionCommand::Identify
+            | SessionCommand::Identify(_)
             | SessionCommand::Noop => no_content(),
             SessionCommand::SelectSources(names)
                 if select_sources(names, configured, &client.access.aliases).is_some() =>
@@ -445,7 +472,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     if prepared.is_empty() && query.starts_with('-') {
         return Ok(no_content());
     }
-    let Some(query) = parse_query_text(prepared, flags) else {
+    let Some(query) = parse_query_text(prepared, flags, asdot) else {
         return Ok(invalid());
     };
     if matches!(&query, Query::Nrtm3 { .. }) {
@@ -580,7 +607,7 @@ pub async fn serve_reloadable(
         Arc::new(Access {
             sources: config.sources.clone().into(),
             aliases: config.source_aliases.clone(),
-            defaults: query_sources::available(&config.sources, &config.source_aliases).into(),
+            defaults: settings.default_selection(&config.sources, &config.source_aliases),
             nrtm3: limits.nrtm3_serve.clone(),
             settings: settings.clone(),
         })
@@ -674,11 +701,19 @@ async fn handle(
     }
     let access = &client.access;
     let limits = access.settings.limits;
+    let asdot = access.settings.compatibility.asdot_queries;
     let (read, mut write) = socket.into_split();
     let mut input = BufReader::new(read);
     let mut selected = access.defaults.clone();
     let mut expanded_selection = selected.clone();
-    let mut physical_sources = access.sources.clone();
+    let mut physical_sources = if access.settings.sources_default.is_empty() {
+        access.sources.clone()
+    } else {
+        match query_sources::expand(&selected, &access.sources, &access.aliases) {
+            Some(sources) => sources.into(),
+            None => return,
+        }
+    };
     let mut excluded: Arc<[String]> = Arc::new([]);
     let mut persistent = false;
     let mut idle = Duration::from_secs(limits.idle_timeout_seconds);
@@ -728,14 +763,7 @@ async fn handle(
         remaining -= 1;
         let text = query_line(&line);
         let prepared = text.and_then(|query| {
-            ripe_modifiers(
-                query,
-                &access.sources,
-                &access.aliases,
-                &mut selected,
-                &mut persistent,
-                &mut flags,
-            )
+            ripe_modifiers(query, &client, &mut selected, &mut persistent, &mut flags)
         });
         let mut response_control = None;
         let response = match prepared.and_then(session_command) {
@@ -743,15 +771,25 @@ async fn handle(
             Some(SessionCommand::MissingParameter(message)) => error_frame(true, &message),
             Some(SessionCommand::IncludeScope) => {
                 client.include_scope = true;
-                "C\n".to_owned()
+                frame_irrd(
+                    "Filtering out out-of-scope objects is disabled for !r and \
+                     RIPE style queries for the rest of this connection.",
+                )
             }
             Some(SessionCommand::IncludeSuppressed) => {
                 client.include_suppressed = true;
-                "C\n".to_owned()
+                frame_irrd(
+                    "Filtering out objects suppressed due to route preference is \
+                     disabled for !r and RIPE style queries for the rest of this \
+                     connection.",
+                )
             }
             Some(SessionCommand::IncludeInvalid) => {
                 client.include_invalid = true;
-                "C\n".to_owned()
+                frame_irrd(
+                    "Filtering out RPKI invalids is disabled for !r and RIPE \
+                     style queries for the rest of this connection.",
+                )
             }
             Some(SessionCommand::Persistent) => {
                 persistent = true;
@@ -766,7 +804,11 @@ async fn handle(
                 }
                 None => "F Invalid set exclusion\n".to_owned(),
             },
-            Some(SessionCommand::Identify | SessionCommand::Noop) => "C\n".to_owned(),
+            Some(SessionCommand::Identify(agent)) => {
+                log_agent(client.peer, agent);
+                "C\n".to_owned()
+            }
+            Some(SessionCommand::Noop) => "C\n".to_owned(),
             Some(SessionCommand::Timeout(value)) => match parse_timeout(value) {
                 Some(requested) => {
                     idle = requested.min(max_idle);
@@ -786,7 +828,8 @@ async fn handle(
             None => {
                 if prepared == Some("") && text.is_some_and(|query| query.starts_with('-')) {
                     NO_ENTRIES.to_owned()
-                } else if let Some(query) = prepared.and_then(|line| parse_query_text(line, flags))
+                } else if let Some(query) =
+                    prepared.and_then(|line| parse_query_text(line, flags, asdot))
                 {
                     if matches!(&query, Query::Nrtm3 { source, .. }
                         if !client.permits_nrtm3(source))
@@ -917,7 +960,7 @@ enum SessionCommand<'a> {
     ListExclusions,
     Exclude(&'a str),
     Timeout(&'a str),
-    Identify,
+    Identify(&'a str),
     Noop,
     MissingParameter(String),
 }
@@ -947,11 +990,27 @@ fn session_command(command: &str) -> Option<SessionCommand<'_>> {
         "!e-lc" => Some(SessionCommand::ListExclusions),
         _ if command.starts_with("!e") => command.strip_prefix("!e").map(SessionCommand::Exclude),
         _ if command.starts_with("!t") => command.strip_prefix("!t").map(SessionCommand::Timeout),
-        _ if command.starts_with("!n") && command.len() > 2 => Some(SessionCommand::Identify),
+        _ if command.starts_with("!n") && command.len() > 2 => {
+            command.strip_prefix("!n").map(SessionCommand::Identify)
+        }
         _ => command
             .strip_prefix("!s")
             .map(SessionCommand::SelectSources),
     }
+}
+
+/// A client name is untrusted text: bound it and escape anything which could
+/// forge or restyle a log line.
+fn logged_agent(agent: &str) -> String {
+    agent
+        .chars()
+        .take(MAX_LOGGED_AGENT)
+        .flat_map(char::escape_default)
+        .collect()
+}
+
+fn log_agent(peer: IpAddr, agent: &str) {
+    tracing::debug!(%peer, agent = %logged_agent(agent), "WHOIS client name");
 }
 
 fn parse_timeout(value: &str) -> Option<Duration> {
@@ -963,8 +1022,7 @@ fn parse_timeout(value: &str) -> Option<Duration> {
 
 fn ripe_modifiers<'a>(
     mut query: &'a str,
-    allowed: &Arc<[String]>,
-    aliases: &SourceAliases,
+    client: &Client,
     selected: &mut Arc<[String]>,
     persistent: &mut bool,
     flags: &mut LineFlags,
@@ -972,6 +1030,12 @@ fn ripe_modifiers<'a>(
     if !query.starts_with('-') {
         return Some(query);
     }
+    let Access {
+        sources: allowed,
+        aliases,
+        defaults,
+        ..
+    } = client.access.as_ref();
     let mut next_sources = None;
     let mut keep_alive = false;
     let mut ripe_only = false;
@@ -1001,7 +1065,7 @@ fn ripe_modifiers<'a>(
                 query = rest;
             }
             "-a" => {
-                next_sources = Some(query_sources::available(allowed, aliases).into());
+                next_sources = Some(defaults.clone());
                 query = argument;
             }
             "-k" => {
@@ -1018,6 +1082,7 @@ fn ripe_modifiers<'a>(
                 if agent.is_empty() {
                     return None;
                 }
+                log_agent(client.peer, agent);
                 query = rest;
                 continue;
             }
@@ -1129,7 +1194,15 @@ async fn lookup(
         let response = in_time(frame_bounded_values(prefixes));
         return Ok((response, permit, control));
     }
-    if let Query::Set { name, recursive } = &query {
+    // The packed reply cannot be filtered in place, so it is skipped when
+    // `!i` leaves IPv6 members out.
+    if let Query::Set { name, recursive } = &query
+        && !client
+            .access
+            .settings
+            .compatibility
+            .ipv4_only_route_set_members
+    {
         let response = control.run(|| {
             let packed = crate::sets::cache::try_public_members(
                 &store, &sources, name, *recursive, &excluded,
@@ -1308,9 +1381,18 @@ fn execute_inner(
             };
             frame(matches, irrd, flags.key_fields)
         }
-        Query::Set { name, recursive } => Ok(frame_values(crate::sets::members(
-            store, sources, &name, recursive, excluded,
-        )?)),
+        Query::Set { name, recursive } => {
+            let mut members = crate::sets::members(store, sources, &name, recursive, excluded)?;
+            if client
+                .access
+                .settings
+                .compatibility
+                .ipv4_only_route_set_members
+            {
+                members.retain(|member| !ipv6_member(member));
+            }
+            Ok(frame_values(members))
+        }
         Query::SetRoutes { name, family } => Ok(frame_values(crate::sets::routes_for_as_set(
             store, sources, &name, family, excluded,
         )?)),
@@ -1372,17 +1454,101 @@ fn execute_inner(
                     store.covering_resources(class, &prefix, sources, &flags.classes, limit)?;
                 return frame(objects, false, flags.key_fields);
             }
-            if !flags.classes.is_empty() {
-                let objects = store.exact_objects(&[value], sources, &flags.classes, limit)?;
-                return frame(objects, false, flags.key_fields);
+            let asdot = client.access.settings.compatibility.asdot_queries;
+            let found = text_search(store, value, sources, &flags.classes, asdot, max_objects)?;
+            let mut reply = frame(found.objects, false, flags.key_fields)?;
+            if found.names_omitted {
+                reply.insert_str(0, NAMES_OMITTED);
             }
-            frame(
-                store.exact(&value, sources, limit)?,
-                false,
-                flags.key_fields,
-            )
+            Ok(reply)
         }
     }
+}
+
+/// An IPv6 address or prefix without a range operator, which is what IRRd's
+/// `ipv4_only_route_set_members` removes.
+fn ipv6_member(member: &str) -> bool {
+    let (address, length) = member
+        .split_once('/')
+        .map_or((member, None), |(address, length)| (address, Some(length)));
+    address.parse::<Ipv6Addr>().is_ok()
+        && length.is_none_or(|length| length.parse::<u8>().is_ok_and(|bits| bits <= 128))
+}
+
+/// What RIPE free text which is not an address found.
+struct TextMatches {
+    objects: Vec<crate::rpsl::Object>,
+    /// Exact keys matched, but their name search went over a limit.
+    names_omitted: bool,
+}
+
+/// An AS number finds its aut-num and every containing as-block, and other
+/// text finds primary keys and person or role names, as GraphQL `textSearch`
+/// does. An exact key answers even when the name search cannot.
+fn text_search(
+    store: &Store,
+    value: String,
+    sources: &[String],
+    classes: &[String],
+    asdot: bool,
+    max_objects: usize,
+) -> Result<TextMatches> {
+    let selected = |name: &str| classes.is_empty() || classes.iter().any(|class| class == name);
+    let limit = max_objects + 1;
+    let complete = |objects| TextMatches {
+        objects,
+        names_omitted: false,
+    };
+    if let Some(asn) = parse_asn(&value, asdot) {
+        let permitted: Vec<_> = ["as-block", "aut-num"]
+            .into_iter()
+            .filter(|class| selected(class))
+            .map(str::to_owned)
+            .collect();
+        // An empty class list would mean every class.
+        if permitted.is_empty() {
+            return Ok(complete(Vec::new()));
+        }
+        let options = Filters {
+            text: Some(TextSearch::Asn(asn)),
+            ..Default::default()
+        };
+        return store
+            .graphql_objects(None, sources, &permitted, &[], &options, limit)
+            .map(complete);
+    }
+    let mut objects = store.exact_objects(std::slice::from_ref(&value), sources, classes, limit)?;
+    if !selected("person") && !selected("role") {
+        return Ok(complete(objects));
+    }
+    let names = store
+        .contacts_named(&value, sources, classes, limit)
+        .and_then(|names| {
+            ensure!(
+                objects.len() + names.len() <= max_objects,
+                crate::storage::QueryMaterializationLimit
+            );
+            Ok(names)
+        });
+    let names_omitted = match names {
+        Ok(names) => {
+            objects.extend(names);
+            false
+        }
+        Err(error)
+            if !objects.is_empty()
+                && (error.is::<crate::storage::QueryScanLimit>()
+                    || error.is::<crate::storage::QueryMaterializationLimit>()
+                    || error.is::<crate::storage::HeavyQueryBusy>()) =>
+        {
+            true
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(TextMatches {
+        objects,
+        names_omitted,
+    })
 }
 
 /// Legacy `!j`: report the upstream cursor and whether a local journal exists.
@@ -1772,10 +1938,10 @@ fn frame_objects(
 
 #[cfg(test)]
 fn parse_query(line: &[u8]) -> Option<Query> {
-    parse_query_text(query_line(line)?, LineFlags::default())
+    parse_query_text(query_line(line)?, LineFlags::default(), true)
 }
 
-fn parse_query_text(line: &str, flags: LineFlags) -> Option<Query> {
+fn parse_query_text(line: &str, flags: LineFlags, asdot: bool) -> Option<Query> {
     if line == "!v" {
         return Some(Query::Version);
     }
@@ -1803,13 +1969,13 @@ fn parse_query_text(line: &str, flags: LineFlags) -> Option<Query> {
     if let Some(origin) = line.strip_prefix("!g") {
         return Some(Query::Origin {
             class: "route",
-            origin: parse_origin(origin)?,
+            origin: parse_origin(origin, asdot)?,
         });
     }
     if let Some(origin) = line.strip_prefix("!6") {
         return Some(Query::Origin {
             class: "route6",
-            origin: parse_origin(origin)?,
+            origin: parse_origin(origin, asdot)?,
         });
     }
     if let Some(argument) = line.strip_prefix("!r") {
@@ -1825,7 +1991,7 @@ fn parse_query_text(line: &str, flags: LineFlags) -> Option<Query> {
         return route_query(prefix, mode, origins_only, true, flags);
     }
     if let Some(value) = line.strip_prefix("!o") {
-        return inverse_query("mnt-by", value, true, flags);
+        return inverse_query("mnt-by", value, true, asdot, flags);
     }
     if let Some(argument) = line.strip_prefix("!i") {
         let (name, recursive) = argument
@@ -1861,7 +2027,7 @@ fn parse_query_text(line: &str, flags: LineFlags) -> Option<Query> {
         }
         if flag == "i" {
             let (field, value) = argument.split_once(' ')?;
-            return inverse_query(field, value, false, flags);
+            return inverse_query(field, value, false, asdot, flags);
         }
         let mode = match flag {
             "x" => PrefixMatch::Exact,
@@ -1970,13 +2136,26 @@ fn route_query(
     })
 }
 
-fn inverse_query(field: &str, value: &str, irrd: bool, flags: LineFlags) -> Option<Query> {
+fn inverse_query(
+    field: &str,
+    value: &str,
+    irrd: bool,
+    asdot: bool,
+    flags: LineFlags,
+) -> Option<Query> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
     let (field, value) = if field == "origin" {
-        ("origin", parse_origin(value)?)
+        match parse_origin(value, asdot) {
+            Some(origin) => ("origin", origin),
+            // With ASDOT off, IRRd compares the text as written and finds nothing.
+            None => {
+                parse_origin(value, true)?;
+                ("origin", value.to_uppercase())
+            }
+        }
     } else {
         (
             crate::rpsl::inverse_field_name(field)?,
@@ -2003,23 +2182,26 @@ fn query_line(line: &[u8]) -> Option<&str> {
     Some(line.trim())
 }
 
-fn parse_origin(value: &str) -> Option<String> {
-    let value = value.to_ascii_uppercase();
+fn parse_origin(value: &str, asdot: bool) -> Option<String> {
+    parse_asn(&value.to_ascii_uppercase(), asdot).map(|number| format!("AS{number}"))
+}
+
+/// An uppercase `AS` number, in ASDOT form only when permitted.
+fn parse_asn(value: &str, asdot: bool) -> Option<u32> {
     let digits = value.strip_prefix("AS")?;
     if !digits
         .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        .all(|byte| byte.is_ascii_digit() || (asdot && byte == b'.'))
     {
         return None;
     }
-    let number = if let Some((high, low)) = digits.split_once('.') {
+    if let Some((high, low)) = digits.split_once('.') {
         let high: u16 = high.parse().ok()?;
         let low: u16 = low.parse().ok()?;
-        (u32::from(high) << 16) | u32::from(low)
+        Some((u32::from(high) << 16) | u32::from(low))
     } else {
-        digits.parse::<u32>().ok()?
-    };
-    Some(format!("AS{number}"))
+        digits.parse::<u32>().ok()
+    }
 }
 
 #[cfg(test)]
@@ -3888,7 +4070,9 @@ max_idle_timeout_seconds = 4
         })
     }
 
-    #[tokio::test]
+    // The paused timer cannot fire while the worker runs, so however late a
+    // loaded machine starts it, it is the worker which reports the expiry.
+    #[tokio::test(start_paused = true)]
     async fn expired_queued_queries_are_not_logged_as_failures() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Arc::new(Store::open(&directory.path().join("late.redb"))?);
@@ -4154,5 +4338,298 @@ TEST = ["127.0.0.0/8"]
         let _ = stop.send(());
         timeout(Duration::from_secs(3), server).await???;
         Ok(())
+    }
+
+    /// Serve `objects` under `settings` and return everything one connection
+    /// receives for `input`, which must end the session.
+    async fn converse(settings: &str, objects: &[(&str, &[&str])], input: &str) -> Result<String> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("session.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "database=\"registry.redb\"\nlisten=\"127.0.0.1:0\"\nmax_connections=8\n\
+                 io_timeout_seconds=2\nmax_snapshot_bytes=4096\n{settings}"
+            ),
+        )?;
+        let config = Config::load(&file)?;
+        let store = Arc::new(
+            Store::open(&config.database)?
+                .with_query_policy(crate::storage::policy::Policy::load(&config)?),
+        );
+        for (source, texts) in objects {
+            store.replace_source(
+                source,
+                texts.iter().map(|text| {
+                    crate::rpsl::parse(&format!("{text}\nsource: {source}\n"))
+                        .map_err(anyhow::Error::msg)
+                }),
+            )?;
+        }
+        let listener = TcpListener::bind(config.listen).await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let server = tokio::spawn(async move { serve(listener, &config, store, stopped).await });
+        let mut socket = TcpStream::connect(address).await?;
+        socket.write_all(input.as_bytes()).await?;
+        let mut body = String::new();
+        timeout(Duration::from_secs(3), socket.read_to_string(&mut body)).await??;
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), server).await???;
+        Ok(body)
+    }
+
+    fn found(objects: &[&str]) -> String {
+        format!("{}\n\n\n", objects.join("\n\n"))
+    }
+
+    fn answer(body: &str) -> String {
+        frame_irrd(body)
+    }
+
+    #[tokio::test]
+    async fn exclusions_and_ripe_route_flags_over_tcp() -> Result<()> {
+        let outer = "route: 192.0.0.0/16\norigin: AS64496";
+        let exact = "route: 192.0.2.0/24\norigin: AS64496";
+        let inner = "route: 192.0.2.128/25\norigin: AS64496";
+        let reply = converse(
+            "sources=[\"TEST\"]\n",
+            &[("TEST", &[outer, exact, inner])],
+            "!!\n!e-lc\n!eas-b,AS-A\n!e-lc\n!e\n!e-lc\n\
+             -l 192.0.2.0/24\n-M 192.0.2.0/24\n-r -x 192.0.2.0/24\n-F -x 192.0.2.0/24\n\
+             -r -F 192.0.2.128/25\n-F !v\n!q\n",
+        )
+        .await?;
+        let expected = [
+            "C\n".to_owned(),
+            "C\n".to_owned(),
+            answer("AS-B,AS-A"),
+            "C\n".to_owned(),
+            "C\n".to_owned(),
+            found(&[&format!("{outer}\nsource: TEST")]),
+            found(&[&format!("{inner}\nsource: TEST")]),
+            found(&[&format!("{exact}\nsource: TEST")]),
+            found(&[&format!("{exact}\nsource: TEST")]),
+            // Free text for a prefix returns every covering route.
+            found(&[
+                &format!("{inner}\nsource: TEST"),
+                &format!("{exact}\nsource: TEST"),
+                &format!("{outer}\nsource: TEST"),
+            ]),
+            "%% ERROR: Invalid or unsupported query\n\n\n".to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scope_and_route_preference_filters_can_be_disabled_per_session() -> Result<()> {
+        let settings = "sources=[\"HIGH\",\"LOW\"]\n\
+            [query_scope]\nprefixes=[\"203.0.113.0/24\"]\n\
+            [route_object_preference]\nHIGH=100\nLOW=10\n";
+        let high = "route: 192.0.2.0/24\norigin: AS64497";
+        let suppressed = "route: 192.0.2.0/24\norigin: AS64496";
+        let outside = "route: 203.0.113.0/24\norigin: AS64496";
+        let objects: &[(&str, &[&str])] = &[("HIGH", &[high]), ("LOW", &[suppressed, outside])];
+        let input = "!!\n!sLOW\n!r192.0.2.0/24,o\n!r203.0.113.0/24,o\n\
+            !fno-scope-filter\n!r192.0.2.0/24,o\n!r203.0.113.0/24,o\n\
+            !fno-route-preference-filter\n!r192.0.2.0/24,o\n\
+            -x 192.0.2.0/24\n!gAS64496\n!q\n";
+        let reply = converse(settings, objects, input).await?;
+        let expected = [
+            "C\n".to_owned(),
+            "D\n".to_owned(),
+            "D\n".to_owned(),
+            answer(
+                "Filtering out out-of-scope objects is disabled for !r and RIPE style \
+                 queries for the rest of this connection.",
+            ),
+            "D\n".to_owned(),
+            answer("AS64496"),
+            answer(
+                "Filtering out objects suppressed due to route preference is disabled for \
+                 !r and RIPE style queries for the rest of this connection.",
+            ),
+            answer("AS64496"),
+            found(&[&format!("{suppressed}\nsource: LOW")]),
+            // Origin expansion always keeps suppression.
+            "D\n".to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ripe_free_text_finds_containing_as_blocks_and_contact_names() -> Result<()> {
+        let block = "as-block: AS64496 - AS64511";
+        let autnum = "aut-num: AS64500\nas-name: TEST";
+        let person = "person: Example Operator\nnic-hdl: EO1-TEST";
+        let role = "role: Example NOC\nnic-hdl: NOC1-TEST";
+        let maintainer = "mntner: EXAMPLE\nauth: BCRYPT-PW secret";
+        let objects: &[(&str, &[&str])] = &[
+            ("FIRST", &[block, autnum, person, role, maintainer]),
+            ("SECOND", &[person]),
+        ];
+        let input = "-k AS64500\nas64505\n-T aut-num AS64500\n-T as-set AS64500\nAS65000\n\
+            example\nExample Operator\n-T role example\n-T mntner example\n\
+            -s SECOND,FIRST operator\n-K noc\n!q\n";
+        let reply = converse("sources=[\"FIRST\",\"SECOND\"]\n", objects, input).await?;
+        let first = |text: &str| format!("{text}\nsource: FIRST");
+        let second = |text: &str| format!("{text}\nsource: SECOND");
+        let maintainer = first("mntner: EXAMPLE");
+        let expected = [
+            found(&[&first(autnum), &first(block)]),
+            found(&[&first(block)]),
+            found(&[&first(autnum)]),
+            NO_ENTRIES.to_owned(),
+            NO_ENTRIES.to_owned(),
+            // The exact key first, then names in index order.
+            found(&[&maintainer, &first(person), &first(role), &second(person)]),
+            found(&[&first(person), &second(person)]),
+            found(&[&first(role)]),
+            found(&[&maintainer]),
+            // The explicit selection sets the source order.
+            found(&[&second(person), &first(person)]),
+            "nic-hdl: NOC1-TEST\n\n\n".to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ripe_text_search_keeps_the_object_budget() -> Result<()> {
+        let objects: &[(&str, &[&str])] = &[(
+            "TEST",
+            &[
+                "person: Example One\nnic-hdl: E1-TEST",
+                "person: Example Two\nnic-hdl: E2-TEST",
+            ],
+        )];
+        let reply = converse(
+            "sources=[\"TEST\"]\n[whois]\nmax_objects=1\n",
+            objects,
+            "example\n",
+        )
+        .await?;
+        assert_eq!(reply, "%% ERROR: Too many results\n\n\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_exact_key_answers_when_the_name_search_is_over_its_limit() -> Result<()> {
+        let mut objects = vec!["mntner: EXAMPLE\nauth: BCRYPT-PW secret".to_owned()];
+        objects.extend((0..=4096).map(|n| format!("person: Example {n}\nnic-hdl: E{n}-TEST")));
+        let objects: Vec<_> = objects.iter().map(String::as_str).collect();
+        let reply = converse(
+            "sources=[\"TEST\"]\n",
+            &[("TEST", &objects)],
+            "!!\nexample\nexampl\nexample 4096\n!q\n",
+        )
+        .await?;
+        let expected = [
+            format!(
+                "{NAMES_OMITTED}{}",
+                found(&["mntner: EXAMPLE\nsource: TEST"])
+            ),
+            "%% ERROR: Too many results\n\n\n".to_owned(),
+            found(&["person: Example 4096\nnic-hdl: E4096-TEST\nsource: TEST"]),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sources_default_orders_unselected_sessions_and_survives_dash_a() -> Result<()> {
+        let autnum = "aut-num: AS64496";
+        let objects: &[(&str, &[&str])] = &[
+            ("FIRST", &[autnum]),
+            ("SECOND", &[autnum]),
+            ("OTHER", &[autnum]),
+        ];
+        let settings = "sources=[\"FIRST\",\"SECOND\",\"OTHER\"]\n\
+            sources_default=[\"SECOND\",\"FIRST\"]\n";
+        let input = "!!\n!s-lc\n!maut-num,AS64496\n-s OTHER AS64496\n!s-lc\n\
+            -a AS64496\n!s-lc\n!sOTHER\n!s-lc\n!q\n";
+        let reply = converse(settings, objects, input).await?;
+        let from = |source: &str| format!("{autnum}\nsource: {source}");
+        let expected = [
+            answer("SECOND,FIRST"),
+            answer(&from("SECOND")),
+            found(&[&from("OTHER")]),
+            answer("OTHER"),
+            found(&[&from("SECOND"), &from("FIRST")]),
+            answer("SECOND,FIRST"),
+            "C\n".to_owned(),
+            answer("OTHER"),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[test]
+    fn sources_default_is_limited_to_what_a_listener_serves() {
+        let settings = Settings {
+            sources_default: vec!["SECOND".into()].into(),
+            ..Settings::default()
+        };
+        let aliases = SourceAliases::new();
+        let both = ["FIRST".to_owned(), "SECOND".to_owned()];
+        assert_eq!(*settings.default_selection(&both, &aliases), ["SECOND"]);
+        assert_eq!(*settings.default_selection(&both[..1], &aliases), ["FIRST"]);
+    }
+
+    #[tokio::test]
+    async fn compatibility_settings_change_set_members_and_asdot_numbers() -> Result<()> {
+        let objects: &[(&str, &[&str])] = &[(
+            "TEST",
+            &[
+                "route-set: RS-TEST\nmembers: 192.0.2.0/24, RS-CHILD\nmp-members: 2001:db8::/32",
+                "route-set: RS-CHILD\nmp-members: 2001:db8:1::/48, 2001:db8:2::/48^+",
+                "route: 198.51.100.0/24\norigin: AS65546",
+            ],
+        )];
+        let input = "!!\n!iRS-TEST\n!iRS-TEST,1\n!iRS-TEST,1\n!gAS1.10\n-i origin AS1.10\n\
+            AS1.10\n!q\n";
+        let origin = "route: 198.51.100.0/24\norigin: AS65546\nsource: TEST";
+        let reply = converse("sources=[\"TEST\"]\n", objects, input).await?;
+        let all = "192.0.2.0/24 2001:db8:1::/48 2001:db8:2::/48^+ 2001:db8::/32";
+        let expected = [
+            answer("192.0.2.0/24 2001:db8::/32 RS-CHILD"),
+            answer(all),
+            answer(all),
+            answer("198.51.100.0/24"),
+            found(&[origin]),
+            NO_ENTRIES.to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+
+        let reply = converse(
+            "sources=[\"TEST\"]\n[compatibility]\n\
+             ipv4_only_route_set_members=true\nasdot_queries=false\n",
+            objects,
+            input,
+        )
+        .await?;
+        let ipv4 = "192.0.2.0/24 2001:db8:2::/48^+";
+        let expected = [
+            answer("192.0.2.0/24 RS-CHILD"),
+            answer(ipv4),
+            answer(ipv4),
+            "F Invalid or unsupported query\n".to_owned(),
+            NO_ENTRIES.to_owned(),
+            NO_ENTRIES.to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[test]
+    fn logged_client_names_are_bounded_and_cannot_forge_lines() {
+        assert_eq!(logged_agent("bgpq4 1.11"), "bgpq4 1.11");
+        assert_eq!(
+            logged_agent("a\r\nFAKE\u{1b}[31m\u{202e}"),
+            "a\\r\\nFAKE\\u{1b}[31m\\u{202e}"
+        );
+        assert_eq!(logged_agent(&"x".repeat(500)).len(), MAX_LOGGED_AGENT);
     }
 }
