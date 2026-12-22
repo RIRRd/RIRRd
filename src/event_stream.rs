@@ -370,6 +370,9 @@ enum Chunk {
 
 /// Sends the download from its own thread, which waits for the client.
 struct Output {
+    /// Given up before the last chunk, so a client that has read everything
+    /// can start its next download at once.
+    held: Option<(OwnedSemaphorePermit, Arc<Slot>)>,
     sender: mpsc::Sender<Chunk>,
     runtime: tokio::runtime::Handle,
     shutdown: watch::Receiver<bool>,
@@ -483,6 +486,7 @@ fn download(hub: &Hub, selection: &Selection, output: &mut Output) -> Result<(u6
         },
     )?;
     output.flush()?;
+    output.held = None;
     output.send(Chunk::End)?;
     Ok((pin.serial, objects))
 }
@@ -523,6 +527,7 @@ async fn initial(
     }
     let (sender, mut receiver) = mpsc::channel(CHUNKS);
     let mut output = Output {
+        held: Some((permit, slot.clone())),
         sender,
         runtime: tokio::runtime::Handle::current(),
         shutdown: hub.settings.shutdown.clone(),
@@ -531,9 +536,8 @@ async fn initial(
         deadline: Instant::now() + Duration::from_secs(hub.settings.config.download_seconds),
         buffer: Vec::with_capacity(CHUNK + CHUNK / 4),
     };
-    let (job_hub, job_slot) = (hub.clone(), slot.clone());
+    let job_hub = hub.clone();
     let job = runtime::dedicated("rirrd-events", move || {
-        let _held = (permit, job_slot);
         let started = Instant::now();
         let outcome = download(&job_hub, &selection, &mut output);
         match &outcome {
