@@ -77,6 +77,10 @@ jobs:
           max_connections = 8
           io_timeout_seconds = 5
           max_snapshot_bytes = 65536
+
+          [password_hashers]
+          crypt-pw = "legacy"
+          md5-pw = "enabled"
           TOML
           bin=target/release/rust-irrd
           "$bin" --config "$config" import snapshot --source DIFFERENTIAL --file docs/compatibility/differential-whois.rpsl

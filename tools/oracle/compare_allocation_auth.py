@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare allocation/IRT submissions against isolated pinned IRRd; synthetic data only."""
+"""Compare allocation/IRT and legacy password hash submissions against isolated pinned IRRd; synthetic data only."""
 import argparse
 import oracle_release as pin
 import json
@@ -18,6 +18,12 @@ parser.add_argument('--case-id', default=uuid.uuid4().hex[:8].upper(),
 args = parser.parse_args()
 assert re.fullmatch('[A-Za-z0-9]{1,16}', args.case_id), 'case-id must be 1-16 alphanumeric characters'
 OWNER, PARENT = 'oracle owner proof', 'oracle parent proof'
+# The fixture hashes for these two maintainers. The candidate needs
+# password_hashers crypt-pw = "legacy" and md5-pw = "enabled", IRRd's defaults.
+LEGACY = [
+    ('CRYPT-MNT', 'legacy crypt secret', 'CRYPT-PW aBLwHEldJBVIg', 'failed'),
+    ('MD5-MNT', 'legacy md5 secret', 'MD5-PW $1$abcdefgh$8cfnBa.34nukJ3Uut4VcE/', 'successful_modify'),
+]
 peers = [('reference', args.reference), ('candidate', args.candidate)]
 results = []
 
@@ -31,7 +37,7 @@ def post(base, path, payload, method='POST'):
     with response:
         status, body = response.status, response.read(1048577)
     assert len(body) <= 1048576
-    for secret in [OWNER, PARENT, 'wrong proof', 'synthetic-secret']:
+    for secret in [OWNER, PARENT, 'wrong proof', 'synthetic-secret', *(proof for _, proof, _, _ in LEGACY)]:
         assert secret.encode() not in body, ('credential disclosure', path, status)
     return status, body
 
@@ -125,6 +131,26 @@ for cls, key, template in objects:
     change(cls+' contact cleanup', contact, [OWNER], 'successful_delete', True)
     query(cls+' deletion persists', [key,handle], 0)
 
+contact = ('person: Legacy Hash Contact\naddress: Documentation Road\nphone: +1 202 555 0100\n'
+           'e-mail: noc@example.invalid\nnic-hdl: HANDLE\nmnt-by: MAINTAINER\nsource: AUTH-TEST\n')
+for mntner, proof, auth, resubmitted in LEGACY:
+    text = contact.replace('HANDLE', f'{mntner[:-4]}-{args.case_id.upper()}').replace('MAINTAINER', mntner)
+    change(mntner+' wrong proof', text, ['wrong proof'], 'failed')
+    change(mntner+' other proof', text, [OWNER], 'failed')
+    change(mntner+' create', text, [proof], 'successful_create')
+    change(mntner+' cleanup', text, [proof], 'successful_delete', True)
+    # Only the first eight bytes count for DES crypt, in both implementations.
+    text = text.replace('nic-hdl: ', 'nic-hdl: LONG-')
+    long_proof = [proof+' with a suffix']
+    if mntner == 'CRYPT-MNT':
+        change(mntner+' long proof', text, long_proof, 'successful_create')
+        change(mntner+' long proof cleanup', text, long_proof, 'successful_delete', True)
+    else:
+        change(mntner+' long proof', text, long_proof, 'failed')
+    # An unchanged hash is accepted again only while its scheme is enabled.
+    change(mntner+' same hash', f'mntner: {mntner}\nadmin-c: CT1-AUTH\nupd-to: oracle@example.invalid\nauth: {auth}\n'
+           f'mnt-by: {mntner}\nsource: AUTH-TEST\n', [proof], resubmitted)
+
 report={'status':'passed','oracle_commit':pin.REVISION,
         'case_id':args.case_id,
         'checks':len(results),'results':results,
@@ -132,4 +158,4 @@ report={'status':'passed','oracle_commit':pin.REVISION,
 if args.report:
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report,indent=2)+'\n')
-print(f'{len(results)} allocation/IRT HTTP and query case groups matched the pinned oracle')
+print(f'{len(results)} allocation/IRT and legacy hash HTTP and query case groups matched the pinned oracle')

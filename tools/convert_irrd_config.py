@@ -129,19 +129,21 @@ class Converter:
             self.note(UNSUPPORTED, path, 'unknown setting; no conversion rule')
 
     def setting(self, path, handler):
-        """Run handler for a set value. A malformed value is unsupported, never skipped."""
+        """Run handler for a set value. A malformed value is unsupported, never skipped.
+        Returns whether there was a value."""
         present, value = self.take(*path)
         if not present:
-            return
+            return False
         if value is None or value == {}:
             self.note(UNNEEDED, path, 'empty')
-            return
+            return False
         try:
             handler(path, value)
         except ConversionError as error:
             self.note(UNSUPPORTED, path, str(error))
         except (TypeError, ValueError, AttributeError, KeyError):
             self.note(UNSUPPORTED, path, 'the value has an unexpected form')
+        return True
 
     def fixed(self, kind, path, text):
         self.setting(path, lambda p, _: self.note(kind, p, text))
@@ -636,7 +638,8 @@ class Converter:
     def auth(self):
         self.fixed(MANUAL, ('auth', 'override_password'), 'put a new bcrypt hash in a private file and pass '
                    '--authoritative-override-hash-file')
-        self.fixed(MANUAL, ('auth', 'gnupg_keyring'), 'no keyring is read; configure signed_cli_delegations')
+        self.fixed(MANUAL, ('auth', 'gnupg_keyring'), 'no keyring is read; configure pgpkey_auth or '
+                   'signed_cli_delegations')
         self.flag(('auth', 'authenticate_parents_route_creation'),
                   (UNNEEDED, 'RIRRd always checks parent maintainers'),
                   (UNSUPPORTED, 'parent authentication cannot be switched off'))
@@ -661,28 +664,31 @@ class Converter:
             self.note(DIFFERS, ('auth', 'set_creation'), "IRRd's default is opportunistic aut-num authentication; "
                       'RIRRd requires it')
 
+        # An unset scheme keeps verifying, as in IRRd, but new hashes are refused.
+        hashers = {'crypt-pw': 'legacy', 'md5-pw': 'legacy'} if self.authoritative else {}
+
         def hasher(path, value):
             kind, mode = path[-1], str(value).lower()
             if mode not in ('enabled', 'legacy', 'disabled'):
+                if kind in hashers:
+                    hashers[kind] = 'disabled'
                 raise ConversionError('the value has an unexpected form')
-            if kind == 'md5-pw' and mode == 'enabled':
-                self.note(DIFFERS, path, 'existing hashes verify, new MD5 hashes are refused')
-            elif (kind, mode) in (('md5-pw', 'legacy'), ('md5-pw', 'disabled'), ('crypt-pw', 'disabled'),
-                                  ('bcrypt-pw', 'enabled')):
-                self.note(CONVERTED if kind == 'md5-pw' else UNNEEDED, path,
-                          'legacy_md5_sources' if kind == 'md5-pw' else 'RIRRd already behaves this way')
+            if kind == 'bcrypt-pw':
+                if mode != 'enabled':
+                    raise ConversionError('BCRYPT-PW is always enabled')
+                self.note(UNNEEDED, path, 'RIRRd already behaves this way')
+            elif self.authoritative:
+                hashers[kind] = mode
+                self.note(CONVERTED, path, f'password_hashers.{kind}')
             else:
-                raise ConversionError('this hasher mode is not available')
+                self.note(UNNEEDED, path, 'no source is authoritative')
         for kind in ('crypt-pw', 'md5-pw', 'bcrypt-pw'):
-            self.setting(('auth', 'password_hashers', kind), hasher)
-        if self.authoritative:
-            hashers = (self.irrd.get('auth') or {}).get('password_hashers') or {}
-            if str(hashers.get('md5-pw', 'enabled')).lower() != 'disabled':
-                self.top['legacy_md5_sources'] = self.authoritative
-                self.note(ADDED, ('legacy_md5_sources',), 'IRRd verifies MD5-PW unless disabled')
-            if 'crypt-pw' not in hashers:
-                self.note(MANUAL, ('auth', 'password_hashers'), 'IRRd accepts existing CRYPT-PW hashes by default; '
-                          'RIRRd cannot, so those maintainers need a new password first')
+            path = ('auth', 'password_hashers', kind)
+            if not self.setting(path, hasher) and kind in hashers:
+                self.note(ADDED, ('password_hashers', kind), 'legacy: existing hashes verify, as in IRRd; '
+                          'new ones are refused')
+        if hashers:
+            self.tables['password_hashers'] = hashers
 
     def other(self):
         for key in ('from', 'smtp'):

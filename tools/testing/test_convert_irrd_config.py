@@ -189,7 +189,8 @@ class ConverterTest(unittest.TestCase):
         self.assertEqual((self.root / 'irrd.toml.NEWMIRROR.nrtm4.pem').read_text(), PUBLIC_KEY)
         self.assertEqual(config['authoritative_sources'], ['LOCAL'])
         self.assertEqual(config['authoritative_rpki_sources'], ['LOCAL'])
-        self.assertEqual(config['legacy_md5_sources'], ['LOCAL'])
+        self.assertEqual(config['password_hashers'], {'md5-pw': 'legacy', 'crypt-pw': 'disabled'})
+        self.assertNotIn('legacy_md5_sources', config)
         self.assertEqual(config['rpki_excluded_sources'], ['MIRROR'])
         self.assertTrue(config['rpki_rov_filter'])
         self.assertEqual(config['rpki']['roa_url'], 'https://rpki.example.net/export.json')
@@ -233,6 +234,33 @@ class ConverterTest(unittest.TestCase):
         self.assertNotIn('rpki', config)
         self.assertNotIn('nrtm3_sync', config)
         self.assertEqual(config['compatibility'], {'asdot_queries': True})
+
+    def test_password_hashers_keep_their_modes_and_default_to_verification_only(self):
+        def convert(hashers, authoritative='true', *options):
+            self.output.unlink(missing_ok=True)
+            return self.run_tool(
+                f'irrd:\n  rpki: {{roa_source: null}}\n  auth: {{password_hashers: {hashers}}}\n'
+                f'  sources: {{LOCAL: {{authoritative: {authoritative}}}}}\n', *options)
+        for given, expected in (
+                ('{}', {'crypt-pw': 'legacy', 'md5-pw': 'legacy'}),
+                ('{md5-pw: Enabled}', {'crypt-pw': 'legacy', 'md5-pw': 'enabled'}),
+                ('{md5-pw: disabled, crypt-pw: enabled, bcrypt-pw: enabled}',
+                 {'crypt-pw': 'enabled', 'md5-pw': 'disabled'})):
+            code, report, _ = convert(given)
+            self.assertEqual(code, 0, report)
+            self.assertEqual(self.config()['password_hashers'], expected)
+            added = self.section(report, 'Added')
+            for kind in expected:
+                self.assertEqual(f'  password_hashers.{kind}: ' in added, kind not in given, report)
+        self.assertEqual(convert('{crypt-pw: enabled}', 'false')[0], 0)
+        self.assertNotIn('password_hashers', self.config())
+        for refused in ('{bcrypt-pw: legacy}', '{crypt-pw: dbpassword}'):
+            code, report, _ = convert(refused)
+            self.assertEqual(code, 1, report)
+            self.assertIn('auth.password_hashers.', self.section(report, 'Unsupported'))
+        # An unreadable mode never switches a weak scheme on.
+        self.assertEqual(convert('{crypt-pw: dbpassword}', 'true', '--allow-unsupported')[0], 0)
+        self.assertEqual(self.config()['password_hashers']['crypt-pw'], 'disabled')
 
     def test_export_settings_convert_per_source_and_bad_ones_are_refused(self):
         code, report, _ = self.run_tool('''
