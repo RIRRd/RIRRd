@@ -358,7 +358,8 @@ fn a_mirror_is_added_changed_and_removed_while_another_keeps_its_connection() {
     assert_eq!(other.requests(), 1);
     assert_eq!(server.status("OTHER"), before);
     server.signal("TERM");
-    server.stopped(Duration::from_secs(15));
+    // Idle workers end at once, well before the drain is cut short.
+    server.stopped(Duration::from_secs(IO_SECONDS));
 }
 
 #[test]
@@ -431,7 +432,8 @@ fn a_reload_during_an_import_rolls_it_back_before_the_next_one() {
     assert!(server.status("TEST").is_null());
     assert!(server.whois("!maut-num,AS64496").contains("SMALL"));
     server.signal("TERM");
-    server.stopped(Duration::from_secs(15));
+    // Idle workers end at once, well before the drain is cut short.
+    server.stopped(Duration::from_secs(IO_SECONDS));
 }
 
 #[test]
