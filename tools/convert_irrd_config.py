@@ -323,13 +323,17 @@ class Converter:
         ordered += [name for name in names if name not in ordered]
         self.top['sources'] = ordered
         if default:
-            self.note(CONVERTED, ('sources_default',), 'order of sources')
+            kept = [name for name in default if isinstance(name, str) and (name in names or name in aliases)]
+            if kept:
+                self.top['sources_default'] = list(dict.fromkeys(kept))
+            self.note(CONVERTED, ('sources_default',), 'sources_default')
             if any(not isinstance(name, str) or (name not in names and name not in aliases) for name in default):
                 self.note(UNSUPPORTED, ('sources_default',), 'entries which are not sources, such as the RPKI '
                           'pseudo source, were left out')
             if set(names) - {n for n in default if isinstance(n, str)} or any(n in aliases for n in default
                                                                              if isinstance(n, str)):
-                self.note(DIFFERS, ('sources_default',), 'RIRRd searches every source and alias by default')
+                self.note(DIFFERS, ('sources_default',), 'RIRRd applies it to WHOIS only; GraphQL searches '
+                          'every source by default')
         if aliases:
             self.tables['source_aliases'] = aliases
 
@@ -659,8 +663,28 @@ class Converter:
         self.fixed(UNNEEDED, ('route_object_preference', 'update_timer'), 'preference applies at query time')
         self.flag(('compatibility', 'inetnum_search_disabled'),
                   (DIFFERS, 'inetnum objects are always searched'))
-        self.flag(('compatibility', 'ipv4_only_route_set_members'), (UNSUPPORTED, 'IPv6 members are always returned'))
-        self.flag(('compatibility', 'asdot_queries'), (UNSUPPORTED, 'asdot origin queries are not accepted'))
+        self.compatibility()
+
+    def compatibility(self):
+        # IRRd refuses ASDOT unless enabled, while RIRRd accepts it unless disabled.
+        table = self.tables['compatibility'] = {'asdot_queries': False}
+        present = []
+
+        def asdot(path, value):
+            present.append(path)
+            table['asdot_queries'] = boolean(value)
+            self.note(CONVERTED, path, 'compatibility.asdot_queries')
+
+        def ipv4_only(path, value):
+            if boolean(value):
+                table['ipv4_only_route_set_members'] = True
+                self.note(DIFFERS, path, 'applies to WHOIS !i only; GraphQL returns IPv6 members')
+            else:
+                self.note(UNNEEDED, path, 'RIRRd already behaves this way')
+        self.setting(('compatibility', 'asdot_queries'), asdot)
+        self.setting(('compatibility', 'ipv4_only_route_set_members'), ipv4_only)
+        if not present:
+            self.note(ADDED, ('compatibility', 'asdot_queries'), 'false, as IRRd behaves when unset')
 
     def convert(self):
         self.rpki_excluded, self.scope_excluded, self.authoritative = [], [], []
