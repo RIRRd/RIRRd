@@ -223,19 +223,48 @@ checked when it is next opened. Keep the supervisor's stop timeout above
 
 `SIGHUP` (`systemctl reload rust-irrd`) reads the configuration file again and
 validates all of it. These keys then apply without a restart:
-`whois_access_list`, `status_access_list`, `event_stream_access_list`, `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
-`http_public_policy` (`rate_per_second`, `burst`, `max_response_bytes` and `event_stream`) and
-`log_level`. Open WHOIS sessions are not closed and keep the access lists they
-started with, for at most `whois.session_seconds`; they count against the
-reloaded per-client limit. If the file is invalid, or any other
-key differs from the running configuration, nothing is applied, the daemon
-keeps serving with its current settings and logs the keys that need a restart.
-The `[whois]` table is one of them: its session budgets are read at startup.
-A changed `--rpki-config` file is reported the same way, as `--rpki-config`.
-The file must also be one the daemon could start with: on a compact database a
-non-empty `nrtm3_serve` is refused. The signal handlers are installed before
-the database is opened, and a `SIGHUP` received during startup is applied once
-the daemon serves.
+
+| Keys | Effect |
+| --- | --- |
+| `nrtm3_sync`, `nrtm4_sync`, `imports`, `exports`, `nrtm4_publish` | Starts, stops or replaces the workers whose settings changed |
+| `sources`, `source_aliases`, `sources_default`, `http_sources`, `http_whois_sources` | New WHOIS sessions, and new requests over HTTP and GraphQL |
+| `whois_access_list`, `status_access_list`, `event_stream_access_list`, `nrtm3_serve` | New sessions and requests; open event streams of refused clients are closed |
+| `max_connections_per_ip`, `connection_limit_exempt_ips` | New WHOIS sessions; open ones count against the new limit |
+| `http_public_policy` | `rate_per_second`, `burst`, `max_response_bytes` and `event_stream` |
+| `log_level` | At once |
+
+If the file is invalid, or any other key differs from the running
+configuration, nothing is applied. The daemon keeps serving with its current
+settings and logs the reason, or the keys that need a restart. Among those are
+`authoritative_sources`, the listeners, the database, `[rpki]`, `[accounts]`
+and `[whois]`. A changed `--rpki-config` file is reported as `--rpki-config`.
+The file must also be one the daemon could start with. Export directories,
+publication directories and key files are checked again, `[imports]` needs a
+compact database, and a new NRTMv4 mirror needs a `public_key`.
+
+- A worker whose settings did not change keeps running, with its connection,
+  retry delay and status.
+- A changed or removed worker finishes or rolls back its present work first. A
+  mirror that waits for a slow peer, or a large commit, can take a while. Its
+  replacement starts afterwards; queries, other sources and further signals do not wait.
+  The log shows `worker stopping`, `worker stopped` and `worker started` with
+  the source and the table.
+- After several signals the last file applies.
+- Removing a source from the configuration keeps its objects and serials in
+  the database. They are served again when it is added back. A source added to
+  `sources` without data is empty, and `/readyz` reports it, until it is
+  loaded.
+- Open WHOIS sessions keep the sources and access lists they started with, for
+  at most `whois.session_seconds`.
+- While `event_stream_access_list` is set, or once a client has used the event
+  stream, a change of the sources visible over HTTP needs a restart: the stream
+  numbers the changes of a fixed list.
+- The read-only database format of `import snapshot --compact-read-only` is
+  built for one source, so `sources` cannot change, and its other
+  [restrictions](operations/COMPACT_SNAPSHOTS.md) still hold.
+
+The signal handlers are installed before the database is opened, and a `SIGHUP`
+received during startup is applied once the daemon serves.
 
 `SIGUSR1` is logged and ignored. Logs are JSON on standard error, so there is no
 file to reopen. Closing the terminal of a daemon started in the

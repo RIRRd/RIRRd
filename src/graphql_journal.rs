@@ -223,7 +223,7 @@ mod tests {
     use super::*;
     use crate::{
         authoritative::Change,
-        graphql::tests::{test_http_config, validator_snapshot},
+        graphql::tests::{test_http_config, test_http_view, validator_snapshot},
     };
     use serde_json::{Value as Json, json};
     use tokio::{
@@ -406,9 +406,14 @@ max_snapshot_bytes = 4194304
     async fn journal_denies_aliases_unauthorised_sources_and_status_overrides_without_partial_data()
     -> Result<()> {
         let (_dir, store) = spawn_blocking(fixture).await??;
-        let schema = schema_builder(store, vec!["TEST".into(), "OTHER".into()], source())
-            .data(SourceAliases::from([("GROUP".into(), vec!["TEST".into()])]))
-            .finish()?;
+        let schema = schema_builder(
+            store,
+            vec!["TEST".into(), "OTHER".into()],
+            source(),
+            lookup_slots(),
+        )
+        .data(SourceAliases::from([("GROUP".into(), vec!["TEST".into()])]))
+        .finish()?;
         for request in [
             Request::new(QUERY),
             Request::new(QUERY.replace("sources:[\"TEST\"]", "sources:[\"GROUP\"]")).data(access()),
@@ -534,9 +539,14 @@ max_snapshot_bytes = 4194304
         config.authoritative_sources = source();
         config.journal_sources = vec!["TEST".into()];
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(serve(listener, store, config, async move {
-            let _ = stopped.await;
-        }));
+        let task = tokio::spawn(serve(
+            listener,
+            store,
+            (config, test_http_view()),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
         for header in [
             "",
             "Forwarded: for=127.0.0.1\r\n",

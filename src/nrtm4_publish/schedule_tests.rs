@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
     sync::atomic::Ordering,
@@ -985,8 +985,7 @@ fn a_due_snapshot_follows_the_changes_and_low_space_keeps_the_files() -> Result<
     lab.publish()?;
     // After a restart the last publication is reported before the next one.
     let restarted = Store::open(&lab.dir.path().join("restarted.redb"))?;
-    let sources = [(SOURCE.to_owned(), lab.source.config.clone())].into();
-    restore(&restarted, &sources);
+    restore(&restarted, SOURCE, &lab.source.config);
     let status = restarted.nrtm4_server(SOURCE).unwrap();
     assert_eq!(status.state, "starting");
     assert_eq!(status.publication.unwrap().version, 4);

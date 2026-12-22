@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+### Configuration reload
+
+- `SIGHUP` now applies changes to `nrtm3_sync`, `nrtm4_sync`, `imports`, `exports` and `nrtm4_publish` without a restart. Only workers whose settings changed are stopped and started; a stopped one finishes or rolls back its work first. Removing a source keeps its data. [Signals](docs/RUNBOOK.md#signals)
+- `SIGHUP` also applies `sources`, `source_aliases`, `sources_default`, `http_sources` and `http_whois_sources` over WHOIS, HTTP and GraphQL. A change of the HTTP-visible sources needs a restart while the event stream is in use, and `authoritative_sources` always does.
+
 ### Maintainer authentication
 
 - **Configuration** — `[password_hashers]` accepts IRRd's `CRYPT-PW` and `MD5-PW` hashes with the modes of `auth.password_hashers`: `disabled`, `legacy` or `enabled`. Both are disabled unless set, and `legacy_md5_sources` still works. The configuration converter carries the modes over; a scheme `irrd.yaml` leaves unset stays disabled, and the report says so. [Password schemes](docs/RUNBOOK.md#authoritative-submissions)

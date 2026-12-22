@@ -25,7 +25,17 @@ fn default_http_max_connections() -> usize {
 }
 
 /// Top-level keys applied by SIGHUP; a change to any other needs a restart.
-pub const RELOADABLE_KEYS: [&str; 8] = [
+pub const RELOADABLE_KEYS: [&str; 18] = [
+    "sources",
+    "source_aliases",
+    "sources_default",
+    "http_sources",
+    "http_whois_sources",
+    "nrtm3_sync",
+    "nrtm4_sync",
+    "imports",
+    "exports",
+    "nrtm4_publish",
     "whois_access_list",
     "status_access_list",
     "event_stream_access_list",
@@ -49,9 +59,25 @@ pub struct Reloadable {
     pub whois_access_list: Option<HashSet<PeerNet>>,
     pub status_access_list: Option<HashSet<PeerNet>>,
     pub event_stream_access_list: Option<HashSet<PeerNet>>,
+    pub sources: Vec<String>,
+    pub source_aliases: crate::query_sources::SourceAliases,
+    pub http_sources: Option<Vec<String>>,
+    pub http_whois_sources: Option<Vec<String>>,
+    pub whois: crate::whois::Settings,
+    /// Sources which the snapshot control socket may replace.
+    pub snapshot_sources: HashSet<String>,
+    /// Sources with a scheduled NRTMv4 publication.
+    pub nrtm4_published: HashSet<String>,
+    /// What the status page says about the upstream of each source.
+    pub remotes: HashMap<String, String>,
 }
 
 impl Reloadable {
+    /// The sources of GraphQL and every other HTTP endpoint but HTTP WHOIS.
+    pub fn http_sources(&self) -> &[String] {
+        self.http_sources.as_deref().unwrap_or(&self.sources)
+    }
+
     /// IRRd `server.whois.access_list`: without a list every client is served.
     pub fn permits_whois(&self, client: IpAddr) -> bool {
         self.whois_access_list
@@ -423,7 +449,7 @@ impl Default for NodeConfig {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MirrorConfig {
     /// `address:port` or `hostname:port`; a name is resolved for every request.
@@ -442,7 +468,7 @@ pub struct MirrorConfig {
     pub allow_serial_gaps: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Mirror4Config {
     pub notification_url: String,
@@ -527,6 +553,19 @@ impl Config {
             whois_access_list: self.whois_access_list.clone(),
             status_access_list: self.status_access_list.clone(),
             event_stream_access_list: self.event_stream_access_list.clone(),
+            sources: self.sources.clone(),
+            source_aliases: self.source_aliases.clone(),
+            http_sources: self.http_sources.clone(),
+            http_whois_sources: self.http_whois_sources.clone(),
+            whois: crate::whois::Settings::new(self),
+            snapshot_sources: self
+                .sources
+                .iter()
+                .filter(|source| self.snapshot_only(source))
+                .cloned()
+                .collect(),
+            nrtm4_published: self.nrtm4_publish.keys().cloned().collect(),
+            remotes: crate::status_page::remotes(self),
         }
     }
 

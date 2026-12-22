@@ -372,9 +372,9 @@ fn a_reader_follows_the_daemon_across_kill_restart_and_reload() {
         "{metrics}"
     );
 
-    // Changes need a restart, and a running publisher keeps its settings.
+    // A key which could not start the daemon is refused by a reload as well.
     let text = fs::read_to_string(&lab.config).unwrap();
-    fs::write(&lab.config, format!("{text}interval_seconds = 61\n")).unwrap();
+    fs::write(&lab.config, text.replace("active.pem", "absent.pem")).unwrap();
     server.signal("HUP");
     let refused = server.log("configuration reload rejected");
     assert!(refused["error"].as_str().unwrap().contains("nrtm4_publish"));

@@ -78,13 +78,18 @@ async fn objects(State(context): State<Context>, Query(page): Query<Page>) -> Re
             .into_response(),
     }
 }
-pub fn router(store: Arc<Store>, sources: Vec<String>, deadline: Duration) -> Router {
+pub fn router(
+    store: Arc<Store>,
+    sources: Vec<String>,
+    deadline: Duration,
+    slots: Arc<Semaphore>,
+) -> Router {
     Router::new()
         .route("/v1/irr/objects", get(objects))
         .with_state(Context {
             store,
             sources,
-            slots: Arc::new(Semaphore::new(8)),
+            slots,
             deadline,
         })
 }

@@ -1032,6 +1032,14 @@ impl Store {
             .clone()
     }
 
+    /// Forget a mirror or scheduled import which is no longer configured.
+    pub(crate) fn remove_mirror_status(&self, source: &str) {
+        self.mirror_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(source);
+    }
+
     /// Serial of the latest scheduled export (`rpsl_export`), if it has one.
     pub(crate) fn set_export_serial(&self, source: &str, serial: Option<u64>) {
         let mut serials = self
@@ -1063,6 +1071,14 @@ impl Store {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         update(servers.entry(source.to_owned()).or_default());
+    }
+
+    /// Forget a scheduled NRTMv4 publication which is no longer configured.
+    pub(crate) fn remove_nrtm4_server(&self, source: &str) {
+        self.nrtm4_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(source);
     }
 
     /// The scheduled NRTMv4 publication of a source, if it has one.

@@ -39,7 +39,7 @@ pub(crate) fn default_min_free_bytes() -> u64 {
 }
 
 /// Exports of one source, keyed by its name under `[exports]`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// IRRd `export_destination`: credentials are removed, files are 0644.
@@ -122,15 +122,15 @@ pub fn check_directories(exports: &BTreeMap<String, Config>) -> Result<()> {
     Ok(())
 }
 
-/// Report the serials published before a restart.
-pub fn restore(store: &Store, exports: &BTreeMap<String, Config>) {
-    for (source, config) in exports {
-        if let Some((directory, _)) = config.targets().next()
-            && let Published::Serial(serial) = published(&directory.join(serial_name(source)))
-        {
-            store.set_export_serial(source, Some(serial));
+/// Report the serial published before a restart or a change of `config`.
+pub fn restore(store: &Store, source: &str, config: &Config) {
+    let serial = config.targets().next().and_then(|(directory, _)| {
+        match published(&directory.join(serial_name(source))) {
+            Published::Serial(serial) => Some(serial),
+            _ => None,
         }
-    }
+    });
+    store.set_export_serial(source, serial);
 }
 
 pub async fn run(
@@ -594,7 +594,7 @@ mod tests {
         let restarted = Store::open(&dir.path().join("restarted.redb"))?;
         assert_eq!(restarted.export_serial("TEST"), None);
         let exports = config(&format!("[TEST]\ndestination = {:?}\n", public.path()))?;
-        restore(&restarted, &exports);
+        restore(&restarted, "TEST", &exports["TEST"]);
         assert_eq!(
             restarted.export_serial("TEST"),
             store.source_local_serial("TEST")?

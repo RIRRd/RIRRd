@@ -334,7 +334,12 @@ pub fn http_router(store: Arc<Store>, sources: Vec<String>, deadline: Duration) 
         SourceAliases::new(),
         Default::default(),
         deadline,
+        http_slots(),
     )
+}
+
+pub(crate) fn http_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(MAX_HTTP_LOOKUPS))
 }
 
 pub fn http_router_with_aliases(
@@ -343,6 +348,7 @@ pub fn http_router_with_aliases(
     aliases: SourceAliases,
     settings: Settings,
     deadline: Duration,
+    slots: Arc<Semaphore>,
 ) -> Router {
     let aliases = query_sources::visible(&sources, &aliases);
     let defaults = settings.default_selection(&sources, &aliases);
@@ -361,7 +367,7 @@ pub fn http_router_with_aliases(
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         },
         store,
-        slots: Arc::new(Semaphore::new(MAX_HTTP_LOOKUPS)),
+        slots,
         deadline,
     };
     Router::new()
@@ -624,7 +630,7 @@ pub async fn serve(
     serve_reloadable(listener, config, store, stopped, live).await
 }
 
-/// As `serve`, following per-IP limits and access lists published by a
+/// As `serve`, following the limits, access lists and sources published by a
 /// configuration reload. Open sessions keep the settings they started with.
 pub async fn serve_reloadable(
     listener: TcpListener,
@@ -639,21 +645,21 @@ pub async fn serve_reloadable(
     let session = Duration::from_secs(config.whois.session_seconds);
     let mut clients = JoinSet::new();
     let mut limits = live.borrow_and_update().clone();
-    let settings = Settings::new(config);
-    let access = |limits: &crate::config::Reloadable| {
+    let access = |live: &crate::config::Reloadable| {
         Arc::new(Access {
-            sources: config.sources.clone().into(),
-            aliases: config.source_aliases.clone(),
-            defaults: settings.default_selection(&config.sources, &config.source_aliases),
-            nrtm3: limits.nrtm3_serve.clone(),
-            settings: settings.clone(),
+            sources: live.sources.clone().into(),
+            aliases: live.source_aliases.clone(),
+            defaults: live
+                .whois
+                .default_selection(&live.sources, &live.source_aliases),
+            nrtm3: live.nrtm3_serve.clone(),
+            settings: live.whois.clone(),
         })
     };
     let mut current = access(&limits);
     let mut reported = None::<Instant>;
     let mut warned: Option<Instant> = None;
 
-    tracing::info!(address = %listener.local_addr()?, "WHOIS listening");
     loop {
         tokio::select! {
             biased;

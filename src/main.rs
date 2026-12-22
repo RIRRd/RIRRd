@@ -49,9 +49,10 @@ mod status_page;
 mod storage;
 mod submission_http;
 mod whois;
+mod workers;
 
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write},
     net::SocketAddr,
@@ -62,15 +63,15 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
-    task::JoinSet,
-};
+use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use tracing_subscriber::{EnvFilter, Registry, layer::SubscriberExt, util::SubscriberInitExt};
 use zeroize::Zeroizing;
 
-use crate::{config::Config, route_policy::RoutePolicy, storage::Store};
+use crate::{
+    config::{Config, Reloadable},
+    route_policy::RoutePolicy,
+    storage::Store,
+};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -526,15 +527,32 @@ struct ConfigFiles {
     started: Parsed,
     /// A compact database restricts some reloadable keys as well.
     compact: bool,
+    /// `--prefix-lists` was given.
+    prefix_lists: bool,
+}
+
+/// Startup checks of the configuration which depend on the registry.
+fn check_store(config: &Config, store: &Store) -> Result<()> {
+    // Without prepared pages, a large import would hold the writer lock for minutes.
+    ensure!(
+        config.imports.is_empty() || store.is_compact(),
+        "[imports] requires a compact database: create a copy with `database to-compact`, or move the empty file away"
+    );
+    for (source, mirror) in &config.nrtm4_sync {
+        mirror_worker::v4::validate_start(store, source, mirror)?;
+    }
+    Ok(())
 }
 
 impl ConfigFiles {
-    /// Validate the whole file before applying anything. An invalid file, or a
-    /// change outside the reloadable keys, leaves every running setting alone.
-    fn reload(&self, live: &watch::Sender<Arc<config::Reloadable>>) -> Result<()> {
-        let (config, new) = load_config(&self.path, self.rpki.as_deref())?;
-        // Startup checks which depend on the store: a file accepted here must
-        // also start the daemon.
+    /// Read and check the whole file. A file accepted here would also start
+    /// the daemon, and changes nothing that needs a restart.
+    fn read(&self, store: &Store, running: &Reloadable) -> Result<Config> {
+        let (mut config, new) = load_config(&self.path, self.rpki.as_deref())?;
+        if self.prefix_lists {
+            config.prefix_lists.enabled = true;
+            config.check_prefix_lists()?;
+        }
         if self.compact {
             storage::compact::validate(&config, &config.sources[0])?;
         }
@@ -542,7 +560,11 @@ impl ConfigFiles {
         nrtm4_publish::schedule::check_files(&config)?;
         let mut restart: Vec<_> = Config::changed_keys(&self.started.main, &new.main)
             .into_iter()
-            .filter(|key| !config::RELOADABLE_KEYS.contains(&key.as_str()))
+            .filter(|key| {
+                // The file of a compact database is built for its one source.
+                !config::RELOADABLE_KEYS.contains(&key.as_str())
+                    || (self.compact && key == "sources")
+            })
             .collect();
         if self.started.rpki != new.rpki {
             restart.push("--rpki-config".into());
@@ -552,12 +574,78 @@ impl ConfigFiles {
             "restart required for changed keys: {}",
             restart.join(", ")
         );
-        let next = config.reloadable();
-        set_log_level(next.log_level.as_deref());
-        public_http::reload(next.http_public_policy);
-        live.send_replace(Arc::new(next));
-        Ok(())
+        check_store(&config, store)?;
+        // The global order of changes is kept for a fixed list of sources.
+        let streamed = store.events().is_some()
+            || running.event_stream_access_list.is_some()
+            || config.event_stream_access_list.is_some();
+        ensure!(
+            !streamed
+                || running.http_sources()
+                    == config.http_sources.as_ref().unwrap_or(&config.sources),
+            "restart required for changed keys: {}, because the event stream is in use",
+            if running.http_sources.is_some() || config.http_sources.is_some() {
+                "http_sources"
+            } else {
+                "sources"
+            }
+        );
+        Ok(config)
     }
+}
+
+/// The HTTP listener and the routes it serves at present.
+struct Http {
+    service: Arc<graphql::HttpService>,
+    routes: watch::Sender<axum::routing::MethodRouter>,
+    authoritative: HashSet<String>,
+    whois: SocketAddr,
+}
+
+impl Http {
+    fn view(
+        live: &Arc<Reloadable>,
+        authoritative: &HashSet<String>,
+        whois: SocketAddr,
+    ) -> graphql::HttpView {
+        graphql::HttpView {
+            sources: live.http_sources().to_vec(),
+            source_aliases: live.source_aliases.clone(),
+            whois_sources: live.http_whois_sources.clone(),
+            whois: live.whois.clone(),
+            status: status_page::Settings {
+                live: Some(live.clone()),
+                whois: Some(whois),
+                authoritative: authoritative.clone(),
+            },
+        }
+    }
+}
+
+/// Validate everything before applying anything. An invalid file, or a change
+/// outside the reloadable keys, leaves every running setting alone. The
+/// returned configuration is for the workers, the only part not yet applied.
+fn reload(
+    files: &ConfigFiles,
+    store: &Store,
+    live: &watch::Sender<Arc<Reloadable>>,
+    http: Option<&Http>,
+) -> Result<Arc<Config>> {
+    let config = files.read(store, &live.borrow())?;
+    let next = Arc::new(config.reloadable());
+    let routes = http
+        .map(|http| {
+            let view = Http::view(&next, &http.authoritative, http.whois);
+            http.service.routes(view)
+        })
+        .transpose()?;
+    set_log_level(next.log_level.as_deref());
+    public_http::reload(next.http_public_policy);
+    live.send_replace(next);
+    if let Some((http, routes)) = http.zip(routes) {
+        let _ = http.routes.send_replace(routes);
+    }
+    Ok(Arc::new(config))
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1205,12 +1293,9 @@ fn main() -> Result<()> {
                 path: cli.config,
                 rpki: cli.rpki_config,
                 compact: packed,
+                prefix_lists,
             };
-            // Without prepared pages, a large import would hold the writer lock for minutes.
-            ensure!(
-                config.imports.is_empty() || store.is_compact(),
-                "[imports] requires a compact database: create a copy with `database to-compact`, or move the empty file away"
-            );
+            check_store(&config, &store)?;
             let (runtime, signals) = service.context("server runtime was not started")?;
             let result = runtime.block_on(serve(
                 config,
@@ -1590,10 +1675,8 @@ async fn serve(
     files: ConfigFiles,
     mut signals: Signals,
 ) -> Result<()> {
+    let config = Arc::new(config);
     let (reloaded, live) = watch::channel(Arc::new(config.reloadable()));
-    for (source, mirror) in &config.nrtm4_sync {
-        mirror_worker::v4::validate_start(&store, source, mirror)?;
-    }
     let whois = whois::listen(config.listen).context("binding WHOIS")?;
     let http = match config.http_listen {
         Some(address) => Some(
@@ -1638,113 +1721,20 @@ async fn serve(
     }
     #[cfg(unix)]
     if let Some(listener) = snapshot_listener {
-        let sources = config
-            .sources
-            .iter()
-            .filter(|source| config.snapshot_only(source))
-            .cloned()
-            .collect();
+        let live = live.clone();
         services.spawn(snapshot_control::serve(
             listener,
             store.clone(),
-            sources,
+            move |source: &str| live.borrow().snapshot_sources.contains(source),
             config.database.clone(),
             config.max_snapshot_bytes,
             config.snapshot_control_reserve_bytes,
             stopped.clone(),
         ));
     }
-    let importers: HashMap<_, _> = {
-        // One download and load at a time, whatever the number of sources.
-        let admission = Arc::new(Semaphore::new(1));
-        config
-            .imports
-            .keys()
-            .map(|source| {
-                source_import::Importer::new(
-                    &config,
-                    source,
-                    store.clone(),
-                    live.clone(),
-                    admission.clone(),
-                )
-                .map(|importer| (source.clone(), importer))
-            })
-            .collect::<Result<_>>()?
-    };
-    for (source, importer) in &importers {
-        if config.snapshot_only(source) {
-            services.spawn(source_import::run(importer.clone(), stopped.clone()));
-        }
-    }
-    let mut peer_slots = HashMap::new();
-    for (source, mirror) in &config.nrtm3_sync {
-        let slots = peer_slots
-            .entry(mirror.endpoint.clone())
-            .or_insert_with(|| Arc::new(Semaphore::new(2)))
-            .clone();
-        services.spawn(mirror_worker::run(
-            store.clone(),
-            source.clone(),
-            mirror.clone(),
-            config.max_snapshot_bytes,
-            Duration::from_secs(config.io_timeout_seconds),
-            slots,
-            importers.get(source).cloned(),
-            stopped.clone(),
-        ));
-    }
-    if !config.nrtm4_sync.is_empty() {
-        // A snapshot may be large. Admit one v4 download/verification/apply
-        // sequence globally, separately from the lighter v3 peer limits.
-        let admission = Arc::new(Semaphore::new(1));
-        for (source, mirror) in &config.nrtm4_sync {
-            services.spawn(mirror_worker::v4::run(
-                store.clone(),
-                source.clone(),
-                mirror.clone(),
-                config.max_snapshot_bytes,
-                Duration::from_secs(config.io_timeout_seconds.min(30)),
-                admission.clone(),
-                stopped.clone(),
-            ));
-        }
-    }
-    rpsl_export::restore(&store, &config.exports);
-    let admission = Arc::new(Semaphore::new(1));
-    for (source, export) in &config.exports {
-        services.spawn(rpsl_export::run(
-            store.clone(),
-            source.clone(),
-            export.clone(),
-            admission.clone(),
-            stopped.clone(),
-        ));
-    }
-    nrtm4_publish::schedule::restore(&store, &config.nrtm4_publish);
-    let admission = nrtm4_publish::schedule::Admission::new();
-    for (source, publish) in &config.nrtm4_publish {
-        let source = nrtm4_publish::schedule::Source {
-            name: source.clone(),
-            local: config.authoritative_sources.contains(source),
-            config: publish.clone(),
-            max_bytes: config.max_snapshot_bytes,
-            #[cfg(test)]
-            broken_snapshots: Default::default(),
-        };
-        services.spawn(nrtm4_publish::schedule::run(
-            store.clone(),
-            source,
-            admission.clone(),
-            stopped.clone(),
-        ));
-    }
-    if let Some(http) = http {
-        let store = store.clone();
-        let sources = config
-            .http_sources
-            .clone()
-            .unwrap_or_else(|| config.sources.clone());
+    let mut workers =
+        workers::Workers::start(config.clone(), store.clone(), live.clone(), &mut services);
+    let http = if let Some(http) = http {
         let update_sources = config
             .http_authoritative_updates
             .then(|| config.authoritative_sources.clone());
@@ -1757,45 +1747,63 @@ async fn serve(
             config.http_max_connections,
             timeout * 2 + Duration::from_secs(10),
         );
-        services.spawn(graphql::serve(
-            http,
-            store,
-            graphql::HttpServiceConfig {
-                sources: sources.clone(),
-                source_aliases: config.source_aliases.clone(),
-                authoritative_sources: config.authoritative_sources.clone(),
-                update_sources,
-                timeout,
-                whois_sources: config.http_whois_sources.clone(),
-                whois: whois::Settings::new(&config),
-                public_queries: config.http_public_queries,
-                resident_lookups: config.graphql_resident_lookups,
-                journal_sources: config.graphql_journal_sources.clone(),
-                public_policy: config.http_public_policy,
-                prefix_lists: config.prefix_lists.clone(),
-                status: status_page::Settings::new(&config, live.clone(), whois.local_addr()?),
-                event_stream: Some(event_stream::Settings {
-                    config: config.event_stream,
-                    live: live.clone(),
-                    shutdown: stopped.clone(),
-                    authoritative: config.authoritative_sources.clone(),
-                    generated_on: config.node.name.clone(),
-                }),
-                dashboard: dashboard::Metadata {
-                    mode: "live",
-                    version: env!("CARGO_PKG_VERSION"),
-                    node: config.node.clone(),
-                    sources,
-                    whois_listen: whois.local_addr()?.to_string(),
-                    max_connections: config.max_connections,
-                    database_cache_mib: config.database_cache_mib,
-                },
+        let settings = graphql::HttpServiceConfig {
+            authoritative_sources: config.authoritative_sources.clone(),
+            update_sources,
+            timeout,
+            public_queries: config.http_public_queries,
+            resident_lookups: config.graphql_resident_lookups,
+            journal_sources: config.graphql_journal_sources.clone(),
+            public_policy: config.http_public_policy,
+            prefix_lists: config.prefix_lists.clone(),
+            event_stream: Some(event_stream::Settings {
+                config: config.event_stream,
+                live: live.clone(),
+                shutdown: stopped.clone(),
+                authoritative: config.authoritative_sources.clone(),
+                generated_on: config.node.name.clone(),
+            }),
+            dashboard: dashboard::Metadata {
+                mode: "live",
+                version: env!("CARGO_PKG_VERSION"),
+                node: config.node.clone(),
+                sources: Vec::new(),
+                whois_listen: whois.local_addr()?.to_string(),
+                max_connections: config.max_connections,
+                database_cache_mib: config.database_cache_mib,
             },
+        };
+        let service = Arc::new(graphql::HttpService::new(
+            store.clone(),
+            settings,
+            axum::serve::Listener::local_addr(&http)?,
+        ));
+        let authoritative = config.authoritative_sources.clone();
+        let whois = whois.local_addr()?;
+        let address = service.address();
+        let view = Http::view(&live.borrow(), &authoritative, whois);
+        let (routes, current) = watch::channel(service.routes(view)?);
+        // Both sockets are bound. Always in this order, for whoever reads the log.
+        tracing::info!(address = %whois, "WHOIS listening");
+        tracing::info!(%address, "GraphQL listening");
+        services.spawn(graphql::serve_reloadable(
+            http,
+            service.clone(),
+            current,
             async move {
                 let _ = stopped.changed().await;
             },
         ));
-    }
+        Some(Http {
+            service,
+            routes,
+            authoritative,
+            whois,
+        })
+    } else {
+        tracing::info!(address = %whois.local_addr()?, "WHOIS listening");
+        None
+    };
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let maintenance = maintenance.map(|(path, cache)| {
         let store = store.clone();
@@ -1820,30 +1828,37 @@ async fn serve(
     });
     // At most 20 s, so the packaged TimeoutStopSec=30s is never reached.
     let drain = Duration::from_secs((config.io_timeout_seconds * 2).min(20));
-    services
-        .spawn(async move { whois::serve_reloadable(whois, &config, store, stopped, live).await });
+    services.spawn({
+        let store = store.clone();
+        async move { whois::serve_reloadable(whois, &config, store, stopped, live).await }
+    });
     let mut result = loop {
         tokio::select! {
             signal = signals.next() => match signal {
                 Ok(Signal::Stop) => break Ok(()),
-                Ok(Signal::Reload) => match files.reload(&reloaded) {
-                    Ok(()) => tracing::info!("configuration reloaded"),
+                Ok(Signal::Reload) => match reload(&files, &store, &reloaded, http.as_ref()) {
+                    Ok(config) => {
+                        workers.reload(config, &mut services);
+                        tracing::info!("configuration reloaded");
+                    }
                     Err(error) => tracing::error!(error = %format!("{error:#}"), "configuration reload rejected; running settings retained"),
                 },
                 // Logs go to stderr; there is no file to reopen.
                 Ok(Signal::Ignored) => tracing::info!("SIGUSR1 ignored"),
                 Err(error) => break Err(error).context("waiting for shutdown"),
             },
-            service = services.join_next() => break match service {
-                Some(Ok(Err(error))) => Err(error),
-                Some(Err(error)) => Err(error.into()),
-                _ => Err(anyhow::anyhow!("a listener stopped unexpectedly")),
+            service = services.join_next_with_id() => match service {
+                Some(Ok((id, Ok(())))) if workers.ended(id, &mut services) => {}
+                Some(Ok((_, Err(error)))) => break Err(error),
+                Some(Err(error)) => break Err(error.into()),
+                _ => break Err(anyhow::anyhow!("a listener stopped unexpectedly")),
             },
         }
     };
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     bgp_cancel.cancel();
     let _ = stop.send(true);
+    workers.stop();
     // Fixed, unlike the drain: a commit does not get faster with io_timeout.
     let settle_by = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut forced = false;
@@ -1943,11 +1958,15 @@ mod tests {
                 path: path.clone(),
                 rpki: Some(rpki.clone()),
                 compact,
+                prefix_lists: false,
             })
         };
+        let store = Store::open(&dir.path().join("db.redb"))?;
         let (live, applied) = watch::channel(Arc::new(Config::load(&path)?.reloadable()));
         let (compact, redb) = (files(true)?, files(false)?);
-        let rejected = |files: &ConfigFiles| format!("{:#}", files.reload(&live).unwrap_err());
+        let rejected = |files: &ConfigFiles| {
+            format!("{:#}", reload(files, &store, &live, None).err().unwrap())
+        };
 
         // A compact database cannot start with NRTMv3 serving, so the file is
         // refused although the key itself is reloadable.
@@ -1957,13 +1976,26 @@ mod tests {
         )?;
         assert!(rejected(&compact).starts_with("compact databases require"));
         assert!(applied.borrow().nrtm3_serve.is_empty());
-        redb.reload(&live)?;
+        reload(&redb, &store, &live, None)?;
         assert!(applied.borrow().nrtm3_serve.contains_key("TEST"));
+
+        // Only one with prepared pages can load snapshots, and the other
+        // compact format is built for its one source.
+        fs::write(
+            &path,
+            format!("{base}[imports.TEST]\nurls = [\"file:///snapshot\"]\n"),
+        )?;
+        assert!(rejected(&redb).starts_with("[imports] requires a compact database"));
+        fs::write(&path, base.replace("TEST", "OTHER"))?;
+        assert_eq!(
+            rejected(&compact),
+            "restart required for changed keys: sources"
+        );
 
         // The RPKI service does not follow its file; say so instead of
         // reporting a reload.
         fs::write(&path, base)?;
-        compact.reload(&live)?;
+        reload(&compact, &store, &live, None)?;
         fs::write(&rpki, format!("{export}max_age_seconds = 3600\n"))?;
         assert_eq!(
             rejected(&redb),
