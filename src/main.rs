@@ -41,6 +41,7 @@ mod sets;
 mod signed_update;
 mod snapshot_control;
 mod source_fetch;
+mod status_page;
 mod storage;
 mod submission_http;
 mod whois;
@@ -1678,6 +1679,7 @@ async fn serve(
                 journal_sources: config.graphql_journal_sources.clone(),
                 public_policy: config.http_public_policy,
                 prefix_lists: config.prefix_lists.clone(),
+                status: status_page::Settings::new(&config, live.clone(), whois.local_addr()?),
                 dashboard: dashboard::Metadata {
                     mode: "live",
                     version: env!("CARGO_PKG_VERSION"),

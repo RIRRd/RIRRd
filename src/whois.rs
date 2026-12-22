@@ -131,6 +131,7 @@ impl Client {
 /// Connections refused at accept, by reason; exported on `/metrics`.
 pub(crate) static REJECTED_GLOBAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static REJECTED_PER_IP: AtomicU64 = AtomicU64::new(0);
+pub(crate) static REJECTED_ACCESS: AtomicU64 = AtomicU64::new(0);
 
 // One IPv6 /64 is one client, as for the HTTP limiter. Only the limit uses
 // this key; NRTMv3 access lists are matched against the peer's own address.
@@ -559,7 +560,7 @@ pub async fn serve(
     serve_reloadable(listener, config, store, stopped, live).await
 }
 
-/// As `serve`, following per-IP limits and NRTMv3 access lists published by a
+/// As `serve`, following per-IP limits and access lists published by a
 /// configuration reload. Open sessions keep the settings they started with.
 pub async fn serve_reloadable(
     listener: TcpListener,
@@ -620,6 +621,14 @@ pub async fn serve_reloadable(
                     current = access(&limits);
                 }
                 let ip = address.ip().to_canonical();
+                // Before the connection limits, so a refused client holds no slot.
+                if !limits.permits_whois(ip) {
+                    REJECTED_ACCESS.fetch_add(1, Ordering::Relaxed);
+                    // IRRd's reply, sent before any query is read.
+                    let _ = socket.try_write(b"%% Access denied");
+                    tracing::debug!("WHOIS client refused by whois_access_list");
+                    continue;
+                }
                 // The derived default must not throttle a local proxy or monitor.
                 let peer_limit = (!limits.connection_limit_exempt_ips.contains(&ip)
                     && (limits.per_ip_explicit || !ip.is_loopback()))
