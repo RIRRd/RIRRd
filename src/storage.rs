@@ -76,6 +76,7 @@ pub(crate) mod events;
 
 #[path = "storage_reconcile.rs"]
 mod reconcile;
+pub(crate) use reconcile::{ImportCursor, ImportLimits};
 
 #[path = "storage_key_lifecycle.rs"]
 mod key_lifecycle;
@@ -170,6 +171,22 @@ pub struct ReconcileReport {
     pub deleted: u64,
     pub unchanged: u64,
 }
+
+/// A journal request which only a full reload of the client can answer. The
+/// text is IRRd's.
+#[derive(Debug)]
+pub(crate) struct SerialsUnavailable {
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+}
+
+impl std::fmt::Display for SerialsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Serials {} - {} do not exist", self.from, self.to)
+    }
+}
+
+impl std::error::Error for SerialsUnavailable {}
 
 type ObjectReader = ReadTable<IdentityKey, &'static str>;
 type OriginIndex = ReadMulti<IdentityKey>;
@@ -2334,13 +2351,30 @@ impl Store {
         }
         let open_ended = end.is_none();
         let mut end = end.unwrap_or(committed);
+        let last = if open_ended { start } else { end };
         ensure!(
-            start <= end && end <= committed,
-            "NRTMv3 journal range unavailable"
+            last <= committed,
+            SerialsUnavailable {
+                from: committed,
+                to: last
+            }
         );
+        ensure!(start <= end, "NRTMv3 journal range is reversed");
+        let journal = read
+            .open_table(JOURNAL)
+            .context("NRTMv3 journal unavailable")?;
+        let first = journal
+            .range((source.as_str(), 0)..=(source.as_str(), u64::MAX))?
+            .next()
+            .transpose()?
+            .map_or(committed.saturating_add(1), |(key, _)| key.value().1)
+            .max(committed.saturating_sub(NRTM3_RETAINED_OPERATIONS) + 1);
         ensure!(
-            start > committed.saturating_sub(NRTM3_RETAINED_OPERATIONS),
-            "NRTMv3 journal range unavailable"
+            start >= first,
+            SerialsUnavailable {
+                from: start,
+                to: first
+            }
         );
         if open_ended {
             // Always serve at least one operation so the requester advances.
@@ -2350,9 +2384,6 @@ impl Store {
             end - start < max_entries.max(1) as u64 && (open_ended || max_entries > 0),
             "NRTMv3 journal entry limit exceeded"
         );
-        let journal = read
-            .open_table(JOURNAL)
-            .context("NRTMv3 journal unavailable")?;
         let mut operations = Vec::new();
         let mut remaining_bytes = max_bytes;
         for entry in journal.range((source.as_str(), start)..=(source.as_str(), end))? {

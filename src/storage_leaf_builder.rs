@@ -10,6 +10,7 @@ use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Seek, Write},
     marker::PhantomData,
+    path::PathBuf,
     thread,
 };
 
@@ -31,8 +32,9 @@ struct Spill {
 impl Spill {
     // Row counts and size bounds live outside the unlinked file. A short
     // read is always an error, never an indication of a complete snapshot.
-    fn write(produce: impl FnOnce(&mut Emit<'_>) -> Result<()>) -> Result<Self> {
-        let mut file = tempfile::tempfile().context("creating snapshot sort file in TMPDIR")?;
+    fn write(scratch: &Path, produce: impl FnOnce(&mut Emit<'_>) -> Result<()>) -> Result<Self> {
+        let mut file = tempfile::tempfile_in(scratch)
+            .with_context(|| format!("creating snapshot sort file in {}", scratch.display()))?;
         let mut writer = BufWriter::with_capacity(IO_SIZE, &mut file);
         let mut rows = 0u64;
         let mut max_size = 0;
@@ -181,6 +183,8 @@ struct Rows<'a, K> {
     used: usize,
     buffer: Buffer<'a>,
     parts: Vec<Spill>,
+    /// Directory of the sort files.
+    scratch: PathBuf,
     marker: PhantomData<K>,
 }
 
@@ -216,8 +220,16 @@ impl<'a, K: Key + 'static> Rows<'a, K> {
             used: 0,
             buffer: Buffer::Flat(Run::default()),
             parts: Vec::new(),
+            scratch: std::env::temp_dir(),
             marker: PhantomData,
         }
+    }
+
+    fn spill_to(mut self, scratch: Option<&Path>) -> Self {
+        if let Some(scratch) = scratch {
+            self.scratch = scratch.into();
+        }
+        self
     }
 
     fn push(&mut self, key: K::SelfType<'_>, value: &[u8]) -> Result<()> {
@@ -281,7 +293,7 @@ impl<'a, K: Key + 'static> Rows<'a, K> {
     }
 
     fn spill(&mut self) -> Result<()> {
-        let part = Spill::write(|emit| self.visit_run(emit))?;
+        let part = Spill::write(&self.scratch, |emit| self.visit_run(emit))?;
         match &mut self.buffer {
             Buffer::Flat(run) => *run = Run::default(),
             Buffer::Inverse { fields, .. } => fields.clear(),
@@ -294,7 +306,9 @@ impl<'a, K: Key + 'static> Rows<'a, K> {
             self.parts
                 .sort_unstable_by_key(|part| std::cmp::Reverse(part.rows));
             let smallest = self.parts.split_off(FAN_IN / 2);
-            let merged = Spill::write(|emit| merge::<K>(smallest, self.kind, self.cancel, emit))?;
+            let merged = Spill::write(&self.scratch, |emit| {
+                merge::<K>(smallest, self.kind, self.cancel, emit)
+            })?;
             self.parts.push(merged);
         }
         Ok(())
@@ -351,7 +365,17 @@ pub(in crate::storage) fn build(
     source: &str,
     records: impl IntoIterator<Item = Result<SnapshotRecord>>,
 ) -> Result<(u64, usize)> {
-    prepare(Target::Build(write), source, records, None)
+    build_in(write, source, records, None)
+}
+
+/// As `build`, with the sort files in this directory instead of TMPDIR.
+pub(in crate::storage) fn build_in(
+    write: &WriteTransaction,
+    source: &str,
+    records: impl IntoIterator<Item = Result<SnapshotRecord>>,
+    scratch: Option<&Path>,
+) -> Result<(u64, usize)> {
+    prepare(Target::Build(write), source, records, None, scratch)
 }
 
 /// Re-derive every table from parsed records and compare ordered streams.
@@ -362,7 +386,7 @@ pub(in crate::storage) fn verify(
     records: impl IntoIterator<Item = Result<SnapshotRecord>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
-    prepare(Target::Verify(read), source, records, cancel)?;
+    prepare(Target::Verify(read), source, records, cancel, None)?;
     Ok(())
 }
 
@@ -371,15 +395,16 @@ fn prepare(
     source: &str,
     records: impl IntoIterator<Item = Result<SnapshotRecord>>,
     cancel: Option<&AtomicBool>,
+    scratch: Option<&Path>,
 ) -> Result<(u64, usize)> {
     maintenance::check_cancelled(cancel)?;
-    let mut objects = Rows::<IdentityKey>::new(TEXT, 128 * MIB, cancel);
-    let mut exact = Rows::<ExactKey>::new(EXACT_IDX, 64 * MIB, cancel);
-    let mut inverse = Rows::grouped(source, 96 * MIB, cancel);
-    let mut prefixes = Rows::<PrefixIndexKey>::new(PREFIX, 48 * MIB, cancel);
-    let mut origins = Rows::<IdentityKey>::new(ORIGIN, 48 * MIB, cancel);
-    let mut inetnum = Rows::<CoverIndexKey>::new(INET, 48 * MIB, cancel);
-    let mut blocks = Rows::<CoverIndexKey>::new(BLOCK, 16 * MIB, cancel);
+    let mut objects = Rows::<IdentityKey>::new(TEXT, 128 * MIB, cancel).spill_to(scratch);
+    let mut exact = Rows::<ExactKey>::new(EXACT_IDX, 64 * MIB, cancel).spill_to(scratch);
+    let mut inverse = Rows::grouped(source, 96 * MIB, cancel).spill_to(scratch);
+    let mut prefixes = Rows::<PrefixIndexKey>::new(PREFIX, 48 * MIB, cancel).spill_to(scratch);
+    let mut origins = Rows::<IdentityKey>::new(ORIGIN, 48 * MIB, cancel).spill_to(scratch);
+    let mut inetnum = Rows::<CoverIndexKey>::new(INET, 48 * MIB, cancel).spill_to(scratch);
+    let mut blocks = Rows::<CoverIndexKey>::new(BLOCK, 16 * MIB, cancel).spill_to(scratch);
     let mut counts = HashMap::<String, u64>::new();
     let mut total = 0u64;
     let mut skipped = 0usize;
@@ -466,6 +491,17 @@ fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_files_use_the_chosen_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (scratch, found) in [(dir.path().into(), true), (dir.path().join("none"), false)] {
+            let mut rows = Rows::<IdentityKey>::new(TEXT, 1, None).spill_to(Some(&scratch));
+            rows.push(("TEST", "aut-num", "AS1"), b"one")?;
+            assert_eq!(rows.push(("TEST", "aut-num", "AS2"), b"two").is_ok(), found);
+        }
+        Ok(())
+    }
 
     #[test]
     fn grouped_inverse_matches_full_tuple_order_in_memory_and_across_spills() -> Result<()> {

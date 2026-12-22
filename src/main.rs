@@ -44,6 +44,7 @@ mod sets;
 mod signed_update;
 mod snapshot_control;
 mod source_fetch;
+mod source_import;
 mod status_page;
 mod storage;
 mod submission_http;
@@ -351,7 +352,7 @@ enum SourceCommand {
         #[arg(long)]
         source: String,
         #[arg(long)]
-        endpoint: SocketAddr,
+        endpoint: nrtm_client::Endpoint,
         /// Serial of the imported snapshot, required on the first sync.
         #[arg(long)]
         base_serial: Option<u64>,
@@ -1155,6 +1156,12 @@ fn main() -> Result<()> {
                 })
                 .transpose()?;
             let route_policy = RoutePolicy::load(&config)?;
+            // The daemon loads the first snapshot itself, so there may be no file yet.
+            if !config.imports.is_empty() && !config.database.try_exists()? {
+                let stage = backup::stage_for(&config.database)?;
+                Store::create_compact(stage.as_file().try_clone()?, config.database_cache_bytes())?;
+                backup::publish(stage, &config.database).context("creating the registry")?;
+            }
             let store = Arc::new(
                 if packed {
                     storage::compact::open(&config)?
@@ -1185,6 +1192,11 @@ fn main() -> Result<()> {
                 rpki: cli.rpki_config,
                 compact: packed,
             };
+            // Without prepared pages, a large import would hold the writer lock for minutes.
+            ensure!(
+                config.imports.is_empty() || store.is_compact(),
+                "[imports] requires a compact database: create a copy with `database to-compact`, or move the empty file away"
+            );
             let (runtime, signals) = service.context("server runtime was not started")?;
             let result = runtime.block_on(serve(
                 config,
@@ -1328,7 +1340,7 @@ fn main() -> Result<()> {
             let timeout = Duration::from_secs(timeout_seconds.unwrap_or(config.io_timeout_seconds));
             let response = match end_serial {
                 Some(end) => nrtm_client::fetch_staged_until(
-                    endpoint,
+                    &endpoint,
                     &source,
                     start,
                     Some(end),
@@ -1336,7 +1348,7 @@ fn main() -> Result<()> {
                     config.max_snapshot_bytes,
                 ),
                 None => nrtm_client::fetch_staged(
-                    endpoint,
+                    &endpoint,
                     &source,
                     start,
                     timeout,
@@ -1628,10 +1640,33 @@ async fn serve(
             stopped.clone(),
         ));
     }
+    let importers: HashMap<_, _> = {
+        // One download and load at a time, whatever the number of sources.
+        let admission = Arc::new(Semaphore::new(1));
+        config
+            .imports
+            .keys()
+            .map(|source| {
+                source_import::Importer::new(
+                    &config,
+                    source,
+                    store.clone(),
+                    live.clone(),
+                    admission.clone(),
+                )
+                .map(|importer| (source.clone(), importer))
+            })
+            .collect::<Result<_>>()?
+    };
+    for (source, importer) in &importers {
+        if config.snapshot_only(source) {
+            services.spawn(source_import::run(importer.clone(), stopped.clone()));
+        }
+    }
     let mut peer_slots = HashMap::new();
     for (source, mirror) in &config.nrtm3_sync {
         let slots = peer_slots
-            .entry(mirror.endpoint)
+            .entry(mirror.endpoint.clone())
             .or_insert_with(|| Arc::new(Semaphore::new(2)))
             .clone();
         services.spawn(mirror_worker::run(
@@ -1641,6 +1676,7 @@ async fn serve(
             config.max_snapshot_bytes,
             Duration::from_secs(config.io_timeout_seconds),
             slots,
+            importers.get(source).cloned(),
             stopped.clone(),
         ));
     }

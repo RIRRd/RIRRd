@@ -1,19 +1,97 @@
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use flate2::bufread::MultiGzDecoder;
 
-use crate::rpsl::{MAX_SNAPSHOT_OBJECT_BYTES as MAX_OBJECT_BYTES, Object, parse_snapshot_owned};
+use crate::{
+    nrtm3::Encoding,
+    rpsl::{
+        MAX_SNAPSHOT_OBJECT_BYTES as MAX_OBJECT_BYTES, Object, parse_filtered_snapshot_owned,
+        parse_snapshot_owned,
+    },
+};
 
 // Fixed I/O buffers are independent of the decompressed and per-record caps.
 const INPUT_BUFFER_BYTES: usize = 64 * 1024;
 const INITIAL_RECORD_BYTES: usize = 512;
 
 pub fn snapshot(path: &Path, max_bytes: u64) -> Result<impl Iterator<Item = Result<Object>>> {
+    snapshots(vec![path.into()], max_bytes, Encoding::Utf8, false)
+}
+
+/// Read the parts of one snapshot in order. They share the byte limit, and
+/// none may be empty. A filtered reader accepts the classes which only a class
+/// filter can drop.
+pub fn snapshots(
+    paths: Vec<PathBuf>,
+    max_bytes: u64,
+    encoding: Encoding,
+    filtered: bool,
+) -> Result<impl Iterator<Item = Result<Object>>> {
+    let mut paths = paths.into_iter();
+    let first = paths.next().context("no snapshot file")?;
+    let mut input = open(&first, max_bytes, encoding)?;
+    let mut remaining = max_bytes;
+    let mut record = 0;
+    let mut empty = true;
+    let mut finished = false;
+    Ok(std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        let mut next = || -> Result<Option<Object>> {
+            loop {
+                if let Some(raw) = next_record(&mut input, &mut remaining)? {
+                    empty = false;
+                    record += 1;
+                    let object = if filtered {
+                        parse_filtered_snapshot_owned(raw)
+                    } else {
+                        parse_snapshot_owned(raw)
+                    }
+                    .map_err(|error| anyhow!("snapshot record {record}: {error}"))?;
+                    return Ok(Some(object));
+                }
+                ensure!(!empty, "snapshot has no objects");
+                let Some(path) = paths.next() else {
+                    return Ok(None);
+                };
+                input = open(&path, remaining, encoding)?;
+                empty = true;
+            }
+        };
+        let result = next();
+        finished = !matches!(result, Ok(Some(_)));
+        result.transpose()
+    }))
+}
+
+/// Latin-1 bytes as UTF-8.
+struct Latin1<R>(R);
+
+impl<R: Read> Read for Latin1<R> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        let mut bytes = [0; 4096];
+        // Every byte becomes at most two. `BufReader` always offers more than one.
+        let room = bytes.len().min(output.len() / 2);
+        let read = self.0.read(&mut bytes[..room])?;
+        let mut length = 0;
+        for byte in &bytes[..read] {
+            length += char::from(*byte).encode_utf8(&mut output[length..]).len();
+        }
+        Ok(length)
+    }
+}
+
+fn open(
+    path: &Path,
+    max_bytes: u64,
+    encoding: Encoding,
+) -> Result<BufReader<Box<dyn Read + Send>>> {
     let file = File::open(path).context("opening snapshot")?;
     let mut file = BufReader::with_capacity(INPUT_BUFFER_BYTES, file);
     let reader: Box<dyn Read + Send> = if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
@@ -21,29 +99,12 @@ pub fn snapshot(path: &Path, max_bytes: u64) -> Result<impl Iterator<Item = Resu
     } else {
         Box::new(file)
     };
-    let mut input =
-        BufReader::with_capacity(INPUT_BUFFER_BYTES, reader.take(max_bytes.saturating_add(1)));
-    let mut remaining = max_bytes;
-    let mut record = 0;
-    let mut finished = false;
-
-    Ok(std::iter::from_fn(move || {
-        if finished {
-            return None;
-        }
-        let result = next_record(&mut input, &mut remaining).and_then(|raw| {
-            let Some(raw) = raw else {
-                ensure!(record > 0, "snapshot has no objects");
-                return Ok(None);
-            };
-            record += 1;
-            let object = parse_snapshot_owned(raw)
-                .map_err(|error| anyhow!("snapshot record {record}: {error}"))?;
-            Ok(Some(object))
-        });
-        finished = !matches!(result, Ok(Some(_)));
-        result.transpose()
-    }))
+    let reader = reader.take(max_bytes.saturating_add(1));
+    let reader: Box<dyn Read + Send> = match encoding {
+        Encoding::Utf8 => Box::new(reader),
+        Encoding::Latin1 => Box::new(Latin1(reader)),
+    };
+    Ok(BufReader::with_capacity(INPUT_BUFFER_BYTES, reader))
 }
 
 fn next_record(input: &mut impl BufRead, remaining: &mut u64) -> Result<Option<String>> {
@@ -190,6 +251,32 @@ mod tests {
         assert_eq!(input.next().unwrap()?.key, "AS64497");
         assert!(input.next().unwrap().is_err());
         assert!(input.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn parts_share_the_limit_and_the_configured_encoding() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        std::fs::write(&one, b"aut-num: AS64496\nremarks: caf\xe9\nsource: RIPE\n")?;
+        let poem = b"poem: POEM-TEST\nform: FORM-HAIKU\nsource: RIPE\n";
+        std::fs::write(&two, poem)?;
+        let read = |paths: Vec<PathBuf>, limit, encoding, filtered| {
+            snapshots(paths, limit, encoding, filtered)?.collect::<Result<Vec<_>>>()
+        };
+        let both = || vec![one.clone(), two.clone()];
+        let objects = read(both(), 4096, Encoding::Latin1, true)?;
+        assert_eq!(objects.len(), 2);
+        assert!(objects[0].text.contains("caf\u{e9}"));
+        assert_eq!(objects[1].class, "poem");
+        assert!(read(both(), 4096, Encoding::Utf8, true).is_err());
+        assert!(read(both(), 4096, Encoding::Latin1, false).is_err());
+        // One converted byte takes two.
+        let total = std::fs::metadata(&one)?.len() + 1 + poem.len() as u64;
+        assert!(read(both(), total, Encoding::Latin1, true).is_ok());
+        assert!(read(both(), total - 1, Encoding::Latin1, true).is_err());
+        std::fs::write(&two, "# nothing here\n")?;
+        assert!(read(both(), 4096, Encoding::Latin1, true).is_err());
         Ok(())
     }
 

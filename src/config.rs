@@ -179,6 +179,9 @@ pub struct Config {
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
     #[serde(default)]
     pub nrtm4_sync: HashMap<String, Mirror4Config>,
+    /// Snapshots the daemon loads itself, off unless a source is listed.
+    #[serde(default)]
+    pub imports: BTreeMap<String, crate::source_import::Config>,
     /// Scheduled RPSL exports per source, off unless a source is listed.
     #[serde(default)]
     pub exports: BTreeMap<String, crate::rpsl_export::Config>,
@@ -423,7 +426,8 @@ impl Default for NodeConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MirrorConfig {
-    pub endpoint: SocketAddr,
+    /// `address:port` or `hostname:port`; a name is resolved for every request.
+    pub endpoint: crate::nrtm_client::Endpoint,
     pub interval_seconds: u64,
     pub base_serial: Option<u64>,
     /// Character set of this specific upstream peer; UTF-8 remains strict by default.
@@ -784,8 +788,8 @@ impl Config {
                 "scheduled NRTMv3 source must be configured and non-authoritative"
             );
             ensure!(
-                !mirror.endpoint.ip().is_unspecified() && mirror.endpoint.port() != 0,
-                "NRTMv3 mirror endpoint must specify a peer IP and port"
+                mirror.endpoint.usable(),
+                "NRTMv3 mirror endpoint must specify a peer address or host name and a port"
             );
             ensure!(
                 (1..=86_400).contains(&mirror.interval_seconds),
@@ -815,6 +819,7 @@ impl Config {
                     .collect();
             }
         }
+        crate::source_import::validate(&config)?;
         crate::nrtm4_publish::schedule::validate(&config)?;
         ensure!(
             (1..=4096).contains(&config.max_connections),

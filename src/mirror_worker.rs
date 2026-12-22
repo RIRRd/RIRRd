@@ -12,7 +12,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tokio::sync::{Semaphore, watch};
 
-use crate::{config::MirrorConfig, nrtm_client, nrtm3::Reader, storage::Store};
+use crate::{
+    config::MirrorConfig, nrtm_client, nrtm3::Reader, source_import::Importer, storage::Store,
+};
 
 const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -96,6 +98,63 @@ struct Catchup {
     window: u64,
 }
 
+/// One name can lead to several servers, and some of them can lag. Only this
+/// many polls in a row, over this time, prove that the serials restarted.
+const RESTART_POLLS: u32 = 3;
+const RESTART_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 3600 });
+
+/// The upstream cannot continue from our serial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutOfRange {
+    /// Its journal starts after the changes we need.
+    Expired,
+    /// Its newest serial is below ours.
+    Restarted,
+}
+
+impl std::fmt::Display for OutOfRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Expired => "upstream journal no longer covers our serial",
+            Self::Restarted => "our serial is ahead of the upstream",
+        })
+    }
+}
+
+impl std::error::Error for OutOfRange {}
+
+/// Read the known range errors for a request `start-LAST`. Anything else, such
+/// as a refusal, must never cause a download.
+fn out_of_range(error: &str, start: u64) -> Option<OutOfRange> {
+    let text = error.strip_prefix("NRTMv3 response contains a server error: ")?;
+    if text.contains("Requesting serials older than ") {
+        return Some(OutOfRange::Expired);
+    }
+    let numbers = |range: &str, separator| {
+        let (first, last) = range.split_once(separator)?;
+        Some((first.parse::<u64>().ok()?, last.parse::<u64>().ok()?))
+    };
+    // RIPE names the range it has, IRRd and RIRRd the one that is missing.
+    if let Some((_, range)) = text.split_once("invalid range: Not within ") {
+        let (first, last) = numbers(range.trim(), "-")?;
+        return if first > last {
+            None
+        } else if start < first {
+            Some(OutOfRange::Expired)
+        } else {
+            (last.checked_add(1)? < start).then_some(OutOfRange::Restarted)
+        };
+    }
+    let range = text
+        .strip_prefix("Serials ")?
+        .strip_suffix(" do not exist")?;
+    match numbers(range, " - ")? {
+        (from, to) if from == start && to > start => Some(OutOfRange::Expired),
+        (from, to) if to == start && from < start => Some(OutOfRange::Restarted),
+        _ => None,
+    }
+}
+
 /// Failure delays are independent of peer admission and writer ownership.
 struct RetryBackoff {
     failures: u32,
@@ -142,13 +201,14 @@ impl RetryBackoff {
     }
 }
 
-fn timestamp() -> u64 {
+pub(crate) fn timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     store: Arc<Store>,
     source: String,
@@ -156,6 +216,7 @@ pub async fn run(
     max_bytes: u64,
     timeout: Duration,
     peer_slots: Arc<Semaphore>,
+    import: Option<Arc<Importer>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     ensure!(
@@ -170,7 +231,7 @@ pub async fn run(
         "invalid NRTMv3 mirror limits"
     );
 
-    let mut backoff = RetryBackoff::for_peer(&source, config.endpoint);
+    let mut backoff = RetryBackoff::for_peer(&source, &config.endpoint);
     let mut status = Status {
         state: "starting",
         checked_at_unix_seconds: timestamp(),
@@ -188,7 +249,42 @@ pub async fn run(
     store.set_mirror_status(source.clone(), status.clone());
     let mut catchup = None;
     let mut followups = 0;
+    let mut reload = false;
+    let mut restarted: Option<(Instant, u32)> = None;
     while !stopped(&shutdown) {
+        if let Some(import) = &import {
+            let missing = store.source_serial(&source)?.is_none()
+                && (config.base_serial.is_none() || import.empty());
+            let mut wait = import.wait(missing);
+            if (missing || reload) && wait.is_zero() {
+                match import
+                    .attempt(restarted.is_some(), &mut status, &shutdown)
+                    .await
+                {
+                    None => break,
+                    Some(Ok(serial)) => {
+                        // Continue from the new serial at once.
+                        status.serial = serial;
+                        catchup = None;
+                        reload = false;
+                        restarted = None;
+                    }
+                    Some(Err(_)) => wait = import.wait(missing),
+                }
+            }
+            // Without a serial there is nothing to ask the upstream for.
+            if missing && !wait.is_zero() {
+                status.next_retry_unix_seconds = Some(timestamp().saturating_add(wait.as_secs()));
+                status.consecutive_failures = import.failures();
+                store.set_mirror_status(source.clone(), status.clone());
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stopped| *stopped) => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                continue;
+            }
+        }
         // Several sources can share one upstream server. Queue before taking
         // a blocking worker so peer connection limits do not starve queries.
         let permit = tokio::select! {
@@ -317,6 +413,24 @@ pub async fn run(
         };
         let failed = failure.is_some();
         let mut wait = backoff.delay(failed, interval);
+        let range = failure
+            .as_ref()
+            .and_then(|error| error.downcast_ref::<OutOfRange>().copied());
+        restarted = (range == Some(OutOfRange::Restarted)).then(|| {
+            let (since, polls) = restarted.unwrap_or((Instant::now(), 0));
+            (since, polls + 1)
+        });
+        reload = range == Some(OutOfRange::Expired)
+            || restarted.is_some_and(|(since, polls)| {
+                polls >= RESTART_POLLS && since.elapsed() >= RESTART_TIME
+            });
+        if let Some(import) = &import
+            && reload
+        {
+            // Reload as soon as the limit on reloads permits; until then the
+            // stream is polled as usual, in case the upstream recovers.
+            wait = wait.min(import.wait(false));
+        }
         // A finite or clamped batch leaves a known backlog: fetch the next one
         // now. The peer permit is already released and shutdown is rechecked.
         followups = if more && !failed && followups < MAX_FOLLOWUPS {
@@ -429,7 +543,7 @@ fn fetch_cycle(
         ensure!(!remaining_time.is_zero(), "NRTMv3 fetch deadline exceeded");
         let requested = Instant::now();
         let Some(mut response) = nrtm_client::fetch_until(
-            config.endpoint,
+            &config.endpoint,
             source,
             start,
             requested_end,
@@ -500,16 +614,25 @@ fn fetch_cycle(
         )
         .map_err(|error| {
             if slow {
-                anyhow::anyhow!("NRTMv3 fetch deadline exceeded")
-            } else {
-                anyhow::Error::msg(error)
+                return anyhow::anyhow!("NRTMv3 fetch deadline exceeded");
+            }
+            // A finite range can also end past the upstream's newest serial.
+            let range = out_of_range(&error, start).filter(|_| requested_end.is_none());
+            let error = anyhow::Error::msg(error);
+            match range {
+                Some(range) => error.context(range),
+                None => error,
             }
         })?;
         let range = transcript.range();
-        ensure!(
-            range.0 == start,
-            "NRTMv3 mirror response starts at an unexpected serial"
-        );
+        if range.0 != start {
+            let error = anyhow::anyhow!("NRTMv3 mirror response starts at an unexpected serial");
+            return Err(if range.0 > start && requested_end.is_none() {
+                error.context(OutOfRange::Expired)
+            } else {
+                error
+            });
+        }
         ensure!(
             requested_end.is_none_or(|end| range.1 <= end),
             "NRTMv3 mirror response exceeds the requested serial range"
@@ -686,6 +809,33 @@ mod tests {
     }
 
     #[test]
+    fn only_known_range_errors_mean_that_the_serial_is_out_of_range() {
+        use OutOfRange::{Expired, Restarted};
+        for (text, expected) in [
+            ("401: invalid range: Not within 101-200", Some(Expired)),
+            ("401: invalid range: Not within 10-49", None),
+            ("401: invalid range: Not within 10-48", Some(Restarted)),
+            ("401: invalid range: Not within 10-200", None),
+            ("401: invalid range: Not within 200-101", None),
+            ("401: invalid range: Not within x-y", None),
+            (
+                "401: Requesting serials older than 14 days will be rejected",
+                Some(Expired),
+            ),
+            ("Serials 50 - 101 do not exist", Some(Expired)),
+            ("Serials 20 - 50 do not exist", Some(Restarted)),
+            ("Serials 20 - 101 do not exist", None),
+            ("Access denied", None),
+            ("Requested NRTMv3 range is unavailable", None),
+            ("unknown source", None),
+        ] {
+            let error = format!("NRTMv3 response contains a server error: {text}");
+            assert_eq!(out_of_range(&error, 50), expected, "{text}");
+        }
+        assert_eq!(out_of_range("Serials 50 - 101 do not exist", 50), None);
+    }
+
+    #[test]
     fn failure_backoff_is_bounded_jittered_and_resets_on_success() {
         let interval = Duration::from_secs(60);
         let mut retry = RetryBackoff::new(47);
@@ -735,7 +885,7 @@ mod tests {
             Ok(())
         });
         let config = MirrorConfig {
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 60,
             base_serial: Some(9),
             encoding: Default::default(),
@@ -790,7 +940,7 @@ mod tests {
             Ok(())
         });
         let config = MirrorConfig {
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 60,
             base_serial: Some(9),
             encoding: Default::default(),
@@ -832,7 +982,7 @@ mod tests {
             Ok(())
         });
         let config = MirrorConfig {
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 60,
             base_serial: Some(9),
             encoding: Default::default(),
@@ -877,7 +1027,7 @@ mod tests {
             Ok(())
         });
         let config = MirrorConfig {
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 60,
             base_serial: Some(9),
             encoding: Default::default(),
@@ -918,7 +1068,7 @@ mod tests {
             Ok(())
         });
         let config = MirrorConfig {
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 60,
             base_serial: Some(9),
             encoding: Default::default(),
@@ -983,7 +1133,7 @@ mod tests {
             Ok(())
         });
         let config = MirrorConfig {
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 60,
             base_serial: Some(9),
             encoding: Default::default(),
@@ -1035,7 +1185,7 @@ mod tests {
             Ok(())
         });
         let config = MirrorConfig {
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 60,
             base_serial: Some(9),
             encoding: Default::default(),
@@ -1098,7 +1248,7 @@ mod tests {
             Ok(())
         });
         let mut config = MirrorConfig {
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 60,
             base_serial: Some(9),
             encoding: Default::default(),
@@ -1194,7 +1344,7 @@ mod tests {
             store.clone(),
             "TEST".into(),
             MirrorConfig {
-                endpoint,
+                endpoint: endpoint.into(),
                 interval_seconds: 86400,
                 base_serial: Some(9),
                 encoding: Default::default(),
@@ -1204,6 +1354,7 @@ mod tests {
             320,
             Duration::from_secs(3),
             Arc::new(Semaphore::new(1)),
+            None,
             shutdown,
         ));
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -1248,7 +1399,7 @@ mod tests {
             store.clone(),
             "TEST".into(),
             MirrorConfig {
-                endpoint,
+                endpoint: endpoint.into(),
                 interval_seconds: 1,
                 base_serial: Some(9),
                 encoding: Default::default(),
@@ -1258,6 +1409,7 @@ mod tests {
             320,
             Duration::from_secs(3),
             Arc::new(Semaphore::new(1)),
+            None,
             shutdown,
         ));
         let mut failed = false;
@@ -1308,7 +1460,7 @@ mod tests {
                 "TEST".into(),
                 MirrorConfig {
                     encoding: Default::default(),
-                    endpoint,
+                    endpoint: endpoint.into(),
                     interval_seconds: 60,
                     base_serial: Some(9),
                     object_class_filter: Default::default(),
@@ -1317,6 +1469,7 @@ mod tests {
                 4096,
                 Duration::from_secs(3),
                 Arc::new(Semaphore::new(1)),
+                None,
                 shutdown,
             ));
             tokio::time::timeout(Duration::from_secs(3), observed).await??;
@@ -1371,7 +1524,7 @@ mod tests {
             "TEST".into(),
             MirrorConfig {
                 encoding: Default::default(),
-                endpoint: listener.local_addr()?,
+                endpoint: listener.local_addr()?.into(),
                 interval_seconds: 1,
                 base_serial: Some(9),
                 object_class_filter: Default::default(),
@@ -1380,6 +1533,7 @@ mod tests {
             4096,
             Duration::from_secs(3),
             Arc::new(Semaphore::new(0)),
+            None,
             shutdown,
         ));
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1425,7 +1579,7 @@ mod tests {
             "TEST".into(),
             MirrorConfig {
                 encoding: Default::default(),
-                endpoint,
+                endpoint: endpoint.into(),
                 interval_seconds: 1,
                 base_serial: Some(9),
                 object_class_filter: Default::default(),
@@ -1434,6 +1588,7 @@ mod tests {
             4096,
             Duration::from_secs(3),
             Arc::new(Semaphore::new(1)),
+            None,
             shutdown,
         ));
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -1476,7 +1631,7 @@ mod tests {
             store.clone(),
             "TEST".into(),
             MirrorConfig {
-                endpoint,
+                endpoint: endpoint.into(),
                 interval_seconds: 86400,
                 base_serial: Some(9),
                 encoding: Default::default(),
@@ -1486,6 +1641,7 @@ mod tests {
             4096,
             Duration::from_secs(3),
             slots.clone(),
+            None,
             shutdown,
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1541,7 +1697,7 @@ mod tests {
             String::from("TEST"),
             MirrorConfig {
                 encoding: Default::default(),
-                endpoint,
+                endpoint: endpoint.into(),
                 interval_seconds: 1,
                 base_serial: Some(9),
                 object_class_filter: Default::default(),
@@ -1550,6 +1706,7 @@ mod tests {
             4096,
             Duration::from_secs(3),
             Arc::new(Semaphore::new(2)),
+            None,
             shutdown,
         ));
         tokio::time::timeout(Duration::from_secs(8), completed).await??;
@@ -1594,7 +1751,7 @@ mod tests {
             });
         let config = MirrorConfig {
             encoding: Default::default(),
-            endpoint,
+            endpoint: endpoint.into(),
             interval_seconds: 1,
             base_serial: Some(9),
             object_class_filter: [String::from("aut-num")].into(),
@@ -1608,6 +1765,7 @@ mod tests {
             4096,
             Duration::from_secs(3),
             Arc::new(Semaphore::new(2)),
+            None,
             shutdown,
         ));
         tokio::time::timeout(Duration::from_secs(8), completed).await??;
@@ -1679,7 +1837,7 @@ mod tests {
             "TEST",
             &MirrorConfig {
                 encoding: Default::default(),
-                endpoint,
+                endpoint: endpoint.into(),
                 base_serial: Some(9),
                 interval_seconds: 1,
                 object_class_filter: Default::default(),
@@ -1713,7 +1871,7 @@ mod tests {
         let (_stop, shutdown) = watch::channel(false);
         let mut config = MirrorConfig {
             encoding: Default::default(),
-            endpoint,
+            endpoint: endpoint.into(),
             base_serial: Some(9),
             interval_seconds: 60,
             object_class_filter: [String::from("aut-num")].into(),
@@ -1769,7 +1927,7 @@ mod tests {
             String::from("TEST"),
             MirrorConfig {
                 encoding: Default::default(),
-                endpoint,
+                endpoint: endpoint.into(),
                 interval_seconds: 1,
                 base_serial: Some(9),
                 object_class_filter: Default::default(),
@@ -1778,6 +1936,7 @@ mod tests {
             4096,
             Duration::from_secs(3),
             Arc::new(Semaphore::new(2)),
+            None,
             shutdown,
         ));
         tokio::time::timeout(Duration::from_secs(5), async {

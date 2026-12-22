@@ -16,6 +16,7 @@ use crate::{
     nrtm3::{Kind, Operation},
     nrtm4::{self, FileReference, Notification},
     nrtm4_apply, rpsl,
+    storage::{ImportCursor, ImportLimits},
 };
 
 const SOURCE: &str = "TEST";
@@ -592,6 +593,25 @@ fn what_cannot_be_continued_starts_a_new_session() -> Result<()> {
         renamed(&mut lab, &mut session, "other objects")?;
         lab.load(&base)?;
         renamed(&mut lab, &mut session, "lower serial")?;
+
+        // The mirror loaded a newer snapshot because its journal had a gap.
+        lab.publish()?;
+        let cursor = ImportCursor {
+            serial: lab.serial + 1,
+            previous: Some(lab.serial),
+            classes: &Default::default(),
+        };
+        let limits = ImportLimits {
+            min_objects: 1,
+            max_shrink_percent: 20,
+            scratch: lab.dir.path(),
+            reserve: 1,
+        };
+        let objects = ["as-set: AS-NEXT", base[0]].map(|text| Ok(object(text, SOURCE)));
+        lab.store
+            .import_snapshot(SOURCE, objects, Some(cursor), limits, || true)?;
+        lab.serial += 1;
+        renamed(&mut lab, &mut session, "scheduled import")?;
 
         // More changes than the journal keeps.
         let expired: Vec<_> = (0..4200).map(|_| (true, same)).collect();

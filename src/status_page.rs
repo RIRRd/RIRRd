@@ -41,7 +41,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(config: &Config, live: watch::Receiver<Arc<Reloadable>>, whois: SocketAddr) -> Self {
         let nrtm3 = config.nrtm3_sync.iter().map(|(source, mirror)| {
-            let (host, port) = (mirror.endpoint.ip(), mirror.endpoint.port());
+            let (host, port) = (mirror.endpoint.host(), mirror.endpoint.port());
             (source.clone(), format!("NRTM host: {host} port {port}"))
         });
         let nrtm4 = config.nrtm4_sync.iter().map(|(source, mirror)| {
@@ -51,11 +51,22 @@ impl Settings {
                 format!("NRTMv4 client Update Notification File URL: {url}"),
             )
         });
+        let snapshots = config
+            .imports
+            .iter()
+            .filter(|(source, _)| config.snapshot_only(source))
+            .map(|(source, import)| {
+                let seconds = import.interval(false).as_secs();
+                (
+                    source.clone(),
+                    format!("Snapshot import every {seconds} seconds"),
+                )
+            });
         Self {
             live: Some(live),
             whois: Some(whois),
             authoritative: config.authoritative_sources.clone(),
-            remotes: nrtm3.chain(nrtm4).collect(),
+            remotes: nrtm3.chain(nrtm4).chain(snapshots).collect(),
         }
     }
 

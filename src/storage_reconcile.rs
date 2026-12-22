@@ -10,9 +10,43 @@ const MAX_IDENTITIES: u64 = 10_000_000;
 const MAX_IDENTITY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHANGED_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// A daemon import with more changes prepares whole pages before it takes the
+/// writer lock, so that other writers never wait for its single edits.
+/// One edit takes about 5 ms on a source of 500,000 objects.
+const MAX_POINT_CHANGES: u64 = 256;
+
+/// What a scheduled import must satisfy before it may replace a source.
+#[derive(Clone, Copy)]
+pub(crate) struct ImportLimits<'a> {
+    pub min_objects: u64,
+    /// Largest accepted net loss, of the objects the source holds now.
+    pub max_shrink_percent: u8,
+    /// Private directory beside the database for the comparison files.
+    pub scratch: &'a Path,
+    /// Free space which must remain there.
+    pub reserve: u64,
+}
+
+/// A loss this small passes whatever the percentage, for small sources.
+const FREE_LOSS: u64 = 10;
+
+/// The cursor which an imported snapshot gives its NRTMv3 mirror.
+#[derive(Clone, Copy)]
+pub(crate) struct ImportCursor<'a> {
+    pub serial: u64,
+    /// The committed serial the decision to import was based on.
+    pub previous: Option<u64>,
+    /// Empty for a mirror which keeps every class and a journal.
+    pub classes: &'a HashSet<String>,
+}
+
 #[derive(Clone, Copy)]
 enum ReconcileMode<'a> {
     SnapshotOnly,
+    Import {
+        cursor: Option<ImportCursor<'a>>,
+        limits: ImportLimits<'a>,
+    },
     RepairNrtm3 {
         serial: u64,
         classes: &'a HashSet<String>,
@@ -20,7 +54,7 @@ enum ReconcileMode<'a> {
     },
 }
 
-impl ReconcileMode<'_> {
+impl<'a> ReconcileMode<'a> {
     fn check_changes(self, report: &ReconcileReport) -> Result<()> {
         if let Self::RepairNrtm3 { max_changes, .. } = self {
             ensure!(
@@ -33,7 +67,14 @@ impl ReconcileMode<'_> {
 
     fn check_cursor(self, serial: Option<u64>, policy: Option<String>) -> Result<()> {
         match self {
-            Self::SnapshotOnly => ensure!(
+            Self::Import {
+                cursor: Some(cursor),
+                ..
+            } => ensure!(
+                serial == cursor.previous,
+                "mirror serial changed during the snapshot import"
+            ),
+            Self::SnapshotOnly | Self::Import { cursor: None, .. } => ensure!(
                 serial.is_none() && policy.is_none(),
                 "snapshot reconciliation requires a source without an NRTM cursor"
             ),
@@ -74,6 +115,43 @@ impl ReconcileMode<'_> {
         }
         Ok(())
     }
+
+    fn cursor(self) -> Option<ImportCursor<'a>> {
+        match self {
+            Self::Import { cursor, .. } => cursor,
+            _ => None,
+        }
+    }
+
+    fn limits(self) -> Option<ImportLimits<'a>> {
+        match self {
+            Self::Import { limits, .. } => Some(limits),
+            _ => None,
+        }
+    }
+
+    /// Refuse a complete but implausibly small snapshot.
+    fn check_size(self, report: &ReconcileReport, excluded: u64) -> Result<()> {
+        let Some(limits) = self.limits() else {
+            return Ok(());
+        };
+        ensure!(
+            report.objects >= limits.min_objects,
+            "snapshot has {} objects, fewer than min_objects = {}",
+            report.objects,
+            limits.min_objects
+        );
+        // Objects of a class the mirror no longer retains are not a loss.
+        let held = report.unchanged + report.modified + report.deleted - excluded;
+        let lost = held.saturating_sub(report.objects);
+        ensure!(
+            lost <= FREE_LOSS || lost * 100 <= held * u64::from(limits.max_shrink_percent),
+            "snapshot has {} objects instead of {held}, a loss above max_shrink_percent = {}",
+            report.objects,
+            limits.max_shrink_percent
+        );
+        Ok(())
+    }
 }
 
 struct Comparison<'a> {
@@ -110,6 +188,7 @@ fn stage_compact_source(
     spool: &Database,
     source: &str,
     expected: u64,
+    scratch: Option<&Path>,
     should_continue: &mut impl FnMut() -> bool,
 ) -> Result<usize> {
     let diff = spool.begin_read()?;
@@ -138,7 +217,7 @@ fn stage_compact_source(
     });
     let mut staged = spool.begin_write()?;
     staged.set_durability(Durability::None);
-    let (count, skipped) = leaf::builder::build(&staged, source, rows)?;
+    let (count, skipped) = leaf::builder::build_in(&staged, source, rows, scratch)?;
     ensure!(count == expected, "incomplete staged snapshot");
     ensure!(should_continue(), "snapshot reconciliation cancelled");
     staged.commit()?;
@@ -293,6 +372,21 @@ impl Store {
         )
     }
 
+    /// As `reconcile_snapshot_if` for a scheduled import, which can also give
+    /// a mirror its new cursor. Objects, serial, class filter and the removal
+    /// of the journal commit together, so downstream mirrors must reload.
+    pub(crate) fn import_snapshot(
+        &self,
+        source: &str,
+        objects: impl IntoIterator<Item = Result<Object>>,
+        cursor: Option<ImportCursor<'_>>,
+        limits: ImportLimits<'_>,
+        should_continue: impl FnMut() -> bool,
+    ) -> Result<ReconcileReport> {
+        let mode = ReconcileMode::Import { cursor, limits };
+        self.reconcile_inner(source, objects, mode, should_continue)
+    }
+
     fn reconcile_inner(
         &self,
         source: &str,
@@ -316,9 +410,15 @@ impl Store {
     ) -> Result<PreparedDiff> {
         let source = comparison.source.as_str();
         ensure!(should_continue(), "snapshot reconciliation cancelled");
+        let limits = mode.limits();
+        let file = match limits {
+            Some(limits) => tempfile::tempfile_in(limits.scratch),
+            None => tempfile::tempfile(),
+        }
+        .context("creating snapshot diff spool")?;
         let spool = Database::builder()
             .set_cache_size(SEEN_CACHE_BYTES)
-            .create_file(tempfile::tempfile().context("creating snapshot diff spool")?)?;
+            .create_file(file.try_clone()?)?;
         let mut staged = spool.begin_write()?;
         staged.set_durability(Durability::None);
         let mut report = ReconcileReport::default();
@@ -350,11 +450,13 @@ impl Store {
                     .map(|value| value.value().to_owned()),
             )?;
             ensure!(
-                read.open_table(JOURNAL)?
-                    .range((source, 0)..=(source, u64::MAX))?
-                    .next()
-                    .transpose()?
-                    .is_none(),
+                mode.cursor().is_some()
+                    || read
+                        .open_table(JOURNAL)?
+                        .range((source, 0)..=(source, u64::MAX))?
+                        .next()
+                        .transpose()?
+                        .is_none(),
                 "snapshot reconciliation cannot retain a downstream journal"
             );
             let records = super::leaf::read_table(&read, OBJECTS)?;
@@ -393,8 +495,10 @@ impl Store {
                 changed_bytes = changed_bytes
                     .checked_add(object.text.len() as u64)
                     .context("snapshot changed byte count overflow")?;
+                // An import is bounded by its input and free space instead: the
+                // first one can hold a whole registry.
                 ensure!(
-                    changed_bytes <= MAX_CHANGED_OBJECT_BYTES,
+                    limits.is_some() || changed_bytes <= MAX_CHANGED_OBJECT_BYTES,
                     "snapshot reconciliation changed object byte limit exceeded"
                 );
                 if previous.is_some() {
@@ -411,6 +515,7 @@ impl Store {
             ensure!(report.objects > 0, "snapshot has no objects");
             let upper = format!("{source}\0");
             let mut existing = false;
+            let mut excluded = 0;
             for entry in records.range((source, "", "")..(upper.as_str(), "", ""))? {
                 ensure!(should_continue(), "snapshot reconciliation cancelled");
                 let (identity, _) = entry?;
@@ -419,6 +524,9 @@ impl Store {
                 mode.check_class(class)?;
                 if seen.get((class, key))?.is_none() {
                     report.deleted += 1;
+                    excluded += u64::from(mode.cursor().is_some_and(|cursor| {
+                        !cursor.classes.is_empty() && !cursor.classes.contains(class)
+                    }));
                     identity_bytes = identity_bytes
                         .checked_add((class.len() + key.len()) as u64)
                         .context("snapshot identity byte count overflow")?;
@@ -430,6 +538,7 @@ impl Store {
                     deletes.insert((class, key), ())?;
                 }
             }
+            mode.check_size(&report, excluded)?;
             if matches!(mode, ReconcileMode::RepairNrtm3 { .. }) {
                 ensure!(
                     existing,
@@ -440,21 +549,34 @@ impl Store {
         ensure!(should_continue(), "snapshot reconciliation cancelled");
         staged.commit()?;
         let changes = report.inserted + report.modified + report.deleted;
-        let bulk_skipped = if self.leaf
-            && matches!(mode, ReconcileMode::SnapshotOnly)
-            && changes >= 512
-            && changes * 3 >= report.objects + report.deleted
-        {
+        let bulk = match mode {
+            ReconcileMode::SnapshotOnly => {
+                changes >= 512 && changes * 3 >= report.objects + report.deleted
+            }
+            ReconcileMode::Import { .. } => changes > MAX_POINT_CHANGES,
+            ReconcileMode::RepairNrtm3 { .. } => false,
+        };
+        let bulk_skipped = if self.leaf && bulk {
             Some(stage_compact_source(
                 &read,
                 &spool,
                 source,
                 report.objects,
+                limits.map(|limits| limits.scratch),
                 should_continue,
             )?)
         } else {
             None
         };
+        // The registry grows by at most what is staged. Running out of space
+        // in its transaction would stop every later write.
+        if let Some(limits) = limits {
+            ensure!(
+                fs2::available_space(limits.scratch)?
+                    >= limits.reserve.saturating_add(file.metadata()?.len()),
+                "snapshot free-space reserve unavailable"
+            );
+        }
         // Release the old MVCC view before waiting for writer ordering.
         Ok(PreparedDiff {
             spool,
@@ -491,7 +613,7 @@ impl Store {
             report,
             bulk_skipped,
         } = prepared;
-        if report.inserted + report.modified + report.deleted == 0 {
+        if report.inserted + report.modified + report.deleted == 0 && mode.cursor().is_none() {
             return Ok(report);
         }
         let diff = spool.begin_read()?;
@@ -511,15 +633,28 @@ impl Store {
                     .get(source)?
                     .map(|value| value.value().to_owned()),
             )?;
-            ensure!(
-                write
-                    .open_table(JOURNAL)?
-                    .range((source, 0)..=(source, u64::MAX))?
-                    .next()
-                    .transpose()?
-                    .is_none(),
-                "snapshot reconciliation cannot retain a downstream journal"
-            );
+            let mut journal = write.open_table(JOURNAL)?;
+            if let Some(cursor) = mode.cursor() {
+                journal.retain_in((source, 0)..=(source, u64::MAX), |_, _| false)?;
+                write.open_table(SERIALS)?.insert(source, cursor.serial)?;
+                let mut filters = write.open_table(MIRROR_FILTERS)?;
+                if cursor.classes.is_empty() {
+                    filters.remove(source)?;
+                } else {
+                    let mut classes: Vec<_> = cursor.classes.iter().map(String::as_str).collect();
+                    classes.sort_unstable();
+                    filters.insert(source, classes.join(",").as_str())?;
+                }
+            } else {
+                ensure!(
+                    journal
+                        .range((source, 0)..=(source, u64::MAX))?
+                        .next()
+                        .transpose()?
+                        .is_none(),
+                    "snapshot reconciliation cannot retain a downstream journal"
+                );
+            }
         }
         if let Some(skipped) = bulk_skipped {
             skipped_lookup_values = skipped;
@@ -676,6 +811,46 @@ mod tests {
             store.first("aut-num", "AS64512", &["TEST".into()])?,
             Some(fresh[0].clone())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_daemon_import_never_makes_many_single_edits_under_the_writer_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_compact(&dir.path().join("registry.redb"))?;
+        let old: Vec<_> = (0..2000)
+            .map(|index| parse(&format!("aut-num: AS{}\nsource: TEST\n", 64512 + index)))
+            .collect();
+        store.replace_source("TEST", old.iter().cloned().map(Ok))?;
+        let limits = ImportLimits {
+            min_objects: 1,
+            max_shrink_percent: 20,
+            scratch: dir.path(),
+            reserve: 1,
+        };
+        let import = ReconcileMode::Import {
+            cursor: None,
+            limits,
+        };
+        for (mode, changes, bulk) in [
+            (import, 256, false),
+            (import, 257, true),
+            // Offline, nobody waits.
+            (ReconcileMode::SnapshotOnly, 600, false),
+        ] {
+            let next = old.iter().enumerate().map(|(index, object)| {
+                Ok(if index < changes {
+                    parse(&format!("{}remarks: new\n", object.text))
+                } else {
+                    object.clone()
+                })
+            });
+            let mut comparison = store.register_comparison("TEST")?;
+            let prepared =
+                store.prepare_snapshot_diff(&mut comparison, next, mode, &mut || true)?;
+            assert_eq!(prepared.report.modified, changes as u64);
+            assert_eq!(prepared.bulk_skipped.is_some(), bulk, "{changes}");
+        }
         Ok(())
     }
 

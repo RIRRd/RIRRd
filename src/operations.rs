@@ -160,7 +160,7 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
             }
         }};
     }
-    mirror!("following", s => Some(u8::from(s.state == "following")));
+    mirror!("following", s => Some(u8::from(matches!(s.state, "following" | "snapshot"))));
     mirror!("serial", s => s.serial);
     mirror!("consecutive_failures", s => Some(s.consecutive_failures));
     mirror!("last_success_timestamp_seconds", s => s.last_success_unix_seconds);
