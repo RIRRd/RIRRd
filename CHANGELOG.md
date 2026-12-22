@@ -11,6 +11,8 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - RIPE free text works like IRRd and GraphQL `textSearch`: an AS number also returns every containing `as-block`, and other text also matches `person` and `role` names, up to 4,096 contacts. Past that, an exact primary key still answers with a comment that name results are omitted. Name search needs a compact database once a registry holds more than 32,768 contacts.
 - GraphQL `textSearch` uses the same per-page name summaries, so a name that matches little no longer fails on large registries.
 - **Configuration** — `sources_default` sets which sources, in which order, answer a WHOIS client that has not used `!s` or `-s`; `-a` returns to it. Unset keeps the previous behaviour.
+- **Configuration** — GraphQL now follows `sources_default` for queries without `sources` (not `databaseStatus`) and `ipv4_only_route_set_members` in `recursiveSetMembers`, as IRRd does. Unset, nothing changes.
+- Route searches, `-i`, `!o` and free text list objects by address, then AS number, then primary key across all selected sources, as IRRd does. Before, they were grouped by source and in places ordered by class or as text. Clients that depend on the old order need a change.
 - **Configuration** — `[compatibility]` `ipv4_only_route_set_members = true` leaves IPv6 prefixes out of `!i`. `asdot_queries = false` refuses ASDOT numbers; the default stays true, unlike IRRd.
 - `!fno-rpki-filter`, `!fno-scope-filter` and `!fno-route-preference-filter` answer with IRRd's sentence instead of a bare `C`.
 - Client names from `!n` and `-V` are logged at debug level, bounded and escaped.
@@ -33,6 +35,7 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - **Configuration** — `whois_access_list` restricts TCP WHOIS to listed addresses and prefixes, like IRRd's `server.whois.access_list`. Unset, the listener stays open.
 - `GET /v1/status/` returns IRRd's text status page. It is closed to everyone until `status_access_list` admits the client. [Access lists and the status page](docs/RUNBOOK.md#access-lists-and-the-status-page)
 - **Configuration** — `event_stream_access_list` opens IRRd's event stream: `GET /v1/event-stream/initial/` downloads all objects, and the WebSocket `/v1/event-stream/` sends later changes. It is closed to everyone by default. Clients must download again after a daemon restart. [Event stream](docs/operations/EVENT_STREAM.md)
+- The status page uses IRRd's table layout and blank lines, lists sources by name and adds IRRd's `NRTMv4 server` and `Last internal status update` lines. Scripts that match the earlier layout need a change.
 - All three lists reload on `SIGHUP`.
 - `tools/convert_irrd_config.py` converts `irrd.yaml` to RIRRd TOML and reports every setting, including the unsupported ones. IRRd export settings become `[exports.SOURCE]`; create the directories first. [Converting](docs/RUNBOOK.md#converting-an-irrd-configuration)
 

@@ -160,18 +160,44 @@ fn newest(status: &DatabaseStatus) -> Option<u64> {
         .or(status.local_serial)
 }
 
-fn row(out: &mut String, width: usize, cells: [String; 6]) {
-    let [source, total, routes, aut_nums, serial, export] = cells;
-    let line = format!(
-        "{source:<width$}  {total:>10}  {routes:>10}  {aut_nums:>11}  {serial:>12}  {export:>11}"
-    );
-    out.push_str(line.trim_end());
-    out.push('\n');
+/// IRRd's table: a rule above and below the heading and none below the total,
+/// every cell padded by one space and two spaces between columns. The source
+/// column alone is left aligned.
+fn table(rows: &[[String; 6]]) -> String {
+    let widths: [usize; 6] =
+        std::array::from_fn(|i| rows.iter().map(|row| row[i].len()).max().unwrap_or(0) + 2);
+    let rule = "-".repeat(widths.iter().sum::<usize>() + 2 * (widths.len() - 1));
+    let mut out = format!("{rule}\n");
+    for (index, row) in rows.iter().enumerate() {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .enumerate()
+            .map(|(column, (cell, width))| {
+                let width = width - 2;
+                if column == 0 {
+                    format!(" {cell:<width$} ")
+                } else {
+                    format!(" {cell:>width$} ")
+                }
+            })
+            .collect();
+        out.push_str(&cells.join("  "));
+        out.push('\n');
+        if index == 0 {
+            out.push_str(&rule);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn report(page: &Page) -> Result<String> {
-    let mut statuses = Vec::with_capacity(page.sources.len());
-    for source in &page.sources {
+    let mut sources = page.sources.clone();
+    // IRRd lists sources by name.
+    sources.sort_unstable();
+    let mut statuses = Vec::with_capacity(sources.len());
+    for source in &sources {
         let authoritative = page.settings.authoritative.contains(source);
         statuses.push(DatabaseStatus::read(
             &page.store,
@@ -186,15 +212,8 @@ fn report(page: &Page) -> Result<String> {
     if let Some(whois) = page.settings.whois {
         writeln!(out, "Listening on {} port {}", whois.ip(), whois.port())?;
     }
-    out.push('\n');
+    out.push_str("\n\n");
 
-    let width = page
-        .sources
-        .iter()
-        .map(String::len)
-        .max()
-        .unwrap_or(0)
-        .max(6);
     let heading = [
         "source",
         "total obj",
@@ -203,7 +222,7 @@ fn report(page: &Page) -> Result<String> {
         "serial",
         "last export",
     ];
-    row(&mut out, width, heading.map(String::from));
+    let mut rows = vec![heading.map(String::from)];
     let count = |classes: Option<&BTreeMap<String, u64>>| {
         let class = |name| classes.and_then(|c| c.get(name)).copied().unwrap_or(0);
         [
@@ -217,34 +236,28 @@ fn report(page: &Page) -> Result<String> {
         let numbers = count(counts.get(&status.source));
         total = std::array::from_fn(|i| total[i] + numbers[i]);
         let [objects, routes, aut_nums] = numbers.map(|n| n.to_string());
-        row(
-            &mut out,
-            width,
-            [
-                status.source.clone(),
-                objects,
-                routes,
-                aut_nums,
-                known(newest(status)),
-                status
-                    .last_export
-                    .map_or_else(String::new, |serial| serial.to_string()),
-            ],
-        );
-    }
-    let [objects, routes, aut_nums] = total.map(|n| n.to_string());
-    row(
-        &mut out,
-        width,
-        [
-            "TOTAL".into(),
+        rows.push([
+            status.source.clone(),
             objects,
             routes,
             aut_nums,
-            String::new(),
-            String::new(),
-        ],
-    );
+            known(newest(status)),
+            status
+                .last_export
+                .map_or_else(String::new, |serial| serial.to_string()),
+        ]);
+    }
+    let [objects, routes, aut_nums] = total.map(|n| n.to_string());
+    rows.push([
+        "TOTAL".into(),
+        objects,
+        routes,
+        aut_nums,
+        String::new(),
+        String::new(),
+    ]);
+    out.push_str(&table(&rows));
+    out.push('\n');
 
     for status in &statuses {
         detail(&mut out, page, status, mirrors.get(&status.source))?;
@@ -285,8 +298,14 @@ fn detail(
          Newest serial number mirrored: {}\n    \
          NRTMv4 client: current session: {}\n    \
          NRTMv4 client: current version: {}\n    \
+         NRTMv4 server: current session: None\n    \
+         NRTMv4 server: current version: None\n    \
+         NRTMv4 server: last Update Notification File update: None\n    \
+         NRTMv4 server: last snapshot version: None\n    \
+         NRTMv4 server: number of deltas: 0\n    \
          Synchronised NRTM serials: {}\n    \
          Last change to RPSL data: None\n    \
+         Last internal status update: None\n    \
          Local journal kept: {}\n    \
          Last import error occurred at: {}\n    \
          RPKI validation enabled: {}\n    \
@@ -308,7 +327,7 @@ fn detail(
         known(status.preference),
     )?;
     let Some(remote) = page.settings.remotes.get(source) else {
-        out.push_str("    No NRTM configured.\n");
+        out.push_str("    No NRTM configured.\n\n");
         return Ok(());
     };
     writeln!(out, "    {remote}")?;
@@ -326,5 +345,46 @@ fn detail(
         )?;
         writeln!(out, "    Last error: {}", known(mirror.last_error))?;
     }
+    out.push('\n');
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_lists_sources_by_name_in_the_irrd_layout() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("status.redb"))?);
+        let route = crate::rpsl::parse("route: 192.0.2.0/24\norigin: AS64496\nsource: SECOND\n")
+            .map_err(anyhow::Error::msg)?;
+        store.replace_source("SECOND", [Ok(route)])?;
+        let page = Page {
+            store,
+            sources: vec!["SECOND".into(), "FIRST".into()],
+            settings: Settings::default(),
+            public_queries: false,
+            deadline: Duration::from_secs(5),
+            slot: Arc::new(Semaphore::new(1)),
+        };
+        let page = report(&page)?;
+        let rule = "-".repeat(71);
+        let start = format!(
+            "RIRRd version {}\n\n\n{rule}\n \
+             source    total obj    rt obj    aut-num obj    serial    last export \n{rule}\n \
+             FIRST             0         0              0      None                \n \
+             SECOND            1         1              0      None                \n \
+             TOTAL             1         1              0                          \n\n\n\
+             Status for FIRST\n-------------------\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(page.starts_with(&start), "{page}");
+        assert!(
+            page.contains("    No NRTM configured.\n\n\nStatus for SECOND\n"),
+            "{page}"
+        );
+        assert!(page.ends_with("    No NRTM configured.\n\n"), "{page}");
+        Ok(())
+    }
 }

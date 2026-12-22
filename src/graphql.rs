@@ -1060,12 +1060,22 @@ fn list_filter(
     Ok(Some(values))
 }
 
+/// IRRd settings which shape GraphQL answers as well as WHOIS ones. The
+/// default changes nothing.
+#[derive(Clone, Default)]
+pub(crate) struct QueryDefaults {
+    /// `sources_default` as physical sources, for a query without `sources`.
+    pub(crate) sources: Option<Arc<[String]>>,
+    pub(crate) ipv4_only_route_set_members: bool,
+}
+
 fn source_filter(
     ctx: &ResolverContext<'_>,
     configured: &[String],
 ) -> async_graphql::Result<Vec<String>> {
     if ctx.args.get("sources").is_none_or(|value| value.is_null()) {
-        return Ok(configured.to_vec());
+        let default = ctx.data_unchecked::<QueryDefaults>().sources.as_deref();
+        return Ok(default.unwrap_or(configured).to_vec());
     }
     let names = source_names(ctx, configured)?;
     if let [source] = names.as_slice()
@@ -1815,6 +1825,9 @@ async fn recursive_set_members(
         })?;
     let depth = (depth != 0).then_some(depth);
     let excluded = list_filter(&ctx, "excludeSets")?.unwrap_or_default();
+    let ipv4_only = ctx
+        .data_unchecked::<QueryDefaults>()
+        .ipv4_only_route_set_members;
     let budget = result_budget(&ctx);
     let rows = lookup
         .run(
@@ -1841,7 +1854,10 @@ async fn recursive_set_members(
                         if members.is_none() && root_source.is_none() {
                             continue;
                         }
-                        let members = members.unwrap_or_default();
+                        let mut members = members.unwrap_or_default();
+                        if ipv4_only {
+                            members.retain(|member| !crate::whois::ipv6_member(member));
+                        }
                         let bytes = members.iter().map(|member| member.len() + 1).sum::<usize>();
                         if rows.len() == MAX_SET_ROOTS
                             || members.len() > members_remaining
@@ -2304,6 +2320,7 @@ fn schema_builder(
         .extension(PrefixLists)
         .data(ParsedQueries::default())
         .data(SourceAliases::new())
+        .data(QueryDefaults::default())
         .data(Lookup {
             store,
             sources: sources.into(),
@@ -2553,8 +2570,10 @@ pub async fn serve(
         Some(listener.local_addr()?),
         public_queries,
     )?;
+    let visible_aliases = query_sources::visible(&sources, &source_aliases);
     let schema = schema_builder(store.clone(), sources.clone(), authoritative_sources)
-        .data(query_sources::visible(&sources, &source_aliases))
+        .data(whois.query_defaults(&sources, &visible_aliases))
+        .data(visible_aliases)
         .finish()
         .context("building GraphQL schema")?;
     let mut graphql = Router::new()
@@ -4778,6 +4797,131 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), server).await???;
         Ok(())
     }
+    #[tokio::test]
+    async fn whois_source_and_member_settings_shape_graphql_as_in_irrd() -> Result<()> {
+        const QUERY: &str = r#"{
+            omitted: rpslObjects(rpslPk:"AS64496") { source }
+            explicit: rpslObjects(rpslPk:"AS64496", sources:["FIRST","OTHER"]) { source }
+            prefixes: asnPrefixes(asns:[64496]) { prefixes }
+            expanded: asSetPrefixes(setNames:["AS-TEST"]) { prefixes }
+            members: recursiveSetMembers(setNames:["RS-TEST"]) { rootSource members }
+            chosen: recursiveSetMembers(setNames:["RS-TEST"], sources:["FIRST"]) { rootSource }
+            databaseStatus { source }
+        }"#;
+        // Explicit sources and `databaseStatus` ignore `sources_default`.
+        async fn answer(settings: &str) -> Result<JsonValue> {
+            let directory = tempfile::tempdir()?;
+            let file = directory.path().join("graphql.toml");
+            std::fs::write(
+                &file,
+                format!(
+                    "database=\"graphql.redb\"\nlisten=\"127.0.0.1:0\"\nmax_connections=8\n\
+                     io_timeout_seconds=2\nmax_snapshot_bytes=4096\n\
+                     sources=[\"FIRST\",\"SECOND\",\"OTHER\"]\n{settings}"
+                ),
+            )?;
+            let config = crate::config::Config::load(&file)?;
+            let store = Arc::new(Store::open(&config.database)?);
+            for (source, route) in [
+                ("FIRST", "192.0.2"),
+                ("SECOND", "198.51.100"),
+                ("OTHER", "203.0.113"),
+            ] {
+                let objects = [
+                    "aut-num: AS64496".to_owned(),
+                    "as-set: AS-TEST\nmembers: AS64496".to_owned(),
+                    format!("route: {route}.0/24\norigin: AS64496"),
+                    "route-set: RS-TEST\nmembers: 192.0.2.0/24\n\
+                     mp-members: 2001:db8::/32, 2001:db8:1::/48^+"
+                        .to_owned(),
+                ];
+                store.replace_source(
+                    source,
+                    objects.iter().map(|text| {
+                        crate::rpsl::parse(&format!("{text}\nsource: {source}\n"))
+                            .map_err(anyhow::Error::msg)
+                    }),
+                )?;
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (stop, stopped) = oneshot::channel();
+            let server = tokio::spawn(serve(
+                listener,
+                store,
+                HttpServiceConfig {
+                    sources: config.sources.clone(),
+                    source_aliases: config.source_aliases.clone(),
+                    whois: crate::whois::Settings::new(&config),
+                    ..test_http_config(address, None)
+                },
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let body = json!({ "query": QUERY }).to_string();
+            let mut connection = TcpStream::connect(address).await?;
+            connection
+                .write_all(
+                    format!(
+                        "POST /graphql/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            let mut reply = String::new();
+            connection.read_to_string(&mut reply).await?;
+            let _ = stop.send(());
+            tokio::time::timeout(Duration::from_secs(3), server).await???;
+            let (_, body) = reply.split_once("\r\n\r\n").context("no body")?;
+            Ok(serde_json::from_str(body)?)
+        }
+        let sources = |names: &[&str]| -> JsonValue {
+            names.iter().map(|name| json!({ "source": name })).collect()
+        };
+        let all = ["192.0.2.0/24", "2001:db8:1::/48^+", "2001:db8::/32"];
+        let rooted = |names: &[&str], members: &[&str]| -> JsonValue {
+            names
+                .iter()
+                .map(|name| json!({ "rootSource": name, "members": members }))
+                .collect()
+        };
+
+        let unset = answer("").await?;
+        let data = &unset["data"];
+        assert_eq!(
+            data["omitted"],
+            sources(&["FIRST", "SECOND", "OTHER"]),
+            "{unset}"
+        );
+        assert_eq!(data["members"], rooted(&["FIRST", "SECOND", "OTHER"], &all));
+
+        let set = answer(
+            "sources_default=[\"PAIR\"]\n[source_aliases]\nPAIR=[\"SECOND\",\"FIRST\"]\n\
+             [compatibility]\nipv4_only_route_set_members=true\n",
+        )
+        .await?;
+        let data = &set["data"];
+        assert_eq!(data["omitted"], sources(&["SECOND", "FIRST"]), "{set}");
+        assert_eq!(data["explicit"], sources(&["FIRST", "OTHER"]));
+        for field in ["prefixes", "expanded"] {
+            let found = data[field][0]["prefixes"].as_array().context("prefixes")?;
+            let mut found: Vec<_> = found.iter().filter_map(JsonValue::as_str).collect();
+            found.sort_unstable();
+            assert_eq!(found, ["192.0.2.0/24", "198.51.100.0/24"], "{field}");
+        }
+        // As in IRRd, a prefix with a range operator stays.
+        assert_eq!(data["members"], rooted(&["SECOND", "FIRST"], &all[..2]));
+        assert_eq!(data["chosen"], json!([{ "rootSource": "FIRST" }]));
+        assert_eq!(
+            data["databaseStatus"],
+            sources(&["FIRST", "SECOND", "OTHER", "PAIR"])
+        );
+        Ok(())
+    }
+
     #[test]
     fn converted_owner_identifiers_are_absent_from_structured_remarks() {
         let object = crate::rpsl::parse_snapshot("route: 192.0.2.0/24\norigin: AS64496\nremarks: registro.br ownerid: 000.000.000-00\n+ private continuation\nremarks: Public provenance\nsource: TEST\n").unwrap();

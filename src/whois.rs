@@ -29,6 +29,7 @@ use tokio::{
 
 use crate::{
     config::{Compatibility, Config, WhoisConfig},
+    graphql::QueryDefaults,
     query_sources::{self, SourceAliases},
     storage::{
         PrefixMatch, Store,
@@ -142,6 +143,21 @@ impl Settings {
             query_sources::available(sources, aliases).into()
         } else {
             preferred.into()
+        }
+    }
+
+    /// What GraphQL shares with WHOIS. `aliases` are those `sources` can show.
+    pub(crate) fn query_defaults(
+        &self,
+        sources: &[String],
+        aliases: &SourceAliases,
+    ) -> QueryDefaults {
+        let selected = (!self.sources_default.is_empty())
+            .then(|| self.default_selection(sources, aliases))
+            .and_then(|names| query_sources::expand(&names, sources, aliases));
+        QueryDefaults {
+            sources: selected.map(Into::into),
+            ipv4_only_route_set_members: self.compatibility.ipv4_only_route_set_members,
         }
     }
 }
@@ -1348,6 +1364,7 @@ fn execute_inner(
     // Ask for one more than the budget, so an oversized reply fails whole.
     let max_objects = client.access.settings.limits.max_objects;
     let limit = max_objects + 1;
+    // Route searches, inverse lookups and free text.
     let reply = |key_fields: bool| {
         let max_bytes = client.access.settings.limits.max_object_bytes;
         Reply::new(Some(store), max_objects, key_fields.then_some(max_bytes))
@@ -1357,7 +1374,7 @@ fn execute_inner(
         objects
             .into_iter()
             .try_for_each(|object| reply.push(object))?;
-        Ok(reply.finish(false))
+        reply.finish(false)
     };
     match query {
         Query::Version => Ok(frame_irrd(&format!(
@@ -1384,7 +1401,7 @@ fn execute_inner(
             irrd,
         } => {
             if !flags.classes.is_empty() && !flags.classes.iter().any(|c| c == class) {
-                return Ok(reply(false).finish(irrd));
+                return reply(false).finish(irrd);
             }
             if origins_only {
                 debug_assert!(irrd && mode == PrefixMatch::Exact);
@@ -1398,7 +1415,7 @@ fn execute_inner(
             let mut reply = reply(flags.key_fields);
             let mut push = |route| reply.push(route);
             store.visit_routes_matching_prefix(class, &prefix, mode, sources, limit, &mut push)?;
-            Ok(reply.finish(irrd))
+            reply.finish(irrd)
         }
         Query::Inverse {
             field,
@@ -1409,7 +1426,7 @@ fn execute_inner(
             let mut reply = reply(flags.key_fields);
             let mut push = |object| reply.push(object);
             store.visit_inverse(field, &value, sources, &flags.classes, limit, &mut push)?;
-            Ok(reply.finish(irrd))
+            reply.finish(irrd)
         }
         Query::Set { name, recursive } => {
             let mut members = crate::sets::members(store, sources, &name, recursive, excluded)?;
@@ -1497,7 +1514,7 @@ fn execute_inner(
 
 /// An IPv6 address or prefix without a range operator, which is what IRRd's
 /// `ipv4_only_route_set_members` removes.
-fn ipv6_member(member: &str) -> bool {
+pub(crate) fn ipv6_member(member: &str) -> bool {
     let (address, length) = member
         .split_once('/')
         .map_or((member, None), |(address, length)| (address, Some(length)));
@@ -1747,11 +1764,56 @@ fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
     Ok(response)
 }
 
+/// Where a rendered object belongs in a reply. IRRd 4.5 lists what a search
+/// finds by address, then AS number, then primary key, whatever the source
+/// order. Absent values sort last. Equal keys keep the selected source order,
+/// which IRRd leaves unspecified.
+struct Place {
+    /// IPv4, IPv6 and then no address.
+    address: (u8, u128),
+    asn: u64,
+    /// In `Reply::keys`.
+    key: std::ops::Range<usize>,
+    /// In `Reply::text`, and so in the order of arrival.
+    text: std::ops::Range<usize>,
+}
+
+impl Place {
+    fn sort_key(class: &str, key: &str) -> ((u8, u128), u64) {
+        let number = |text: &str| Some(text.strip_prefix("AS")?.parse::<u32>().ok()?.into());
+        let first = key.split(['/', ' ', '-']).next().unwrap_or(key);
+        let (address, asn) = match class {
+            "route" | "route6" => (
+                first.parse().ok(),
+                key.rfind("AS").and_then(|at| number(&key[at..])),
+            ),
+            "inetnum" | "inet6num" => (first.parse().ok(), None),
+            "aut-num" | "as-block" => (None, number(first)),
+            _ => (None, None),
+        };
+        let address = match address {
+            Some(IpAddr::V4(address)) => (0, u32::from(address).into()),
+            Some(IpAddr::V6(address)) => (1, address.into()),
+            None => (2, 0),
+        };
+        (address, asn.unwrap_or(u64::MAX))
+    }
+
+    fn order(&self, other: &Self, keys: &str) -> std::cmp::Ordering {
+        (self.address, self.asn)
+            .cmp(&(other.address, other.asn))
+            .then_with(|| keys[self.key.clone()].cmp(&keys[other.key.clone()]))
+            .then(self.text.start.cmp(&other.text.start))
+    }
+}
+
 /// An object reply, rendered while the lookup runs, so that it never holds
-/// all objects besides their text.
+/// all objects besides their text. The text is put in order at the end.
 struct Reply<'a> {
     store: Option<&'a Store>,
     text: String,
+    places: Vec<Place>,
+    keys: String,
     charged: usize,
     objects: usize,
     max_objects: usize,
@@ -1766,6 +1828,8 @@ impl<'a> Reply<'a> {
         Self {
             store,
             text: String::new(),
+            places: Vec::new(),
+            keys: String::new(),
             charged: 0,
             objects: 0,
             max_objects,
@@ -1790,7 +1854,10 @@ impl<'a> Reply<'a> {
                 );
                 crate::storage::charge_reply(0, fields.len() + 64)?;
                 append(&mut self.text, separator, &fields);
+                let len = fields.len();
                 seen.insert(fields);
+                // Repeated fields belong to one key, so any of them will do.
+                self.place(&object, len)?;
             }
         } else {
             let separator = if self.objects == 1 { "" } else { "\n\n" };
@@ -1799,6 +1866,8 @@ impl<'a> Reply<'a> {
                 |store| query_public_text(&object, store),
             ));
             append(&mut self.text, separator, &text);
+            let len = text.len();
+            self.place(&object, len)?;
         }
         crate::storage::refund_query_object(&object);
         crate::storage::charge_reply(0, self.text.len() - self.charged)?;
@@ -1806,15 +1875,63 @@ impl<'a> Reply<'a> {
         Ok(())
     }
 
-    fn finish(self, irrd: bool) -> String {
-        let mut response = self.text;
+    /// Remember where the `len` bytes just appended belong.
+    fn place(&mut self, object: &crate::rpsl::Object, len: usize) -> Result<()> {
+        let bytes = size_of::<Place>() + object.key.len();
+        crate::storage::charge_reply(0, bytes)?;
+        let (address, asn) = Place::sort_key(&object.class, &object.key);
+        let start = self.keys.len();
+        self.keys.push_str(&object.key);
+        self.places.push(Place {
+            address,
+            asn,
+            key: start..self.keys.len(),
+            text: self.text.len() - len..self.text.len(),
+        });
+        Ok(())
+    }
+
+    fn sorted(&mut self) -> Result<String> {
+        let keys = &self.keys;
+        if self
+            .places
+            .is_sorted_by(|a, b| a.order(b, keys) != std::cmp::Ordering::Greater)
+        {
+            return Ok(std::mem::take(&mut self.text));
+        }
+        // Until the other copy is dropped, the reply takes twice its size.
+        crate::storage::charge_reply(0, self.text.len())?;
+        self.places.sort_unstable_by(|a, b| a.order(b, keys));
+        let separator = if self.key_fields.is_some() {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let mut text = String::new();
+        if self.text.len() + 32 > LARGE_REPLY_BYTES {
+            text.reserve_exact((self.text.len() + 32).max(LARGE_BUFFER_BYTES));
+        } else {
+            text.reserve_exact(self.text.len() + 32);
+        }
+        for (index, place) in self.places.iter().enumerate() {
+            crate::storage::check_query_deadline()?;
+            let separator = if index == 0 { "" } else { separator };
+            text.push_str(separator);
+            text.push_str(&self.text[place.text.clone()]);
+        }
+        Ok(text)
+    }
+
+    fn finish(mut self, irrd: bool) -> Result<String> {
+        crate::storage::check_query_deadline()?;
+        let mut response = self.sorted()?;
         if self.key_fields.is_some() {
             if response.is_empty() {
-                return NO_ENTRIES.to_owned();
+                return Ok(NO_ENTRIES.to_owned());
             }
             response.push_str("\n\n");
         } else if self.objects == 0 {
-            return if irrd { "D\n" } else { NO_ENTRIES }.to_owned();
+            return Ok(if irrd { "D\n" } else { NO_ENTRIES }.to_owned());
         } else if irrd {
             // Redaction and annotations settle the length only after framing.
             response.insert_str(0, &format!("A{}\n", response.len() + 1));
@@ -1822,7 +1939,7 @@ impl<'a> Reply<'a> {
         } else {
             response.push_str("\n\n\n");
         }
-        response
+        Ok(response)
     }
 }
 
@@ -2005,7 +2122,7 @@ fn frame_objects(
         crate::storage::charge_reply(1, object.text.len() + 200)?;
         reply.push(object)?;
     }
-    Ok(reply.finish(irrd))
+    reply.finish(irrd)
 }
 
 #[cfg(test)]
@@ -2015,7 +2132,7 @@ fn frame_key_fields(objects: &[crate::rpsl::Object], max_bytes: usize) -> Result
         crate::storage::charge_reply(1, object.text.len() + 200)?;
         reply.push(object.clone())?;
     }
-    Ok(reply.finish(false))
+    reply.finish(false)
 }
 
 #[cfg(test)]
@@ -2839,7 +2956,8 @@ mod tests {
         assert_eq!(host.matches("route:").count(), 3);
         let (_, group) = query("-s GROUP,TEST -T ROUTE,route6,route 192.0.2.0/24")?;
         assert_eq!(group.matches("route:").count(), 3);
-        assert!(group.find("OTHER").unwrap() < group.find("TEST").unwrap());
+        // Address, then AS number, before the source order.
+        assert!(group.find("0.0.0.0/0").unwrap() < group.find("OTHER").unwrap());
         assert!(!group.contains("inetnum:"));
 
         let (_, v6) = query("2001:0DB8:0::1")?;
@@ -3089,6 +3207,56 @@ mod tests {
         assert_eq!(store.replies.used(), 0);
         assert_eq!(get().await.status(), StatusCode::OK);
         Ok(())
+    }
+
+    #[test]
+    fn sorting_reserves_a_second_copy_and_minds_the_deadline() {
+        let route = |index: usize| {
+            crate::rpsl::parse(&format!(
+                "route: 10.0.{index}.0/24\norigin: AS1\nremarks: {}\nsource: TEST\n",
+                "x".repeat(6000)
+            ))
+            .unwrap()
+        };
+        let objects: Vec<_> = (0..250).map(route).collect();
+        let reversed: Vec<_> = objects.iter().rev().cloned().collect();
+        // Room for one copy of these 1.5 MB with their keys, but not for two.
+        let pool = Arc::new(crate::storage::Replies::new(2 * 1024 * 1024, None));
+        let control = || {
+            crate::storage::QueryControl::with_objects(
+                Duration::from_secs(60),
+                WhoisConfig::default().max_object_bytes,
+                &pool,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+        };
+        let sorted = frame_objects(objects.clone(), false, None).unwrap();
+        let frame = |objects: Vec<_>| control().run(|| frame_objects(objects, false, None));
+        assert!(frame(objects).unwrap() == sorted);
+        assert!(
+            frame(reversed.clone())
+                .map(|reply| reply.len())
+                .unwrap_err()
+                .is::<crate::storage::QueryMaterializationLimit>()
+        );
+        assert!(frame_objects(reversed.clone(), false, None).unwrap() == sorted);
+        let mut reply = Reply::new(None, usize::MAX, None);
+        reversed
+            .into_iter()
+            .try_for_each(|object| reply.push(object))
+            .unwrap();
+        // The deadline passes between the last object and the sorting.
+        let late = control();
+        let cancel = late.cancel_on_drop();
+        let result = late.run(|| {
+            drop(cancel);
+            reply.finish(false).map(|reply| reply.len())
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .is::<crate::storage::QueryDeadlineExceeded>()
+        );
     }
 
     #[test]
@@ -4622,6 +4790,65 @@ TEST = ["127.0.0.0/8"]
     }
 
     #[tokio::test]
+    async fn searches_list_by_address_then_as_number_then_key_across_sources() -> Result<()> {
+        let objects: &[(&str, &[&str])] = &[
+            (
+                "FIRST",
+                &[
+                    "as-set: AS-DEMO\nmnt-by: DEMO-MNT",
+                    "aut-num: AS64500\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                    "route6: 2001:db8::/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                ],
+            ),
+            (
+                "SECOND",
+                &[
+                    "aut-num: AS9999\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.2/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS9999\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                ],
+            ),
+        ];
+        let reply = converse(
+            "sources=[\"FIRST\",\"SECOND\"]\n",
+            objects,
+            "!!\n-i mnt-by DEMO-MNT\n!q\n",
+        )
+        .await?;
+        let found: Vec<_> = reply
+            .trim()
+            .split("\n\n")
+            .map(|object| {
+                let value = |line: &str| line.split_once(": ").map(|pair| pair.1.to_owned());
+                let lines: Vec<_> = object.lines().filter_map(value).collect();
+                (lines[0].clone(), lines.last().cloned().unwrap_or_default())
+            })
+            .collect();
+        let found: Vec<_> = found
+            .iter()
+            .map(|(key, source)| (key.as_str(), source.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("10.0.0.2/32", "SECOND"),
+                ("10.0.0.10/32", "SECOND"),
+                // The same key in both sources keeps the source order.
+                ("10.0.0.10/32", "FIRST"),
+                ("10.0.0.10/32", "SECOND"),
+                ("2001:db8::/32", "FIRST"),
+                ("AS9999", "SECOND"),
+                ("AS64500", "FIRST"),
+                ("AS-DEMO", "FIRST"),
+            ],
+            "{reply}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn exclusions_and_ripe_route_flags_over_tcp() -> Result<()> {
         let outer = "route: 192.0.0.0/16\norigin: AS64496";
         let exact = "route: 192.0.2.0/24\norigin: AS64496";
@@ -4646,9 +4873,9 @@ TEST = ["127.0.0.0/8"]
             found(&[&format!("{exact}\nsource: TEST")]),
             // Free text for a prefix returns every covering route.
             found(&[
-                &format!("{inner}\nsource: TEST"),
-                &format!("{exact}\nsource: TEST"),
                 &format!("{outer}\nsource: TEST"),
+                &format!("{exact}\nsource: TEST"),
+                &format!("{inner}\nsource: TEST"),
             ]),
             "%% ERROR: Invalid or unsupported query\n\n\n".to_owned(),
         ];
@@ -4712,13 +4939,13 @@ TEST = ["127.0.0.0/8"]
         let second = |text: &str| format!("{text}\nsource: SECOND");
         let maintainer = first("mntner: EXAMPLE");
         let expected = [
-            found(&[&first(autnum), &first(block)]),
+            found(&[&first(block), &first(autnum)]),
             found(&[&first(block)]),
             found(&[&first(autnum)]),
             NO_ENTRIES.to_owned(),
             NO_ENTRIES.to_owned(),
-            // The exact key first, then names in index order.
-            found(&[&maintainer, &first(person), &first(role), &second(person)]),
+            // By primary key, then in source order.
+            found(&[&first(person), &second(person), &maintainer, &first(role)]),
             found(&[&first(person), &second(person)]),
             found(&[&first(role)]),
             found(&[&maintainer]),
