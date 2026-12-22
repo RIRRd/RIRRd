@@ -92,7 +92,10 @@ than returning an incomplete intersection. See [API commands](operations/API_COM
 
 Public object lookups check a raw-text/identity budget before allocating owned
 records: 2 MiB for GraphQL and `whois.max_object_bytes` for WHOIS. This is per storage lookup, not a whole-process or GraphQL-request
-memory ceiling. Snapshot import can still retain 8 MiB records, and operator
+memory ceiling. WHOIS replies above 256 KiB additionally share
+`whois.reply_memory_bytes` (default 256 MiB) from collection until delivery, and
+at most four lookups of more than 4,096 objects collect at once; others are told
+to retry. Snapshot import can still retain 8 MiB records, and operator
 exports preserve them. Authoritative submissions retain their 64 KiB record limit.
 Set and object limits return explicit client errors without partial routing lists.
 

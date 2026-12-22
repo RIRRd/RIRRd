@@ -46,6 +46,7 @@ pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 pub(crate) const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
 const QUERY_TIMED_OUT: &str = "Query timed out";
+const CAPACITY_BUSY: &str = "Large query capacity busy; retry later";
 /// A RIPE comment ahead of exact key results whose name search was refused.
 const NAMES_OMITTED: &str =
     "%  Name search results are omitted: the search exceeds this server's limits.\n\n";
@@ -54,6 +55,12 @@ const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Characters of a client name (`!n`, `-V`) written to the debug log.
 const MAX_LOGGED_AGENT: usize = 128;
+/// A reply which grows past the first size moves to a buffer of at least the
+/// second. The C library takes blocks above 32 MiB straight from the system and
+/// returns them there at once, while it keeps smaller ones for later. Only the
+/// pages in use count as memory.
+const LARGE_REPLY_BYTES: usize = 1024 * 1024;
+const LARGE_BUFFER_BYTES: usize = 33 * 1024 * 1024;
 /// Longest pause of a client reading a reply once the session lifetime has passed.
 const SESSION_WRITE_GRACE: Duration = Duration::from_secs(5);
 /// Kernel send buffer of a session. A full buffer accepts more only after a
@@ -404,7 +411,9 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
     };
     let control = crate::storage::QueryControl::with_objects(
         state.deadline,
-        client.access.settings.limits.object_limits(),
+        client.access.settings.limits.max_object_bytes,
+        &state.store.replies,
+        client.peer,
     );
     let _cancel = control.cancel_on_drop();
     let response_control = control.clone();
@@ -883,11 +892,18 @@ async fn handle(
                 }
             }
         };
+        let scarce = response_control
+            .as_ref()
+            .is_some_and(crate::storage::QueryControl::holds_capacity);
         if !write_response(
             &mut write,
             response.as_bytes(),
             deadline,
-            min_rate,
+            if scarce {
+                min_rate.max(crate::runtime::scarce_reply_rate(response.len()))
+            } else {
+                min_rate
+            },
             session_end,
             &mut stopped,
         )
@@ -903,7 +919,8 @@ async fn handle(
 }
 
 /// Bound each pause by the stall timeout and the whole reply by a minimum rate.
-/// The rate matters because a slow reply can hold the large-query lease.
+/// The rate matters because a slow reply can hold shared reply memory; such a
+/// reply comes with the higher of the configured and the scarce rate.
 /// A pause is the time in which the socket accepts nothing. The kernel takes
 /// more only once part of its send buffer has drained, so the allowance adds
 /// the time a reader at the minimum rate needs to drain that buffer; without
@@ -1175,12 +1192,20 @@ async fn lookup(
     let irrd = query.uses_irrd_framing();
     let control = crate::storage::QueryControl::with_objects(
         deadline,
-        client.access.settings.limits.object_limits(),
+        client.access.settings.limits.max_object_bytes,
+        &store.replies,
+        client.peer,
     );
     let _cancel = control.cancel_on_drop();
-    let in_time = |response| match control.run(crate::storage::check_query_deadline) {
-        Ok(()) => response,
-        Err(_) => error_frame(irrd, QUERY_TIMED_OUT),
+    let in_time = |response: String| {
+        let kept = control.run(|| crate::storage::settle_reply(response.len()));
+        match kept {
+            Ok(()) => response,
+            Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => {
+                error_frame(irrd, QUERY_TIMED_OUT)
+            }
+            Err(_) => error_frame(irrd, CAPACITY_BUSY),
+        }
     };
     if let Query::Object { class, key } = &query
         && let Some(object) = store.try_cached_first(class, key, &sources)
@@ -1283,12 +1308,21 @@ fn execute_resolved(
     client: &Client,
 ) -> Result<String> {
     let irrd = query.uses_irrd_framing();
-    match execute_inner(query, store, sources, excluded, client) {
+    // Mirrors are admitted by an access list, and their batches are small.
+    let mirror = matches!(&query, Query::Nrtm3 { .. });
+    let result = execute_inner(query, store, sources, excluded, client).and_then(|response| {
+        crate::storage::settle_reply(if mirror { 0 } else { response.len() })?;
+        Ok(response)
+    });
+    if result.is_err() {
+        crate::storage::settle_reply(0)?;
+    }
+    match result {
         Err(error) if error.is::<crate::rov_filter::Unavailable>() => {
             Ok(error_frame(irrd, "RPKI validation unavailable"))
         }
         Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => {
-            Ok(error_frame(irrd, "Large query capacity busy; retry later"))
+            Ok(error_frame(irrd, CAPACITY_BUSY))
         }
         Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => {
             Ok(error_frame(irrd, QUERY_TIMED_OUT))
@@ -1314,16 +1348,16 @@ fn execute_inner(
     // Ask for one more than the budget, so an oversized reply fails whole.
     let max_objects = client.access.settings.limits.max_objects;
     let limit = max_objects + 1;
-    let frame = |objects: Vec<crate::rpsl::Object>, irrd, key_fields| {
-        ensure!(
-            objects.len() <= max_objects,
-            crate::storage::QueryMaterializationLimit
-        );
-        if key_fields {
-            frame_key_fields(&objects, client.access.settings.limits.max_object_bytes)
-        } else {
-            frame_objects(objects, irrd, Some(store))
-        }
+    let reply = |key_fields: bool| {
+        let max_bytes = client.access.settings.limits.max_object_bytes;
+        Reply::new(Some(store), max_objects, key_fields.then_some(max_bytes))
+    };
+    let frame = |objects: Vec<crate::rpsl::Object>, key_fields| {
+        let mut reply = reply(key_fields);
+        objects
+            .into_iter()
+            .try_for_each(|object| reply.push(object))?;
+        Ok(reply.finish(false))
     };
     match query {
         Query::Version => Ok(frame_irrd(&format!(
@@ -1350,7 +1384,7 @@ fn execute_inner(
             irrd,
         } => {
             if !flags.classes.is_empty() && !flags.classes.iter().any(|c| c == class) {
-                return frame(Vec::new(), irrd, false);
+                return Ok(reply(false).finish(irrd));
             }
             if origins_only {
                 debug_assert!(irrd && mode == PrefixMatch::Exact);
@@ -1361,8 +1395,10 @@ fn execute_inner(
                     crate::sets::MAX_RESULTS + 1,
                 )?));
             }
-            let routes = store.routes_matching_prefix(class, &prefix, mode, sources, limit)?;
-            frame(routes, irrd, flags.key_fields)
+            let mut reply = reply(flags.key_fields);
+            let mut push = |route| reply.push(route);
+            store.visit_routes_matching_prefix(class, &prefix, mode, sources, limit, &mut push)?;
+            Ok(reply.finish(irrd))
         }
         Query::Inverse {
             field,
@@ -1370,16 +1406,10 @@ fn execute_inner(
             flags,
             irrd,
         } => {
-            let matches = if flags.classes.is_empty() {
-                store.inverse(field, &value, sources, limit)?
-            } else {
-                let filter = crate::storage::InverseFilter {
-                    field,
-                    values: vec![value],
-                };
-                store.filtered_objects(None, sources, &flags.classes, &[filter], limit)?
-            };
-            frame(matches, irrd, flags.key_fields)
+            let mut reply = reply(flags.key_fields);
+            let mut push = |object| reply.push(object);
+            store.visit_inverse(field, &value, sources, &flags.classes, limit, &mut push)?;
+            Ok(reply.finish(irrd))
         }
         Query::Set { name, recursive } => {
             let mut members = crate::sets::members(store, sources, &name, recursive, excluded)?;
@@ -1452,11 +1482,11 @@ fn execute_inner(
             {
                 let objects =
                     store.covering_resources(class, &prefix, sources, &flags.classes, limit)?;
-                return frame(objects, false, flags.key_fields);
+                return frame(objects, flags.key_fields);
             }
             let asdot = client.access.settings.compatibility.asdot_queries;
             let found = text_search(store, value, sources, &flags.classes, asdot, max_objects)?;
-            let mut reply = frame(found.objects, false, flags.key_fields)?;
+            let mut reply = frame(found.objects, flags.key_fields)?;
             if found.names_omitted {
                 reply.insert_str(0, NAMES_OMITTED);
             }
@@ -1717,32 +1747,94 @@ fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
     Ok(response)
 }
 
-/// `-K`: primary key attributes plus set members, without repeated results.
-/// Text annotations never apply, and members count towards the byte budget.
-fn frame_key_fields(objects: &[crate::rpsl::Object], max_bytes: usize) -> Result<String> {
-    let mut seen = HashSet::new();
-    let mut response = String::new();
-    for object in objects {
+/// An object reply, rendered while the lookup runs, so that it never holds
+/// all objects besides their text.
+struct Reply<'a> {
+    store: Option<&'a Store>,
+    text: String,
+    charged: usize,
+    objects: usize,
+    max_objects: usize,
+    /// `-K`: primary key attributes plus set members, without repeated
+    /// results. Text annotations never apply, and members count towards the
+    /// byte budget.
+    key_fields: Option<(HashSet<String>, usize)>,
+}
+
+impl<'a> Reply<'a> {
+    fn new(store: Option<&'a Store>, max_objects: usize, key_field_bytes: Option<usize>) -> Self {
+        Self {
+            store,
+            text: String::new(),
+            charged: 0,
+            objects: 0,
+            max_objects,
+            key_fields: key_field_bytes.map(|bytes| (HashSet::new(), bytes)),
+        }
+    }
+
+    fn push(&mut self, object: crate::rpsl::Object) -> Result<()> {
         crate::storage::check_query_deadline()?;
-        let fields = key_fields(object, max_bytes - response.len())?;
-        if seen.contains(&fields) {
-            continue;
-        }
-        if !response.is_empty() {
-            response.push('\n');
-        }
-        response.push_str(&fields);
         ensure!(
-            response.len() <= max_bytes,
+            self.objects < self.max_objects,
             crate::storage::QueryMaterializationLimit
         );
-        seen.insert(fields);
+        self.objects += 1;
+        if let Some((seen, max_bytes)) = &mut self.key_fields {
+            let fields = key_fields(&object, *max_bytes - self.text.len())?;
+            if !seen.contains(&fields) {
+                let separator = if self.text.is_empty() { "" } else { "\n" };
+                ensure!(
+                    self.text.len() + separator.len() + fields.len() <= *max_bytes,
+                    crate::storage::QueryMaterializationLimit
+                );
+                crate::storage::charge_reply(0, fields.len() + 64)?;
+                append(&mut self.text, separator, &fields);
+                seen.insert(fields);
+            }
+        } else {
+            let separator = if self.objects == 1 { "" } else { "\n\n" };
+            let text = normalized_text(self.store.map_or_else(
+                || object.public_text(),
+                |store| query_public_text(&object, store),
+            ));
+            append(&mut self.text, separator, &text);
+        }
+        crate::storage::refund_query_object(&object);
+        crate::storage::charge_reply(0, self.text.len() - self.charged)?;
+        self.charged = self.text.len();
+        Ok(())
     }
-    if response.is_empty() {
-        return Ok(NO_ENTRIES.to_owned());
+
+    fn finish(self, irrd: bool) -> String {
+        let mut response = self.text;
+        if self.key_fields.is_some() {
+            if response.is_empty() {
+                return NO_ENTRIES.to_owned();
+            }
+            response.push_str("\n\n");
+        } else if self.objects == 0 {
+            return if irrd { "D\n" } else { NO_ENTRIES }.to_owned();
+        } else if irrd {
+            // Redaction and annotations settle the length only after framing.
+            response.insert_str(0, &format!("A{}\n", response.len() + 1));
+            response.push_str("\nC\n");
+        } else {
+            response.push_str("\n\n\n");
+        }
+        response
     }
-    response.push_str("\n\n");
-    Ok(response)
+}
+
+fn append(response: &mut String, separator: &str, text: &str) {
+    // The frame around the reply needs no further growth.
+    let needed = response.len() + separator.len() + text.len() + 32;
+    if needed > response.capacity() && needed > LARGE_REPLY_BYTES {
+        let size = needed.max(LARGE_BUFFER_BYTES).max(response.len() / 2 * 3);
+        response.reserve_exact(size - response.len());
+    }
+    response.push_str(separator);
+    response.push_str(text);
 }
 
 fn key_fields(object: &crate::rpsl::Object, max_bytes: usize) -> Result<String> {
@@ -1901,39 +1993,29 @@ fn normalized_text(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(normalized)
 }
 
-/// Release each object once it is framed, so a large reply does not keep a
-/// second complete copy alongside the response buffer.
+#[cfg(test)]
 fn frame_objects(
     objects: Vec<crate::rpsl::Object>,
     irrd: bool,
     store: Option<&Store>,
 ) -> Result<String> {
-    if objects.is_empty() {
-        return Ok(if irrd { "D\n" } else { NO_ENTRIES }.to_owned());
+    let mut reply = Reply::new(store, usize::MAX, None);
+    for object in objects {
+        // As the lookup which read it.
+        crate::storage::charge_reply(1, object.text.len() + 200)?;
+        reply.push(object)?;
     }
-    let bytes = objects
-        .iter()
-        .map(|object| object.text.len() + 2)
-        .sum::<usize>();
-    let mut response = String::with_capacity(bytes + 32);
-    for (index, object) in objects.into_iter().enumerate() {
-        crate::storage::check_query_deadline()?;
-        if index != 0 {
-            response.push_str("\n\n");
-        }
-        response.push_str(&normalized_text(store.map_or_else(
-            || object.public_text(),
-            |store| query_public_text(&object, store),
-        )));
+    Ok(reply.finish(irrd))
+}
+
+#[cfg(test)]
+fn frame_key_fields(objects: &[crate::rpsl::Object], max_bytes: usize) -> Result<String> {
+    let mut reply = Reply::new(None, usize::MAX, Some(max_bytes));
+    for object in objects {
+        crate::storage::charge_reply(1, object.text.len() + 200)?;
+        reply.push(object.clone())?;
     }
-    if irrd {
-        // Redaction and annotations settle the length only after framing.
-        response.insert_str(0, &format!("A{}\n", response.len() + 1));
-        response.push_str("\nC\n");
-    } else {
-        response.push_str("\n\n\n");
-    }
-    Ok(response)
+    Ok(reply.finish(false))
 }
 
 #[cfg(test)]
@@ -2860,7 +2942,9 @@ mod tests {
         let run = |query, client: &Client| {
             crate::storage::QueryControl::with_objects(
                 Duration::from_secs(60),
-                client.access.settings.limits.object_limits(),
+                client.access.settings.limits.max_object_bytes,
+                &store.replies,
+                client.peer,
             )
             .run(|| execute_http(query, &store, client))
         };
@@ -2888,6 +2972,156 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// 2,000 routes in a reply of about 2 MiB, and room for one such lookup.
+    fn crowded_store(directory: &std::path::Path) -> Result<Arc<Store>> {
+        let store = Store::open(&directory.join("registry.redb"))?
+            .with_replies(crate::storage::Replies::new(4 * 1024 * 1024, None));
+        store.replace_source(
+            "TEST",
+            (0..2000).map(|index| {
+                crate::rpsl::parse(&format!(
+                    "route: 10.{}.{}.0/24\norigin: AS64496\nremarks: {}\nsource: TEST\n",
+                    index / 256,
+                    index % 256,
+                    "x".repeat(1000)
+                ))
+                .map_err(anyhow::Error::msg)
+            }),
+        )?;
+        Ok(Arc::new(store))
+    }
+
+    #[tokio::test]
+    async fn an_unread_reply_holds_its_memory_and_small_queries_still_run() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = crowded_store(directory.path())?;
+        let file = directory.path().join("irrd.toml");
+        std::fs::write(
+            &file,
+            "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=8\nio_timeout_seconds=20\nmax_snapshot_bytes=4096\n",
+        )?;
+        let config = Config::load(&file)?;
+        let listener = listen(config.listen)?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let served = store.clone();
+        let server = tokio::spawn(async move { serve(listener, &config, served, stopped).await });
+        let ask = |query: &'static [u8]| async move {
+            let mut socket = TcpStream::connect(address).await?;
+            socket.write_all(query).await?;
+            Ok::<_, anyhow::Error>(socket)
+        };
+        let read = |mut socket: TcpStream| async move {
+            let mut reply = String::new();
+            timeout(Duration::from_secs(10), socket.read_to_string(&mut reply)).await??;
+            Ok::<_, anyhow::Error>(reply)
+        };
+        let unread = ask(b"!r10.0.0.0/8,M\n").await?;
+        // Its first byte shows that collecting is over.
+        unread.readable().await?;
+        let held = store.replies.used();
+        assert!((2_000_000..2_200_000).contains(&held), "{held}");
+        assert_eq!(
+            read(ask(b"!r10.0.0.0/8,M\n").await?).await?,
+            "F Large query capacity busy; retry later\n"
+        );
+        assert_eq!(
+            read(ask(b"-M 10.0.0.0/8\n").await?).await?,
+            "%% ERROR: Large query capacity busy; retry later\n\n\n"
+        );
+        assert!(
+            read(ask(b"!r10.0.0.0/24,o\n").await?)
+                .await?
+                .contains("AS64496")
+        );
+        let complete = read(unread).await?;
+        assert_eq!(complete.matches("route: ").count(), 2000);
+        assert_eq!(complete.len(), held);
+        timeout(Duration::from_secs(5), async {
+            while store.replies.used() != 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(read(ask(b"!r10.0.0.0/8,M\n").await?).await?, complete);
+        stop.send(true)?;
+        timeout(Duration::from_secs(5), server).await??
+    }
+
+    #[tokio::test]
+    async fn an_http_reply_is_reserved_until_its_body_is_gone() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = crowded_store(directory.path())?;
+        let state = HttpWhois {
+            client: Client {
+                access: Arc::new(Access {
+                    sources: vec!["TEST".into()].into(),
+                    aliases: SourceAliases::new(),
+                    defaults: vec!["TEST".into()].into(),
+                    nrtm3: HashMap::new(),
+                    settings: Settings::default(),
+                }),
+                include_invalid: false,
+                include_scope: false,
+                include_suppressed: false,
+                peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            },
+            store: store.clone(),
+            slots: Arc::new(Semaphore::new(MAX_HTTP_LOOKUPS)),
+            deadline: Duration::from_secs(20),
+        };
+        let get = || {
+            let request = Request::builder()
+                .uri("/v1/whois/?q=-M%2010.0.0.0/8")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            http_query(State(state.clone()), request)
+        };
+        let response = get().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(store.replies.used() > 2_000_000);
+        assert_eq!(get().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(store.replies.used() > 2_000_000);
+        drop(body);
+        assert_eq!(store.replies.used(), 0);
+        assert_eq!(get().await.status(), StatusCode::OK);
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_bytes_are_reserved_besides_the_objects() {
+        let objects: Vec<_> = (0..3000)
+            .map(|index| {
+                crate::rpsl::parse(&format!(
+                    "aut-num: AS{index}\nremarks: {}\nsource: TEST\n",
+                    "x".repeat(400)
+                ))
+                .unwrap()
+            })
+            .collect();
+        let sets = [crate::rpsl::parse_snapshot(&format!(
+            "as-set: AS-LONG\nmembers: {}AS1\nsource: TEST\n",
+            "AS4200000000,".repeat(30_000)
+        ))
+        .unwrap()];
+        let pool = Arc::new(crate::storage::Replies::new(1024 * 1024, None));
+        let refused = |work: &dyn Fn() -> Result<String>| {
+            crate::storage::QueryControl::with_objects(
+                Duration::from_secs(60),
+                WhoisConfig::default().max_object_bytes,
+                &pool,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+            .run(work)
+            .map(|reply| reply.len())
+            .unwrap_err()
+            .is::<crate::storage::QueryMaterializationLimit>()
+        };
+        assert!(refused(&|| frame_objects(objects.clone(), true, None)));
+        assert!(refused(&|| frame_key_fields(&sets, usize::MAX)));
     }
 
     #[test]

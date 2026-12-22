@@ -1168,7 +1168,11 @@ fn main() -> Result<()> {
                 .with_route_policy(route_policy)
                 .with_rpki(config.rpki.is_some())
                 .with_rpki_filter(config.rpki_rov_filter)
-                .with_rpki_excluded(config.rpki_excluded_sources.clone()),
+                .with_rpki_excluded(config.rpki_excluded_sources.clone())
+                .with_replies(storage::Replies::new(
+                    config.whois.reply_memory_bytes,
+                    config.max_blocking_threads,
+                )),
             );
             let files = ConfigFiles {
                 started,
