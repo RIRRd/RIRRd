@@ -125,6 +125,10 @@ fn starts_on_io_task(request: &Request) -> bool {
 
 const MAX_HTTP_BYTES: usize = 16 * 1024;
 const MAX_IO_TASK_QUERY_BYTES: usize = 1024;
+// Row bytes one request may render on an I/O task, counted once for each
+// selected field that reads them. Every alias of a list attribute splits and
+// encodes the row again, so the size of the rows alone bounds nothing.
+const MAX_IO_TASK_RENDER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_REQUESTS: usize = 8;
 const MAX_LOOKUPS: usize = 8;
 const MAX_RECORDS: usize = 8;
@@ -1097,11 +1101,17 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     // field keeps the normal materialization and public text redaction.
     let mut updated = false;
     let mut identity = filters.is_empty() && !extended;
+    // Selected fields, and those of them that read the object text.
+    let (mut selected, mut rendered) = (0_usize, 0_usize);
     for field in ctx.field().selection_set() {
+        selected += 1;
         match field.name() {
             "rpslPk" | "objectClass" | "source" | "__typename" => {}
             "updated" => updated = true,
-            _ => identity = false,
+            _ => {
+                identity = false;
+                rendered += 1;
+            }
         }
     }
     let fields = if identity {
@@ -1123,11 +1133,8 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
 
-    let budget = ctx
-        .data_unchecked::<Arc<PrefixListCache>>()
-        .2
-        .get_or_init(Default::default)
-        .clone();
+    let request = ctx.data_unchecked::<Arc<PrefixListCache>>();
+    let budget = request.2.get_or_init(Default::default).clone();
     let copies = if fields == ExactFields::Identity {
         1
     } else {
@@ -1143,14 +1150,29 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
         && !updated
         && journal.is_none()
     {
-        lookup.store.resident_objects(
-            &view,
-            keys.as_deref().unwrap_or_default(),
-            &sources,
-            &classes,
-            limit,
-            fields,
-        )
+        lookup
+            .store
+            .resident_objects(
+                &view,
+                keys.as_deref().unwrap_or_default(),
+                &sources,
+                &classes,
+                limit,
+                fields,
+            )
+            .filter(|rows| {
+                // The fields of these rows resolve and encode where the rows
+                // were found. All root aliases share one allowance; past it
+                // the worker repeats the lookup and renders there.
+                let bytes: usize = rows
+                    .iter()
+                    .map(|row| {
+                        let name = row.source.len() + row.class.len() + row.key.len();
+                        selected * name + rendered * row.text.len()
+                    })
+                    .sum();
+                request.3.fetch_add(bytes, Ordering::Relaxed) + bytes <= MAX_IO_TASK_RENDER_BYTES
+            })
     } else {
         None
     };
@@ -1262,6 +1284,8 @@ struct PrefixListCache(
     Mutex<HashMap<String, Arc<PrefixListEntry>>>,
     Arc<sets::ResultBudget>,
     OnceLock<Arc<references::Budget>>,
+    // Row bytes already rendered on an I/O task; see MAX_IO_TASK_RENDER_BYTES.
+    AtomicUsize,
 );
 struct PrefixListExtension(Arc<PrefixListCache>);
 struct PrefixLists;
@@ -2334,8 +2358,9 @@ async fn execute(
         request
     }
     .data(control);
-    // Encode in the same place as execution. A large JSON response comes from
-    // a lookup that already moved to the worker and never stalls an I/O task.
+    // Encode in the same place as execution. An operation that is still on
+    // its I/O task rendered at most MAX_IO_TASK_RENDER_BYTES of resident rows;
+    // anything larger suspended at its lookup and is encoded by the worker.
     let mut operation = Box::pin(async move { graphql_response(schema.execute(request).await) });
     if resident {
         let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2711,6 +2736,79 @@ mod tests {
                 assert!(tokio::time::timeout(wait, &mut miss).await.is_err());
                 release.send(())?;
                 assert_eq!(miss.await?.1, json!({"data":{"rpslObjects":[]}}));
+                busy.await?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn resident_rows_with_a_large_rendering_wait_for_a_worker() -> Result<()> {
+        let (_directory, store, schema) = compact_schema()?;
+        let members: Vec<_> = (0..290).map(|i| format!("AS{}", 64496 + i)).collect();
+        let sets = ["AS-S0", "AS-S1"].map(|name| {
+            let text = format!(
+                "as-set: {name}\nmembers: {}\nsource: TEST\n",
+                members.join(", ")
+            );
+            crate::rpsl::parse(&text).map_err(anyhow::Error::msg)
+        });
+        store.replace_source("TEST", sets)?;
+        // Each root alias lists one set's members `copies` times.
+        let root = |alias: &str, key: &str, copies: usize| {
+            let fields: String = (0..copies).map(|i| format!("m{i}:members ")).collect();
+            format!(
+                r#"{alias}:rpslObjects(rpslPk:["{key}"],objectClass:["as-set"]){{... on RPSLAsSet{{{fields}}}}}"#
+            )
+        };
+        let cases = [
+            (format!("{{{}}}", root("a", "AS-S0", 1)), true),
+            (format!("{{{}}}", root("a", "AS-S0", 4)), true),
+            (format!("{{{}}}", root("a", "AS-S0", 8)), false),
+            // One allowance covers every root alias of the request.
+            (
+                format!("{{{}{}}}", root("a", "AS-S0", 4), root("b", "AS-S1", 4)),
+                false,
+            ),
+        ];
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let mut cold = Vec::new();
+            for (query, _) in &cases {
+                let (status, reply) = http(&schema, query).await?;
+                assert_eq!(status, StatusCode::OK);
+                assert!(reply["errors"].is_null(), "{reply}");
+                assert_eq!(reply["data"]["a"][0]["m0"], json!(members));
+                cold.push(reply);
+            }
+            let view = store.public_query_view()?;
+            let _pages = [
+                view.pin_exact_for_test(("TEST", "as-set", "AS-S0"))?,
+                view.pin_exact_for_test(("TEST", "as-set", "AS-S1"))?,
+            ];
+            for ((query, resident), cold) in cases.iter().zip(cold) {
+                // The only blocking thread is busy for the whole request.
+                let (release, hold) = std::sync::mpsc::channel::<()>();
+                let (entered, ready) = oneshot::channel();
+                let busy = spawn_blocking(move || {
+                    let _ = entered.send(());
+                    let _ = hold.recv();
+                });
+                ready.await?;
+                let mut reply = std::pin::pin!(http(&schema, query));
+                let wait = Duration::from_millis(if *resident { 10_000 } else { 100 });
+                let early = tokio::time::timeout(wait, &mut reply).await;
+                assert_eq!(early.is_ok(), *resident, "{query}");
+                release.send(())?;
+                let reply = match early {
+                    Ok(reply) => reply?,
+                    Err(_) => reply.await?,
+                };
+                assert_eq!(reply, (StatusCode::OK, cold));
                 busy.await?;
             }
             Ok(())

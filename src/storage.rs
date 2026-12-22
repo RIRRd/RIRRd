@@ -2505,7 +2505,7 @@ impl Store {
         limit: usize,
         fields: ExactFields,
     ) -> Option<Vec<Object>> {
-        // Bound copying and encoding on the caller's I/O task.
+        // Bound copying on the caller's I/O task. The caller bounds rendering.
         const MAX_BYTES: usize = 16 * 1024;
         let ([source], [class]) = (sources, classes) else {
             return None;
