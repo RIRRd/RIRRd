@@ -19,6 +19,9 @@ pub(crate) mod journal;
 #[path = "graphql_filters.rs"]
 mod filters;
 
+#[path = "graphql_limits.rs"]
+mod limits;
+
 #[path = "graphql_references.rs"]
 mod references;
 
@@ -91,6 +94,7 @@ const MAX_FILTER_VALUES: usize = 32;
 const MAX_FILTER_BYTES: usize = 512;
 const MAX_COMPLEXITY: usize = 24;
 const MAX_DEPTH: usize = 8;
+const MAX_RECURSION: usize = MAX_DEPTH + 4;
 
 const INVERSE_FILTERS: &[(&str, &str)] = &[
     ("mntBy", "mnt-by"),
@@ -1189,8 +1193,23 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
         variables: &async_graphql::Variables,
         next: async_graphql::extensions::NextParseQuery<'_>,
     ) -> async_graphql::ServerResult<QueryDocument> {
+        let uses = limits::check_text(query)?;
+        let is_type = |name: &str| ctx.schema_env.registry.types.contains_key(name);
+        // A cached template has the shape of a document that passed the other
+        // limits.
+        let parse = async || {
+            if query.contains("fragment")
+                && let Ok(document) = async_graphql::parser::parse_query(query)
+            {
+                limits::check_expansion(&document)?;
+            }
+            let document = next.run(ctx, query, variables).await?;
+            limits::check_variables(&document, uses, variables, is_type)?;
+            limits::check_document(&document)?;
+            Ok(document)
+        };
         let Some(shape) = QueryShape::new(query) else {
-            return next.run(ctx, query, variables).await;
+            return parse().await;
         };
         // Clone only the Arc under the lock. Parsing and binding never
         // serialize clients, and contention just skips this optimization.
@@ -1200,9 +1219,10 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .ok()
             .and_then(|cache| cache.documents.get(shape.key.as_ref()).cloned());
         if let Some(document) = cached.and_then(|template| template.bind(&shape.literals)) {
+            limits::check_variables(&document, uses, variables, is_type)?;
             return Ok(document);
         }
-        let document = next.run(ctx, query, variables).await?;
+        let document = parse().await?;
         if let Some(template) = ParsedTemplate::new(&document, &shape.literals)
             && let Ok(mut cache) = cache.try_write()
         {
@@ -2097,7 +2117,7 @@ fn schema_builder(
         })
         .limit_depth(MAX_DEPTH)
         .limit_complexity(MAX_COMPLEXITY)
-        .limit_recursive_depth(MAX_DEPTH + 4)
+        .limit_recursive_depth(MAX_RECURSION)
         .limit_directives(4)
         .register(root)
         .register(journal::entry_type())
@@ -2241,7 +2261,7 @@ async fn execute(
     }
 }
 
-fn graphql_response(response: async_graphql::Response) -> Response {
+fn graphql_response(mut response: async_graphql::Response) -> Response {
     let status = if response.errors.iter().any(|error| {
         matches!(
             query_failure(error),
@@ -2258,6 +2278,7 @@ fn graphql_response(response: async_graphql::Response) -> Response {
     } else {
         StatusCode::OK
     };
+    limits::cap_errors(&mut response);
     let mut response = (status, Json(response)).into_response();
     if status == StatusCode::SERVICE_UNAVAILABLE {
         response.headers_mut().insert(
@@ -2405,6 +2426,22 @@ mod tests {
             panic!("synthetic worker panic");
         });
         assert!(!GRAPHQL_WORKER.get());
+    }
+
+    /// One request through the HTTP handler.
+    pub(super) async fn http_reply(request: Request) -> Result<(StatusCode, JsonValue)> {
+        let (_directory, schema) = test_schema()?;
+        let response = execute(
+            State(schema),
+            Extension(crate::storage::QueryControl::new(Duration::from_secs(20))),
+            None,
+            Json(request),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        Ok((status, serde_json::from_slice(&body)?))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

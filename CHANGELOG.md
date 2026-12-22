@@ -13,6 +13,7 @@
 - `SIGHUP` and `SIGUSR1` no longer stop the daemon. Each is logged and ignored; configuration changes still need a restart. [Signals](docs/RUNBOOK.md#signals)
 - `!a`, `!g` and other commands without a required parameter return IRRd's error text. bgpq4 uses the bare `!a` reply to choose server-side set expansion.
 - The NRTMv3 server answers `-g SOURCE:3:N-LAST` with the first 1,024 operations or 4 MiB when the backlog is larger, naming the last serial served in the header. A mirror that fell behind within the retained journal can catch up in batches. Explicit ranges over the limit are still refused.
+- GraphQL bounds the nesting, size, name length, fragment expansion, complexity, variables, introspection depth and field conflicts of a document before validating it, and returns at most 100 errors for a rejected document. Accepted queries keep their answers.
 - The packaged systemd unit adds kernel, namespace, process visibility and executable-memory restrictions. [Native Linux with systemd](deploy/README.md#native-linux-with-systemd)
 - The Dockerfile pins its Rust and Debian base images by digest, matching the native package builds.
 
