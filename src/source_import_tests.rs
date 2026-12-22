@@ -332,7 +332,8 @@ fn only_a_lasting_restart_of_the_upstream_lowers_the_serial() -> Result<()> {
 
 #[test]
 fn a_lower_serial_never_reaches_downstream_mirrors() -> Result<()> {
-    let publish = "[nrtm4_publish.TEST]\ndirectory='/feed'\nprivate_key='/key'";
+    let root = if cfg!(windows) { "C:/" } else { "/" };
+    let publish = &format!("[nrtm4_publish.TEST]\ndirectory='{root}feed'\nprivate_key='{root}key'");
     for (extra, refused) in [
         ("", false),
         ("[nrtm3_serve]\nTEST=['127.0.0.1']", true),
@@ -495,21 +496,21 @@ fn configuration_errors_are_found_at_start() -> Result<()> {
         .unwrap();
         crate::config::Config::load(&file).map(|_| ())
     };
-    let url = "urls=['https://example.net/a.gz','file:///srv/b.gz']";
+    let url = "urls=['https://example.net/a.gz','file:///C:/b.gz']";
     check("")?;
     check(&format!("[imports.TEST]\n{url}"))?;
     check(&format!(
         "[imports.TEST]\n{url}\nencoding='latin-1'\nobject_class_filter=['route']"
     ))?;
     check(&format!(
-        "[imports.NEXT]\n{url}\nserial_url='file:///serial'"
+        "[imports.NEXT]\n{url}\nserial_url='file:///C:/serial'"
     ))?;
     for wrong in [
         format!("[imports.OTHER]\n{url}"),
         format!("[imports.OWN]\n{url}"),
         format!("[imports.NEXT]\n{url}"),
-        format!("[imports.NEXT]\n{url}\nserial_url='file:///s'\nencoding='latin-1'"),
-        format!("[imports.TEST]\n{url}\nserial_url='file:///s'"),
+        format!("[imports.NEXT]\n{url}\nserial_url='file:///C:/s'\nencoding='latin-1'"),
+        format!("[imports.TEST]\n{url}\nserial_url='file:///C:/s'"),
         format!("[imports.TEST]\n{url}\ninterval_seconds=0"),
         format!("[imports.TEST]\n{url}\ntimeout_seconds=0"),
         format!("[imports.TEST]\n{url}\nmin_objects=0"),

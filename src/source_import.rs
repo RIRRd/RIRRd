@@ -77,7 +77,9 @@ impl Config {
 }
 
 fn local(url: &str) -> Option<&Path> {
-    url.strip_prefix("file://").map(Path::new)
+    // `file:///C:/data` names a drive on Windows.
+    let prefix = if cfg!(windows) { "file:///" } else { "file://" };
+    url.strip_prefix(prefix).map(Path::new)
 }
 
 fn check_url(url: &str) -> Result<()> {

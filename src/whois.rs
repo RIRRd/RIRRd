@@ -4643,7 +4643,7 @@ max_idle_timeout_seconds = 4
                  [nrtm3_serve]\nTEST=['127.0.0.1']\n",
             );
             if imports {
-                text.push_str("[imports.COPY]\nurls=['file:///copy']\n");
+                text.push_str("[imports.COPY]\nurls=['file:///C:/copy']\n");
             }
             std::fs::write(&file, text)?;
             let config = Config::load(&file)?;

@@ -23,7 +23,7 @@ serial_url = "https://irr.example.net/MIRROR.CURRENTSERIAL"
 
 | Key | IRRd setting | Meaning |
 | --- | --- | --- |
-| `urls` | `import_source` | 1 to 64 `https://` or `file:///` URLs of plain or gzip-compressed RPSL. Together they are one complete snapshot. |
+| `urls` | `import_source` | 1 to 64 `https://` or `file:///` URLs of plain or gzip-compressed RPSL. Together they are one complete snapshot. On Windows, `file:///C:/data/example.db`. |
 | `serial_url` | `import_serial_source` | File with the serial of the snapshot. Required for a mirror, refused for other sources. |
 | `interval_seconds` | `import_timer` | Time between two imports, by default 3,600. For a mirror: shortest time between two reloads, by default 21,600. 1 to 604,800. |
 | `timeout_seconds` | none | Time for downloading all files, 1 to 3,600. The default is 1,800. |
