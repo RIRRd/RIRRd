@@ -173,8 +173,11 @@ impl Attempts {
             let factor = 1 << (self.failures - 1).min(16);
             let base = RETRY.min(interval).saturating_mul(factor).min(interval);
             // Spread the retries of several sources and hosts.
-            let jitter = base / 100 * (self.at % 11) as u32;
-            (base + jitter).max(Duration::from_secs(self.retry_after.min(MAX_RETRY_AFTER)))
+            // Whole seconds, like the clock: a fraction would stay to the end and
+            // be repeated as the delay between polls.
+            let jitter = base.as_secs() * (self.at % 11) / 100;
+            (base + Duration::from_secs(jitter))
+                .max(Duration::from_secs(self.retry_after.min(MAX_RETRY_AFTER)))
         };
         wait.saturating_sub(Duration::from_secs(now - self.at))
     }

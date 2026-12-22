@@ -465,6 +465,14 @@ fn delays_double_up_to_the_interval_and_survive_a_wrong_clock() {
         };
         attempts.wait(interval, needed, now).as_secs()
     };
+    let short = Attempts {
+        at: 1109,
+        failures: 1,
+        retry_after: 0,
+    };
+    let short = |now| short.wait(Duration::from_secs(2), false, now);
+    assert_eq!(short(1110), Duration::from_secs(1));
+    assert_eq!(short(1111), Duration::ZERO);
     // Multiples of eleven have no jitter.
     assert_eq!(wait(0, 0, 0, false, 1100), 0);
     assert_eq!(wait(1100, 0, 0, false, 1100), 3600);
