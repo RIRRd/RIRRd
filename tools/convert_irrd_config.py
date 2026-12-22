@@ -378,9 +378,15 @@ class Converter:
         self.filters(name, base, state)
         self.serving(name, base, state)
         self.exports(name, base)
-        for key in ('nrtm4_server_private_key', 'nrtm4_server_private_key_next', 'nrtm4_server_local_path',
-                    'nrtm4_server_snapshot_frequency'):
-            self.fixed(MANUAL, (*base, key), 'publish with "source publish-nrtm4" from a scheduler; see the runbook')
+        # The keys are not copied, and the directory of IRRd cannot be continued.
+        for key, text in (
+                ('nrtm4_server_private_key', 'write a P-256 key as PKCS#8 PEM to a file of mode 0600 yourself and set '
+                 'nrtm4_publish.private_key to its path'),
+                ('nrtm4_server_private_key_next', 'as nrtm4_server_private_key, for nrtm4_publish.next_private_key'),
+                ('nrtm4_server_local_path', 'set nrtm4_publish.directory to a new empty directory and serve public/ '
+                 'inside it; clients start a new session'),
+                ('nrtm4_server_snapshot_frequency', 'becomes nrtm4_publish.snapshot_interval_seconds, 3600 to 86400')):
+            self.fixed(MANUAL, (*base, key), text + '; see docs/operations/NRTMV4_PUBLISHER.md')
         for key in ('nrtm_query_serial_range_limit', 'nrtm_query_serial_days_limit', 'nrtm_response_header',
                     'nrtm_dummified_attributes', 'nrtm_dummified_object_classes', 'nrtm_dummified_remarks'):
             self.fixed(UNSUPPORTED, (*base, key), 'NRTM and exports cannot be adjusted this way')

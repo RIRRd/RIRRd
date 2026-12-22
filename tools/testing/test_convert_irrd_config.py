@@ -203,9 +203,12 @@ class ConverterTest(unittest.TestCase):
             'destination': '/var/exports/public', 'destination_unfiltered': '/var/exports/private',
             'interval_seconds': 7200}})
         self.assertIn('must already exist', report)
+        self.assertIn('nrtm4_publish.directory', report)
+        self.assertNotIn('nrtm4_publish', config)
+        self.assertNotIn('PRIVATEKEYMATERIAL', report)
         manual = self.section(report, 'Manual action')
         for path in ('database_url', 'auth.override_password', 'sources.LOCAL.export_destination',
-                     'sources.LOCAL.export_destination_unfiltered', 'sources.LOCAL.nrtm4_server_private_key', 'sources.MIRROR.import_source'):
+                     'sources.LOCAL.export_destination_unfiltered', 'sources.LOCAL.nrtm4_server_private_key', 'sources.LOCAL.nrtm4_server_local_path', 'sources.MIRROR.import_source'):
             self.assertIn(f'  {path}: ', manual)
 
     def test_unsupported_settings_block_output_unless_allowed(self):

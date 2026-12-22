@@ -451,8 +451,9 @@ max_files = 4096
 - One NRTMv4 poll at a time stages and verifies signed files outside the writer lock. `max_snapshot_bytes` independently bounds the combined compressed size and the combined decoded size. Verified downloads are appended to one private file per poll. `max_files` bounds the snapshot and delta files one signed plan may apply; it defaults to 4,096 and accepts 1–65,536. A day of one-minute deltas is 1,440 files. When a delta chain is longer than the limit and the signed snapshot is newer than the committed version, the poll restarts from that snapshot. Allow temporary space for the compressed files plus space for the database transaction. Shutdown cancels queued work and checks for cancellation between reads and records. In-flight network operations can wait for their timeout. A durable commit already in progress finishes before exit.
 - `/ui/mirrors.json` exposes `nrtm4_session_id` and reports the committed version as `serial`. The `rirrd_mirror_*` metrics track progress, failures and retries. Check the session before comparing versions across a rollover.
 
-Use the [offline NRTMv4 publisher](operations/NRTMV4_PUBLISHER.md)
-for signed public snapshots and retained deltas. See
+To serve NRTMv4 yourself, let the daemon [publish a source on a
+timer](operations/NRTMV4_PUBLISHER.md#scheduled-publication), or run the
+[offline publisher](operations/NRTMV4_PUBLISHER.md#offline-publication). See
 [public views](operations/PUBLIC_VIEWS.md) for query scope, route
 preference and a separate distribution journal including RPKI-derived routes.
 

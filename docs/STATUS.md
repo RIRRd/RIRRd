@@ -9,7 +9,7 @@ for the 14 NRTMv3 journals, six scheduled snapshots and one pinned archive.
 
 The implemented profile includes transactional embedded storage, bounded WHOIS,
 HTTP and GraphQL, AS-set traversal, authoritative maintainer checks, NRTMv3
-journaling and mirroring, signed one-shot and scheduled NRTMv4 sync, and
+journaling and mirroring, signed one-shot and scheduled NRTMv4 sync and publication, and
 verified backup and restore.
 See the feature matrix for class, authentication, query and mirroring gaps.
 The [compatibility checklist](compatibility/COMPATIBILITY_CHECKLIST.md) lists each IRRd command and interface with its code, tests and remaining gap.

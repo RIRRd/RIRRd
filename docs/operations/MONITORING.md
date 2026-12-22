@@ -58,6 +58,8 @@ query, object key, publisher URL or failure message appears as a label.
 | `rirrd_rpki_reload_failures_total`, `rirrd_rpki_reload_rejected` | Failed attempts to load the export, and the reason while the current file is refused |
 | `rirrd_set_cache_hits_total`, `rirrd_set_cache_misses_total` | Cumulative lookups of eligible expansions since process start |
 | `rirrd_http_requests_total`, `rirrd_http_rate_limited_total`, `rirrd_http_admission_busy_total` | Forwarded client traffic and admission pressure when public queries are enabled |
+| `rirrd_nrtm4_server_version`, `rirrd_nrtm4_server_snapshot_version`, `rirrd_nrtm4_server_serial` | Last [NRTMv4 publication](NRTMV4_PUBLISHER.md#scheduled-publication) of each source in `[nrtm4_publish]`. A new session starts at version 1 |
+| `rirrd_nrtm4_server_notification_timestamp_seconds`, `rirrd_nrtm4_server_consecutive_failures` | Signed time of the current notification, and failed attempts since. Clients refuse a notification after 24 hours |
 
 Alert on repeated scrape failures as well as `rirrd_ready == 0`. For a
 one-minute mirror schedule, investigate a sustained
