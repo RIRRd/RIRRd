@@ -4,6 +4,11 @@
 production VM.** Other jobs used part of the host during most samples. Compare
 builds within a table. Do not compare these rates with earlier reports.
 
+**These results need `graphql_resident_lookups = true`.** The setting was added
+after these builds and is off by default, so a default server behaves like
+`678c56e` here. The later limits on [when a lookup stays in place](../operations/COMPACT_SNAPSHOTS.md#resident-graphql-lookups)
+have not been measured with this load client.
+
 With six clients on their own threads, median throughput rose from 19,905 to
 42,016 queries/s against `678c56e`, and p99 fell from 0.777 to 0.436 ms. The
 size of the gain depends on the load client and the server configuration. Two

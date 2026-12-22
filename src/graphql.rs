@@ -23,6 +23,9 @@ mod filters;
 #[path = "graphql_references.rs"]
 mod references;
 
+#[path = "graphql_limits.rs"]
+mod limits;
+
 use anyhow::{Context, Result};
 use async_graphql::{
     Error, ErrorExtensions, Name, Request, Value,
@@ -51,9 +54,10 @@ use crate::{
     storage::{ExactFields, InverseFilter, QueryView, Store},
 };
 
-// Where this thread is polling a GraphQL operation. A small HTTP operation is
-// first polled in place on its I/O task and may only use resident data there.
-// Any other work suspends it, and one blocking worker then runs the rest:
+// Where this thread is polling a GraphQL operation. By default one blocking
+// worker runs a whole HTTP operation, from parsing to encoding. With
+// `graphql_resident_lookups` a small operation is first polled in place on its
+// I/O task and may only use resident data there. Any other work suspends it, and one blocking worker then runs the rest:
 // snapshot, indexed reads, scalar materialization and encoding. Direct Schema
 // users retain the ordinary async-to-blocking handoff for each stage, so cold
 // reads never block Tokio workers.
@@ -105,14 +109,41 @@ async fn query_work<T: Send + 'static>(
     }
 }
 
+/// Present on HTTP requests only if `graphql_resident_lookups` is set.
+#[derive(Clone, Copy)]
+struct ResidentLookups;
+
+/// Whether this is the first request its connection's task would answer in
+/// place since the runtime last polled it. Such an answer never suspends, so a
+/// client that pipelines could otherwise keep the thread for every request it
+/// has already sent. Tokio lets a task take 128 steps per poll. The first
+/// request takes 100 of them, and one that finds too few left uses a worker.
+async fn first_of_poll() -> bool {
+    std::future::poll_fn(|context| {
+        let first = (0..100).all(|_| {
+            let step = std::pin::pin!(tokio::task::consume_budget());
+            step.poll(context).is_ready()
+        });
+        Poll::Ready(first)
+    })
+    .await
+}
+
 /// Bound the parsing and validation done on an I/O task. Named fragments can
 /// repeat a selection many times and introspection can visit the whole schema.
 /// Validation copies a variable's whole value at each use, so the cost of any
 /// variable is not bounded by the length of the query text.
 fn starts_on_io_task(request: &Request) -> bool {
     let query = request.query.as_str();
+    let name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let bytes = query.as_bytes();
     request.variables.is_empty()
         && query.len() <= MAX_IO_TASK_QUERY_BYTES
+        && bytes
+            .split(|byte| !name(byte))
+            .filter(|word| !word.is_empty())
+            .count()
+            <= MAX_IO_TASK_QUERY_WORDS
         && query.match_indices("...").all(|(at, dots)| {
             // Inline fragments appear once, where they are written.
             let next = query[at + dots.len()..].trim_ascii_start();
@@ -125,10 +156,15 @@ fn starts_on_io_task(request: &Request) -> bool {
 
 const MAX_HTTP_BYTES: usize = 16 * 1024;
 const MAX_IO_TASK_QUERY_BYTES: usize = 1024;
+// Parsing cost follows the names, not the bytes. Words in strings count too.
+const MAX_IO_TASK_QUERY_WORDS: usize = 96;
 // Row bytes one request may render on an I/O task, counted once for each
 // selected field that reads them. Every alias of a list attribute splits and
 // encodes the row again, so the size of the rows alone bounds nothing.
 const MAX_IO_TASK_RENDER_BYTES: usize = 16 * 1024;
+// Values of selected lists one request may render there. Each one is a separate
+// allocation and future, so short values cost far more than their bytes.
+const MAX_IO_TASK_RENDER_ITEMS: usize = 512;
 const MAX_HTTP_REQUESTS: usize = 8;
 const MAX_LOOKUPS: usize = 8;
 const MAX_RECORDS: usize = 8;
@@ -141,6 +177,7 @@ const MAX_FILTER_VALUES: usize = 32;
 const MAX_FILTER_BYTES: usize = 512;
 const MAX_COMPLEXITY: usize = 24;
 const MAX_DEPTH: usize = 8;
+const MAX_RECURSION: usize = MAX_DEPTH + 4;
 
 const INVERSE_FILTERS: &[(&str, &str)] = &[
     ("mntBy", "mnt-by"),
@@ -1101,8 +1138,9 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     // field keeps the normal materialization and public text redaction.
     let mut updated = false;
     let mut identity = filters.is_empty() && !extended;
-    // Selected fields, and those of them that read the object text.
-    let (mut selected, mut rendered) = (0_usize, 0_usize);
+    // Selected fields, those of them that read the object text, and those
+    // that may render it as a list.
+    let (mut selected, mut rendered, mut lists) = (0_usize, 0_usize, 0_usize);
     for field in ctx.field().selection_set() {
         selected += 1;
         match field.name() {
@@ -1111,6 +1149,7 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
             _ => {
                 identity = false;
                 rendered += 1;
+                lists += usize::from(field.name() != "objectText");
             }
         }
     }
@@ -1171,7 +1210,17 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                         selected * name + rendered * row.text.len()
                     })
                     .sum();
+                // Commas and lines bound the values of any one list.
+                let items: usize = rows
+                    .iter()
+                    .map(|row| {
+                        let values = row.text.bytes().filter(|b| matches!(b, b',' | b'\n'));
+                        lists * (values.count() + 1)
+                    })
+                    .sum();
                 request.3.fetch_add(bytes, Ordering::Relaxed) + bytes <= MAX_IO_TASK_RENDER_BYTES
+                    && request.4.fetch_add(items, Ordering::Relaxed) + items
+                        <= MAX_IO_TASK_RENDER_ITEMS
             })
     } else {
         None
@@ -1284,7 +1333,9 @@ struct PrefixListCache(
     Mutex<HashMap<String, Arc<PrefixListEntry>>>,
     Arc<sets::ResultBudget>,
     OnceLock<Arc<references::Budget>>,
-    // Row bytes already rendered on an I/O task; see MAX_IO_TASK_RENDER_BYTES.
+    // Row bytes and list values already rendered on an I/O task; see
+    // MAX_IO_TASK_RENDER_BYTES and MAX_IO_TASK_RENDER_ITEMS.
+    AtomicUsize,
     AtomicUsize,
 );
 struct PrefixListExtension(Arc<PrefixListCache>);
@@ -1303,8 +1354,22 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
         variables: &async_graphql::Variables,
         next: async_graphql::extensions::NextParseQuery<'_>,
     ) -> async_graphql::ServerResult<QueryDocument> {
+        limits::check_text(query)?;
+        // Every document passes the limits before validation. One that is not
+        // small also leaves its I/O task first.
+        let parse = async || {
+            if query.contains("fragment")
+                && let Ok(document) = async_graphql::parser::parse_query(query)
+            {
+                limits::check_expansion(&document)?;
+            }
+            let document = next.run(ctx, query, variables).await?;
+            limits::leave_unless_small(&document).await;
+            limits::check_document(&document)?;
+            Ok(document)
+        };
         let Some(shape) = QueryShape::new(query) else {
-            return next.run(ctx, query, variables).await;
+            return parse().await;
         };
         // Clone only the Arc under the lock. Parsing and binding never
         // serialize clients, and contention just skips this optimization.
@@ -1314,9 +1379,10 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .ok()
             .and_then(|cache| cache.documents.get(shape.key.as_ref()).cloned());
         if let Some(document) = cached.and_then(|template| template.bind(&shape.literals)) {
+            limits::leave_unless_small(&document).await;
             return Ok(document);
         }
-        let document = next.run(ctx, query, variables).await?;
+        let document = parse().await?;
         if let Some(template) = ParsedTemplate::new(&document, &shape.literals)
             && let Ok(mut cache) = cache.try_write()
         {
@@ -2242,7 +2308,7 @@ fn schema_builder(
         })
         .limit_depth(MAX_DEPTH)
         .limit_complexity(MAX_COMPLEXITY)
-        .limit_recursive_depth(MAX_DEPTH + 4)
+        .limit_recursive_depth(MAX_RECURSION)
         .limit_directives(4)
         .register(root)
         .register(journal::entry_type())
@@ -2361,9 +2427,10 @@ async fn execute(
     State(schema): State<Schema>,
     Extension(control): Extension<crate::storage::QueryControl>,
     access: Option<Extension<journal::Access>>,
+    resident: Option<Extension<ResidentLookups>>,
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
-    let resident = starts_on_io_task(&request);
+    let resident = resident.is_some() && starts_on_io_task(&request) && first_of_poll().await;
     // The request extension already owns a fresh result budget.
     let request = if let Some(Extension(access)) = access {
         request.data(access)
@@ -2406,7 +2473,7 @@ async fn execute(
     }
 }
 
-fn graphql_response(response: async_graphql::Response) -> Response {
+fn graphql_response(mut response: async_graphql::Response) -> Response {
     let status = if response.errors.iter().any(|error| {
         matches!(
             query_failure(error),
@@ -2423,6 +2490,7 @@ fn graphql_response(response: async_graphql::Response) -> Response {
     } else {
         StatusCode::OK
     };
+    limits::cap_errors(&mut response);
     let mut response = (status, Json(response)).into_response();
     if status == StatusCode::SERVICE_UNAVAILABLE {
         response.headers_mut().insert(
@@ -2443,6 +2511,7 @@ pub struct HttpServiceConfig {
     pub whois_sources: Option<Vec<String>>,
     pub whois: crate::whois::Settings,
     pub public_queries: bool,
+    pub resident_lookups: bool,
     pub journal_sources: Vec<String>,
     pub public_policy: crate::config::PublicHttpPolicy,
     pub prefix_lists: crate::prefix_lists::Config,
@@ -2465,6 +2534,7 @@ pub async fn serve(
         whois_sources,
         whois,
         public_queries,
+        resident_lookups,
         journal_sources,
         public_policy,
         prefix_lists,
@@ -2481,9 +2551,13 @@ pub async fn serve(
         .data(query_sources::visible(&sources, &source_aliases))
         .finish()
         .context("building GraphQL schema")?;
-    let mut app = Router::new()
+    let mut graphql = Router::new()
         .route("/graphql", post(execute))
-        .route("/graphql/", post(execute))
+        .route("/graphql/", post(execute));
+    if resident_lookups {
+        graphql = graphql.layer(Extension(ResidentLookups));
+    }
+    let mut app = graphql
         .layer(DefaultBodyLimit::max(MAX_HTTP_BYTES))
         .layer(middleware::from_fn_with_state(
             HttpLimits {
@@ -2597,28 +2671,15 @@ mod tests {
             "{ unknownField }",
             "{ malformed",
         ] {
-            let request = Request::new(query)
-                .variables(async_graphql::Variables::from_json(json!({"show":true})));
-            let ordinary = schema
-                .execute(
-                    Request::new(query)
-                        .variables(async_graphql::Variables::from_json(json!({"show":true}))),
-                )
-                .await;
-            let response = execute(
-                State(schema.clone()),
-                Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
-                None,
-                Json(request),
-            )
-            .await
-            .into_response();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
-            assert_eq!(
-                serde_json::from_slice::<JsonValue>(&body)?,
-                serde_json::to_value(ordinary)?
-            );
+            let request = || {
+                Request::new(query)
+                    .variables(async_graphql::Variables::from_json(json!({"show":true})))
+            };
+            let ordinary = serde_json::to_value(schema.execute(request()).await)?;
+            for resident in [false, true] {
+                let reply = http_mode(&schema, request(), resident).await?;
+                assert_eq!(reply, (StatusCode::OK, ordinary.clone()));
+            }
         }
         assert_eq!(STAGE.get(), Stage::Detached);
         Ok(())
@@ -2634,6 +2695,8 @@ mod tests {
             "{rpslObjects{__typename ... on RPSLRoute{origin} ...{source}}}"
         ));
         assert!(!starts(&format!("{exact:1025}")));
+        assert!(starts(&format!("{{{}}}", "a ".repeat(96))));
+        assert!(!starts(&format!("{{{}}}", "a ".repeat(97))));
         for query in [
             "{__schema{queryType{name}}}",
             "{__type(name:\"Query\"){name}}",
@@ -2683,10 +2746,30 @@ mod tests {
     }
 
     async fn http_request(schema: &Schema, request: Request) -> Result<(StatusCode, JsonValue)> {
+        http_mode(schema, request, true).await
+    }
+
+    /// One HTTP operation with `graphql_resident_lookups` on or off.
+    pub(super) async fn http_mode(
+        schema: &Schema,
+        request: Request,
+        resident: bool,
+    ) -> Result<(StatusCode, JsonValue)> {
+        // A connection waits for its next request, so each has its own poll.
+        tokio::task::yield_now().await;
+        http_pipelined(schema, request, resident).await
+    }
+
+    pub(super) async fn http_pipelined(
+        schema: &Schema,
+        request: Request,
+        resident: bool,
+    ) -> Result<(StatusCode, JsonValue)> {
         let response = execute(
             State(schema.clone()),
             Extension(crate::storage::QueryControl::new(Duration::from_secs(20))),
             None,
+            resident.then_some(Extension(ResidentLookups)),
             Json(request),
         )
         .await
@@ -2785,11 +2868,12 @@ mod tests {
         };
         let cases = [
             (format!("{{{}}}", root("a", "AS-S0", 1)), true),
-            (format!("{{{}}}", root("a", "AS-S0", 4)), true),
+            // Two copies are 5 KiB, but 580 separately allocated values.
+            (format!("{{{}}}", root("a", "AS-S0", 2)), false),
             (format!("{{{}}}", root("a", "AS-S0", 8)), false),
             // One allowance covers every root alias of the request.
             (
-                format!("{{{}{}}}", root("a", "AS-S0", 4), root("b", "AS-S1", 4)),
+                format!("{{{}{}}}", root("a", "AS-S0", 1), root("b", "AS-S1", 1)),
                 false,
             ),
         ];
@@ -2870,7 +2954,10 @@ mod tests {
             let _page = view.pin_exact_for_test(("TEST", "aut-num", "AS64496"))?;
             let expected = !query.contains("nope") && !query.contains("malformed");
             assert_eq!(direct["errors"].is_null(), expected, "{direct}");
-            assert_eq!(http(&schema, query).await?, (StatusCode::OK, direct));
+            for resident in [false, true] {
+                let reply = http_mode(&schema, Request::new(query), resident).await?;
+                assert_eq!(reply, (StatusCode::OK, direct.clone()));
+            }
         }
         Ok(())
     }
@@ -2882,12 +2969,13 @@ mod tests {
             b:rpslObjects(rpslPk:["AS64511"],objectClass:["aut-num"]){... on RPSLAutNum{asName}}}"#;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let readers: Vec<_> = (0..4)
-            .map(|_| {
+            .map(|reader| {
                 let (schema, stop) = (schema.clone(), stop.clone());
                 tokio::spawn(async move {
                     let mut last = 0;
                     while !stop.load(Ordering::Relaxed) {
-                        let (_, reply) = http(&schema, query).await?;
+                        let request = Request::new(query);
+                        let (_, reply) = http_mode(&schema, request, reader % 2 == 0).await?;
                         let [a, b] = ["a", "b"].map(|alias| &reply["data"][alias][0]["asName"]);
                         assert_eq!(a, b);
                         let number = a.as_str().context("missing name")?;
@@ -2945,6 +3033,7 @@ mod tests {
             whois_sources: None,
             whois: Default::default(),
             public_queries: false,
+            resident_lookups: false,
             journal_sources: Vec::new(),
             public_policy: Default::default(),
             prefix_lists: crate::prefix_lists::Config::default(),
@@ -3807,6 +3896,7 @@ mod tests {
             State(schema),
             Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
             None,
+            None,
             Json(Request::new(query)),
         )
         .await
@@ -4514,6 +4604,15 @@ mod tests {
 
     #[tokio::test]
     async fn all_http_routes_reject_untrusted_hosts_before_handling_requests() -> Result<()> {
+        for resident in [false, true] {
+            all_http_routes_reject_untrusted_hosts_before_handling_requests_with(resident).await?;
+        }
+        Ok(())
+    }
+
+    async fn all_http_routes_reject_untrusted_hosts_before_handling_requests_with(
+        resident: bool,
+    ) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Arc::new(Store::open(&directory.path().join("host.redb"))?);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -4522,7 +4621,10 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             store,
-            test_http_config(address, Some(HashSet::from(["TEST".into()]))),
+            HttpServiceConfig {
+                resident_lookups: resident,
+                ..test_http_config(address, Some(HashSet::from(["TEST".into()])))
+            },
             async move {
                 let _ = stopped.await;
             },
@@ -4584,6 +4686,13 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_json_posts_and_limits_request_bytes() -> Result<()> {
+        for resident in [false, true] {
+            accepts_json_posts_and_limits_request_bytes_with(resident).await?;
+        }
+        Ok(())
+    }
+
+    async fn accepts_json_posts_and_limits_request_bytes_with(resident: bool) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Arc::new(Store::open(&directory.path().join("http.redb"))?);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -4592,7 +4701,10 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             store.clone(),
-            test_http_config(address, None),
+            HttpServiceConfig {
+                resident_lookups: resident,
+                ..test_http_config(address, None)
+            },
             async move {
                 let _ = stopped.await;
             },

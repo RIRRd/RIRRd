@@ -128,6 +128,9 @@ pub struct Config {
     /// Private GraphQL journal ACL. Only local, HTTP-visible authorities.
     #[serde(default)]
     pub graphql_journal_sources: Vec<String>,
+    /// Answer small GraphQL lookups from memory on runtime threads.
+    #[serde(default)]
+    pub graphql_resident_lookups: bool,
     /// Finite admission budgets for requests forwarded by the trusted proxy.
     #[serde(default)]
     pub http_public_policy: PublicHttpPolicy,
@@ -900,6 +903,18 @@ mod tests {
             ),
         )?;
         Config::load(&file)
+    }
+
+    #[test]
+    fn resident_graphql_lookups_are_off_unless_set_and_need_a_restart() -> Result<()> {
+        assert!(!load("")?.graphql_resident_lookups);
+        assert!(load("graphql_resident_lookups = true")?.graphql_resident_lookups);
+        assert!(load("graphql_resident_lookups = 1").is_err());
+        let table = |text: &str| toml::from_str::<toml::Table>(text);
+        let changed = Config::changed_keys(&table("")?, &table("graphql_resident_lookups=true")?);
+        assert_eq!(changed, ["graphql_resident_lookups"]);
+        assert!(!RELOADABLE_KEYS.contains(&changed[0].as_str()));
+        Ok(())
     }
 
     #[test]

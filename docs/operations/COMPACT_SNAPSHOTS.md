@@ -113,11 +113,8 @@ first and last keys on the page, so an origin spanning two pages always
 uses the normal lookup. A cache miss, a busy lock or a filtered view
 also uses the normal worker.
 
-A small GraphQL query for exact keys of one class in one source can also
-finish without a worker when all its objects are on decoded pages already
-in memory. Queries that need anything else continue on a worker, and
-filtered views always start there. With `worker_threads = 1` these lookups
-share one thread, so allow more workers if spare cores are available.
+GraphQL can do the same for small exact lookups, but only if
+[`graphql_resident_lookups`](#resident-graphql-lookups) is set.
 
 When writing a snapshot, the builder uses the previous block's compression
 ratio to estimate how many rows fit below a page allocation boundary.
@@ -191,3 +188,31 @@ limit and the configured snapshot input limit also apply. Compression buffers,
 object parsing, the server and the OS need additional RAM. Verification can
 hold two copies of the indexes. Measure peak memory and restart time with
 your own input. The writable database cache setting does not cap these tables.
+
+## Resident GraphQL lookups
+
+`graphql_resident_lookups = true` lets a small GraphQL query for exact keys of
+one class in one source finish on a runtime thread, without a query worker,
+when all its objects are on decoded pages already in memory. It is off by
+default and changes no result. Restart to change it.
+
+A request uses a worker if it has variables, a named fragment, introspection,
+more than 1 KiB or 96 names, more than 24 fields, more than 8 arguments on a
+field, or inline fragments nested more than twice. So does a lookup that misses,
+renders more than 16 KiB of text or 512 list values, or runs on a store with
+visibility filters. A connection gets at most one such answer per turn; other
+requests it has already sent use a worker.
+
+It raises [throughput for clients on their own threads](../benchmarks/GRAPHQL_CONCURRENCY_2026_12_22.md),
+and other connections pay for it. In a synthetic loopback test with
+`worker_threads = 2`, the median time for an unrelated request was:
+
+| Load | Setting off | Setting on |
+| --- | ---: | ---: |
+| 4 connections pipelining 16 lookups each | 0.17-0.26 ms | 0.56-1.3 ms |
+| 32 connections, one lookup at a time | 0.53-0.64 ms | 1.1-1.2 ms |
+
+Two runs each on a busy shared host. The p99 varied from 2 to 40 ms in both
+settings, so it does not separate them. Leave the setting off if small, steady
+latency matters more than GraphQL throughput. With `worker_threads = 1` all
+these lookups share one thread.
