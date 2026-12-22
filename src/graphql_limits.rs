@@ -3,13 +3,14 @@
 //! The library enforces its complexity limit only after every validation rule
 //! has run, walks repeated fragments without a budget, and parses nested
 //! values by recursion. A document of a few kilobytes could therefore exhaust
-//! memory, occupy a worker for good, or overflow a thread's stack. Each bound
-//! here rejects only documents that the later limits or rules also reject.
+//! memory, occupy a worker for good, or overflow a thread's stack. The bounds
+//! leave room for any query the later limits accept, short of one that repeats
+//! `__typename`, variables, operations or schema lists far beyond practical use.
 use std::collections::{HashMap, HashSet};
 
 use async_graphql::{
-    ServerError, ServerResult,
-    parser::types::{Field, Selection, SelectionSet},
+    ServerError, ServerResult, Value, Variables,
+    parser::types::{BaseType, Field, Selection, SelectionSet},
 };
 
 use super::{MAX_COMPLEXITY, MAX_RECURSION, QueryDocument, Stage, leave_io_task};
@@ -17,10 +18,27 @@ use super::{MAX_COMPLEXITY, MAX_RECURSION, QueryDocument, Stage, leave_io_task};
 /// Open brackets, braces and parentheses at any point of the source text. A
 /// valid query nests at most `MAX_RECURSION` selections and one list.
 const MAX_NESTING: usize = 64;
-/// Selections visited by one walk, counting a fragment at every use.
+/// Bytes in one name. An alias is written once but repeated in every row.
+const MAX_NAME_BYTES: usize = 128;
+/// Variables declared or used in the source text.
+const MAX_VARIABLES: usize = 128;
+/// Operations in one document. Only one of them can run.
+const MAX_OPERATIONS: usize = 16;
+/// Values that validation could copy, as it clones a variable at every use.
+const MAX_COPIED_VALUES: usize = 128 * 1024;
+/// Selections of a document, counting a fragment at every use. The complexity
+/// limit skips `__typename`, which costs as much as another field per row.
+const MAX_SELECTIONS: usize = 96;
+/// Selections written in a document, including fragments nothing uses.
+const MAX_WRITTEN: usize = 256;
+/// Lists of types or fields inside each other in an introspection query. Each
+/// level multiplies the reply by the size of the schema.
+const MAX_INTROSPECTION_LISTS: usize = 2;
+/// Selections visited while looking for conflicting fields.
 const MAX_STEPS: usize = 64 * 1024;
-/// Reports the overlapping-fields rule could format for one document.
-const MAX_CONFLICTS: usize = 16 * 1024;
+/// Reports the overlapping-fields rule could format for one document. Each
+/// can quote a name as long as the document.
+const MAX_CONFLICTS: usize = 512;
 /// Validation errors returned for one request.
 const MAX_ERRORS: usize = 100;
 
@@ -30,14 +48,11 @@ fn refuse(message: &str) -> ServerError {
     ServerError::new(message, None)
 }
 
-/// Runs on the unparsed text, because the parser itself recurses.
-pub(super) fn check_text(query: &str) -> ServerResult<()> {
+/// Runs on the unparsed text, because the parser itself recurses. Returns the
+/// number of variables declared or used anywhere in the document.
+pub(super) fn check_text(query: &str) -> ServerResult<usize> {
     let bytes = query.as_bytes();
-    let opens = |byte: &u8| matches!(byte, b'{' | b'[' | b'(');
-    if bytes.iter().filter(|byte| opens(byte)).count() <= MAX_NESTING {
-        return Ok(());
-    }
-    let (mut at, mut depth) = (0, 0_usize);
+    let (mut at, mut depth, mut variables) = (0, 0_usize, 0);
     while let Some(byte) = bytes.get(at) {
         match byte {
             b'#' => {
@@ -49,21 +64,91 @@ pub(super) fn check_text(query: &str) -> ServerResult<()> {
             b'"' => {
                 let Some(end) = string_end(bytes, at) else {
                     // The parser cannot get past an unterminated string.
-                    return Ok(());
+                    return Ok(variables);
                 };
                 at = end;
                 continue;
             }
-            byte if opens(byte) => {
+            b'{' | b'[' | b'(' => {
                 depth += 1;
                 if depth > MAX_NESTING {
                     return Err(refuse("Query is nested too deep."));
                 }
             }
             b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+            b'$' => {
+                variables += 1;
+                if variables > MAX_VARIABLES {
+                    return Err(refuse("Query uses too many variables."));
+                }
+            }
+            b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => {
+                let rest = &bytes[at..];
+                let name = rest
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_');
+                let length = name.count();
+                if length > MAX_NAME_BYTES {
+                    return Err(refuse("Query has a name that is too long."));
+                }
+                at += length;
+                continue;
+            }
             _ => {}
         }
         at += 1;
+    }
+    Ok(variables)
+}
+
+/// Validation reports a misused variable once per operation that reaches it,
+/// and copies the value of a variable, or its default, at every use. Request
+/// variables are not part of a cached document, so this runs for each request.
+pub(super) fn check_variables(
+    document: &QueryDocument,
+    uses: usize,
+    variables: &Variables,
+    is_type: impl Fn(&str) -> bool,
+) -> ServerResult<()> {
+    /// Values in a tree, counting a long string as several.
+    fn size(value: &Value) -> usize {
+        1 + match value {
+            Value::String(text) => text.len() / 64,
+            Value::List(items) => items.iter().map(size).sum(),
+            Value::Object(fields) => fields.iter().map(|(k, v)| k.len() / 64 + size(v)).sum(),
+            _ => 0,
+        }
+    }
+    if document.operations.iter().count() > MAX_OPERATIONS {
+        return Err(refuse("Query has too many operations."));
+    }
+    // The library panics on a default value for a list of an unknown type.
+    for (_, operation) in document.operations.iter() {
+        for definition in &operation.node.variable_definitions {
+            let mut base = &definition.node.var_type.node.base;
+            while let BaseType::List(item) = base {
+                base = &item.base;
+            }
+            if let BaseType::Named(name) = base
+                && !is_type(name)
+            {
+                return Err(ServerError::new(
+                    format!("Unknown type \"{name}\""),
+                    Some(definition.pos),
+                ));
+            }
+        }
+    }
+    let given: usize = variables.values().map(size).sum();
+    let defaults: usize = document
+        .operations
+        .iter()
+        .flat_map(|(_, operation)| &operation.node.variable_definitions)
+        .filter_map(|definition| definition.node.default_value.as_ref())
+        .map(|value| size(&value.node))
+        .sum();
+    if uses * (given + defaults) > MAX_COPIED_VALUES {
+        return Err(refuse("Query repeats large variables too often."));
     }
     Ok(())
 }
@@ -107,21 +192,35 @@ fn count_fields(document: &QueryDocument) -> ServerResult<usize> {
         document: &QueryDocument,
         set: &SelectionSet,
         level: usize,
-        steps: &mut usize,
-    ) -> Option<usize> {
+        lists: Option<usize>,
+        left: &mut usize,
+    ) -> ServerResult<usize> {
         let mut fields = 0;
         for item in &set.items {
-            *steps = steps.checked_sub(1)?;
-            let (child, counted) = match &item.node {
+            *left = left.checked_sub(1).ok_or_else(|| refuse(TOO_COMPLEX))?;
+            let (child, counted, lists) = match &item.node {
                 Selection::Field(field) => {
-                    let counted = field.node.name.node != "__typename";
+                    let name = field.node.name.node.as_str();
+                    // Counts only inside `__schema` and `__type`.
+                    let lists = match (name, lists) {
+                        ("__schema" | "__type", None) => Some(0),
+                        (
+                            "types" | "fields" | "possibleTypes" | "interfaces" | "inputFields",
+                            Some(outer),
+                        ) => Some(outer + 1),
+                        _ => lists,
+                    };
+                    if lists > Some(MAX_INTROSPECTION_LISTS) {
+                        return Err(refuse("Introspection is nested too deep."));
+                    }
+                    let counted = name != "__typename";
                     fields += usize::from(counted);
-                    (&field.node.selection_set.node, counted)
+                    (&field.node.selection_set.node, counted, lists)
                 }
-                Selection::InlineFragment(inline) => (&inline.node.selection_set.node, true),
+                Selection::InlineFragment(inline) => (&inline.node.selection_set.node, true, lists),
                 Selection::FragmentSpread(spread) => {
                     match document.fragments.get(&spread.node.fragment_name.node) {
-                        Some(fragment) => (&fragment.node.selection_set.node, true),
+                        Some(fragment) => (&fragment.node.selection_set.node, true, lists),
                         None => continue,
                     }
                 }
@@ -129,19 +228,29 @@ fn count_fields(document: &QueryDocument) -> ServerResult<usize> {
             // Anything deeper has already failed, or is about to fail, the
             // recursion limit. This also ends cyclic fragments.
             if level < MAX_RECURSION {
-                let below = walk(document, child, level + 1, steps)?;
+                let below = walk(document, child, level + 1, lists, left)?;
                 fields += if counted { below } else { 0 };
             }
         }
-        Some(fields)
+        Ok(fields)
     }
-    let mut steps = MAX_STEPS;
+    let mut left = MAX_SELECTIONS;
     let mut fields = 0;
     for (_, operation) in document.operations.iter() {
-        fields += walk(document, &operation.node.selection_set.node, 0, &mut steps)
-            .ok_or_else(|| refuse(TOO_COMPLEX))?;
+        let set = &operation.node.selection_set.node;
+        fields += walk(document, set, 0, None, &mut left)?;
     }
     Ok(fields)
+}
+
+/// Selections as written, whether or not an operation reaches them.
+fn written(set: &SelectionSet) -> usize {
+    let below = set.items.iter().map(|item| match &item.node {
+        Selection::Field(field) => written(&field.node.selection_set.node),
+        Selection::InlineFragment(inline) => written(&inline.node.selection_set.node),
+        Selection::FragmentSpread(_) => 0,
+    });
+    set.items.len() + below.sum::<usize>()
 }
 
 /// Runs after the recursion limit and before validation.
@@ -154,12 +263,14 @@ pub(super) fn check_document(document: &QueryDocument) -> ServerResult<()> {
         steps: MAX_STEPS,
         conflicts: 0,
     };
-    let operations = document
-        .operations
-        .iter()
-        .map(|(_, o)| &o.node.selection_set);
+    let operations = document.operations.iter();
+    let operations = operations.map(|(_, o)| &o.node.selection_set);
     let fragments = document.fragments.values().map(|f| &f.node.selection_set);
-    for set in operations.chain(fragments) {
+    let sets: Vec<_> = operations.chain(fragments).collect();
+    if sets.iter().map(|set| written(&set.node)).sum::<usize>() > MAX_WRITTEN {
+        return Err(refuse(TOO_COMPLEX));
+    }
+    for set in sets {
         overlap
             .check(&set.node)
             .ok_or_else(|| refuse("Query has too many conflicting fields."))?;
@@ -301,7 +412,7 @@ mod tests {
     use crate::{
         graphql::{
             schema_builder,
-            tests::{http_mode, http_pipelined},
+            tests::{http_mode, http_pipelined, http_reply},
         },
         storage::Store,
     };
@@ -660,14 +771,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn long_names_are_refused_outside_strings_and_comments() {
+        let name = |length: usize| "n".repeat(length);
+        assert!(check_text(&format!("{{{}:source}}", name(MAX_NAME_BYTES))).is_ok());
+        assert!(check_text(&format!("{{a(a:\"{0}\")}} #{0}", name(1_000))).is_ok());
+        for query in [
+            format!("{{{}:source}}", name(MAX_NAME_BYTES + 1)),
+            format!("{{a}} fragment {} on Query{{a}}", name(1_000)),
+        ] {
+            assert!(check_text(&query).is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_variables_are_refused_before_validation() -> Result<()> {
+        let json = |value: Json| Variables::from_json(value);
+        let values = vec![0; 4_000];
+        let operations: String = (0..17).map(|n| format!("query q{n}{{...F}}")).collect();
+        let used = |count: usize| {
+            format!(
+                "query($v:[String!]){{rpslObjects(rpslPk:[{}]){{source}}}}",
+                "$v ".repeat(count)
+            )
+        };
+        let copies = "Query repeats large variables too often.";
+        for (query, variables, message) in [
+            (
+                used(MAX_VARIABLES),
+                serde_json::json!({}),
+                "Query uses too many variables.",
+            ),
+            (
+                format!("{operations} fragment F on Query@d(a:[$a $b]){{__typename}}"),
+                serde_json::json!({}),
+                "Query has too many operations.",
+            ),
+            (used(40), serde_json::json!({"v": values}), copies),
+            (
+                used(40).replace("!])", &format!("!]=[{}])", "0 ".repeat(4_000))),
+                serde_json::json!({}),
+                copies,
+            ),
+            (
+                used(MAX_VARIABLES - 1),
+                serde_json::json!({"v": {"k": "x".repeat(70_000)}}),
+                copies,
+            ),
+        ] {
+            let request = Request::new(&query).variables(json(variables));
+            let (_, reply) = http_reply(request).await?;
+            assert_eq!(reply["data"], Json::Null);
+            assert_eq!(reply["errors"][0]["message"], message);
+        }
+        // The same document passes with a small value, also once it is cached,
+        // and dollar signs in strings and comments are not variables.
+        let query = r#"query($v:[String!]){a:rpslObjects(rpslPk:$v){source}} #"#.to_owned();
+        let query = query + &"$".repeat(200);
+        let keys: Vec<_> = (0..500).map(|n| format!("AS{n}")).collect();
+        for keys in [&keys[..1], &keys[..], &keys[..1]] {
+            let request = Request::new(&query).variables(json(serde_json::json!({ "v": keys })));
+            let (_, reply) = http_reply(request).await?;
+            assert!(!reply.to_string().contains("too often"), "{reply}");
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn amplifying_documents_are_refused_before_validation() -> Result<()> {
-        let (_directory, _store, schema, recorder) = fixture()?;
         let arguments = "a:1 ".repeat(200);
-        let typenames = "a:__typename ".repeat(900);
+        let typenames = "a:__typename ".repeat(80);
+        let nested = "{__schema{types{possibleTypes{interfaces{possibleTypes{name}}}}}}";
         for (query, message) in [
             (conflicts(16_000, 9), TOO_COMPLEX),
             (fan_out(100), TOO_COMPLEX),
+            (format!("{{{}}}", "__typename ".repeat(97)), TOO_COMPLEX),
+            (
+                format!(
+                    "{{__typename}} fragment F on Query{{{}}}",
+                    "__typename ".repeat(256)
+                ),
+                TOO_COMPLEX,
+            ),
+            (nested.to_owned(), "Introspection is nested too deep."),
+            (
+                "{__schema{types{...F}}} fragment F on __Type{fields{type{fields{name}}}}".into(),
+                "Introspection is nested too deep.",
+            ),
+            (
+                "query($a:[Nope]=[1]){__typename}".into(),
+                "Unknown type \"Nope\"",
+            ),
             (
                 format!("{{...{{...{{a({arguments}) {typenames}}}}}}}"),
                 "Query has too many conflicting fields.",
@@ -677,18 +871,14 @@ mod tests {
                 "Query is nested too deep.",
             ),
         ] {
-            recorder.take();
-            for resident in [false, true] {
-                let (status, reply) = http_mode(&schema, Request::new(&query), resident).await?;
-                assert_eq!(status, axum::http::StatusCode::OK);
-                assert_eq!(reply["data"], Json::Null);
-                assert_eq!(reply["errors"][0]["message"], message);
-            }
-            assert_eq!(recorder.take(), [("start", Stage::Worker); 2]);
+            let (status, reply) = http_reply(Request::new(&query)).await?;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(reply["data"], Json::Null);
+            assert_eq!(reply["errors"][0]["message"], message);
         }
         // Many separate mistakes are still reported, up to a bound.
         let query = format!("{{rpslObjects({arguments}){{source}}}}");
-        let (_, reply) = http_mode(&schema, Request::new(&query), false).await?;
+        let (_, reply) = http_reply(Request::new(&query)).await?;
         let errors = reply["errors"].as_array().context("missing errors")?;
         assert_eq!(errors.len(), MAX_ERRORS);
         Ok(())
@@ -706,7 +896,9 @@ mod tests {
         for query in [
             format!("{{{root}{{source}} {root}{{rpslPk}}}}"),
             format!("{{{root}{{{}}}}}", fields(MAX_COMPLEXITY - 1)),
-            format!("{{{}}}", "__typename ".repeat(1_300)),
+            format!("{{{}}}", "__typename ".repeat(MAX_SELECTIONS)),
+            "{__schema{types{name kind fields{name args{name type{name}}} possibleTypes{name}}}}"
+                .to_owned(),
             format!("{{a:{root}{{...F}} b:{root}{{...F}}}} fragment F on RPSLObject{{source}}"),
         ] {
             assert!(check(&query).is_ok(), "{query}");

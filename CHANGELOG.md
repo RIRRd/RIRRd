@@ -69,21 +69,22 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - `/v1/submit/` reports name every object with its primary key, a fixed error category and a create, modify or delete type, and return the public text of accepted objects. Unparsable objects and mixed sources get a report instead of HTTP 400. Batches stay atomic. A rejected POST is typed only while the write slot is free. [Report format](docs/operations/AUTHORITY.md#http-submission-reports)
 - Routes accept `inject`, `aggr-bndry`, `aggr-mtd`, `export-comps`, `components`, `geoidx` and `roa-uri` as opaque text. A test compares every class schema with the pinned IRRd attribute table.
 - Maintainer updates accept `MD5-PW DummyValue` and `CRYPT-PW DummyValue` placeholders and replace them with one bcrypt hash.
-- **Security** — GraphQL refuses documents that could stop or exhaust the server before it validates them. In 0.1.5 one unauthenticated POST of about 4 KiB with deeply nested values overflowed a thread stack and ended the process. A document of under 1 KiB with repeated fragments could occupy a query worker long after its timeout, and 16 KiB of conflicting fields used more than 2 GiB of memory. Brackets may nest 64 deep, the complexity limit is checked before validation instead of after it, and a rejected document returns at most 100 errors. Documents that were accepted keep their answers.
 - **Configuration** — `graphql_resident_lookups = true` answers small exact GraphQL lookups on compact storage without a query worker when their objects are already in memory. It is off by default, needs a restart and raises the median latency of other connections under load. [Conditions and measured cost](docs/operations/COMPACT_SNAPSHOTS.md#resident-graphql-lookups)
 - GraphQL `databaseStatus` returns `objectClassFilter` for filtered mirrors and reports every configured source when `sources` is omitted.
 
-## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
+## [0.1.5](docs/releases/v0.1.5.md) · 22 December 2026
 
+- **Security:** a small GraphQL request without a login could stop the daemon or exhaust its memory. Upgrade servers that accept GraphQL from untrusted clients. [Details](docs/releases/v0.1.5.md)
 - Small exact TCP WHOIS lookups (`!m`) can use a compact page already in memory. This saves a worker dispatch on eligible hits while preserving source order, visibility, redaction and response framing.
 - Multi-source lookups can retain individual results to reduce memory use. New queries see a fresh view after a registry commit.
-- Multi-source lookups of absent keys no longer expand a leaf in every source for each new key. Readers keep bounded per-leaf key digests that prove a key absent. On a synthetic 21-source registry this removes a slowdown found in an earlier 0.1.5 build; real-data measurements are pending. [Measurements and limits](docs/benchmarks/NEGATIVE_CHURN_2026_12_21.md)
+- Multi-source lookups of absent keys no longer expand a leaf in every source for each new key. Readers keep bounded per-leaf key digests that prove a key absent. On a synthetic 21-source registry this removes a slowdown found in an earlier 0.1.5 build, also confirmed on a copy of real registry data. [Measurements and limits](docs/benchmarks/NEGATIVE_CHURN_2026_12_21.md)
 - Compact readers share decoded pages across workers. Origin-only prefix queries can reuse validated keys and lengths while checking visibility and response limits for each request.
 - Writable compact imports group inverse attributes before sorting, limit buffer growth and adjust block sizes to fit the storage allocator. Existing databases remain readable and writable without conversion. [Storage and memory](docs/operations/COMPACT_SNAPSHOTS.md#space-and-performance)
 - A failed `accept` on the WHOIS port or the snapshot control socket no longer stops the daemon. The listener logs resource errors and retries.
 - `SIGHUP` and `SIGUSR1` no longer stop the daemon. Each is logged and ignored; configuration changes still need a restart. [Signals](docs/RUNBOOK.md#signals)
 - `!a`, `!g` and other commands without a required parameter return IRRd's error text. bgpq4 uses the bare `!a` reply to choose server-side set expansion.
 - The NRTMv3 server answers `-g SOURCE:3:N-LAST` with the first 1,024 operations or 4 MiB when the backlog is larger, naming the last serial served in the header. A mirror that fell behind within the retained journal can catch up in batches. Explicit ranges over the limit are still refused.
+- GraphQL bounds the nesting, size, name length, fragment expansion, complexity, variables, introspection depth and field conflicts of a document before validating it, and returns at most 100 errors for a rejected document. Accepted queries keep their answers.
 - The packaged systemd unit adds kernel, namespace, process visibility and executable-memory restrictions. [Native Linux with systemd](deploy/README.md#native-linux-with-systemd)
 - The Dockerfile pins its Rust and Debian base images by digest, matching the native package builds.
 

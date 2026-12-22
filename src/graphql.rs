@@ -20,11 +20,11 @@ pub(crate) mod journal;
 #[path = "graphql_filters.rs"]
 mod filters;
 
-#[path = "graphql_references.rs"]
-mod references;
-
 #[path = "graphql_limits.rs"]
 mod limits;
+
+#[path = "graphql_references.rs"]
+mod references;
 
 use anyhow::{Context, Result};
 use async_graphql::{
@@ -1354,9 +1354,11 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
         variables: &async_graphql::Variables,
         next: async_graphql::extensions::NextParseQuery<'_>,
     ) -> async_graphql::ServerResult<QueryDocument> {
-        limits::check_text(query)?;
+        let uses = limits::check_text(query)?;
+        let is_type = |name: &str| ctx.schema_env.registry.types.contains_key(name);
         // Every document passes the limits before validation. One that is not
-        // small also leaves its I/O task first.
+        // small also leaves its I/O task first. A cached template has the shape
+        // of a document that passed all limits but those on variables.
         let parse = async || {
             if query.contains("fragment")
                 && let Ok(document) = async_graphql::parser::parse_query(query)
@@ -1365,6 +1367,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             }
             let document = next.run(ctx, query, variables).await?;
             limits::leave_unless_small(&document).await;
+            limits::check_variables(&document, uses, variables, is_type)?;
             limits::check_document(&document)?;
             Ok(document)
         };
@@ -1380,6 +1383,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .and_then(|cache| cache.documents.get(shape.key.as_ref()).cloned());
         if let Some(document) = cached.and_then(|template| template.bind(&shape.literals)) {
             limits::leave_unless_small(&document).await;
+            limits::check_variables(&document, uses, variables, is_type)?;
             return Ok(document);
         }
         let document = parse().await?;
@@ -2659,6 +2663,23 @@ mod tests {
             panic!("synthetic worker panic");
         });
         assert_eq!(STAGE.get(), Stage::Detached);
+    }
+
+    /// One request through the HTTP handler.
+    pub(super) async fn http_reply(request: Request) -> Result<(StatusCode, JsonValue)> {
+        let (_directory, schema) = test_schema()?;
+        let response = execute(
+            State(schema),
+            Extension(crate::storage::QueryControl::new(Duration::from_secs(20))),
+            None,
+            None,
+            Json(request),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        Ok((status, serde_json::from_slice(&body)?))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
