@@ -268,6 +268,7 @@ fn detail(
         .journal
         .is_some_and(|(_, newest)| Some(newest) == status.serial);
     let rpki = page.store.rpki_configured && !page.store.rpki_excluded.contains(source);
+    let published = status.published();
     // A failing mirror: the time of its latest attempt.
     let failed = mirror
         .filter(|mirror| mirror.consecutive_failures > 0)
@@ -285,13 +286,18 @@ fn detail(
          Newest serial number mirrored: {}\n    \
          NRTMv4 client: current session: {}\n    \
          NRTMv4 client: current version: {}\n    \
+         NRTMv4 server: current session: {}\n    \
+         NRTMv4 server: current version: {}\n    \
+         NRTMv4 server: last Update Notification File update: {}\n    \
+         NRTMv4 server: last snapshot version: {}\n    \
+         NRTMv4 server: number of deltas: {}\n    \
          Synchronised NRTM serials: {}\n    \
          Last change to RPSL data: None\n    \
          Local journal kept: {}\n    \
          Last import error occurred at: {}\n    \
          RPKI validation enabled: {}\n    \
          Scope filter enabled: {}\n    \
-         Route object preference: {}\n\nRemote information:\n",
+         Route object preference: {}\n",
         yes(status.authoritative),
         known(newest(status)),
         known(status.journal.map(|(oldest, _)| oldest)),
@@ -300,6 +306,11 @@ fn detail(
         known(status.serial),
         known(status.nrtm4.as_ref().map(|(session, _)| session)),
         known(status.nrtm4.as_ref().map(|(_, version)| version)),
+        known(published.map(|server| &server.session)),
+        known(published.map(|server| server.version)),
+        known(published.map(|server| date(server.updated / 1_000_000))),
+        known(published.map(|server| server.snapshot_version)),
+        published.map_or(0, |server| server.deltas),
         yes(synchronised),
         yes(journal_kept),
         known(failed),
@@ -307,6 +318,25 @@ fn detail(
         yes(status.scope),
         known(status.preference),
     )?;
+    if let Some(server) = &status.nrtm4_server {
+        writeln!(out, "    NRTMv4 server: state: {}", server.state)?;
+        writeln!(
+            out,
+            "    NRTMv4 server: published serial: {}",
+            known(published.map(|server| server.serial))
+        )?;
+        writeln!(
+            out,
+            "    NRTMv4 server: consecutive failures: {}",
+            server.consecutive_failures
+        )?;
+        writeln!(
+            out,
+            "    NRTMv4 server: last error: {}",
+            known(server.last_error)
+        )?;
+    }
+    out.push_str("\nRemote information:\n");
     let Some(remote) = page.settings.remotes.get(source) else {
         out.push_str("    No NRTM configured.\n");
         return Ok(());

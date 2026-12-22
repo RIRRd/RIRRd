@@ -222,6 +222,10 @@ impl QueryView {
         work()
     }
 
+    pub(crate) fn rpki(&self) -> Option<&Arc<crate::rpki::Snapshot>> {
+        self.rpki.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) fn lifetime(&self) -> std::sync::Weak<()> {
         Arc::downgrade(&self.lifetime)
@@ -455,6 +459,9 @@ pub struct Store {
     mirror_status:
         std::sync::Mutex<std::collections::BTreeMap<String, crate::mirror_worker::Status>>,
     export_serials: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    nrtm4_servers: std::sync::Mutex<
+        std::collections::BTreeMap<String, crate::nrtm4_publish::schedule::Status>,
+    >,
     snapshot_comparisons:
         std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<AtomicBool>>>,
     /// Set by the first admitted event stream client, never otherwise.
@@ -659,6 +666,7 @@ impl Store {
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             export_serials: Default::default(),
+            nrtm4_servers: Default::default(),
             snapshot_comparisons: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             events: Default::default(),
         })
@@ -955,6 +963,31 @@ impl Store {
             .unwrap_or_else(|error| error.into_inner())
             .get(source)
             .copied()
+    }
+
+    /// Change what is reported about the scheduled NRTMv4 publication.
+    pub(crate) fn update_nrtm4_server(
+        &self,
+        source: &str,
+        update: impl FnOnce(&mut crate::nrtm4_publish::schedule::Status),
+    ) {
+        let mut servers = self
+            .nrtm4_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        update(servers.entry(source.to_owned()).or_default());
+    }
+
+    /// The scheduled NRTMv4 publication of a source, if it has one.
+    pub(crate) fn nrtm4_server(
+        &self,
+        source: &str,
+    ) -> Option<crate::nrtm4_publish::schedule::Status> {
+        self.nrtm4_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(source)
+            .cloned()
     }
 
     /// Transactionally maintained counts; no object scan during status polling.

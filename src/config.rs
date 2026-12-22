@@ -174,6 +174,9 @@ pub struct Config {
     /// Scheduled RPSL exports per source, off unless a source is listed.
     #[serde(default)]
     pub exports: BTreeMap<String, crate::rpsl_export::Config>,
+    /// Scheduled NRTMv4 publication per source, off unless a source is listed.
+    #[serde(default)]
+    pub nrtm4_publish: BTreeMap<String, crate::nrtm4_publish::schedule::Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
 }
@@ -785,6 +788,7 @@ impl Config {
                     .collect();
             }
         }
+        crate::nrtm4_publish::schedule::validate(&config)?;
         ensure!(
             (1..=4096).contains(&config.max_connections),
             "max_connections must be between 1 and 4096"

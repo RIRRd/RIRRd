@@ -537,6 +537,7 @@ impl ConfigFiles {
             storage::compact::validate(&config, &config.sources[0])?;
         }
         rpsl_export::check_directories(&config.exports)?;
+        nrtm4_publish::schedule::check_files(&config)?;
         let mut restart: Vec<_> = Config::changed_keys(&self.started.main, &new.main)
             .into_iter()
             .filter(|key| !config::RELOADABLE_KEYS.contains(&key.as_str()))
@@ -872,6 +873,7 @@ fn main() -> Result<()> {
         } => {
             RoutePolicy::load(&config)?;
             rpsl_export::check_directories(&config.exports)?;
+            nrtm4_publish::schedule::check_files(&config)?;
             println!("configuration valid");
         }
         Command::Database {
@@ -1138,6 +1140,7 @@ fn main() -> Result<()> {
                 config.check_prefix_lists()?;
             }
             rpsl_export::check_directories(&config.exports)?;
+            nrtm4_publish::schedule::check_files(&config)?;
             let maintenance = repack_to
                 .map(|path| -> Result<_> {
                     backup::require_absent(&path)?;
@@ -1658,6 +1661,22 @@ async fn serve(
             store.clone(),
             source.clone(),
             export.clone(),
+            admission.clone(),
+            stopped.clone(),
+        ));
+    }
+    nrtm4_publish::schedule::restore(&store, &config.nrtm4_publish);
+    let admission = Arc::new(Semaphore::new(1));
+    for (source, publish) in &config.nrtm4_publish {
+        let source = nrtm4_publish::schedule::Source {
+            name: source.clone(),
+            local: config.authoritative_sources.contains(source),
+            config: publish.clone(),
+            max_bytes: config.max_snapshot_bytes,
+        };
+        services.spawn(nrtm4_publish::schedule::run(
+            store.clone(),
+            source,
             admission.clone(),
             stopped.clone(),
         ));

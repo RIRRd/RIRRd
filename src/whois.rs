@@ -1649,6 +1649,9 @@ fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -
             let mirror = store.source_serial(source)?;
             let nrtm4 = store.nrtm4_state(source)?;
             let policy = store.query_policy.as_ref();
+            let server = store
+                .nrtm4_server(source)
+                .and_then(|server| server.publication);
             let status = SourceStatus::Regular {
                 source_type: "regular",
                 authoritative: settings.authoritative.contains(source),
@@ -1667,10 +1670,14 @@ fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -
                 serial_newest_mirror: mirror,
                 nrtm4_client_session_id: nrtm4.as_ref().map(|state| state.session_id.clone()),
                 nrtm4_client_version: nrtm4.as_ref().map(|state| state.version),
-                nrtm4_server_session_id: None,
-                nrtm4_server_version: None,
-                nrtm4_server_last_update_notification_file_update: None,
-                nrtm4_server_last_snapshot_version: None,
+                nrtm4_server_session_id: server.as_ref().map(|server| server.session.clone()),
+                nrtm4_server_version: server.as_ref().map(|server| server.version),
+                nrtm4_server_last_update_notification_file_update: server
+                    .as_ref()
+                    .and_then(|server| server.updated_text()),
+                nrtm4_server_last_snapshot_version: server
+                    .as_ref()
+                    .map(|server| server.snapshot_version),
                 rpsl_data_updated: None,
                 last_update: None,
                 synchronised_serials: journal.is_some_and(|(_, newest)| Some(newest) == mirror),

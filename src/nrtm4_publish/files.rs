@@ -1,30 +1,98 @@
 //! One private, single-writer publication root. Only public/ may be served.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 
-use crate::nrtm4::{FileReference, Notification, is_uuid_v4};
+use crate::{
+    nrtm4::{FileReference, Notification, is_uuid_v4},
+    storage::publication::Discontinuity,
+};
 
 pub(super) const UNF: &str = "update-notification-file.jose";
 const TEMP_PREFIX: &str = ".publishing-";
 const STATE: &str = "publisher.json";
+const KEYS_PREFIX: &str = "published-keys.";
+/// Seconds from staging the state to renaming it, on a very busy disk.
+const REPLACE_SECONDS: i64 = 300;
 const MAX_STATE: usize = 32 * 1024 * 1024;
 
+/// Marks the state as the file this publisher wrote. A copy, such as one
+/// restored from a backup, has another inode or a later change time, and
+/// readers may have seen publications the copy knows nothing about.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Identity {
+    inode: u64,
+    changed: i64,
+}
+
+impl Identity {
+    #[cfg(unix)]
+    fn of(meta: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            inode: meta.ino(),
+            changed: meta.ctime(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &fs::Metadata) -> Option<Self> {
+        None
+    }
+
+    /// Whether `now` can be the staged file after its rename.
+    fn became(self, now: Self) -> bool {
+        self.inode == now.inode
+            && now
+                .changed
+                .checked_sub(self.changed)
+                .is_some_and(|late| late.abs() <= REPLACE_SECONDS)
+    }
+}
+
+/// Files known to have the published hash, by what changes when they do.
+pub(super) type Verified = HashMap<String, Stamp>;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct Stamp([i64; 6]);
+
+impl Stamp {
+    #[cfg(unix)]
+    fn of(meta: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self([
+            meta.ino() as i64,
+            meta.size() as i64,
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ]))
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
 pub(super) struct Repo {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     pub(super) public: PathBuf,
     _lock: File,
 }
 
-fn directory(path: &Path) -> Result<()> {
+pub(super) fn directory(path: &Path) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_dir(),
@@ -133,6 +201,12 @@ impl Repo {
         let public = root.join("public");
         if !public.try_exists()? {
             fs::create_dir(&public)?;
+            // For the web server, whatever the umask. The root stays private.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&public, fs::Permissions::from_mode(0o755))?;
+            }
         }
         directory(&public)?;
         // Crash leftovers can only live in the private staging namespace.
@@ -163,10 +237,16 @@ impl Repo {
     }
 
     pub(super) fn read_state(&self) -> Result<Option<Vec<u8>>> {
-        let path = self.root.join(STATE);
-        regular(&path)?
-            .map(|_| crate::nrtm4_local::read_small(&path, MAX_STATE))
-            .transpose()
+        read_state(&self.root)
+    }
+
+    /// False if the state on disk is a copy of the one recorded here.
+    pub(super) fn wrote(&self, recorded: Option<Identity>) -> Result<bool> {
+        let meta = regular(&self.root.join(STATE))?.context("publisher state disappeared")?;
+        Ok(match (recorded, Identity::of(&meta)) {
+            (Some(recorded), Some(now)) => recorded.became(now),
+            _ => true,
+        })
     }
 
     pub(super) fn read_unf(&self) -> Result<Option<Vec<u8>>> {
@@ -184,12 +264,46 @@ impl Repo {
         sync_directory(dir)
     }
 
-    pub(super) fn commit(&self, bytes: &[u8]) -> Result<()> {
-        ensure!(
-            bytes.len() <= MAX_STATE,
-            "NRTMv4 publication state too large"
-        );
-        self.replace(&self.root, STATE, bytes)
+    /// Commit a state which records the identity of its own file.
+    pub(super) fn commit(&self, state: &mut super::State) -> Result<()> {
+        for identified in [true, false] {
+            let mut temp = self.stage()?;
+            state.file = Identity::of(&temp.as_file().metadata()?).filter(|_| identified);
+            let bytes = state.encode()?;
+            ensure!(
+                bytes.len() <= MAX_STATE,
+                "NRTMv4 publication state too large"
+            );
+            temp.write_all(&bytes)?;
+            sync_file(temp.as_file(), false)?;
+            temp.persist(self.root.join(STATE)).map_err(|e| e.error)?;
+            sync_directory(&self.root)?;
+            // Some file systems do not keep inode numbers.
+            if self.wrote(state.file)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the list of published keys beside the state which will name it.
+    pub(super) fn store_keys(&self, temp: NamedTempFile, name: &str) -> Result<()> {
+        sync_file(temp.as_file(), false)?;
+        temp.persist(self.root.join(name)).map_err(|e| e.error)?;
+        sync_directory(&self.root)
+    }
+
+    pub(super) fn prune_keys(&self, current: Option<&str>) -> Result<()> {
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(KEYS_PREFIX)
+                && Some(name) != current
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn expose(&self, jws: &str) -> Result<()> {
@@ -208,13 +322,23 @@ impl Repo {
         sync_directory(&self.public)
     }
 
-    pub(super) fn verify(&self, current: &Notification) -> Result<()> {
+    /// Check every referenced file. Files in `verified` which have not been
+    /// touched since are not read again.
+    pub(super) fn verify(&self, current: &Notification, verified: &mut Verified) -> Result<()> {
+        let mut known = Verified::new();
         for reference in references(current) {
             ensure!(managed(&reference.url), "unexpected publisher filename");
             let path = self.public.join(&reference.url);
-            regular(&path)?.context("missing published NRTMv4 file")?;
-            check_hash(&path, reference)?;
+            let meta = regular(&path)?.ok_or(Discontinuity("missing published NRTMv4 file"))?;
+            let stamp = Stamp::of(&meta);
+            if stamp.is_none() || verified.get(&reference.url) != stamp.as_ref() {
+                check_hash(&path, reference)?;
+            }
+            if let Some(stamp) = stamp {
+                known.insert(reference.url.clone(), stamp);
+            }
         }
+        *verified = known;
         Ok(())
     }
 
@@ -265,10 +389,21 @@ impl Repo {
     }
 }
 
+pub(super) fn read_state(root: &Path) -> Result<Option<Vec<u8>>> {
+    let path = root.join(STATE);
+    regular(&path)?
+        .map(|_| crate::nrtm4_local::read_small(&path, MAX_STATE))
+        .transpose()
+}
+
+pub(super) fn keys_name(session: &str, version: u64) -> String {
+    format!("{KEYS_PREFIX}{session}.{version}.gz")
+}
+
 fn check_hash(path: &Path, reference: &FileReference) -> Result<()> {
     ensure!(
         digest(File::open(path)?)? == reference.sha256(),
-        "published NRTMv4 file hash mismatch"
+        Discontinuity("published NRTMv4 file hash mismatch")
     );
     Ok(())
 }

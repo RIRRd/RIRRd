@@ -1957,9 +1957,15 @@ pub(crate) struct DatabaseStatus {
     pub(crate) nrtm4: Option<(String, u64)>,
     pub(crate) class_filter: Option<Vec<String>>,
     pub(crate) last_export: Option<u64>,
+    pub(crate) nrtm4_server: Option<crate::nrtm4_publish::schedule::Status>,
 }
 
 impl DatabaseStatus {
+    /// The files last published by the running daemon.
+    pub(crate) fn published(&self) -> Option<&crate::nrtm4_publish::schedule::Publication> {
+        self.nrtm4_server.as_ref()?.publication.as_ref()
+    }
+
     /// Committed state of one physical source.
     pub(crate) fn read(store: &Store, source: String, authoritative: bool) -> Result<Self> {
         let serial = store.source_serial(&source)?;
@@ -1970,6 +1976,7 @@ impl DatabaseStatus {
             .map(|state| (state.session_id, state.version));
         let class_filter = store.mirror_class_filter(&source)?;
         let last_export = store.export_serial(&source);
+        let nrtm4_server = store.nrtm4_server(&source);
         Ok(Self {
             scope: store
                 .query_policy
@@ -1989,6 +1996,7 @@ impl DatabaseStatus {
             nrtm4,
             class_filter,
             last_export,
+            nrtm4_server,
         })
     }
 }
@@ -2008,7 +2016,7 @@ fn database_status_type() -> GraphqlObject {
     let boolean = TypeRef::named(TypeRef::BOOLEAN);
     let int = TypeRef::named(TypeRef::INT);
     type StatusValue = fn(&DatabaseStatus) -> Option<Value>;
-    let fields: [(&str, TypeRef, StatusValue); 14] = [
+    let fields: [(&str, TypeRef, StatusValue); 18] = [
         ("source_type", string.clone(), |status| {
             Some(Value::from(if status.alias.is_some() {
                 "alias"
@@ -2075,6 +2083,26 @@ fn database_status_type() -> GraphqlObject {
         ("nrtm4ClientVersion", int.clone(), |status| {
             status_int(status.nrtm4.as_ref().map(|(_, version)| *version))
         }),
+        (
+            "nrtm4ServerSessionId",
+            TypeRef::named(TypeRef::STRING),
+            |status| {
+                status
+                    .published()
+                    .map(|server| Value::from(server.session.as_str()))
+            },
+        ),
+        ("nrtm4ServerVersion", int.clone(), |status| {
+            status_int(status.published().map(|server| server.version))
+        }),
+        (
+            "nrtm4ServerLastUpdateNotificationFileUpdate",
+            TypeRef::named(TypeRef::STRING),
+            |status| status.published()?.updated_text().map(Value::from),
+        ),
+        ("nrtm4ServerLastSnapshotVersion", int, |status| {
+            status_int(status.published().map(|server| server.snapshot_version))
+        }),
     ];
     let mut object = GraphqlObject::new("DatabaseStatus");
     for (name, ty, value) in fields {
@@ -2085,16 +2113,9 @@ fn database_status_type() -> GraphqlObject {
             })
         }));
     }
-    // No local equivalent: the NRTMv4 server and per-source commit times are
-    // not part of the stored source state.
+    // No local equivalent: per-source commit times are not part of the stored
+    // source state.
     for (name, ty) in [
-        ("nrtm4ServerSessionId", TypeRef::named(TypeRef::STRING)),
-        ("nrtm4ServerVersion", int.clone()),
-        (
-            "nrtm4ServerLastUpdateNotificationFileUpdate",
-            TypeRef::named(TypeRef::STRING),
-        ),
-        ("nrtm4ServerLastSnapshotVersion", int),
         ("rpslDataUpdated", TypeRef::named(TypeRef::STRING)),
         ("lastUpdate", TypeRef::named(TypeRef::STRING)),
     ] {
@@ -2160,6 +2181,7 @@ async fn database_status(
                                 nrtm4: None,
                                 class_filter: None,
                                 last_export: None,
+                                nrtm4_server: None,
                             });
                         }
                         let authoritative = authoritative_sources.contains(&source);

@@ -93,6 +93,7 @@ impl Lab {
             options: &self.opts,
             local: false,
             limit: LIMIT,
+            daemon: None,
         }
     }
 
@@ -234,25 +235,36 @@ fn interruption_before_and_after_checkpoint_never_exposes_partial_publication() 
     let pending = {
         let repo = Repo::open(&lab.opts.directory)?;
         assert!(Repo::open(&lab.opts.directory).is_err());
-        lab.publisher()
-            .prepare(&lab.store, &repo, &signer, lab.at(1))?
+        lab.publisher().prepare(
+            &lab.store.publication(SOURCE, false)?,
+            &repo,
+            &signer,
+            lab.at(1),
+        )?
     };
     assert_eq!(lab.data()?, old);
     // Power loss before checkpoint. Retry must reuse the immutable data file.
     {
         let repo = Repo::open(&lab.opts.directory)?;
-        let retry = lab
-            .publisher()
-            .prepare(&lab.store, &repo, &signer, lab.at(1))?;
+        let mut retry = lab.publisher().prepare(
+            &lab.store.publication(SOURCE, false)?,
+            &repo,
+            &signer,
+            lab.at(1),
+        )?;
         assert_eq!(pending.state.compact, retry.state.compact);
-        repo.commit(&retry.state.encode()?)?;
+        repo.commit(&mut retry.state)?;
     }
     assert_eq!(lab.data()?, old);
     // Power loss after checkpoint. Reopen completes the exact signed commit.
     {
         let repo = Repo::open(&lab.opts.directory)?;
-        let repaired = Previous::load(&repo, SOURCE, false, false)?.unwrap();
-        repo.verify(&repaired.notification)?;
+        let public = fs::read_to_string(lab.dir.path().join("a.pub"))?;
+        let repaired = Loaded::read(&repo, SOURCE, false, &public, false, None)?;
+        repo.verify(
+            &repaired.previous.unwrap().notification,
+            &mut Verified::new(),
+        )?;
         assert_eq!(lab.data()?, pending.state.compact.as_bytes());
     }
     let report = lab.publish(2)?;
@@ -487,13 +499,19 @@ fn process_exit_at_publication_boundaries_recovers_on_reopen() -> Result<()> {
             options: &opts,
             local: false,
             limit: LIMIT,
+            daemon: None,
         };
         let store = Store::open_existing_with_cache(&dir.join("registry.redb"), 4 * 1024 * 1024)?;
         let repo = Repo::open(&opts.directory)?;
         let signer = writer::signing_key(&opts.private_key, &opts.directory)?;
-        let pending = publisher.prepare(&store, &repo, &signer, SystemTime::now())?;
+        let mut pending = publisher.prepare(
+            &store.publication(SOURCE, false)?,
+            &repo,
+            &signer,
+            SystemTime::now(),
+        )?;
         if phase == "checkpoint" {
-            repo.commit(&pending.state.encode()?)?;
+            repo.commit(&mut pending.state)?;
         }
         let _partial = repo.stage()?;
         std::process::exit(77);
@@ -533,6 +551,7 @@ fn process_exit_at_publication_boundaries_recovers_on_reopen() -> Result<()> {
         options: &opts,
         local: false,
         limit: LIMIT,
+        daemon: None,
     };
     let report = publisher.publish(&store, SystemTime::now())?;
     assert_eq!(report["version"], 2);
