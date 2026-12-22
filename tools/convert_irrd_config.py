@@ -365,9 +365,7 @@ class Converter:
         self.mirror(name, base, state)
         self.filters(name, base, state)
         self.serving(name, base, state)
-        for key in ('export_destination', 'export_destination_unfiltered'):
-            self.fixed(MANUAL, (*base, key), 'schedule "export snapshot" for this source; see the runbook')
-        self.fixed(MANUAL, (*base, 'export_timer'), 'set the interval in the scheduler which runs the export')
+        self.exports(name, base)
         for key in ('nrtm4_server_private_key', 'nrtm4_server_private_key_next', 'nrtm4_server_local_path',
                     'nrtm4_server_snapshot_frequency'):
             self.fixed(MANUAL, (*base, key), 'publish with "source publish-nrtm4" from a scheduler; see the runbook')
@@ -386,6 +384,35 @@ class Converter:
         self.flag((*base, 'authoritative_non_strict_mode_dangerous'), (UNSUPPORTED, 'validation is always strict'))
         self.flag((*base, 'authoritative_retain_last_modified'),
                   (UNSUPPORTED, 'a submitted last-modified line is dropped'))
+
+    def exports(self, name, base):
+        table = {}
+
+        def destination(key):
+            def handler(path, value):
+                if not isinstance(value, str) or not value.startswith('/'):
+                    raise ConversionError('RIRRd needs an absolute path')
+                quote(value)
+                table[key] = value
+                self.note(CONVERTED, path, f'exports.{key}')
+                self.note(MANUAL, path, 'this directory must already exist and be writable by the RIRRd user, '
+                          'or RIRRd will not start')
+                if key == 'destination_unfiltered':
+                    self.note(DIFFERS, path, 'files are mode 0640 rather than 0644; the directory must be '
+                              'outside every filtered export directory')
+            return handler
+        self.setting((*base, 'export_destination'), destination('destination'))
+        self.setting((*base, 'export_destination_unfiltered'), destination('destination_unfiltered'))
+        if not table:
+            self.fixed(UNNEEDED, (*base, 'export_timer'), 'no export destination is converted')
+            return
+        table['interval_seconds'] = 3600
+
+        def timer(path, value):
+            table['interval_seconds'] = integer(value, 1, 604800)
+            self.note(CONVERTED, path, 'exports.interval_seconds')
+        self.setting((*base, 'export_timer'), timer)
+        self.tables.setdefault('exports', {})[name] = table
 
     def mirror(self, name, base, state):
         def interval(default):

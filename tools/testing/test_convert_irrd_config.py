@@ -69,8 +69,9 @@ irrd:
       nrtm_access_list: peers
       nrtm4_server_private_key: PRIVATEKEYMATERIAL
       nrtm4_server_local_path: /var/www/nrtm4
-      export_destination: /var/ftp
-      export_timer: 3600
+      export_destination: EXPORTS/public
+      export_destination_unfiltered: EXPORTS/private
+      export_timer: 7200
     MIRROR:
       nrtm_host: 192.0.2.53
       nrtm_port: 4343
@@ -85,6 +86,7 @@ irrd:
       nrtm4_client_notification_file_url: https://nrtm.example.net/NEWMIRROR/update-notification-file.jose
       nrtm4_client_initial_public_key: |
 ''' + ''.join(f'        {line}\n' for line in PUBLIC_KEY.splitlines())
+SUPPORTED = SUPPORTED.replace('EXPORTS', '/var/exports')
 
 UNSUPPORTED = '''
 irrd:
@@ -190,9 +192,13 @@ class ConverterTest(unittest.TestCase):
             'prefixes': ['10.0.0.0/8'], 'asns': ['23456', '64496-64511']})
         self.assertEqual(config['route_object_preference'], {'MIRROR': 200})
         self.assertEqual(config['log_level'], 'warn')
+        self.assertEqual(config['exports'], {'LOCAL': {
+            'destination': '/var/exports/public', 'destination_unfiltered': '/var/exports/private',
+            'interval_seconds': 7200}})
+        self.assertIn('must already exist', report)
         manual = self.section(report, 'Manual action')
         for path in ('database_url', 'auth.override_password', 'sources.LOCAL.export_destination',
-                     'sources.LOCAL.nrtm4_server_private_key', 'sources.MIRROR.import_source'):
+                     'sources.LOCAL.export_destination_unfiltered', 'sources.LOCAL.nrtm4_server_private_key', 'sources.MIRROR.import_source'):
             self.assertIn(f'  {path}: ', manual)
 
     def test_unsupported_settings_block_output_unless_allowed(self):
@@ -215,6 +221,30 @@ class ConverterTest(unittest.TestCase):
         self.assertNotIn('status_access_list', config)
         self.assertNotIn('rpki', config)
         self.assertNotIn('nrtm3_sync', config)
+
+    def test_export_settings_convert_per_source_and_bad_ones_are_refused(self):
+        code, report, _ = self.run_tool('''
+irrd:
+  rpki: {roa_source: null}
+  sources:
+    ONLY-PRIVATE: {export_destination_unfiltered: /srv/private}
+    TIMER-ONLY: {export_timer: 60}
+    RELATIVE: {export_destination: exports, export_timer: 60}
+    TOO-RARE: {export_destination: /srv/public, export_timer: 604801}
+    CONTROL: {export_destination: "/srv/dbpassword\\n"}
+''', '--allow-unsupported')
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.config()['exports'], {
+            'ONLY-PRIVATE': {'destination_unfiltered': '/srv/private', 'interval_seconds': 3600},
+            'TOO-RARE': {'destination': '/srv/public', 'interval_seconds': 3600}})
+        unsupported = self.section(report, 'Unsupported')
+        for path in ('RELATIVE.export_destination', 'TOO-RARE.export_timer', 'CONTROL.export_destination'):
+            self.assertIn(f'  sources.{path}: ', unsupported)
+        unneeded = self.section(report, 'Not needed')
+        for path in ('TIMER-ONLY.export_timer', 'RELATIVE.export_timer'):
+            self.assertIn(f'  sources.{path}: ', unneeded)
+        self.assertIn('  sources.ONLY-PRIVATE.export_destination_unfiltered: ',
+                      self.section(report, 'Different meaning'))
 
     def test_output_is_never_overwritten(self):
         self.output.write_text('keep me')
@@ -248,7 +278,10 @@ class ConverterTest(unittest.TestCase):
             self.skipTest('set RIRRD_BINARY to the built daemon')
         minimal = 'irrd:\n  rpki: {roa_source: null}\n  sources: {EXAMPLE: {}}\n'
         restricted = UNSUPPORTED
-        for text in (SUPPORTED, restricted, minimal):
+        for name in ('public', 'private'):
+            (self.root / name).mkdir()
+        supported = SUPPORTED.replace('/var/exports', str(self.root))
+        for text in (supported, restricted, minimal):
             for stale in self.root.glob('irrd.toml*'):
                 stale.unlink()
             self.assertEqual(self.run_tool(text, '--allow-unsupported')[0], 0)
