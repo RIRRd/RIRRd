@@ -184,9 +184,7 @@ used to limit the idle wait as well:
 - If it is above 30, the idle wait drops to 30 seconds. Set
   `whois.idle_timeout_seconds` to the old value to keep it.
 
-<a id="signals"></a>
-
-### Signals and reload
+### Signals
 
 `SIGTERM` and `SIGINT` stop accepting and drain open requests for at most twice
 `io_timeout_seconds`, capped at 20 seconds. After that, or on a second signal,
