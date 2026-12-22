@@ -27,6 +27,14 @@ fn defaults(transaction: &ReadTransaction) -> Result<Option<Defaults>> {
     }
 }
 
+/// When the source was last imported as a whole, for objects without a row.
+pub(super) fn imported(transaction: &ReadTransaction, source: &str) -> Result<Option<u64>> {
+    Ok(match defaults(transaction)? {
+        Some(table) => table.get(source)?.map(|value| value.value()),
+        None => None,
+    })
+}
+
 pub(super) fn verify_defaults(transaction: &ReadTransaction) -> Result<()> {
     if let Some(table) = defaults(transaction)? {
         for row in table.iter()? {
@@ -184,7 +192,7 @@ impl Reader {
 
 /// Match Python's str(datetime) in UTC. The fractional part is omitted at
 /// exact seconds, otherwise always six digits, including trailing zeroes.
-fn render(micros: u64) -> Result<String> {
+pub(super) fn render(micros: u64) -> Result<String> {
     validate(micros)?;
     let time = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1000)?;
     let mut text = format!(

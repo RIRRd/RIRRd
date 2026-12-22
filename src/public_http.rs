@@ -29,8 +29,8 @@ const CLIENT_HEADER: &str = "x-rirrd-client";
 const SAMPLES: usize = 512;
 const OVERFLOW_SHARE: f64 = 8.0;
 
-#[derive(Eq, PartialEq, Hash)]
-enum Client {
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(crate) enum Client {
     V4([u8; 4]),
     V6([u8; 8]),
 }
@@ -207,6 +207,7 @@ impl PublicHttp {
         *policy = PublicHttpPolicy {
             rate_per_second: new.rate_per_second,
             burst: new.burst,
+            event_stream: new.event_stream,
             max_response_bytes: new.max_response_bytes.min(policy.max_response_buffer_bytes),
             ..*policy
         };
@@ -424,18 +425,28 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
         metrics.requests
     };
     let path = request.uri().path();
-    let permitted = (request.method() == Method::GET
-        && (crate::prefix_lists::public_path(path)
-            || [
-                "/v1/whois/",
-                "/v1/irr/objects",
-                crate::status_page::PATH,
-                crate::rpki::STATUS_PATH,
-                crate::rpki::VALIDATE_PATH,
-                crate::rpki::ASPA_PATH,
-                crate::rpki::ORIGIN_PATH,
-            ]
-            .contains(&path)))
+    // Never finishes within a deadline or a response budget. The endpoints
+    // have limits of their own.
+    let event_stream = request.method() == Method::GET
+        && state.policy().event_stream
+        && [
+            crate::event_stream::STREAM_PATH,
+            crate::event_stream::INITIAL_PATH,
+        ]
+        .contains(&path);
+    let permitted = event_stream
+        || (request.method() == Method::GET
+            && (crate::prefix_lists::public_path(path)
+                || [
+                    "/v1/whois/",
+                    "/v1/irr/objects",
+                    crate::status_page::PATH,
+                    crate::rpki::STATUS_PATH,
+                    crate::rpki::VALIDATE_PATH,
+                    crate::rpki::ASPA_PATH,
+                    crate::rpki::ORIGIN_PATH,
+                ]
+                .contains(&path)))
         || (request.method() == Method::POST
             && path == "/graphql/"
             && request.uri().query().is_none());
@@ -485,6 +496,10 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
         .allow(ip.into(), started, state.policy())
     {
         return state.response(StatusCode::TOO_MANY_REQUESTS.into_response(), started, id);
+    }
+    if event_stream {
+        let response = next.run(request).await;
+        return state.response(response, started, id);
     }
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
         state.metrics.lock().unwrap().admission_busy += 1;
@@ -697,8 +712,10 @@ mod tests {
             max_active: 1,
             max_response_bytes: 300 * 1024 * 1024,
             max_response_buffer_bytes: 400 * 1024 * 1024,
+            event_stream: true,
         });
         let policy = state.policy();
+        assert!(policy.event_stream);
         assert_eq!((policy.rate_per_second, policy.burst), (7, 9));
         assert_eq!(policy.max_active, 16);
         assert_eq!(policy.max_response_buffer_bytes, 256 * 1024 * 1024);

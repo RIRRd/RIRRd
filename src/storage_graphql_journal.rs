@@ -41,7 +41,7 @@ pub(crate) struct Entry {
 
 /// Every label the authoritative and suspension writers pair with a journal
 /// row, as (is an ADD, public origin). Override provenance stays private.
-fn audit_origin(action: &str) -> Option<(bool, &'static str)> {
+pub(super) fn audit_origin(action: &str) -> Option<(bool, &'static str)> {
     Some(match action {
         "create" | "update" | "override-create" | "override-update" => (true, "auth_change"),
         "delete" | "override-delete" => (false, "auth_change"),

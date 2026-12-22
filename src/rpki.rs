@@ -588,6 +588,14 @@ impl Snapshot {
         values
     }
 
+    /// Prefixes of the payloads in only one of two views. The status of a
+    /// route can differ only below one of them.
+    pub(crate) fn changed_prefixes(&self, next: &Self) -> Vec<Prefix> {
+        let mut values = self.withdrawn(next);
+        values.extend(next.withdrawn(self));
+        values.into_iter().map(|vrp| vrp.prefix).collect()
+    }
+
     fn deadlines(&self) -> Deadlines {
         Deadlines {
             next: self.expires,
@@ -785,6 +793,9 @@ impl Snapshot {
         } else {
             ("invalid", "invalid_asn", matches)
         }
+    }
+    pub(crate) fn state(&self, prefix: Prefix, asn: u32) -> &'static str {
+        self.evaluate(prefix, asn, None).0
     }
     pub(crate) fn status(&self, prefix: &str, asn: u32) -> Option<&'static str> {
         Some(self.evaluate(Prefix::parse(prefix)?, asn, None).0)

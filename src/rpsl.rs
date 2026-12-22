@@ -11,6 +11,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 #[path = "rpsl/lookup.rs"]
 pub mod lookup;
 pub(crate) use lookup::{inverse_field_name, lookup_attributes};
+#[path = "rpsl/parsed.rs"]
+mod parsed;
+pub(crate) use parsed::parsed_data;
 
 /// Object templates in IRRd's `-t` layout, one blank-line separated block per
 /// class in the pinned declaration order.

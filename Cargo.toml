@@ -12,7 +12,7 @@ license = "MIT"
 anyhow = "1"
 async-graphql = { version = "=7.2.1", default-features = false, features = ["dynamic-schema"] }
 async-graphql-value = "=7.2.1"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = "0.22"
 bcrypt = { version = "=0.19.3", default-features = false, features = ["std", "zeroize"] }
 clap = { version = "4", features = ["derive"] }
@@ -55,6 +55,8 @@ rustix = { version = "1", features = ["process"] }
 # Loopback-only HTTPS fixtures use the same rustls already linked by ureq.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rand = "0.10"
+# Client side of the event stream tests; the version axum already locks.
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [profile.release]
 # Keep the portable target CPU and unwind semantics; optimize the linked program

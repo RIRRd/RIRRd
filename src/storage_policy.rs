@@ -50,6 +50,11 @@ impl Policy {
             .iter()
             .find_map(|(name, n)| (name == source).then_some(*n))
     }
+    /// A higher-ranked source can hide routes of this one.
+    pub(super) fn suppressible(&self, source: &str) -> bool {
+        self.priority(source)
+            .is_some_and(|priority| self.priorities[0].1 > priority)
+    }
     pub(super) fn scope_status(
         &self,
         source: &str,
