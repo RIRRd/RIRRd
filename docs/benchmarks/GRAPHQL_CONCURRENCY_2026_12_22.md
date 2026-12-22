@@ -134,3 +134,59 @@ without waiting for a quiet host, so treat small differences as noise.
 
 [Every sample](results/graphql-concurrency-2026-12-22.json) is recorded,
 except those repeated for background load.
+
+## Addendum, 22 December 2026: after two safety fixes
+
+**Synthetic, like the rest of this report: the same shared 4-core container,
+not the production VM.** Two later changes narrowed when a lookup is answered
+on the I/O task. A request with variables always goes to a query worker, and so
+does a reply that renders more than 16 KiB of object text. The benchmark query
+has no variables and small replies, so it still takes the short path. These
+samples check that the gain is still there at `aebd32a`.
+
+- Builds: the same `30ed00f` and `678c56e` executables as above, and `aebd32a`.
+- Fixture, configuration, query mix, warm-up, eight-second samples and
+  alternating build order are as in [Method](#method). Five rounds.
+- Machine load: nothing else ran in the container. Other processes used at
+  most 0.06 CPUs during any sample and no sample was repeated. Each sample
+  started after three seconds below 0.15 CPUs of other load. The hypervisor
+  took up to 0.05 CPUs as steal time.
+- The host was slower than for the tables above: `678c56e` reached 16,594
+  queries/s with six isolated clients against 19,905 there. Compare builds
+  within a table only.
+
+Isolated clients (`--isolated`), medians of five rounds:
+
+| Clients | Build | Queries/s | p50 ms | p99 ms | p999 ms | Server CPUs | RSS MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | `30ed00f` | 4,468 | 0.207 | 0.450 | 1.336 | 0.91 | 25.2 |
+| 1 | `678c56e` | 4,481 | 0.211 | 0.447 | 1.657 | 0.92 | 25.3 |
+| 1 | `aebd32a` | 7,150 | 0.126 | 0.312 | 0.817 | 0.95 | 29.4 |
+| 6 | `30ed00f` | 16,977 | 0.321 | 0.880 | 2.171 | 2.37 | 26.9 |
+| 6 | `678c56e` | 16,594 | 0.330 | 0.928 | 2.296 | 2.38 | 26.9 |
+| 6 | `aebd32a` | 30,250 | 0.183 | 0.511 | 1.156 | 2.74 | 29.9 |
+
+Default shared client, medians of five rounds:
+
+| Clients | Build | Queries/s | p50 ms | p99 ms | p999 ms | Server CPUs | RSS MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | `30ed00f` | 4,512 | 0.211 | 0.402 | 1.212 | 0.91 | 25.3 |
+| 1 | `678c56e` | 4,057 | 0.223 | 0.487 | 1.414 | 0.91 | 25.3 |
+| 1 | `aebd32a` | 6,815 | 0.138 | 0.299 | 0.753 | 0.94 | 29.5 |
+| 6 | `30ed00f` | 17,201 | 0.323 | 0.820 | 1.678 | 2.38 | 26.9 |
+| 6 | `678c56e` | 16,376 | 0.340 | 0.843 | 1.619 | 2.41 | 27.0 |
+| 6 | `aebd32a` | 20,205 | 0.243 | 0.885 | 2.079 | 1.92 | 30.1 |
+
+- With six isolated clients `aebd32a` serves 1.82 times the queries of
+  `678c56e` (2.11 times for `7c0af3e` above), with p99 down from 0.928 to
+  0.511 ms. With one client it serves 1.60 times as many.
+- With the shared client, six-client throughput is 23% higher and p99 and
+  p999 are worse, as before.
+- One of the five six-client isolated rounds for `aebd32a` was slow again:
+  20,800 queries/s, 1.148 ms p99 and 34.6 MiB RSS, against 29,522 to 33,006
+  queries/s in the other four. It is still unexplained and is included.
+- RSS for `aebd32a` is about 3 MiB above the older builds here. This
+  addendum did not separate file-backed from anonymous memory.
+
+The other profiles were not measured again. The samples are in the same
+results file under the two `addendum_aebd32a` profiles.
