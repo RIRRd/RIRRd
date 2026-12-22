@@ -283,7 +283,7 @@ impl Challenge {
 pub(super) struct Authority {
     pub database: PathBuf,
     pub authoritative_sources: std::collections::HashSet<String>,
-    legacy_md5_sources: std::collections::HashSet<String>,
+    auth_policies: std::collections::HashMap<String, crate::maintainer_auth::AuthPolicy>,
     cache: usize,
     pub(super) store: Option<std::sync::Arc<Store>>,
 }
@@ -309,7 +309,7 @@ impl Authority {
         Self {
             database: config.database.clone(),
             authoritative_sources: config.authoritative_sources.clone(),
-            legacy_md5_sources: config.legacy_md5_sources.clone(),
+            auth_policies: config.auth_policies(),
             cache: config.database_cache_bytes(),
             store,
         }
@@ -593,16 +593,12 @@ impl State {
                 let store = match config.store.as_deref() {
                     Some(store) => store,
                     None => {
-                        offline = Store::open_existing_with_cache(&config.database, config.cache)?;
+                        offline = Store::open_existing_with_cache(&config.database, config.cache)?
+                            .with_auth_policies(config.auth_policies.clone());
                         &offline
                     }
                 };
-                let binding = store.account_binding(
-                    &source,
-                    &maintainer,
-                    second()?,
-                    config.legacy_md5_sources.contains(&source),
-                )?;
+                let binding = store.account_binding(&source, &maintainer, second()?)?;
                 let grant = random::<16>()?;
                 let target = format!("{grant} {user} {source} {maintainer}");
                 let link = Grant {

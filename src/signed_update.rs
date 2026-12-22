@@ -1,6 +1,12 @@
 //! Offline, single-object detached signatures. All signed bytes, including
 //! identity and operation, come from one bounded read of the request file.
-use std::{collections::HashSet, fs::File, io::Read, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use pgp::{
@@ -38,20 +44,38 @@ pub(crate) struct Delegation {
     mail_to: Option<String>,
 }
 
+/// Honour `auth: PGPKEY-` in one source. The context stops a request signed
+/// for another installation from being replayed here.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeyAuth {
+    context: String,
+}
+
+fn hex(value: &str, size: usize) -> bool {
+    value.len() == size
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+        && value.bytes().any(|b| b != b'0')
+}
+
 pub(crate) fn validate_delegations(
     grants: &[Delegation],
+    key_auth: &HashMap<String, KeyAuth>,
     authoritative: &HashSet<String>,
 ) -> Result<()> {
     ensure!(grants.len() <= 32, "too many signed CLI delegations");
     let mut contexts = HashSet::new();
     let mut bindings = HashSet::new();
-    let hex = |value: &str, size| {
-        value.len() == size
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
-            && value.bytes().any(|b| b != b'0')
-    };
+    for (source, auth) in key_auth {
+        ensure!(
+            authoritative.contains(source)
+                && hex(&auth.context, 32)
+                && contexts.insert(&auth.context),
+            "pgpkey_auth requires authoritative sources with unique 32-digit uppercase hex contexts"
+        );
+    }
     for grant in grants {
         match (&grant.mail_from, &grant.mail_to) {
             (None, None) => (),
@@ -63,10 +87,7 @@ pub(crate) fn validate_delegations(
         }
         ensure!(
             authoritative.contains(&grant.source)
-                && grant.maintainer.len() <= 64
-                && valid_name(&grant.maintainer)
-                && grant.maintainer == grant.maintainer.to_ascii_uppercase()
-                && hex(&grant.fingerprint, 40)
+                && grant.well_formed()
                 && hex(&grant.context, 32)
                 && grant.key_serial > 0
                 && contexts.insert(&grant.context)
@@ -78,6 +99,31 @@ pub(crate) fn validate_delegations(
 }
 
 impl Delegation {
+    fn well_formed(&self) -> bool {
+        self.maintainer.len() <= 64
+            && valid_name(&self.maintainer)
+            && self.maintainer == self.maintainer.to_ascii_uppercase()
+            && hex(&self.fingerprint, 40)
+    }
+    /// The signer names its own maintainer and full fingerprint. Both are
+    /// claims until `verify` finds them in the current registry.
+    fn from_registry(source: &str, auth: &KeyAuth, text: &str) -> Option<Self> {
+        let mut lines = text.lines().skip(3);
+        let grant = Self {
+            source: source.to_owned(),
+            maintainer: lines.next()?.strip_prefix("maintainer: ")?.to_owned(),
+            fingerprint: lines.next()?.strip_prefix("fingerprint: ")?.to_owned(),
+            key_serial: 0,
+            context: auth.context.clone(),
+            mail_from: None,
+            mail_to: None,
+        };
+        grant.well_formed().then_some(grant)
+    }
+    /// Configured delegations never have key serial zero.
+    pub(crate) fn uses_registry(&self) -> bool {
+        self.key_serial == 0
+    }
     pub(crate) fn permits_mail(&self, source: &str, recipient: &str) -> bool {
         self.source == source && self.mail_to.as_deref() == Some(recipient)
     }
@@ -94,7 +140,7 @@ impl Delegation {
 }
 
 pub(crate) struct Request<'a> {
-    grant: &'a Delegation,
+    grant: Cow<'a, Delegation>,
     serial: u64,
     document: Zeroizing<Vec<u8>>,
     signature: Zeroizing<Vec<u8>>,
@@ -105,11 +151,10 @@ pub(crate) struct Request<'a> {
 
 /// Only a successful check of both the request and registered primary key can
 /// construct this proof. Authorization still resolves the live maintainer.
-#[derive(Clone, Copy)]
-pub(crate) struct Verified<'a>(&'a str);
+pub(crate) struct Verified(String);
 
-impl Verified<'_> {
-    pub(crate) fn authorizes(self, maintainer: &str) -> bool {
+impl Verified {
+    pub(crate) fn authorizes(&self, maintainer: &str) -> bool {
         self.0 == maintainer
     }
 }
@@ -142,20 +187,22 @@ impl<'a> Request<'a> {
         signature: &Path,
         delete: bool,
     ) -> Result<Self> {
+        let key_auth = config.pgpkey_auth.get(source);
         ensure!(
             config.authoritative_sources.contains(source)
-                && config
-                    .signed_cli_delegations
-                    .iter()
-                    .any(|g| g.source == source),
+                && (key_auth.is_some()
+                    || config
+                        .signed_cli_delegations
+                        .iter()
+                        .any(|g| g.source == source)),
             "signed CLI updates disabled for this source"
         );
         let limit = config.max_snapshot_bytes.min(MAX_OBJECT_BYTES as u64) as usize;
         let document = read_bounded(file, MAX_HEADER_BYTES + limit)?;
         let signature = read_bounded(signature, MAX_SIGNATURE_BYTES)?;
         let text = std::str::from_utf8(&document).context("expected UTF-8 signed update")?;
-        let (grant, serial, change) =
-            Self::parse(&config.signed_cli_delegations, source, text, delete, limit)?;
+        let grants = &config.signed_cli_delegations;
+        let (grant, serial, change) = Self::parse(grants, key_auth, source, text, delete, limit)?;
         Ok(Self {
             grant,
             serial,
@@ -202,7 +249,8 @@ impl<'a> Request<'a> {
         delete: bool,
         limit: usize,
     ) -> Result<Self> {
-        let (grant, serial, change) = Self::parse(grants, source, &message.request, delete, limit)?;
+        let (grant, serial, change) =
+            Self::parse(grants, None, source, &message.request, delete, limit)?;
         ensure!(
             grant.mail_from.as_deref() == Some(message.from.as_str())
                 && grant.mail_to.as_deref() == Some(message.to.as_str()),
@@ -222,21 +270,25 @@ impl<'a> Request<'a> {
 
     fn parse(
         grants: &'a [Delegation],
+        key_auth: Option<&KeyAuth>,
         source: &str,
         text: &str,
         delete: bool,
         limit: usize,
-    ) -> Result<(&'a Delegation, u64, Change)> {
+    ) -> Result<(Cow<'a, Delegation>, u64, Change)> {
         ensure!(
             text.ends_with('\n') && !text.contains('\r'),
             "signed updates require LF line endings"
         );
+        let registry = key_auth.and_then(|auth| Delegation::from_registry(source, auth, text));
         let (grant, rest) = grants
             .iter()
             .filter(|g| g.source == source)
+            .map(Cow::Borrowed)
+            .chain(registry.map(Cow::Owned))
             .find_map(|g| {
-                text.strip_prefix(&g.header(delete))
-                    .map(|remaining| (g, remaining))
+                let rest = text.strip_prefix(&g.header(delete))?;
+                Some((g, rest))
             })
             .context("signed update does not match an active delegation or action")?;
         let (serial_text, payload) = rest.split_once("\n\n").context("missing signed object")?;
@@ -264,7 +316,7 @@ impl<'a> Request<'a> {
         Ok((grant, serial, change))
     }
     pub(crate) fn grant(&self) -> &Delegation {
-        self.grant
+        &self.grant
     }
     pub(crate) fn serial(&self) -> u64 {
         self.serial
@@ -278,10 +330,11 @@ impl<'a> Request<'a> {
         key: &Object,
         last_change: u64,
         now: u64,
-    ) -> Result<(Change, Verified<'a>, Option<crate::offline_mail::Notice>)> {
+    ) -> Result<(Change, Verified, Option<crate::offline_mail::Notice>)> {
         self.verify_signature(key, last_change, now)
             .map_err(|_| anyhow!("invalid or stale signed CLI update"))?;
-        Ok((self.change, Verified(&self.grant.maintainer), self.notice))
+        let maintainer = self.grant.into_owned().maintainer;
+        Ok((self.change, Verified(maintainer), self.notice))
     }
 
     fn verify_signature(&self, key: &Object, last_change: u64, now: u64) -> Result<()> {

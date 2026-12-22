@@ -7,7 +7,7 @@ use super::{
 use crate::{
     accounts::{Access, Binding, Config, digest},
     authoritative::Change,
-    maintainer_auth::{AuthBudget, authenticates_existing},
+    maintainer_auth::{AuthBudget, authenticates},
 };
 use anyhow::{Context, Result, ensure};
 use redb::{ReadableTable, WriteTransaction};
@@ -31,7 +31,6 @@ impl Store {
         source: &str,
         maintainer: &str,
         password: &String,
-        legacy_md5: bool,
     ) -> Result<Binding> {
         let read = self.read_transaction()?;
         let serial = read_serial(&read, AUTH_NRTM3_SERIALS, source)?
@@ -44,11 +43,11 @@ impl Store {
         )?
         .context("missing source maintainer")?;
         ensure!(
-            authenticates_existing(
+            authenticates(
                 &object,
                 std::slice::from_ref(password),
                 &mut AuthBudget::default(),
-                legacy_md5
+                self.auth_policy(source),
             )?,
             "maintainer password proof failed"
         );

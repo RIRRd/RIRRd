@@ -514,7 +514,7 @@ pub struct Store {
     query_gate: Arc<RwLock<()>>,
     /// Memory and concurrency shared by the WHOIS replies of every listener.
     pub(crate) replies: Arc<Replies>,
-    legacy_md5_sources: HashSet<String>,
+    auth_policies: HashMap<String, crate::maintainer_auth::AuthPolicy>,
     accounts: Option<(crate::accounts::Config, std::path::PathBuf)>,
     suspension_hash: Option<zeroize::Zeroizing<String>>,
     operator: Option<Arc<crate::submission_http::Operator>>,
@@ -723,7 +723,7 @@ impl Store {
             rpki_excluded: Default::default(),
             rpki_reloads: Default::default(),
             query_policy: None,
-            legacy_md5_sources: HashSet::new(),
+            auth_policies: HashMap::new(),
             accounts: None,
             suspension_hash: None,
             operator: None,
@@ -1215,9 +1215,16 @@ impl Store {
         self
     }
 
-    pub fn with_legacy_md5_sources(mut self, sources: HashSet<String>) -> Self {
-        self.legacy_md5_sources = sources;
+    pub fn with_auth_policies(
+        mut self,
+        policies: HashMap<String, crate::maintainer_auth::AuthPolicy>,
+    ) -> Self {
+        self.auth_policies = policies;
         self
+    }
+
+    pub(crate) fn auth_policy(&self, source: &str) -> crate::maintainer_auth::AuthPolicy {
+        self.auth_policies.get(source).copied().unwrap_or_default()
     }
 
     pub(crate) fn route_in_scope(&self, source: &str, prefix: &str, origin: u32) -> Result<bool> {
@@ -1979,6 +1986,7 @@ impl Store {
     ) -> Result<Vec<&'static str>> {
         let source = canonical_source(source)?;
         let set_changes;
+        let verified;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut actions = Vec::new();
@@ -2015,18 +2023,12 @@ impl Store {
                 Submission::Passwords { changes, passwords }
                 | Submission::Revocation {
                     changes, passwords, ..
-                } => (
-                    changes,
-                    Credentials::Passwords {
-                        passwords,
-                        legacy_md5: self.legacy_md5_sources.contains(&source),
-                    },
-                ),
+                } => (changes, Credentials::Passwords(passwords)),
                 Submission::Signed(request) => {
-                    let (change, verified, plan) =
-                        signed_update::verify(&write, &records, *request)?;
+                    let (change, proof, plan) = signed_update::verify(&write, &records, *request)?;
                     notice = plan;
-                    (vec![change], Credentials::Signature(verified))
+                    verified = proof;
+                    (vec![change], Credentials::Signature(&verified))
                 }
             };
             // Signatures were verified over the submitted bytes above. Deletes
@@ -2046,6 +2048,7 @@ impl Store {
                 &source,
                 &changes,
                 credentials,
+                self.auth_policy(&source),
                 |class, key| read_object(&records, &source, class, key),
                 |class, key| {
                     indexes.has_strong_reference_excluding(&source, class, key, &deleted_identities)

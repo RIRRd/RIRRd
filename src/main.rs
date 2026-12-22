@@ -12,6 +12,7 @@ mod event_stream;
 mod graphql;
 mod import;
 mod irr_api;
+mod legacy_crypt;
 mod legacy_md5;
 mod mail_intake;
 mod maintainer_auth;
@@ -1167,7 +1168,7 @@ fn main() -> Result<()> {
                 .with_authoritative_override(operator)
                 .with_accounts(config.accounts.clone(), &config.database)
                 .with_key_lifecycle(config.key_lifecycle_sources.clone())
-                .with_legacy_md5_sources(config.legacy_md5_sources.clone())
+                .with_auth_policies(config.auth_policies())
                 .with_query_policy(crate::storage::policy::Policy::load(&config)?)
                 .with_route_policy(route_policy)
                 .with_rpki(config.rpki.is_some())
@@ -1533,7 +1534,7 @@ fn open_source(config: &Config, source: &str) -> Result<Store> {
     Ok(
         Store::open_for_service_with_cache(&config.database, config.database_cache_bytes())?
             .with_key_lifecycle(config.key_lifecycle_sources.clone())
-            .with_legacy_md5_sources(config.legacy_md5_sources.clone()),
+            .with_auth_policies(config.auth_policies()),
     )
 }
 

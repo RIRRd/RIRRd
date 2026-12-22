@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     authoritative::{Change, MAX_CHANGES},
-    authoritative_validation::{strip_generated, validate},
+    authoritative_validation::{strip_generated, validate_with},
     maintainer_auth::MAX_PASSWORDS,
     rpsl::{MAX_OBJECT_BYTES, parse},
     storage::Store,
@@ -445,12 +445,13 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
     }
     // The schema result depends on the submitted text alone, so naming it per
     // object reveals nothing. The write below repeats the same checks.
+    let policy = state.store.auth_policy(&submission.source);
     let mut invalid = false;
     for (line, change) in lines.iter_mut().zip(&submission.changes) {
         if let Change::Upsert(object) = change {
             let mut stored = object.clone();
             strip_generated(&mut stored);
-            if validate(&stored).is_err() {
+            if validate_with(&stored, policy).is_err() {
                 line.error = Some(INVALID);
                 invalid = true;
             } else if object.class != "key-cert" {

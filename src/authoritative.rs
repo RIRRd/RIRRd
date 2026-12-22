@@ -5,10 +5,9 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    authoritative_validation::{contacts, maintainers, set_creation_asn, validate},
+    authoritative_validation::{contacts, maintainers, set_creation_asn, validate_with},
     maintainer_auth::{
-        AuthBudget, authenticates, authenticates_existing, authorize_dummy_update, dummy_update,
-        validate_new,
+        AuthBudget, AuthPolicy, authenticates, authorize_dummy_update, dummy_update, validate_new,
     },
     rpsl::Object,
 };
@@ -30,21 +29,18 @@ impl Change {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Credentials<'a> {
-    Passwords {
-        passwords: &'a [String],
-        legacy_md5: bool,
-    },
+    Passwords(&'a [String]),
     // The proof is checked only on direct, private HTTP. It can never be
     // reused as a replacement password or as a maintainer credential.
     Operator(&'a crate::submission_http::Approval),
     Token(&'a crate::accounts::Access),
-    Signature(crate::signed_update::Verified<'a>),
+    Signature(&'a crate::signed_update::Verified),
 }
 
 impl<'a> Credentials<'a> {
     pub(crate) fn passwords(self) -> Result<&'a [String]> {
         match self {
-            Self::Passwords { passwords, .. } => Ok(passwords),
+            Self::Passwords(passwords) => Ok(passwords),
             Self::Operator(_) => anyhow::bail!("operator proof is not a maintainer password"),
             Self::Token(_) => anyhow::bail!("account tokens cannot manage credentials"),
             Self::Signature(_) => anyhow::bail!("signed requests cannot manage credentials"),
@@ -74,6 +70,7 @@ pub fn authorize(
     source: &str,
     changes: &[Change],
     credentials: Credentials<'_>,
+    policy: AuthPolicy,
     existing: impl Fn(&str, &str) -> Result<Option<Object>>,
     referenced: impl Fn(&str, &str) -> Result<bool>,
     allocation_parent: impl Fn(&Object) -> Result<Option<Object>>,
@@ -129,12 +126,12 @@ pub fn authorize(
                 object.class != "key-cert",
                 "operator cannot manage key certificates"
             );
-            validate(object)?;
-            proof.check_object(object, &mut budget)?;
+            validate_with(object, policy)?;
+            proof.check_object(object, &mut budget, policy)?;
         } else if matches!(change, Change::Upsert(_)) {
-            validate(object)?;
+            validate_with(object, policy)?;
             if object.class == "mntner" && !dummy_update(object)? {
-                validate_new(object)?;
+                validate_new(object, policy)?;
             }
         }
     }
@@ -155,6 +152,7 @@ pub fn authorize(
                     previous,
                     &existing,
                     credentials,
+                    policy,
                     &mut budget,
                     &mut authenticated,
                 )?,
@@ -183,7 +181,7 @@ pub fn authorize(
                 authorize_dummy_update(credentials.passwords()?, &mut budget)?;
             } else {
                 ensure!(
-                    authenticates(object, credentials.passwords()?, &mut budget)?,
+                    authenticates(object, credentials.passwords()?, &mut budget, policy)?,
                     "proposed maintainer authentication failed"
                 );
             }
@@ -194,6 +192,7 @@ pub fn authorize(
                     object,
                     &existing,
                     credentials,
+                    policy,
                     &mut budget,
                     &mut authenticated,
                 )?,
@@ -239,6 +238,7 @@ pub fn authorize(
                         &parent,
                         &existing,
                         credentials,
+                        policy,
                         &mut budget,
                         &mut authenticated,
                     )?,
@@ -270,6 +270,7 @@ fn any_maintainer(
     object: &Object,
     lookup: impl Fn(&str, &str) -> Result<Option<Object>>,
     credentials: Credentials<'_>,
+    policy: AuthPolicy,
     budget: &mut AuthBudget,
     authenticated: &mut HashMap<String, bool>,
 ) -> Result<bool> {
@@ -281,10 +282,9 @@ fn any_maintainer(
             Some(passed) => *passed,
             None => {
                 let passed = match credentials {
-                    Credentials::Passwords {
-                        passwords,
-                        legacy_md5,
-                    } => authenticates_existing(&maintainer, passwords, budget, legacy_md5)?,
+                    Credentials::Passwords(passwords) => {
+                        authenticates(&maintainer, passwords, budget, policy)?
+                    }
                     Credentials::Operator(_) => anyhow::bail!("operator is not a maintainer"),
                     Credentials::Token(access) => access.authorizes(&key),
                     Credentials::Signature(verified) => verified.authorizes(&key),

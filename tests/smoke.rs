@@ -495,6 +495,157 @@ max_snapshot_bytes = 4096
     assert_eq!(history[0]["key"], "LEGACY-MNT");
 }
 
+#[test]
+fn legacy_hashes_authenticate_by_mode_and_never_leave_the_server() {
+    // Hashes from perl crypt() and `openssl passwd -1`.
+    const CRYPT: &str = "aBLwHEldJBVIg";
+    const MD5: &str = "$1$abcdefgh$8cfnBa.34nukJ3Uut4VcE/";
+    const PASSWORDS: [&str; 2] = ["legacy crypt secret", "legacy md5 secret"];
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("irrd.toml");
+    let settings = r#"database = "test.redb"
+sources = ["TEST"]
+authoritative_sources = ["TEST"]
+listen = "127.0.0.1:0"
+http_listen = "127.0.0.1:0"
+http_authoritative_updates = true
+max_connections = 8
+io_timeout_seconds = 5
+max_snapshot_bytes = 65536
+
+[nrtm3_serve]
+TEST = ["127.0.0.1"]
+"#;
+    fs::write(&config, settings).unwrap();
+    let mntner = |name: &str, auth: &str| {
+        format!(
+            "mntner: {name}\nadmin-c: ADMIN-TEST\nupd-to: noc@example.net\nauth: {auth}\nmnt-by: {name}\nsource: TEST\n"
+        )
+    };
+    let crypt = mntner("CRYPT-MNT", &format!("CRYPT-PW {CRYPT}"));
+    let md5 = mntner("MD5-MNT", &format!("MD5-PW {MD5}"));
+    let contact = "person: Admin Test\naddress: Example Road\nphone: +1 202 555 0100\ne-mail: noc@example.net\nnic-hdl: ADMIN-TEST\nmnt-by: CRYPT-MNT\nsource: TEST\n";
+    let snapshot = workspace.path().join("snapshot.rpsl");
+    fs::write(&snapshot, format!("{crypt}\n{md5}\n{contact}")).unwrap();
+    successful(
+        cli(&config)
+            .args(["import", "snapshot", "--source", "TEST"])
+            .args(["--authoritative-restore", "--file"])
+            .arg(&snapshot)
+            .output()
+            .unwrap(),
+    );
+    let private = |reply: String| {
+        for secret in [CRYPT, MD5, "8cfnBa.34nukJ3Uut4VcE"]
+            .iter()
+            .chain(&PASSWORDS)
+        {
+            assert!(!reply.contains(secret), "{reply}");
+        }
+        reply
+    };
+    let post = |http: SocketAddr, path: &str, body: Value| {
+        let body = body.to_string();
+        let raw = whois(http, format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        assert!(raw.starts_with("HTTP/1.1 200 "), "{raw}");
+        serde_json::from_str::<Value>(private(raw).split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let submit = |http, object: &str, password: &str, result: &str| {
+        let report = post(
+            http,
+            "/v1/submit/",
+            serde_json::json!({"objects":[{"object_text":object}],"passwords":[password]}),
+        );
+        assert_eq!(report["summary"][result], 1, "{report}");
+    };
+    let configure = |mode: &str| {
+        fs::write(
+            &config,
+            format!("{settings}\n[password_hashers]\ncrypt-pw = \"{mode}\"\nmd5-pw = \"{mode}\"\n"),
+        )
+        .unwrap();
+        Server::start_listener(&config, "GraphQL listening")
+    };
+    let route = |name: &str, octet: u8| {
+        format!("route: 198.18.{octet}.0/24\norigin: AS64496\nmnt-by: {name}\nsource: TEST\n")
+    };
+    let owners = [("CRYPT-MNT", &crypt), ("MD5-MNT", &md5)];
+
+    let (server, http) = Server::start_listener(&config, "GraphQL listening");
+    for ((name, _), password) in owners.iter().zip(PASSWORDS) {
+        submit(http, &route(name, 1), password, "failed");
+    }
+    drop(server);
+    let (server, http) = configure("legacy");
+    for (octet, ((name, object), password)) in (1..).zip(owners.iter().zip(PASSWORDS)) {
+        submit(http, &route(name, octet), "wrong secret", "failed");
+        submit(http, &route(name, octet), password, "successful_create");
+        submit(http, object, password, "failed");
+    }
+    drop(server);
+    let (server, http) = configure("enabled");
+    for ((_, object), password) in owners.iter().zip(PASSWORDS) {
+        let edited = object.replace("source:", "remarks: edited\nsource:");
+        submit(http, &edited, "wrong secret", "failed");
+        submit(http, &edited, password, "successful_modify");
+    }
+
+    let reply = post(
+        http,
+        "/graphql/",
+        serde_json::json!({"query":"{rpslObjects(rpslPk:[\"CRYPT-MNT\",\"MD5-MNT\"],objectClass:[\"mntner\"]){rpslPk objectText ... on RPSLMntner {auth}}}"}),
+    );
+    assert!(reply.get("errors").is_none(), "{reply}");
+    for (object, scheme) in reply["data"]["rpslObjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["CRYPT-PW", "MD5-PW"])
+    {
+        assert_eq!(
+            object["auth"][0],
+            format!("{scheme} DummyValue  # Filtered for security")
+        );
+    }
+    drop(server);
+    let (server, address) = Server::start(&config);
+    for query in [
+        "!mmntner,CRYPT-MNT\n",
+        "MD5-MNT\n",
+        "-i mnt-by CRYPT-MNT\n",
+        "-g TEST:3:1-LAST\n",
+    ] {
+        let reply = private(whois(address, query.as_bytes()));
+        assert!(reply.contains("remarks: edited"), "{query} {reply}");
+    }
+    drop(server);
+    // Refusals on the command line name neither the hash nor the password.
+    let file = workspace.path().join("update.rpsl");
+    fs::write(&file, format!("{crypt}\n{md5}")).unwrap();
+    for passwords in ["wrong secret", PASSWORDS[0], PASSWORDS[1]] {
+        let answer = workspace.path().join("stdin");
+        fs::write(&answer, format!("{passwords}\n")).unwrap();
+        let output = cli(&config)
+            .args(["update", "--source", "TEST", "--file"])
+            .arg(&file)
+            .stdin(fs::File::open(answer).unwrap())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        private(String::from_utf8([output.stdout, output.stderr].concat()).unwrap());
+    }
+    let exported = workspace.path().join("public.rpsl");
+    successful(
+        cli(&config)
+            .args(["export", "snapshot", "--source", "TEST"])
+            .args(["--public", "--file"])
+            .arg(&exported)
+            .output()
+            .unwrap(),
+    );
+    assert!(private(fs::read_to_string(exported).unwrap()).contains("remarks: edited"));
+}
+
 fn cli(config: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rust-irrd"));
     command.arg("--config").arg(config).env("RUST_LOG", "info");

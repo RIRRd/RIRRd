@@ -8,6 +8,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::maintainer_auth::{AuthPolicy, Hasher, Hashers};
+
 pub const DEFAULT_DATABASE_CACHE_MIB: usize = 64;
 
 fn default_snapshot_reserve_bytes() -> u64 {
@@ -122,6 +124,12 @@ pub struct Config {
     pub authoritative_rpki_sources: HashSet<String>,
     #[serde(default)]
     pub legacy_md5_sources: HashSet<String>,
+    /// IRRd's `auth.password_hashers` for every authoritative source.
+    #[serde(default)]
+    pub password_hashers: Hashers,
+    /// Sources where `auth: PGPKEY-` lines authorize signed CLI updates.
+    #[serde(default)]
+    pub pgpkey_auth: HashMap<String, crate::signed_update::KeyAuth>,
     /// Pin authenticated primary key identities and accept verified revocations.
     #[serde(default)]
     pub key_lifecycle_sources: HashSet<String>,
@@ -471,6 +479,24 @@ pub struct ScopeConfig {
 }
 
 impl Config {
+    /// Accepted maintainer credentials for each authoritative source.
+    pub fn auth_policies(&self) -> HashMap<String, AuthPolicy> {
+        let policy = |source: &String| {
+            let mut hashers = self.password_hashers;
+            if self.legacy_md5_sources.contains(source) {
+                hashers.md5 = hashers.md5.max(Hasher::Legacy);
+            }
+            AuthPolicy {
+                hashers,
+                pgpkey: self.pgpkey_auth.contains_key(source),
+            }
+        };
+        self.authoritative_sources
+            .iter()
+            .map(|source| (source.clone(), policy(source)))
+            .collect()
+    }
+
     pub fn database_cache_bytes(&self) -> usize {
         self.database_cache_mib * 1024 * 1024
     }
@@ -708,6 +734,7 @@ impl Config {
         );
         crate::signed_update::validate_delegations(
             &config.signed_cli_delegations,
+            &config.pgpkey_auth,
             &config.authoritative_sources,
         )?;
         if let Some(scope) = &config.authoritative_scope {
@@ -1095,6 +1122,45 @@ mod tests {
             assert!(load(&format!("sources_default={entries}\n")).is_err());
         }
         assert!(load("[compatibility]\nunknown=true\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn weak_hashers_and_pgpkey_auth_are_off_unless_set() -> Result<()> {
+        let base = "authoritative_sources=['TEST']\n";
+        let policy = |extra: &str| -> Result<AuthPolicy> {
+            Ok(load(&format!("{base}{extra}"))?.auth_policies()["TEST"])
+        };
+        assert_eq!(policy("")?, AuthPolicy::default());
+        assert_eq!(policy("")?.hashers.md5, Hasher::Disabled);
+        assert_eq!(policy("[password_hashers]\n")?, AuthPolicy::default());
+        assert!(load("")?.auth_policies().is_empty());
+        let old = policy("legacy_md5_sources=['TEST']\n")?.hashers;
+        assert_eq!((old.md5, old.crypt), (Hasher::Legacy, Hasher::Disabled));
+        let set = policy("[password_hashers]\ncrypt-pw='legacy'\nmd5-pw='enabled'\n")?;
+        assert_eq!(
+            (set.hashers.md5, set.hashers.crypt, set.pgpkey),
+            (Hasher::Enabled, Hasher::Legacy, false)
+        );
+        let context = "F6AA23D8AE6D73A2FA5D03520EFA44FD";
+        let key = format!("[pgpkey_auth.TEST]\ncontext='{context}'\n");
+        assert!(policy(&key)?.pgpkey);
+        assert_eq!(policy(&key)?.hashers, Hashers::default());
+        assert!(load(&key).is_err(), "source is not authoritative");
+        for invalid in [
+            "[password_hashers]\nbcrypt-pw='disabled'\n",
+            "[password_hashers]\ncrypt-pw='on'\n",
+            "[pgpkey_auth.TEST]\n",
+            "[pgpkey_auth.TEST]\ncontext='f6aa23d8ae6d73a2fa5d03520efa44fd'\n",
+            "[pgpkey_auth.TEST]\ncontext='00000000000000000000000000000000'\n",
+        ] {
+            assert!(policy(invalid).is_err(), "{invalid}");
+        }
+        let grant = format!(
+            "[[signed_cli_delegations]]\nsource='TEST'\nmaintainer='A-MNT'\nfingerprint='{context}ABCDEF01'\ncontext='{context}'\nkey_serial=1\n"
+        );
+        assert!(policy(&grant).is_ok());
+        assert!(policy(&format!("{grant}{key}")).is_err(), "shared context");
         Ok(())
     }
 }

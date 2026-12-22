@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use anyhow::{Result, anyhow, ensure};
 use time::{Date, Month};
 
+use crate::maintainer_auth::AuthPolicy;
 use crate::rpsl::{
     Object,
     lookup::{RangeOperator, parse_range},
@@ -111,6 +112,10 @@ pub(crate) fn strip_generated(object: &mut Object) {
 
 /// Validate a new or replacement authoritative object.
 pub fn validate(object: &Object) -> Result<()> {
+    validate_with(object, AuthPolicy::default())
+}
+
+pub fn validate_with(object: &Object, policy: AuthPolicy) -> Result<()> {
     let (required, optional) = schema(&object.class)
         .ok_or_else(|| anyhow!("object class is outside the authoritative submission profile"))?;
 
@@ -298,12 +303,14 @@ pub fn validate(object: &Object) -> Result<()> {
                 ensure!(valid_geofeed(&normalized), "invalid geofeed HTTP(S) URL");
             }
             "auth" => {
-                // A legacy scheme passes only as IRRd's placeholder, which is
-                // replaced by a bcrypt hash before anything is stored.
+                // Unless the policy opts in, a legacy scheme passes only as
+                // IRRd's placeholder, which is replaced by a bcrypt hash
+                // before anything is stored.
                 ensure!(
                     !attribute.raw.contains('\n')
                         && scalar(attribute).is_some_and(|value| valid_bcrypt_auth(value)
-                            || crate::maintainer_auth::dummy_auth(value)),
+                            || crate::maintainer_auth::dummy_auth(value)
+                            || crate::maintainer_auth::optional_auth(value, policy)),
                     "invalid or unsupported auth credential"
                 );
             }

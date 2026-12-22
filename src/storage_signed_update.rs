@@ -10,14 +10,16 @@ use super::{
 };
 use crate::{
     authoritative::Change,
-    signed_update::{Request, Verified},
+    maintainer_auth::lists_key,
+    rpsl::Object,
+    signed_update::{Delegation, Request, Verified},
 };
 
-pub(super) fn verify<'a>(
+pub(super) fn verify(
     write: &WriteTransaction,
     records: &ObjectWriteTable<'_>,
-    request: Request<'a>,
-) -> Result<(Change, Verified<'a>, Option<crate::offline_mail::Notice>)> {
+    request: Request<'_>,
+) -> Result<(Change, Verified, Option<crate::offline_mail::Notice>)> {
     let grant = request.grant();
     let source = grant.source.as_str();
     let key_id = grant.key_id();
@@ -30,6 +32,39 @@ pub(super) fn verify<'a>(
         request.serial() == current,
         "signed request does not match current authoritative serial"
     );
+    let key =
+        read_object(records, source, "key-cert", &key_id)?.context("missing delegated key")?;
+
+    super::key_lifecycle::check_existing(write, &key)?;
+    let last_change = if grant.uses_registry() {
+        // The maintainer itself must name the key. The key-cert must be its
+        // own, or whoever maintains it could register a colliding short ID.
+        let maintainer = read_object(records, source, "mntner", &grant.maintainer)?
+            .context("missing signing maintainer")?;
+        ensure!(
+            lists_key(&maintainer, &key_id)?,
+            "maintainer does not list the signing key"
+        );
+        let audit = write.open_table(AUTH_AUDIT)?;
+        let last = audit.range((source, 0)..=(source, u64::MAX))?.next_back();
+        last.transpose()?.map_or(0, |(_, entry)| entry.value().0)
+    } else {
+        delegated(write, &key, grant, current)?
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    request.verify(&key, last_change, now)
+}
+
+/// Check that nothing superseded the delegated registration. Returns the time
+/// of the latest change to the source.
+fn delegated(
+    write: &WriteTransaction,
+    key: &Object,
+    grant: &Delegation,
+    current: u64,
+) -> Result<u64> {
+    let source = grant.source.as_str();
+    let key_id = grant.key_id();
     let distance = current
         .checked_sub(grant.key_serial)
         .context("future key registration")?;
@@ -37,10 +72,6 @@ pub(super) fn verify<'a>(
         distance < NRTM3_RETAINED_OPERATIONS,
         "signed delegation has left the retained journal"
     );
-    let key =
-        read_object(records, source, "key-cert", &key_id)?.context("missing delegated key")?;
-
-    super::key_lifecycle::check_existing(write, &key)?;
     // Authoritative rebases clear the journal and advance the source cursor.
     // A snapshot-only key has never been registered via authenticated writes.
     let journal = write.open_table(JOURNAL)?;
@@ -82,6 +113,5 @@ pub(super) fn verify<'a>(
             );
         }
     }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    request.verify(&key, last_change, now)
+    Ok(last_change)
 }

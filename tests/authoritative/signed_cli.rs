@@ -434,6 +434,184 @@ fn signed_cli_respects_scope_and_rejects_rebased_or_unretained_registrations() {
     );
 }
 
+#[test]
+fn signed_cli_honours_pgpkey_auth_only_when_enabled_and_owned_by_the_maintainer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup(dir.path());
+    let settings = fs::read_to_string(&config).unwrap();
+    let (signer, foreign, shared) = (Signer::new(), Signer::new(), Signer::new());
+    let name = |signer: &Signer| format!("PGPKEY-{}", &signer.fingerprint[32..]);
+    // A migrated registry: every key arrives with the snapshot, never through
+    // an authenticated registration.
+    let snapshot = dir.path().join("bootstrap.rpsl");
+    let bootstrap = fs::read_to_string(&snapshot).unwrap();
+    let auth = |signer: &Signer| format!("auth: {}\n", name(signer).to_lowercase());
+    let text = bootstrap.replace(
+        "mnt-by: OWNER-MNT\n",
+        &format!(
+            "{}{}{}mnt-by: OWNER-MNT\n",
+            auth(&signer),
+            auth(&foreign),
+            auth(&shared)
+        ),
+    );
+    let text = format!(
+        "{text}\n{}\n{}\n{}",
+        signer.public_record(),
+        foreign.public_record().replace("OWNER-MNT", "PARENT-MNT"),
+        shared
+            .public_record()
+            .replace("OWNER-MNT", "OWNER-MNT, PARENT-MNT"),
+    );
+    fs::write(&snapshot, text).unwrap();
+    success(
+        cli(&config)
+            .args(["import", "snapshot", "--source", "TEST"])
+            .args(["--authoritative-restore", "--file"])
+            .arg(&snapshot)
+            .output()
+            .unwrap(),
+    );
+    let status = success(
+        cli(&config)
+            .args(["source", "status", "--source", "TEST"])
+            .output()
+            .unwrap(),
+    );
+    let start = serde_json::from_slice::<Value>(&status).unwrap()["local_serial"]
+        .as_u64()
+        .unwrap();
+    let request = |signer: &Signer, serial, action: &str, object: &str| {
+        signer
+            .request(serial, action, object)
+            .replace("key-serial: 1\n", "key-serial: 0\n")
+    };
+    let upsert = request(&signer, start, "upsert", CONTACT);
+    let before = export(&config);
+    denied(signer.submit(&config, &upsert, false), "disabled");
+    let enable = format!("{settings}\n[pgpkey_auth.TEST]\ncontext = \"{CONTEXT}\"\n");
+    fs::write(&config, &enable).unwrap();
+
+    let invalid = "invalid or stale signed CLI update";
+    let unknown = "active delegation or action";
+    // Listed by the maintainer, but someone else can replace the key-cert.
+    for other in [&foreign, &shared] {
+        let request = request(other, start, "upsert", CONTACT);
+        denied(other.submit(&config, &request, false), invalid);
+    }
+    // Owns a key-cert, but the maintainer does not list it.
+    denied(
+        foreign.submit(
+            &config,
+            &request(&foreign, start, "upsert", CONTACT)
+                .replace("maintainer: OWNER-MNT", "maintainer: PARENT-MNT"),
+            false,
+        ),
+        "does not list the signing key",
+    );
+    denied(foreign.submit(&config, &upsert, false), invalid);
+    let collision = format!(
+        "{}{}",
+        &foreign.fingerprint[..32],
+        &signer.fingerprint[32..]
+    );
+    denied(
+        signer.submit(
+            &config,
+            &upsert.replace(&signer.fingerprint, &collision),
+            false,
+        ),
+        invalid,
+    );
+    for altered in [
+        upsert.replace(CONTEXT, RENEWED),
+        upsert.replace("key-serial: 0", "key-serial: 1"),
+        upsert.replace("maintainer: OWNER-MNT", "maintainer: owner-mnt"),
+    ] {
+        denied(signer.submit(&config, &altered, false), unknown);
+    }
+    for class in [
+        request(
+            &signer,
+            start,
+            "delete",
+            "mntner: OWNER-MNT\nsource: TEST\n",
+        ),
+        request(&signer, start, "upsert", &signer.public_record()),
+    ] {
+        let delete = class.contains("action: delete");
+        denied(
+            signer.submit(&config, &class, delete),
+            "outside this profile",
+        );
+    }
+    denied(
+        invoke(
+            &config,
+            &upsert.replace("Documentation Road", "Other Road"),
+            &signer.sign(&upsert),
+            "TEST",
+            false,
+        ),
+        invalid,
+    );
+    let stale = Timestamp::from_secs(Timestamp::now().as_secs() - 3600);
+    let stale = signer.custom(
+        &upsert,
+        vec![
+            SubpacketData::IssuerFingerprint(signer.key.fingerprint()),
+            SubpacketData::SignatureCreationTime(stale),
+        ],
+    );
+    denied(invoke(&config, &upsert, &stale, "TEST", false), invalid);
+    assert_eq!(export(&config), before);
+
+    success(signer.submit(&config, &upsert, false));
+    let serial = start + 1;
+    denied(
+        signer.submit(&config, &upsert, false),
+        "current authoritative serial",
+    );
+    let moved = CONTACT.replace("OWNER-MNT", "PARENT-MNT");
+    denied(
+        signer.submit(&config, &request(&signer, serial, "upsert", &moved), false),
+        "maintainer authentication failed",
+    );
+
+    // PGPKEY lines can be stored only while the source opts in. A placeholder
+    // update keeps those which are submitted.
+    let mntner = |auth: &str| {
+        format!(
+            "mntner: OWNER-MNT\nadmin-c: BOOT-TEST\nupd-to: test@example.invalid\n{auth}auth: BCRYPT-PW DummyValue\nmnt-by: OWNER-MNT\nsource: TEST\n"
+        )
+    };
+    let listed = mntner(&auth(&signer));
+    fs::write(&config, &settings).unwrap();
+    denied(
+        update(&config, &listed, &[OWNER], false),
+        "unsupported auth credential",
+    );
+    fs::write(&config, &enable).unwrap();
+    success(update(&config, &listed, &[OWNER], false));
+    let delete = |serial| request(&signer, serial, "delete", DELETE);
+    success(signer.submit(&config, &delete(serial + 1), true));
+    // Removing the line revokes the key at once.
+    success(update(&config, &mntner(""), &[OWNER], false));
+    denied(
+        signer.submit(
+            &config,
+            &request(&signer, serial + 3, "upsert", CONTACT),
+            false,
+        ),
+        "does not list the signing key",
+    );
+    assert!(
+        !String::from_utf8(export(&config))
+            .unwrap()
+            .contains("auth:")
+    );
+}
+
 #[path = "key_lifecycle.rs"]
 mod key_lifecycle;
 
