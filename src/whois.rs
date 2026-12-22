@@ -4023,7 +4023,9 @@ max_idle_timeout_seconds = 4
         })
     }
 
-    #[tokio::test]
+    // The paused timer cannot fire while the worker runs, so however late a
+    // loaded machine starts it, it is the worker which reports the expiry.
+    #[tokio::test(start_paused = true)]
     async fn expired_queued_queries_are_not_logged_as_failures() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Arc::new(Store::open(&directory.path().join("late.redb"))?);
