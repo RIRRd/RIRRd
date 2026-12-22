@@ -107,9 +107,12 @@ async fn query_work<T: Send + 'static>(
 
 /// Bound the parsing and validation done on an I/O task. Named fragments can
 /// repeat a selection many times and introspection can visit the whole schema.
+/// Validation copies a variable's whole value at each use, so the cost of any
+/// variable is not bounded by the length of the query text.
 fn starts_on_io_task(request: &Request) -> bool {
     let query = request.query.as_str();
-    query.len() <= MAX_IO_TASK_QUERY_BYTES
+    request.variables.is_empty()
+        && query.len() <= MAX_IO_TASK_QUERY_BYTES
         && query.match_indices("...").all(|(at, dots)| {
             // Inline fragments appear once, where they are written.
             let next = query[at + dots.len()..].trim_ascii_start();
@@ -2592,14 +2595,52 @@ mod tests {
         ] {
             assert!(!starts(query), "{query}");
         }
+        // Validation copies a variable's whole value wherever it is used.
+        let variables = |value| async_graphql::Variables::from_json(value);
+        let with = |value| starts_on_io_task(&Request::new(exact).variables(variables(value)));
+        assert!(with(json!({})));
+        assert!(!with(json!({"unused": null})));
+        assert!(!with(json!({"v": vec!["a"; 3_000]})));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_large_variable_never_runs_on_an_io_task() -> Result<()> {
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let seen = stages.clone();
+        let field = Field::new("stage", TypeRef::named(TypeRef::INT), move |_| {
+            seen.lock().expect("stages").push(STAGE.get());
+            FieldFuture::new(async { Ok(None::<FieldValue<'_>>) })
+        })
+        .argument(InputValue::new("v", TypeRef::named_list(TypeRef::STRING)))
+        .argument(InputValue::new("w", TypeRef::named_list(TypeRef::STRING)));
+        let schema = Schema::build("Query", None, None)
+            .register(GraphqlObject::new("Query").field(field))
+            .finish()?;
+        let repeated = "query($v:[String]){stage(v:$v w:$v) a:stage(v:$v w:$v)}";
+        assert!(repeated.len() <= MAX_IO_TASK_QUERY_BYTES);
+        let large = async_graphql::Variables::from_json(json!({"v": vec!["a"; 3_000]}));
+        let reply = http_request(&schema, Request::new(repeated).variables(large)).await?;
+        assert_eq!(reply.1["errors"], JsonValue::Null, "{reply:?}");
+        assert_eq!(*stages.lock().expect("stages"), [Stage::Worker; 2]);
+        // The same shape without variables is small enough to stay.
+        http(&schema, "{stage(v:[\"a\"] w:[\"a\"])}").await?;
+        assert_eq!(
+            stages.lock().expect("stages").last(),
+            Some(&Stage::Resident)
+        );
+        Ok(())
     }
 
     async fn http(schema: &Schema, query: &str) -> Result<(StatusCode, JsonValue)> {
+        http_request(schema, Request::new(query)).await
+    }
+
+    async fn http_request(schema: &Schema, request: Request) -> Result<(StatusCode, JsonValue)> {
         let response = execute(
             State(schema.clone()),
             Extension(crate::storage::QueryControl::new(Duration::from_secs(20))),
             None,
-            Json(Request::new(query)),
+            Json(request),
         )
         .await
         .into_response();
