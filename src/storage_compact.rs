@@ -39,6 +39,7 @@ impl Slot {
 pub(crate) struct Run {
     arena: Vec<u8>,
     slots: Vec<Slot>,
+    touched: AtomicBool,
 }
 
 impl Run {
@@ -46,7 +47,18 @@ impl Run {
         Self {
             arena: Vec::with_capacity(data_bytes),
             slots: Vec::with_capacity(n_slots),
+            touched: AtomicBool::new(false),
         }
+    }
+    /// Note a use that bypassed the shared page cache's own bookkeeping.
+    pub(in crate::storage) fn touch(&self) {
+        // Readers share this line. Write only when the flag changes.
+        if !self.touched.load(AtomicOrdering::Relaxed) {
+            self.touched.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+    pub(in crate::storage) fn take_touched(&self) -> bool {
+        self.touched.swap(false, AtomicOrdering::Relaxed)
     }
     pub(in crate::storage) fn len(&self) -> usize {
         self.slots.len()

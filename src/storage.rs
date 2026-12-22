@@ -675,17 +675,35 @@ impl Store {
     /// Pin a committed view without taking the writer-ordering gate. Capture
     /// this once per logical TCP/HTTP/GraphQL request and clone it into workers.
     pub(crate) fn query_view(&self) -> Result<QueryView> {
-        let (transaction, set_revision) = self.set_cache.snapshot(|| self.shared_snapshot())?;
-        Ok(QueryView {
+        self.view(|| self.shared_snapshot().map(Some))?
+            .context("missing registry snapshot")
+    }
+
+    fn view(&self, open: impl FnOnce() -> Result<Option<SharedRead>>) -> Result<Option<QueryView>> {
+        let (read, set_revision) = self.set_cache.snapshot(open)?;
+        Ok(read.map(|read| QueryView {
             visibility: Default::default(),
             rpki: self.current_rpki(),
             registry: self.query_gate.clone(),
-            transaction: transaction.transaction,
-            tables: transaction.tables,
+            transaction: read.transaction,
+            tables: read.tables,
             set_revision,
             #[cfg(test)]
             lifetime: Arc::new(()),
+        }))
+    }
+
+    /// The shared snapshot, only if a worker has already opened it. This never
+    /// touches redb or waits for a lock. Filtered views stay on the worker.
+    pub(crate) fn resident_query_view(&self) -> Option<QueryView> {
+        if self.rpki_rov_filter || self.query_policy.is_some() {
+            return None;
+        }
+        self.view(|| {
+            let slot = self.shared_read.try_read().ok();
+            Ok(slot.and_then(|slot| slot.get().cloned()))
         })
+        .ok()?
     }
 
     /// Only public query entry points opt into suppression. Normal read
@@ -2473,6 +2491,55 @@ impl Store {
             ExactFields::Complete,
         )
         .ok()
+    }
+
+    /// Exact lookups answered in full by pages already decoded for this very
+    /// view. Every key must be a hit: a miss proves nothing, so the worker
+    /// repeats the whole lookup. Returns the rows `exact_object_fields` would.
+    pub(crate) fn resident_objects(
+        &self,
+        view: &QueryView,
+        keys: &[String],
+        sources: &[String],
+        classes: &[String],
+        limit: usize,
+        fields: ExactFields,
+    ) -> Option<Vec<Object>> {
+        // Bound copying and encoding on the caller's I/O task.
+        const MAX_BYTES: usize = 16 * 1024;
+        let ([source], [class]) = (sources, classes) else {
+            return None;
+        };
+        if self.rpki_rov_filter
+            || self.query_policy.is_some()
+            || keys.is_empty()
+            || limit == 0
+            || !Arc::ptr_eq(&view.registry, &self.query_gate)
+        {
+            return None;
+        }
+        let ReadTable::Leaf(table) = view.tables.objects.get()?.as_ref() else {
+            return None;
+        };
+        let mut rows = Vec::<Object>::with_capacity(keys.len().min(limit));
+        let mut budget = MAX_BYTES;
+        for key in keys {
+            let key = key.to_uppercase();
+            if rows.iter().any(|row| row.key == key) {
+                continue;
+            }
+            if source.len() + class.len() + key.len() > 256 {
+                return None;
+            }
+            let text = table.cached_text((source, class, &key))?;
+            let row =
+                materialize_query_object(source, class, &key, text.value(), &mut budget, fields);
+            rows.push(row.ok()?);
+            if rows.len() == limit {
+                break;
+            }
+        }
+        Some(rows)
     }
 
     /// Find the first object of the specified class and canonical key in source order.

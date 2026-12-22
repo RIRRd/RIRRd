@@ -113,6 +113,12 @@ first and last keys on the page, so an origin spanning two pages always
 uses the normal lookup. A cache miss, a busy lock or a filtered view
 also uses the normal worker.
 
+A small GraphQL query for exact keys of one class in one source can also
+finish without a worker when all its objects are on decoded pages already
+in memory. Queries that need anything else continue on a worker, and
+filtered views always start there. With `worker_threads = 1` these lookups
+share one thread, so allow more workers if spare cores are available.
+
 When writing a snapshot, the builder uses the previous block's compression
 ratio to estimate how many rows fit below a page allocation boundary.
 Existing blocks need no conversion. Disk savings apply to newly built

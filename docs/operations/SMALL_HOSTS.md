@@ -23,6 +23,14 @@ verification, compaction, backup/restore and mirror commands. It changes cache
 capacity, not on-disk schema or durability. Worker settings are optional; omitted
 values preserve runtime CPU detection/default blocking-pool behavior.
 
+`worker_threads = 1` suits a host with one CPU. On compact storage, a small
+GraphQL lookup whose objects are already in memory is answered on a runtime
+worker instead of a query worker. With one runtime worker and spare cores,
+these lookups share one thread: the
+[concurrency measurement](../benchmarks/GRAPHQL_CONCURRENCY_2026_12_22.md#other-profiles)
+recorded 14% lower throughput with lower tail latency in that case, and a gain
+on one CPU. Raise `worker_threads` if the host has more cores to use.
+
 A cache budget is not a process-memory ceiling. Runtime stacks, connection and
 response buffers, indexes, policy feeds and temporary update/import work also
 consume memory. A cgroup limit additionally accounts for charged filesystem
