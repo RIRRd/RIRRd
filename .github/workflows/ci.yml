@@ -24,7 +24,7 @@ jobs:
       - run: rustup component add rustfmt clippy --toolchain stable
       - name: Install Linux validation and build tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake rsync
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake python3-yaml rsync
       - name: Run locked Rust, protocol, recovery and reporting contracts
         run: python3 tools/testing/run.py --out "${{ runner.temp }}/verification" --profile core
       - name: Retain individual results, logs and JUnit even after failure
@@ -92,7 +92,7 @@ jobs:
       - run: rustup update stable && rustup component add llvm-tools-preview
       - run: cargo install --locked --version 0.9.1 cargo-llvm-cov
       - name: Install Linux validation and build tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake rsync
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake python3-yaml rsync
       - name: Measure source lines exercised by native and external tests
         run: bash tools/testing/coverage.sh "${{ runner.temp }}/coverage"
       - name: Retain source coverage, HTML drilldown and external-case results

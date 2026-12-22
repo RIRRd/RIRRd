@@ -105,7 +105,7 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 | `-s <source-list>`, `-a`, `-V <client>` | RIPE-style source selection, source reset and client identification. |
 | `-q sources` | List configured sources, retained NRTMv3 journal bounds and whether the peer may mirror each source. |
 | `!v`, `!n<client>` | Report version or acknowledge client identification. |
-| `!j<source-list>`, `!j-*` | Report retained journal availability and serial bounds, or unknown-source status. Export serials are omitted because they are not persisted. |
+| `!j<source-list>`, `!j-*` | Report retained journal availability and serial bounds, or unknown-source status. The serial of the last [scheduled export](operations/SCHEDULED_EXPORTS.md) follows when there is one. |
 | `!J<source-list>`, `!J-*` | The same sources as indented JSON with authority, filter, journal and mirror fields. Values RIRRd does not record are null. |
 
 Bare, route and inverse WHOIS lookups return up to 262,144 objects and 96 MiB of raw
@@ -200,7 +200,7 @@ checked when it is next opened. Keep the supervisor's stop timeout above
 
 `SIGHUP` (`systemctl reload rust-irrd`) reads the configuration file again and
 validates all of it. These keys then apply without a restart:
-`max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
+`whois_access_list`, `status_access_list`, `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
 `http_public_policy` (`rate_per_second`, `burst` and `max_response_bytes`) and
 `log_level`. Open WHOIS sessions are not closed and keep the access lists they
 started with, for at most `whois.session_seconds`; they count against the
@@ -229,6 +229,8 @@ cargo run --locked -- --config examples/irrd.toml export snapshot --source EXAMP
 
 Export reads one committed view, writes raw objects to a temporary file, then publishes it without overwriting an existing file. You can import the snapshot into a new database configured for that source. This source-level round trip carries the stored RPSL, with blank object separators added as needed. Use the full database backup below when you need replication and recovery metadata.
 
+The running daemon can also write compressed exports with a `CURRENTSERIAL` file on a timer. See [scheduled exports](operations/SCHEDULED_EXPORTS.md).
+
 Use the example on a trusted local machine. Keep database and snapshot files private because stored raw text can contain maintainer credentials. Public WHOIS rendering removes `auth` and supplied `rpki-ov-state` fields.
 When RPKI is configured, a fresh validator view can append
 a generated route status; it does not trust the supplied attribute.
@@ -244,6 +246,60 @@ rust-irrd --config private/recovery.toml database verify
 ```
 
 Set the recovery configuration's `database` to the new file path. Preserve the configuration and external policy files separately, and use a release compatible with the stored schema.
+
+## Access lists and the status page
+
+Both lists take addresses and CIDR prefixes without host bits, 1 to 4,096
+entries. IPv4-mapped peers and entries are compared as IPv4. IPv4 and IPv6 are
+matched separately. Both reload on `SIGHUP`.
+
+```toml
+whois_access_list = ["127.0.0.1", "::1", "192.0.2.0/24", "2001:db8::/32"]
+status_access_list = ["127.0.0.1", "::1"]
+```
+
+`whois_access_list` is IRRd's `server.whois.access_list`. Unset, every client
+may connect. Otherwise an unlisted client receives `%% Access denied` and the
+connection closes, before any query is read. The list also covers NRTMv3
+requests, so include your mirrors, and local health checks which use WHOIS. It
+does not cover HTTP, including `/v1/whois/`. Refusals are counted in
+`rirrd_whois_rejected_total{reason="access_list"}`.
+
+`GET /v1/status/` on the HTTP listener is IRRd's text status page: object
+counts, serials, journal and mirror state for each HTTP-visible source, and the
+version. It names configured mirror peers. Unlike the WHOIS list, an unset
+`status_access_list` denies everyone with HTTP 403. The page does not query
+upstream servers.
+
+The client is the connecting address. Only with `http_public_queries = true`,
+a loopback proxy may name the client in one `X-RIRRd-Client` header, which it
+must overwrite on every request. With public queries off, a request carrying
+that header is refused. `X-Forwarded-For` and `Forwarded` are ignored. A proxy
+which forwards `/v1/status/` without setting the header makes every visitor
+look like loopback, so do not forward the path through such a proxy. To
+publish the page, add GET `/v1/status/` to the proxy's allowed paths; the public
+rate limit applies to it.
+
+## Converting an IRRd configuration
+
+`tools/convert_irrd_config.py` reads an IRRd 4.4 or 4.5 `irrd.yaml`. It needs
+Python 3.11 or later and PyYAML (`python3-yaml` on Debian and Ubuntu).
+
+```sh
+python3 tools/convert_irrd_config.py /etc/irrd.yaml -o rirrd.toml
+rust-irrd --config rirrd.toml config check
+```
+
+The report lists every setting as unsupported, needing manual action, different
+in meaning, added by the converter, converted or not needed. It prints setting
+names and no values. If any setting is unsupported, nothing is written and the
+exit status is 1; review the list and repeat with `--allow-unsupported`. Status
+2 means the input or output could not be used. Existing files are never
+overwritten. A configured NRTMv4 client key is written beside the output.
+
+The result is a configuration only. It points at an empty database, so import
+your data before starting. Check `--database` and `--rpki-export`, which set the
+two paths the converter cannot take from IRRd.
 
 ## HTTP WHOIS
 
@@ -315,7 +371,7 @@ A prefix must not have host bits set. IPv4 and IPv6 are matched separately, so p
 
 Peers can request `-g EXAMPLE:3:42-LAST` or give an explicit end serial. Responses allow at most 1,024 operations and 4 MiB of raw object text per request. A `LAST` request with a larger backlog is answered with the first operations that fit, and the `%START` header names the last serial served; the mirror resumes after it on its next poll. An explicit range over either limit is refused. `-g EXAMPLE:1:42-LAST` returns the version 1 framing without per-operation serials, and any other version returns `%% ERROR: Invalid NRTM version`. The server checks the source-specific peer list independently of the connection's WHOIS source selection. Journal text uses the same credential redaction as public WHOIS. Snapshot replacement and source purge clear retained journal history.
 
-Authoritative submissions add local operations in the same transaction as the registry change. `source status` reports their cursor as `local_serial`. A trusted snapshot replacement or purge creates a gap in the serial history so peers requesting across it must reload a snapshot. To bootstrap a peer, use `export snapshot --source EXAMPLE --public --file example.rpsl` and give the peer the `serial` reported by the command along with that file.
+Authoritative submissions add local operations in the same transaction as the registry change. `source status` reports their cursor as `local_serial`. A trusted snapshot replacement or purge creates a gap in the serial history so peers requesting across it must reload a snapshot. To bootstrap a peer, use `export snapshot --source EXAMPLE --public --file example.rpsl` and give the peer the `serial` reported by the command along with that file, or publish [scheduled exports](operations/SCHEDULED_EXPORTS.md).
 
 After restoring an older whole database backup, keep mirroring disabled while rebuilding a previously published source. Reimport a trusted raw snapshot with `--authoritative-restore --serial-floor` set to the last serial published before recovery. The next snapshot carries a serial above that floor.
 

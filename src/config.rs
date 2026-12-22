@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -23,7 +23,9 @@ fn default_http_max_connections() -> usize {
 }
 
 /// Top-level keys applied by SIGHUP; a change to any other needs a restart.
-pub const RELOADABLE_KEYS: [&str; 5] = [
+pub const RELOADABLE_KEYS: [&str; 7] = [
+    "whois_access_list",
+    "status_access_list",
     "max_connections_per_ip",
     "connection_limit_exempt_ips",
     "nrtm3_serve",
@@ -41,6 +43,24 @@ pub struct Reloadable {
     pub nrtm3_serve: HashMap<String, HashSet<PeerNet>>,
     pub http_public_policy: PublicHttpPolicy,
     pub log_level: Option<String>,
+    pub whois_access_list: Option<HashSet<PeerNet>>,
+    pub status_access_list: Option<HashSet<PeerNet>>,
+}
+
+impl Reloadable {
+    /// IRRd `server.whois.access_list`: without a list every client is served.
+    pub fn permits_whois(&self, client: IpAddr) -> bool {
+        self.whois_access_list
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|net| net.contains(client)))
+    }
+
+    /// IRRd `server.http.status_access_list`: without a list nobody is served.
+    pub fn permits_status(&self, client: IpAddr) -> bool {
+        self.status_access_list
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|net| net.contains(client)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -123,6 +143,10 @@ pub struct Config {
     pub log_level: Option<String>,
     #[serde(default)]
     pub connection_limit_exempt_ips: HashSet<IpAddr>,
+    /// Clients admitted to TCP WHOIS: addresses or CIDR prefixes. Unset admits all.
+    pub whois_access_list: Option<HashSet<PeerNet>>,
+    /// Clients admitted to `/v1/status/`. Unset admits nobody.
+    pub status_access_list: Option<HashSet<PeerNet>>,
     /// Per-source NRTMv3 export peers: addresses or CIDR prefixes.
     #[serde(default)]
     pub nrtm3_serve: HashMap<String, HashSet<PeerNet>>,
@@ -130,11 +154,14 @@ pub struct Config {
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
     #[serde(default)]
     pub nrtm4_sync: HashMap<String, Mirror4Config>,
+    /// Scheduled RPSL exports per source, off unless a source is listed.
+    #[serde(default)]
+    pub exports: BTreeMap<String, crate::rpsl_export::Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
 }
 
-/// One export peer entry: an address, or a prefix without host bits.
+/// One access list entry: an address, or a prefix without host bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "String")]
 pub struct PeerNet {
@@ -168,14 +195,14 @@ impl TryFrom<String> for PeerNet {
         };
         let address: IpAddr = address
             .parse()
-            .map_err(|_| format!("invalid NRTMv3 export peer {text}"))?;
+            .map_err(|_| format!("invalid access list entry {text}"))?;
         let width = Self::bits(address).1;
         let length = match length {
             Some(length) => length
                 .parse::<u8>()
                 .ok()
                 .filter(|bits| *bits <= width && !length.starts_with('+'))
-                .ok_or_else(|| format!("invalid NRTMv3 export prefix length in {text}"))?,
+                .ok_or_else(|| format!("invalid access list prefix length in {text}"))?,
             None => width,
         };
         // Peers are compared in canonical form, so an IPv4-mapped entry must be too.
@@ -183,7 +210,7 @@ impl TryFrom<String> for PeerNet {
             mapped @ IpAddr::V4(_) if address.is_ipv6() => {
                 if length < 96 {
                     return Err(format!(
-                        "IPv4-mapped NRTMv3 export prefix {text} is too short"
+                        "IPv4-mapped access list prefix {text} is too short"
                     ));
                 }
                 (mapped, length - 96)
@@ -192,7 +219,7 @@ impl TryFrom<String> for PeerNet {
         };
         let (bits, width) = Self::bits(network);
         if length < width && bits << (128 - width + length) != 0 {
-            return Err(format!("NRTMv3 export prefix {text} has host bits set"));
+            return Err(format!("access list prefix {text} has host bits set"));
         }
         Ok(Self { network, length })
     }
@@ -444,6 +471,8 @@ impl Config {
             nrtm3_serve: self.nrtm3_serve.clone(),
             http_public_policy: self.http_public_policy,
             log_level: self.log_level.clone(),
+            whois_access_list: self.whois_access_list.clone(),
+            status_access_list: self.status_access_list.clone(),
         }
     }
 
@@ -674,6 +703,18 @@ impl Config {
                 "NRTMv3 export requires 1–256 peers per source"
             );
         }
+        for (key, list) in [
+            ("whois_access_list", &config.whois_access_list),
+            ("status_access_list", &config.status_access_list),
+        ] {
+            // An empty list is refused: IRRd reads it as open for WHOIS.
+            ensure!(
+                list.as_ref()
+                    .is_none_or(|list| (1..=4096).contains(&list.len())),
+                "{key} requires 1–4096 entries"
+            );
+        }
+        crate::rpsl_export::validate(&config.exports, &config.sources)?;
         ensure!(
             config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
             "at most 16 scheduled mirrors are supported"
@@ -897,6 +938,41 @@ mod tests {
         assert_eq!(config.nrtm3_serve["TEST"].len(), 3);
         assert!(load("[nrtm3_serve]\nTEST=['192.0.2.9/24']\n").is_err());
         assert!(load("[nrtm3_serve]\nTEST=[]\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn whois_list_defaults_open_and_status_list_defaults_closed() -> Result<()> {
+        let peer: IpAddr = "192.0.2.7".parse()?;
+        let unset = load("")?.reloadable();
+        assert!(unset.permits_whois(peer) && !unset.permits_status(peer));
+        let set = load(
+            "whois_access_list=['::ffff:192.0.2.0/120','2001:db8::/32']\n\
+             status_access_list=['192.0.2.7']\n",
+        )?
+        .reloadable();
+        for (client, whois, status) in [
+            ("192.0.2.7", true, true),
+            ("192.0.2.8", true, false),
+            ("192.0.3.1", false, false),
+            ("2001:db8::1", true, false),
+            ("::1", false, false),
+        ] {
+            let client: IpAddr = client.parse()?;
+            assert_eq!(
+                (set.permits_whois(client), set.permits_status(client)),
+                (whois, status),
+                "{client}"
+            );
+        }
+        for invalid in [
+            "whois_access_list=[]",
+            "status_access_list=[]",
+            "whois_access_list=['192.0.2.1/24']",
+            "status_access_list=['localhost']",
+        ] {
+            assert!(load(invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 

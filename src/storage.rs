@@ -442,6 +442,7 @@ pub struct Store {
     route_policy: RoutePolicy,
     mirror_status:
         std::sync::Mutex<std::collections::BTreeMap<String, crate::mirror_worker::Status>>,
+    export_serials: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
     snapshot_comparisons:
         std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<AtomicBool>>>,
 }
@@ -642,6 +643,7 @@ impl Store {
             key_lifecycle_sources: HashSet::new(),
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            export_serials: Default::default(),
             snapshot_comparisons: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
@@ -917,6 +919,26 @@ impl Store {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// Serial of the latest scheduled export (`rpsl_export`), if it has one.
+    pub(crate) fn set_export_serial(&self, source: &str, serial: Option<u64>) {
+        let mut serials = self
+            .export_serials
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match serial {
+            Some(serial) => serials.insert(source.to_owned(), serial),
+            None => serials.remove(source),
+        };
+    }
+
+    pub(crate) fn export_serial(&self, source: &str) -> Option<u64> {
+        self.export_serials
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(source)
+            .copied()
     }
 
     /// Transactionally maintained counts; no object scan during status polling.
@@ -2976,9 +2998,9 @@ impl Store {
 
     /// Write raw RPSL from one committed source snapshot, including any sensitive attributes.
     pub fn export_source(&self, source: &str, output: impl Write) -> Result<u64> {
-        let source = canonical_source(source)?;
-        let read = self.read_transaction()?;
-        write_source_records(self, &read, &source, output, false)
+        let (count, _) = self.export_snapshot(source, false, output)?;
+        ensure!(count > 0, "source {source} has no objects to export");
+        Ok(count)
     }
 
     /// Write public RPSL and return the publication serial observed by the
@@ -2988,10 +3010,23 @@ impl Store {
         source: &str,
         output: impl Write,
     ) -> Result<(u64, Option<u64>)> {
+        let (count, serial) = self.export_snapshot(source, true, output)?;
+        ensure!(count > 0, "source {source} has no objects to export");
+        Ok((count, serial))
+    }
+
+    /// Stream one source from one read snapshot with the publication serial of
+    /// that snapshot. An empty source writes nothing and reports zero objects.
+    pub(crate) fn export_snapshot(
+        &self,
+        source: &str,
+        public: bool,
+        output: impl Write,
+    ) -> Result<(u64, Option<u64>)> {
         let source = canonical_source(source)?;
         let read = self.read_transaction()?;
         let serial = publication_serial(&read, &source)?;
-        let count = write_source_records(self, &read, &source, output, true)?;
+        let count = write_source_records(self, &read, &source, output, public)?;
         Ok((count, serial))
     }
 
@@ -3434,7 +3469,6 @@ fn write_source_records(
         output.write_all(b"\n")?;
         count += 1;
     }
-    ensure!(count > 0, "source {source} has no objects to export");
     Ok(count)
 }
 

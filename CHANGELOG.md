@@ -25,6 +25,13 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - A `-T` class filter applies only to its own line, as in later IRRd development. This deliberately differs from IRRd 4.5.4, where a line with only `-T` filters the next query.
 - WHOIS connections are limited per client by default: a quarter of `max_connections` for each IPv4 address or IPv6 /64, with loopback exempt unless `max_connections_per_ip` is set. A session reads no further query after `whois.session_seconds` (default 600), pipelined or not; a reply already under way is completed while the client keeps reading; one that stops reading is dropped after 5 seconds plus the time to read 256 KiB at `whois.min_write_bytes_per_second` (4 seconds by default). `!!` no longer restarts the idle timeout, and a refused connection receives `%% ERROR: Too many connections` and is counted in `rirrd_whois_rejected_total`.
 
+### Access control, status page and migration
+
+- **Configuration** — `whois_access_list` restricts TCP WHOIS to listed addresses and prefixes, like IRRd's `server.whois.access_list`. Unset, the listener stays open.
+- `GET /v1/status/` returns IRRd's text status page. It is closed to everyone until `status_access_list` admits the client. [Access lists and the status page](docs/RUNBOOK.md#access-lists-and-the-status-page)
+- Both lists reload on `SIGHUP`.
+- `tools/convert_irrd_config.py` converts `irrd.yaml` to RIRRd TOML and reports every setting, including the unsupported ones. [Converting](docs/RUNBOOK.md#converting-an-irrd-configuration)
+
 ### Runtime, signals and reload
 
 - `SIGHUP` reloads the configuration instead of being ignored. It validates the configuration file and applies `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`, the `http_public_policy` rates and the new `log_level` key, which refuses a mistyped level; an invalid file, a file the daemon could not start with, or a change to any other key, including the `[whois]` table, or to the `--rpki-config` file keeps the running settings. A `SIGHUP` during startup is applied once the daemon serves. `SIGUSR1` is still logged and ignored, and the packaged unit gains `ExecReload`. [Signals](docs/RUNBOOK.md#signals)
@@ -39,6 +46,7 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - A failed NRTMv3 poll logs its reason, including the upstream's error line. `/ui/mirrors.json` adds a fixed `last_error` category.
 - **Configuration** — `allow_serial_gaps = true` on an NRTMv3 mirror accepts upstreams that omit serials. Such a source keeps no downstream journal. The default stays strict.
 - **Configuration** — `nrtm3_serve` entries can be CIDR prefixes as well as single addresses.
+- **Configuration** — `[exports.SOURCE]` writes `source.db.gz` and `SOURCE.CURRENTSERIAL` from the running daemon on a timer, like IRRd's `export_destination` and `export_timer`. It is off by default. Credentials are removed unless `destination_unfiltered` is set. `!j`, `!J` and GraphQL `serialLastExport` report the last exported serial. [Scheduled exports](docs/operations/SCHEDULED_EXPORTS.md)
 - `-g SOURCE:1:…` returns NRTM version 1 framing, and other versions return `%% ERROR: Invalid NRTM version`.
 
 ### RPKI

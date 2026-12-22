@@ -1,0 +1,261 @@
+"""Converter tests. Cases that parse YAML need PyYAML; the generated TOML is
+checked by the daemon named in RIRRD_BINARY."""
+import contextlib
+import importlib.util
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location('convert_irrd_config', ROOT / 'tools/convert_irrd_config.py')
+converter = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(converter)
+
+# Public half of a throwaway P-256 key, for the NRTMv4 client table.
+PUBLIC_KEY = '''-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEDvHytUKtoRZmmQbxMYaP4BdkJOQD
+1cMwQ/5KlYfGEwICtido3RoVQKJHGLOEHCMb8aONnYs38qKNLFScKjOdVQ==
+-----END PUBLIC KEY-----
+'''
+
+SECRETS = ['dbpassword', 'redispassword', '$2b$12$overridehashvalue', 'keyringsecretdir', 'PRIVATEKEYMATERIAL']
+
+SUPPORTED = '''
+irrd:
+  database_url: postgresql://irrd:dbpassword@localhost/irrd
+  redis_url: redis://:redispassword@localhost
+  piddir: /var/run
+  user: irrd
+  group: irrd
+  access_lists:
+    monitoring: ['127.0.0.1', '::1', '192.0.2.0/24', '::ffff:198.51.100.1']
+    peers: ['203.0.113.7/32', '2001:db8::/48']
+  server:
+    http:
+      interface: '::1'
+      port: 8080
+      status_access_list: monitoring
+      url: https://irrd.example.net/
+    whois:
+      interface: '::0'
+      port: 4343
+      max_connections: 50
+      access_list: monitoring
+  auth:
+    override_password: $2b$12$overridehashvalue
+    gnupg_keyring: /home/keyringsecretdir
+    password_hashers: {md5-pw: legacy, crypt-pw: disabled}
+    set_creation:
+      COMMON: {prefix_required: true, autnum_authentication: required}
+  email: {from: irrd@example.net, smtp: localhost}
+  log: {level: WARNING, logfile_path: /var/log/irrd.log}
+  rpki:
+    roa_source: https://rpki.example.net/export.json
+    roa_import_timer: 3600
+  scopefilter:
+    prefixes: [10.0.0.0/8]
+    asns: [23456, 64496-64511]
+  sources_default: [LOCAL, MIRROR, NEWMIRROR]
+  source_aliases: {BOTH: [MIRROR, LOCAL]}
+  sources:
+    LOCAL:
+      authoritative: true
+      keep_journal: true
+      nrtm_access_list: peers
+      nrtm4_server_private_key: PRIVATEKEYMATERIAL
+      nrtm4_server_local_path: /var/www/nrtm4
+      export_destination: /var/ftp
+      export_timer: 3600
+    MIRROR:
+      nrtm_host: 192.0.2.53
+      nrtm_port: 4343
+      import_source: ftp://ftp.example.net/mirror.db.gz
+      import_serial_source: ftp://ftp.example.net/MIRROR.CURRENTSERIAL
+      import_timer: 120
+      object_class_filter: [route, Route6]
+      rpki_excluded: true
+      scopefilter_excluded: true
+      route_object_preference: 200
+    NEWMIRROR:
+      nrtm4_client_notification_file_url: https://nrtm.example.net/NEWMIRROR/update-notification-file.jose
+      nrtm4_client_initial_public_key: |
+''' + ''.join(f'        {line}\n' for line in PUBLIC_KEY.splitlines())
+
+UNSUPPORTED = '''
+irrd:
+  database_url: postgresql://irrd:dbpassword@localhost/irrd
+  readonly_standby: true
+  made_up_setting: dbpassword
+  'postgresql://irrd:dbpassword@localhost': 1
+  access_lists:
+    broken: [not-an-address]
+    everyone: ['0.0.0.0/0']
+  server:
+    http: {event_stream_access_list: everyone}
+    whois: {access_list: broken}
+  compatibility: {asdot_queries: true, inetnum_search_disabled: false}
+  email: {footer: hello}
+  rpki: {roa_source: 'https://user:dbpassword@rpki.example.net/x.json'}
+  sources:
+    MIRROR:
+      nrtm_host: rr.example.net
+      nrtm_dummified_attributes: {person: redispassword}
+      unknown_key: 5
+    lower:
+      authoritative: true
+'''
+
+
+# Linux CI installs PyYAML, so a missing module there fails instead of skipping.
+@unittest.skipIf(converter.yaml is None and not (os.environ.get('GITHUB_ACTIONS') and sys.platform == 'linux'),
+                 'PyYAML is not installed')
+class ConverterTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='rirrd-convert-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.input = self.root / 'irrd.yaml'
+        self.output = self.root / 'irrd.toml'
+
+    def run_tool(self, text, *options):
+        self.input.write_text(text, encoding='utf-8')
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = converter.main([str(self.input), '-o', str(self.output), *options])
+        printed = out.getvalue() + err.getvalue()
+        for secret in SECRETS:
+            self.assertNotIn(secret, printed)
+        return code, out.getvalue(), err.getvalue()
+
+    def config(self):
+        text = self.output.read_text(encoding='utf-8')
+        for secret in SECRETS:
+            self.assertNotIn(secret, text)
+        return tomllib.loads(text)
+
+    def section(self, report, heading):
+        lines = report.split('\n')
+        start = next((i for i, line in enumerate(lines) if line.startswith(heading)), None)
+        if start is None:
+            return ''
+        body = []
+        for line in lines[start + 1:]:
+            if not line.startswith('  '):
+                break
+            body.append(line)
+        return '\n'.join(body)
+
+    def leaves(self, node, path=''):
+        if isinstance(node, dict) and node:
+            for key, value in node.items():
+                yield from self.leaves(value, f'{path}.{key}' if path else key)
+        else:
+            yield path
+
+    def test_supported_settings_convert_and_every_setting_is_reported(self):
+        code, report, _ = self.run_tool(SUPPORTED)
+        self.assertEqual(code, 0, report)
+        self.assertNotIn('Unsupported', report)
+        for path in self.leaves(converter.yaml.safe_load(SUPPORTED)['irrd']):
+            self.assertIn(f'  {path}: ', report)
+        config = self.config()
+        self.assertEqual(config['listen'], '[::]:4343')
+        self.assertEqual(config['http_listen'], '[::1]:8080')
+        self.assertEqual(config['max_connections'], 50)
+        self.assertEqual(config['sources'], ['LOCAL', 'MIRROR', 'NEWMIRROR'])
+        self.assertEqual(config['source_aliases'], {'BOTH': ['MIRROR', 'LOCAL']})
+        admitted = ['127.0.0.1', '::1', '192.0.2.0/24']
+        self.assertEqual(config['whois_access_list'], admitted)
+        self.assertEqual(config['status_access_list'], admitted)
+        self.assertEqual(config['nrtm3_serve'], {'LOCAL': ['203.0.113.7', '2001:db8::/48']})
+        self.assertEqual(config['nrtm3_sync']['MIRROR'], {
+            'endpoint': '192.0.2.53:4343', 'interval_seconds': 120,
+            'object_class_filter': ['route', 'route6']})
+        self.assertEqual(config['nrtm4_sync']['NEWMIRROR']['public_key'], 'irrd.toml.NEWMIRROR.nrtm4.pem')
+        self.assertEqual((self.root / 'irrd.toml.NEWMIRROR.nrtm4.pem').read_text(), PUBLIC_KEY)
+        self.assertEqual(config['authoritative_sources'], ['LOCAL'])
+        self.assertEqual(config['authoritative_rpki_sources'], ['LOCAL'])
+        self.assertEqual(config['legacy_md5_sources'], ['LOCAL'])
+        self.assertEqual(config['rpki_excluded_sources'], ['MIRROR'])
+        self.assertTrue(config['rpki_rov_filter'])
+        self.assertEqual(config['rpki']['roa_url'], 'https://rpki.example.net/export.json')
+        self.assertEqual(config['query_scope'], {
+            'prefixes': ['10.0.0.0/8'], 'asns': ['23456', '64496-64511'], 'exempt_sources': ['MIRROR']})
+        self.assertEqual(config['authoritative_scope'], {
+            'prefixes': ['10.0.0.0/8'], 'asns': ['23456', '64496-64511']})
+        self.assertEqual(config['route_object_preference'], {'MIRROR': 200})
+        self.assertEqual(config['log_level'], 'warn')
+        manual = self.section(report, 'Manual action')
+        for path in ('database_url', 'auth.override_password', 'sources.LOCAL.export_destination',
+                     'sources.LOCAL.nrtm4_server_private_key', 'sources.MIRROR.import_source'):
+            self.assertIn(f'  {path}: ', manual)
+
+    def test_unsupported_settings_block_output_unless_allowed(self):
+        code, report, error = self.run_tool(UNSUPPORTED)
+        self.assertEqual(code, 1, report)
+        self.assertIn('Nothing written', error)
+        self.assertFalse(self.output.exists())
+        unsupported = self.section(report, 'Unsupported')
+        for path in ('readonly_standby', 'made_up_setting', '<redacted>', 'access_lists.broken',
+                     'server.whois.access_list', 'server.http.event_stream_access_list',
+                     'compatibility.asdot_queries', 'email.footer', 'rpki.roa_source',
+                     'sources.MIRROR.nrtm_host', 'sources.MIRROR.nrtm_dummified_attributes',
+                     'sources.MIRROR.unknown_key', 'sources.lower'):
+            self.assertIn(f'  {path}: ', unsupported)
+        code, _, _ = self.run_tool(UNSUPPORTED, '--allow-unsupported')
+        self.assertEqual(code, 0)
+        config = self.config()
+        # A restricted WHOIS service never becomes an open one.
+        self.assertEqual(config['whois_access_list'], ['127.0.0.1', '::1'])
+        self.assertNotIn('status_access_list', config)
+        self.assertNotIn('rpki', config)
+        self.assertNotIn('nrtm3_sync', config)
+
+    def test_output_is_never_overwritten(self):
+        self.output.write_text('keep me')
+        code, _, error = self.run_tool(SUPPORTED)
+        self.assertEqual(code, 2)
+        self.assertIn('already exists', error)
+        self.assertEqual(self.output.read_text(), 'keep me')
+        self.assertFalse((self.root / 'irrd.toml.NEWMIRROR.nrtm4.pem').exists())
+        self.output.unlink()
+        (self.root / 'irrd.toml.NEWMIRROR.nrtm4.pem').symlink_to(self.root / 'elsewhere')
+        self.assertEqual(self.run_tool(SUPPORTED)[0], 2)
+        self.assertFalse((self.root / 'elsewhere').exists())
+        self.assertFalse(self.output.exists())
+
+    def test_unsafe_or_broken_input_is_refused_without_quoting_it(self):
+        for text, message in [
+            ('irrd:\n  database_url: "dbpassword\n', 'not valid YAML at line'),
+            ('irrd:\n  redis_url: a\n  redis_url: dbpassword\n', 'duplicate key at line 3'),
+            ('irrd: !!python/object/apply:os.system ["dbpassword"]\n', 'not valid YAML'),
+            ('database_url: dbpassword\n', 'no "irrd" mapping'),
+            ('irrd: {database_url: dbpassword}\n', 'no sources'),
+        ]:
+            code, _, error = self.run_tool(text, '--allow-unsupported')
+            self.assertEqual(code, 2, text)
+            self.assertIn(message, error)
+            self.assertFalse(self.output.exists())
+
+    def test_daemon_accepts_the_generated_configuration(self):
+        binary = os.environ.get('RIRRD_BINARY') or os.environ.get('RIRRD_TEST_BINARY')
+        if not binary:
+            self.skipTest('set RIRRD_BINARY to the built daemon')
+        minimal = 'irrd:\n  rpki: {roa_source: null}\n  sources: {EXAMPLE: {}}\n'
+        restricted = UNSUPPORTED
+        for text in (SUPPORTED, restricted, minimal):
+            for stale in self.root.glob('irrd.toml*'):
+                stale.unlink()
+            self.assertEqual(self.run_tool(text, '--allow-unsupported')[0], 0)
+            result = subprocess.run([binary, '--config', str(self.output), 'config', 'check'],
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -35,12 +35,14 @@ mod route_policy;
 mod rov_filter;
 mod rpki;
 mod rpsl;
+mod rpsl_export;
 mod runtime;
 mod scope;
 mod sets;
 mod signed_update;
 mod snapshot_control;
 mod source_fetch;
+mod status_page;
 mod storage;
 mod submission_http;
 mod whois;
@@ -533,6 +535,7 @@ impl ConfigFiles {
         if self.compact {
             storage::compact::validate(&config, &config.sources[0])?;
         }
+        rpsl_export::check_directories(&config.exports)?;
         let mut restart: Vec<_> = Config::changed_keys(&self.started.main, &new.main)
             .into_iter()
             .filter(|key| !config::RELOADABLE_KEYS.contains(&key.as_str()))
@@ -867,6 +870,7 @@ fn main() -> Result<()> {
             command: ConfigCommand::Check,
         } => {
             RoutePolicy::load(&config)?;
+            rpsl_export::check_directories(&config.exports)?;
             println!("configuration valid");
         }
         Command::Database {
@@ -1132,6 +1136,7 @@ fn main() -> Result<()> {
                 config.prefix_lists.enabled = true;
                 config.check_prefix_lists()?;
             }
+            rpsl_export::check_directories(&config.exports)?;
             let maintenance = repack_to
                 .map(|path| -> Result<_> {
                     backup::require_absent(&path)?;
@@ -1645,6 +1650,17 @@ async fn serve(
             ));
         }
     }
+    rpsl_export::restore(&store, &config.exports);
+    let admission = Arc::new(Semaphore::new(1));
+    for (source, export) in &config.exports {
+        services.spawn(rpsl_export::run(
+            store.clone(),
+            source.clone(),
+            export.clone(),
+            admission.clone(),
+            stopped.clone(),
+        ));
+    }
     if let Some(http) = http {
         let store = store.clone();
         let sources = config
@@ -1678,6 +1694,7 @@ async fn serve(
                 journal_sources: config.graphql_journal_sources.clone(),
                 public_policy: config.http_public_policy,
                 prefix_lists: config.prefix_lists.clone(),
+                status: status_page::Settings::new(&config, live.clone(), whois.local_addr()?),
                 dashboard: dashboard::Metadata {
                     mode: "live",
                     version: env!("CARGO_PKG_VERSION"),

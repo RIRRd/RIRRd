@@ -157,6 +157,7 @@ impl Client {
 /// Connections refused at accept, by reason; exported on `/metrics`.
 pub(crate) static REJECTED_GLOBAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static REJECTED_PER_IP: AtomicU64 = AtomicU64::new(0);
+pub(crate) static REJECTED_ACCESS: AtomicU64 = AtomicU64::new(0);
 
 // One IPv6 /64 is one client, as for the HTTP limiter. Only the limit uses
 // this key; NRTMv3 access lists are matched against the peer's own address.
@@ -583,7 +584,7 @@ pub async fn serve(
     serve_reloadable(listener, config, store, stopped, live).await
 }
 
-/// As `serve`, following per-IP limits and NRTMv3 access lists published by a
+/// As `serve`, following per-IP limits and access lists published by a
 /// configuration reload. Open sessions keep the settings they started with.
 pub async fn serve_reloadable(
     listener: TcpListener,
@@ -644,6 +645,14 @@ pub async fn serve_reloadable(
                     current = access(&limits);
                 }
                 let ip = address.ip().to_canonical();
+                // Before the connection limits, so a refused client holds no slot.
+                if !limits.permits_whois(ip) {
+                    REJECTED_ACCESS.fetch_add(1, Ordering::Relaxed);
+                    // IRRd's reply, sent before any query is read.
+                    let _ = socket.try_write(b"%% Access denied");
+                    tracing::debug!("WHOIS client refused by whois_access_list");
+                    continue;
+                }
                 // The derived default must not throttle a local proxy or monitor.
                 let peer_limit = (!limits.connection_limit_exempt_ips.contains(&ip)
                     && (limits.per_ip_explicit || !ip.is_loopback()))
@@ -1497,7 +1506,7 @@ fn text_search(
 
 /// Legacy `!j`: report the upstream cursor and whether a local journal exists.
 /// Journal existence does not grant replication permission; `-g` still checks
-/// the peer ACL. We have no persistent export serial, so omit that optional field.
+/// the peer ACL. The last field is present only after a scheduled export.
 fn source_serial_ranges(
     store: &Store,
     client: &Client,
@@ -1517,10 +1526,14 @@ fn source_serial_ranges(
             "N"
         };
         if let Some(serial) = store.source_serial(source)? {
-            writeln!(body, "{source}:{kept}:0-{serial}")?;
+            write!(body, "{source}:{kept}:0-{serial}")?;
         } else {
-            writeln!(body, "{source}:{kept}:-")?;
+            write!(body, "{source}:{kept}:-")?;
         }
+        if let Some(serial) = store.export_serial(source) {
+            write!(body, ":{serial}")?;
+        }
+        body.push('\n');
     }
     for source in requested {
         if !client.access.sources.contains(source) {
@@ -1531,7 +1544,7 @@ fn source_serial_ranges(
 }
 
 /// Field names and order follow IRRd's `!J`. Values the registry does not
-/// record, such as export serials and update times, are null.
+/// record, such as update times, are null.
 #[derive(Serialize)]
 #[serde(untagged)]
 // At most a few hundred exist, only while one reply is rendered.
@@ -1603,7 +1616,7 @@ fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -
                     || store.source_local_serial(source)?.is_some(),
                 serial_oldest_journal: journal.map(|(oldest, _)| oldest),
                 serial_newest_journal: journal.map(|(_, newest)| newest),
-                serial_last_export: None,
+                serial_last_export: store.export_serial(source),
                 serial_newest_mirror: mirror,
                 nrtm4_client_session_id: nrtm4.as_ref().map(|state| state.session_id.clone()),
                 nrtm4_client_version: nrtm4.as_ref().map(|state| state.version),
