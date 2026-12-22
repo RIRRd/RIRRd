@@ -1459,6 +1459,23 @@ impl Store {
         read_serial(&read, AUTH_NRTM3_SERIALS, &source)
     }
 
+    /// The sorted class filter a mirror committed together with its cursor.
+    /// A gap-tolerant mirror without a filter of its own commits every
+    /// supported class; that removes nothing and is not reported as a filter.
+    pub(crate) fn mirror_class_filter(&self, source: &str) -> Result<Option<Vec<String>>> {
+        let source = canonical_source(source)?;
+        let read = self.read_transaction()?;
+        let filters = match read.open_table(MIRROR_FILTERS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(filters
+            .get(source.as_str())?
+            .map(|policy| policy.value().split(',').map(str::to_owned).collect())
+            .filter(|classes: &Vec<String>| classes.len() < crate::rpsl::SUPPORTED_CLASSES.len()))
+    }
+
     /// Read the committed NRTMv4 trust and session state for a source.
     pub fn nrtm4_state(&self, source: &str) -> Result<Option<CommittedState>> {
         let source = canonical_source(source)?;
@@ -1853,6 +1870,12 @@ impl Store {
                     (vec![change], Credentials::Signature(verified))
                 }
             };
+            // Signatures were verified over the submitted bytes above. Deletes
+            // are stripped too: an operator delete is schema-validated.
+            for change in &mut changes {
+                let (Change::Upsert(object) | Change::Delete(object)) = change;
+                crate::authoritative_validation::strip_generated(object);
+            }
             let deleted_identities: HashSet<_> = changes
                 .iter()
                 .filter_map(|change| match change {
@@ -6434,6 +6457,35 @@ mod tests {
         assert!(store.nrtm3_journal("TEST", 2, None, 2, bytes).is_err());
         let read = store.db.begin_read()?;
         assert!(read.open_table(JOURNAL)?.is_empty()?);
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_class_filter_is_reported_only_when_it_removes_a_class() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("filters.redb"))?;
+        let object = |source: &str| {
+            crate::rpsl::parse(&format!(
+                "route: 192.0.2.0/24\norigin: AS64496\nsource: {source}\n"
+            ))
+            .map_err(anyhow::Error::msg)
+        };
+        let every: HashSet<String> = crate::rpsl::SUPPORTED_CLASSES
+            .iter()
+            .map(|class| (*class).to_owned())
+            .collect();
+        let some: HashSet<String> = ["route6", "route"].map(String::from).into();
+        store.replace_source("PLAIN", [object("PLAIN")])?;
+        for (source, classes) in [("SOME", some), ("EVERY", every)] {
+            store.replace_source(source, [object(source)])?;
+            store.confirm_mirror_base(source, 5, &classes)?;
+        }
+        assert_eq!(store.mirror_class_filter("PLAIN")?, None);
+        assert_eq!(
+            store.mirror_class_filter("SOME")?,
+            Some(vec!["route".to_owned(), "route6".to_owned()])
+        );
+        assert_eq!(store.mirror_class_filter("EVERY")?, None);
         Ok(())
     }
 

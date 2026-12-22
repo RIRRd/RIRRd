@@ -81,8 +81,10 @@ Malformed bracketed or NFKC-delimiter geofeed URLs can raise `ValueError` inside
 the pinned Python URL parser; its submission handler returns HTTP 500. RIRRd
 returns a bounded rejection. Those specific reference exceptions are marked in
 the fixture and checked explicitly; arbitrary upstream failures never count as
-passing comparisons. Malformed RPSL can also produce RIRRd HTTP 400 where IRRd
-returns a parser-error report with HTTP 200. Neither outcome commits an object.
+passing comparisons. Unparsable RPSL is answered with an HTTP 200 report by
+both; RIRRd fails the whole batch. HTTP 400 remains for malformed JSON, an
+invalid credential shape, inline metadata and size limits. Neither outcome
+commits an object.
 
 RIRRd rejects an entire failing batch; upstream can accept independent objects
 within a mixed submission. Accordingly, atomic rollback is tested separately

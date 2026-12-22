@@ -412,7 +412,7 @@ Registration alone grants no write access. Follow the
 [writer migration guide](compatibility/WRITER_MIGRATION.md) before
 transferring permissions from another authority.
 
-Route creation also checks the same-source parent when one exists. Exact or smallest enclosing address allocations take precedence over the closest strict covering route. Ambiguous equally specific parents reject creation. The authoritative parser requires unambiguous CIDR syntax and rejects AS0, default routes and unspecified host routes. Aggregate policy attributes are outside the supported profile.
+Route creation also checks the same-source parent when one exists. Exact or smallest enclosing address allocations take precedence over the closest strict covering route. Ambiguous equally specific parents reject creation. The authoritative parser requires unambiguous CIDR syntax and rejects default routes and unspecified host routes. It rejects AS0, AS23456, AS65535 and AS4294967295 as an origin, `aut-num` or `local-as`. The route attributes `inject`, `aggr-bndry`, `aggr-mtd`, `export-comps`, `components`, `geoidx` and `roa-uri` are stored as opaque text with IRRd's cardinality and have no effect on admission. A submitted `last-modified` line, and `rpki-ov-state` on a route, are dropped before validation and never stored, so an object fetched from WHOIS can be edited and sent back.
 
 Configure `[authoritative_scope]` with `prefixes`, `asns` or both to reject overlapping routes and excluded origin ranges. Its `exempt_sources` applies only to scope. These policies apply to new and modified authoritative routes and leave existing and mirrored query results visible.
 
@@ -426,8 +426,10 @@ The submission applies atomically. Run `source history --source EXAMPLE` offline
 
 To migrate stored `MD5-PW` credentials, temporarily list the authoritative source in `legacy_md5_sources`. Existing MD5-Crypt hashes can then authenticate, but proposed maintainer records must use bcrypt. To rotate a self-maintained record, supply the current password and the password matching the proposed bcrypt hash. Remove the source from this list once migration is complete.
 
-An existing maintainer can submit only `BCRYPT-PW DummyValue` auth placeholders
-with one distinct password. After authenticating the stored maintainers, the
+An existing maintainer can submit only `DummyValue` auth placeholders with one
+distinct password. `BCRYPT-PW`, `MD5-PW` and `CRYPT-PW` placeholders are
+accepted, as IRRd renders them. Public text from this server has no `auth`
+line, so add the placeholder before resubmitting a fetched maintainer. After authenticating the stored maintainers, the
 server replaces all placeholders with a fresh bcrypt hash at the library's
 default cost (currently 12). Duplicate identical passwords count once. Multiple
 distinct passwords, mixed real/dummy hashes and new-maintainer creation fail.
@@ -435,7 +437,7 @@ Replacement hashing shares the authentication work budget and occurs inside the
 transaction before publication. The placeholder and plaintext password are never
 stored. The normal CLI and HTTP paths have local and pinned-oracle coverage.
 
-For local HTTP submission, set `http_authoritative_updates = true` alongside a loopback `http_listen`. Send JSON to `/v1/submit/` using POST to create or modify, or DELETE to remove. Use an `objects` list with one `object_text` per entry and a top-level `passwords` list. Each submission covers a single authoritative source. The server commits the batch and its audit records together. HTTP reports omit object text and secrets. Deleted contact and maintainer names are protected from reuse in their source.
+For local HTTP submission, set `http_authoritative_updates = true` alongside a loopback `http_listen`. Send JSON to `/v1/submit/` using POST to create or modify, or DELETE to remove. Use an `objects` list with one `object_text` per entry and a top-level `passwords` list. Each submission covers a single authoritative source. The server commits the batch and its audit records together. The [report](operations/AUTHORITY.md#http-submission-reports) names every object and never echoes rejected text or secrets. Free text on a continuation line may begin with `delete:`, `api-key:` or `suspension:`. A continuation that begins with `password:` or `override:` is still refused, as is any of the five as an attribute. Deleted contact and maintainer names are protected from reuse in their source.
 
 ## Development checks
 

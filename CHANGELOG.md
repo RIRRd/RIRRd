@@ -48,6 +48,16 @@
 - The server decodes an RPKI export once per load and no longer repeats a rejected file on every reload interval, unless only the clock was the reason. New metrics count reload failures and give the reason.
 - Authoritative updates are checked again, rather than rejected, when an unrelated RPKI change arrives during the submission.
 
+### Authoritative updates and GraphQL
+
+- GraphQL journal queries keep working after an operator override or a suspension on the same source. Suspension and reactivation entries report the origin `suspension`. [Journal access](docs/operations/GRAPHQL_JOURNAL.md)
+- Authoritative submissions drop a supplied `last-modified` line, and `rpki-ov-state` on routes, instead of rejecting the object. An object fetched from WHOIS can be edited and sent back, or deleted as fetched with the operator override.
+- HTTP submissions accept folded free text that begins with `delete:`, `api-key:` or `suspension:`. Continuations that begin with `password:` or `override:` are still refused.
+- `/v1/submit/` reports name every object with its primary key, a fixed error category and a create, modify or delete type, and return the public text of accepted objects. Unparsable objects and mixed sources get a report instead of HTTP 400. Batches stay atomic. A rejected POST is typed only while the write slot is free. [Report format](docs/operations/AUTHORITY.md#http-submission-reports)
+- Routes accept `inject`, `aggr-bndry`, `aggr-mtd`, `export-comps`, `components`, `geoidx` and `roa-uri` as opaque text. A test compares every class schema with the pinned IRRd attribute table.
+- Maintainer updates accept `MD5-PW DummyValue` and `CRYPT-PW DummyValue` placeholders and replace them with one bcrypt hash.
+- GraphQL `databaseStatus` returns `objectClassFilter` for filtered mirrors and reports every configured source when `sources` is omitted.
+
 ## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
 
 - Small exact TCP WHOIS lookups (`!m`) can use a compact page already in memory. This saves a worker dispatch on eligible hits while preserving source order, visibility, redaction and response framing.

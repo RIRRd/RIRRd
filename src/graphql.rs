@@ -1764,6 +1764,7 @@ struct DatabaseStatus {
     local_serial: Option<u64>,
     journal: Option<(u64, u64)>,
     nrtm4: Option<(String, u64)>,
+    class_filter: Option<Vec<String>>,
 }
 
 fn status_int(serial: Option<u64>) -> Option<Value> {
@@ -1855,8 +1856,9 @@ fn database_status_type() -> GraphqlObject {
             })
         }));
     }
+    // No local equivalent: exports, the NRTMv4 server and per-source commit
+    // times are not part of the stored source state.
     for (name, ty) in [
-        ("objectClassFilter", TypeRef::named_nn_list(TypeRef::STRING)),
         ("serialLastExport", int.clone()),
         ("nrtm4ServerSessionId", TypeRef::named(TypeRef::STRING)),
         ("nrtm4ServerVersion", int.clone()),
@@ -1872,19 +1874,25 @@ fn database_status_type() -> GraphqlObject {
             FieldFuture::new(async { Ok(None::<FieldValue<'_>>) })
         }));
     }
-    object = object.field(Field::new(
-        "aliased_sources",
-        TypeRef::named_nn_list(TypeRef::STRING),
-        |ctx| {
-            FieldFuture::new(async move {
-                let status = ctx.parent_value.try_downcast_ref::<DatabaseStatus>()?;
-                Ok(status
-                    .alias
-                    .as_ref()
-                    .map(|sources| FieldValue::list(sources.iter().map(FieldValue::value))))
-            })
-        },
-    ));
+    type List = fn(&DatabaseStatus) -> Option<&Vec<String>>;
+    let lists: [(&str, List); 2] = [
+        ("aliased_sources", |status| status.alias.as_ref()),
+        // The filter a mirror committed with its cursor, as IRRd reports its setting.
+        ("objectClassFilter", |status| status.class_filter.as_ref()),
+    ];
+    for (name, values) in lists {
+        object = object.field(Field::new(
+            name,
+            TypeRef::named_nn_list(TypeRef::STRING),
+            move |ctx| {
+                FieldFuture::new(async move {
+                    let status = ctx.parent_value.try_downcast_ref::<DatabaseStatus>()?;
+                    Ok(values(status)
+                        .map(|values| FieldValue::list(values.iter().map(FieldValue::value))))
+                })
+            },
+        ));
+    }
     object
 }
 
@@ -1893,12 +1901,8 @@ async fn database_status(
 ) -> async_graphql::Result<Option<FieldValue<'_>>> {
     let lookup = ctx.data::<Lookup>()?;
     let mut sources = source_names(&ctx, &lookup.sources)?;
-    if sources.len() > MAX_FILTER_VALUES {
-        return Err(query_error(
-            QueryFailure::Limit,
-            format!("Select at most {MAX_FILTER_VALUES} sources for databaseStatus."),
-        ));
-    }
+    // An explicit list is capped by `list_filter`. The default is every
+    // configured source, as in IRRd, and is bounded by the configuration.
     if sources.is_empty() {
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
@@ -1926,6 +1930,7 @@ async fn database_status(
                                 local_serial: None,
                                 journal: None,
                                 nrtm4: None,
+                                class_filter: None,
                             });
                         }
                         let authoritative = authoritative_sources.contains(&source);
@@ -1935,6 +1940,7 @@ async fn database_status(
                         let nrtm4 = store
                             .nrtm4_state(&source)?
                             .map(|state| (state.session_id, state.version));
+                        let class_filter = store.mirror_class_filter(&source)?;
                         Ok(DatabaseStatus {
                             scope: store
                                 .query_policy
@@ -1953,6 +1959,7 @@ async fn database_status(
                             local_serial,
                             journal,
                             nrtm4,
+                            class_filter,
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -3415,6 +3422,14 @@ mod tests {
                     object: record("aut-num: AS64497\nsource: MIRROR")?,
                 })],
             )?;
+            writer.replace_source(
+                "FILTERED",
+                [record(
+                    "route: 192.0.2.0/24\norigin: AS64496\nsource: FILTERED",
+                )],
+            )?;
+            let classes = ["route6", "route"].map(String::from).into();
+            writer.confirm_mirror_base("FILTERED", 5, &classes)?;
             let state = fixture_state("NRTMFOUR", SESSION, 7);
             writer.apply_nrtm4(
                 "NRTMFOUR",
@@ -3430,9 +3445,35 @@ mod tests {
         .await??;
         let schema = make_schema(
             store,
-            vec!["TEST".into(), "MIRROR".into(), "NRTMFOUR".into()],
+            ["TEST", "MIRROR", "NRTMFOUR", "FILTERED"]
+                .map(String::from)
+                .into(),
             HashSet::from(["TEST".into()]),
         )?;
+        let response = schema
+            .execute(
+                r#"{ databaseStatus(sources:["FILTERED","MIRROR"]) {
+                    source objectClassFilter serialNewestMirror serialLastExport
+                    nrtm4ServerSessionId rpslDataUpdated lastUpdate
+                } }"#,
+            )
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json()?,
+            json!({"databaseStatus":[
+                {
+                    "source":"FILTERED","objectClassFilter":["route","route6"],
+                    "serialNewestMirror":5,"serialLastExport":null,
+                    "nrtm4ServerSessionId":null,"rpslDataUpdated":null,"lastUpdate":null
+                },
+                {
+                    "source":"MIRROR","objectClassFilter":null,
+                    "serialNewestMirror":42,"serialLastExport":null,
+                    "nrtm4ServerSessionId":null,"rpslDataUpdated":null,"lastUpdate":null
+                }
+            ]})
+        );
         let response = schema
             .execute(
                 r#"{
@@ -3496,8 +3537,23 @@ mod tests {
             status_int(Some(i32::MAX as u64)),
             Some(Value::from(i32::MAX))
         );
+        // Omitting `sources` reports every configured source, as in IRRd.
+        let response = schema.execute("{ databaseStatus { source } }").await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let all = response.data.into_json()?;
+        assert_eq!(
+            all["databaseStatus"].as_array().unwrap().len(),
+            MAX_FILTER_VALUES + 1
+        );
+        let explicit = format!(
+            "{{ databaseStatus(sources:[{}]) {{ source }} }}",
+            (0..=MAX_FILTER_VALUES)
+                .map(|index| format!("\"SOURCE{index}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         for invalid in [
-            "{ databaseStatus { source } }",
+            explicit.as_str(),
             r#"{ databaseStatus(sources:["UNKNOWN"]) { source } }"#,
         ] {
             assert!(

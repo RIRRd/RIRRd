@@ -175,7 +175,7 @@ pub(super) fn entry_type() -> GraphqlObject {
                 "source" => FieldValue::value(entry.object.source.clone()),
                 "serialNrtm" => FieldValue::value(entry.serial),
                 "operation" => FieldValue::value(entry.operation),
-                "origin" => FieldValue::value("auth_change"),
+                "origin" => FieldValue::value(entry.origin),
                 "objectClass" => FieldValue::value(entry.object.class.clone()),
                 "objectText" => FieldValue::value(entry.object.text.clone()),
                 "timestamp" => FieldValue::value(entry.timestamp.clone()),

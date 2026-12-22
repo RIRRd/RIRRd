@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     authoritative::{Change, MAX_CHANGES},
+    authoritative_validation::{strip_generated, validate},
     maintainer_auth::MAX_PASSWORDS,
     rpsl::{MAX_OBJECT_BYTES, parse},
     storage::Store,
@@ -30,6 +31,50 @@ use crate::{
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_PASSWORD_BYTES: usize = 72;
 const MAX_BODY_READERS: usize = 4;
+
+// Fixed report categories. They name what was wrong with the submitted text
+// itself, never a credential, a stored object or the reason a write failed.
+const REJECTED: &str = "submission rejected";
+const INVALID: &str = "object failed syntax or schema validation";
+const ONE_SOURCE: &str = "all objects in a submission must use one source";
+const NOT_APPLIED: &str = "not applied: another object in this atomic submission was rejected";
+
+/// One object in the IRRd-shaped report.
+#[derive(Default)]
+struct Line {
+    class: Option<String>,
+    key: Option<String>,
+    action: Option<&'static str>,
+    error: Option<&'static str>,
+    submitted: Option<String>,
+    new: Option<String>,
+}
+
+impl Line {
+    fn of(change: &Change) -> Self {
+        let object = change.object();
+        Self {
+            class: Some(object.class.clone()),
+            key: Some(object.key.clone()),
+            action: matches!(change, Change::Delete(_)).then_some("delete"),
+            ..Self::default()
+        }
+    }
+}
+
+/// Batches are atomic: one rejected object fails every line.
+fn fail(mut lines: Vec<Line>, error: &'static str) -> Vec<Line> {
+    for line in &mut lines {
+        line.error.get_or_insert(error);
+    }
+    lines
+}
+
+enum Decoded {
+    Ready(Submission),
+    /// Well-formed JSON whose objects cannot form one batch; answered with a report.
+    Rejected(Vec<Line>),
+}
 
 pub struct Submission {
     pub source: String,
@@ -86,7 +131,7 @@ enum AttributeValue {
 /// Decode one HTTP request. POST means upsert and DELETE means delete every
 /// supplied object. The caller owns the raw request bytes and must limit and
 /// protect them before calling this function.
-fn decode_http(body: &[u8], delete: bool, accounts: bool, operator: bool) -> Result<Submission> {
+fn decode_http(body: &[u8], delete: bool, accounts: bool, operator: bool) -> Result<Decoded> {
     ensure!(
         body.len() <= MAX_BODY_BYTES,
         "HTTP submission exceeds byte limit"
@@ -118,7 +163,9 @@ fn decode_http(body: &[u8], delete: bool, accounts: bool, operator: bool) -> Res
         collect_passwords(wire.passwords)?
     };
     let mut changes = Vec::with_capacity(wire.objects.len());
+    let mut lines = Vec::with_capacity(wire.objects.len());
     let mut source = None;
+    let mut rejected = false;
     for (index, input) in wire.objects.into_iter().enumerate() {
         let text = input
             .into_rpsl()
@@ -127,29 +174,40 @@ fn decode_http(body: &[u8], delete: bool, accounts: bool, operator: bool) -> Res
             !text.lines().any(inline_metadata),
             "inline submission metadata is unsupported in HTTP objects"
         );
-        let object = parse(&text)
-            .map_err(|_| anyhow!("invalid RPSL in HTTP submission object {}", index + 1))?;
-        if let Some(expected) = &source {
-            ensure!(
-                expected == &object.source,
-                "HTTP submission must use one source"
-            );
-        } else {
-            source = Some(object.source.clone());
-        }
-        changes.push(if delete {
+        let Ok(object) = parse(&text) else {
+            // No identity can be trusted from unparsable text.
+            lines.push(Line {
+                action: delete.then_some("delete"),
+                error: Some(INVALID),
+                ..Line::default()
+            });
+            rejected = true;
+            continue;
+        };
+        let change = if delete {
             Change::Delete(object)
         } else {
             Change::Upsert(object)
-        });
+        };
+        let mut line = Line::of(&change);
+        let expected = source.get_or_insert_with(|| change.object().source.clone());
+        if *expected != change.object().source {
+            line.error = Some(ONE_SOURCE);
+            rejected = true;
+        }
+        lines.push(line);
+        changes.push(change);
     }
-    Ok(Submission {
+    if rejected {
+        return Ok(Decoded::Rejected(fail(lines, NOT_APPLIED)));
+    }
+    Ok(Decoded::Ready(Submission {
         source: source.context("HTTP submission has no source")?,
         changes,
         passwords,
         api_key,
         operator,
-    })
+    }))
 }
 
 fn collect_passwords(input: Vec<SecretText>) -> Result<Zeroizing<Vec<String>>> {
@@ -255,11 +313,20 @@ fn append_value(output: &mut String, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Submission metadata belongs in the JSON envelope, never in object text.
+/// A continuation line is ordinary free text to IRRd, so only the two markers
+/// that precede a pasted secret are still refused there.
 pub(crate) fn inline_metadata(line: &str) -> bool {
+    let continuation = line.starts_with([' ', '\t', '+']);
     let line = line.trim_ascii_start();
     let line = line.strip_prefix('+').map_or(line, str::trim_ascii_start);
+    let markers: &[&str] = if continuation {
+        &["password", "override"]
+    } else {
+        &["password", "override", "api-key", "delete", "suspension"]
+    };
     line.split_once(':').is_some_and(|(name, _)| {
-        ["password", "override", "api-key", "delete", "suspension"]
+        markers
             .iter()
             .any(|marker| name.trim_ascii_end().eq_ignore_ascii_case(marker))
     })
@@ -367,21 +434,37 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
     let submission = decode_http(&body, delete, state.store.accounts_enabled(), operator);
     drop(body);
     drop(body_slot);
-    let Ok(submission) = submission else {
-        return (StatusCode::BAD_REQUEST, "invalid HTTP submission").into_response();
+    let submission = match submission {
+        Ok(Decoded::Ready(submission)) => submission,
+        Ok(Decoded::Rejected(lines)) => return report(lines),
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid HTTP submission").into_response(),
     };
-    let identities = submission
-        .changes
-        .iter()
-        .map(|change| {
-            let object = change.object();
-            (object.class.clone(), object.key.clone())
-        })
-        .collect::<Vec<_>>();
+    let mut lines = submission.changes.iter().map(Line::of).collect::<Vec<_>>();
     if !state.sources.contains(&submission.source) {
-        return report(identities, delete, None);
+        return report(fail(lines, REJECTED));
     }
-    let Ok(slot) = state.write_slot.try_acquire_owned() else {
+    // The schema result depends on the submitted text alone, so naming it per
+    // object reveals nothing. The write below repeats the same checks.
+    let mut invalid = false;
+    for (line, change) in lines.iter_mut().zip(&submission.changes) {
+        if let Change::Upsert(object) = change {
+            let mut stored = object.clone();
+            strip_generated(&mut stored);
+            if validate(&stored).is_err() {
+                line.error = Some(INVALID);
+                invalid = true;
+            } else if object.class != "key-cert" {
+                // Shown only once accepted, when this text is public anyway.
+                // Key certificates gain generated attributes at commit.
+                line.new = Some(stored.public_text().into_owned());
+            }
+            line.submitted = Some(object.public_text().into_owned());
+        }
+    }
+    if invalid {
+        return failed(&state, submission.source, fail(lines, NOT_APPLIED)).await;
+    }
+    let Ok(slot) = state.write_slot.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Validate the high-cost proof on a blocking worker before taking the
@@ -397,7 +480,7 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
             Ok((slot, Some(proof))) => (slot, Some(proof)),
             Ok((_, None)) => {
                 tracing::warn!(source=%submission.source, "authoritative override authentication rejected");
-                return report(identities, delete, None);
+                return report(fail(lines, REJECTED));
             }
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
@@ -408,29 +491,21 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
     // With a one-worker pool, a reader may own that view while its actual lookup
     // is queued for the same worker. Acquire asynchronously before enqueueing.
     let gate = Arc::clone(state.store.query_gate()).write_owned().await;
+    let store = state.store.clone();
+    let source = submission.source.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         if let Some(proof) = approval {
-            let result = state.store.apply_operator_with_guard(
-                &submission.source,
-                submission.changes,
-                proof,
-                &gate,
-            );
+            let result = store.apply_operator_with_guard(&source, submission.changes, proof, &gate);
             if result.is_err() {
-                tracing::warn!(source=%submission.source, "authoritative override write rejected");
+                tracing::warn!(source=%source, "authoritative override write rejected");
             }
             result
         } else if let Some(token) = submission.api_key {
-            state.store.apply_token_report_with_guard(
-                &submission.source,
-                submission.changes,
-                &token,
-                &gate,
-            )
+            store.apply_token_report_with_guard(&source, submission.changes, &token, &gate)
         } else {
-            state.store.apply_authoritative_report_with_guard(
-                &submission.source,
+            store.apply_authoritative_report_with_guard(
+                &source,
                 submission.changes,
                 &submission.passwords,
                 &gate,
@@ -439,12 +514,57 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
     })
     .await;
     match result {
-        Ok(Ok(actions)) if actions.len() == identities.len() => {
-            report(identities, delete, Some(actions))
+        Ok(Ok(actions)) if actions.len() == lines.len() => {
+            for (line, action) in lines.iter_mut().zip(actions) {
+                line.action = Some(action);
+            }
+            report(lines)
         }
-        Ok(Err(_)) => report(identities, delete, None),
+        Ok(Err(_)) => failed(&state, submission.source, fail(lines, REJECTED)).await,
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+/// Report a rejected batch for a writable source. A POST line becomes a create
+/// or a modify from the public view alone: suspended, filtered and absent
+/// objects stay indistinguishable. Without a view the type stays unknown.
+/// The lookups run under the write slot, so rejected requests never queue
+/// unbounded registry reads; a busy slot leaves the type unknown as well.
+async fn failed(state: &HttpState, source: String, mut lines: Vec<Line>) -> Response {
+    if lines.iter().any(|line| line.action.is_none())
+        && let Ok(slot) = state.write_slot.clone().try_acquire_owned()
+    {
+        let store = state.store.clone();
+        let classified = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let sources = [source];
+            let found = store.public_query_view().and_then(|view| {
+                view.run(|| {
+                    lines
+                        .iter()
+                        .map(|line| {
+                            let class = line.class.as_deref().context("no identity")?;
+                            let key = line.key.as_deref().context("no identity")?;
+                            Ok(store.first(class, key, &sources)?.is_some())
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+            });
+            // All or none, so the breakdown always sums.
+            if let Ok(found) = found {
+                for (line, found) in lines.iter_mut().zip(found) {
+                    line.action = Some(if found { "modify" } else { "create" });
+                }
+            }
+            lines
+        })
+        .await;
+        match classified {
+            Ok(classified) => lines = classified,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+    report(lines)
 }
 
 async fn read_body(mut body: Body) -> Result<Zeroizing<Vec<u8>>, StatusCode> {
@@ -470,56 +590,43 @@ async fn read_body(mut body: Body) -> Result<Zeroizing<Vec<u8>>, StatusCode> {
     Ok(bytes)
 }
 
-fn report(
-    identities: Vec<(String, String)>,
-    delete: bool,
-    actions: Option<Vec<&'static str>>,
-) -> Response {
-    let count = identities.len();
-    let successful = actions.is_some();
-    let count_action = |name| {
-        actions
+fn report(lines: Vec<Line>) -> Response {
+    let count = |successful: bool, action: &str| {
+        lines
             .iter()
-            .flatten()
-            .filter(|&&action| action == name)
+            .filter(|line| line.error.is_none() == successful && line.action == Some(action))
             .count()
     };
-    let objects = identities
+    let successful = lines.iter().filter(|line| line.error.is_none()).count();
+    let summary = json!({
+        "objects_found": lines.len(),
+        "successful": successful,
+        "successful_create": count(true, "create"),
+        "successful_modify": count(true, "modify"),
+        "successful_delete": count(true, "delete"),
+        "failed": lines.len() - successful,
+        "failed_create": count(false, "create"),
+        "failed_modify": count(false, "modify"),
+        "failed_delete": count(false, "delete"),
+    });
+    let objects = lines
         .into_iter()
-        .enumerate()
-        .map(|(index, (class, key))| {
-            let action = actions
-                .as_ref()
-                .map(|actions| actions[index])
-                .or_else(|| delete.then_some("delete"));
+        .map(|line| {
+            let successful = line.error.is_none();
             json!({
                 "successful": successful,
-                "type": action,
-                "object_class": class,
-                "rpsl_pk": successful.then_some(key),
+                "type": line.action,
+                "object_class": line.class,
+                "rpsl_pk": line.key,
                 "info_messages": [],
-                "error_messages": if successful { &[][..] } else { &["submission rejected"][..] },
-                "new_object_text": null,
-                "submitted_object_text": null,
+                "error_messages": line.error.as_slice(),
+                // Rejected text may hold a pasted secret and is never echoed.
+                "new_object_text": line.new.filter(|_| successful),
+                "submitted_object_text": line.submitted.filter(|_| successful),
             })
         })
         .collect::<Vec<_>>();
-    Json(json!({
-        "request_meta": {},
-        "summary": {
-            "objects_found": count,
-            "successful": if successful { count } else { 0 },
-            "successful_create": count_action("create"),
-            "successful_modify": count_action("modify"),
-            "successful_delete": count_action("delete"),
-            "failed": if successful { 0 } else { count },
-            "failed_create": 0,
-            "failed_modify": 0,
-            "failed_delete": if !successful && delete { count } else { 0 },
-        },
-        "objects": objects,
-    }))
-    .into_response()
+    Json(json!({"request_meta": {}, "summary": summary, "objects": objects})).into_response()
 }
 
 #[cfg(test)]
@@ -537,7 +644,176 @@ mod tests {
     }
 
     fn run(body: &Value, delete: bool) -> Result<Submission> {
-        decode_http(&serde_json::to_vec(body)?, delete, false, false)
+        match decode_http(&serde_json::to_vec(body)?, delete, false, false)? {
+            Decoded::Ready(submission) => Ok(submission),
+            Decoded::Rejected(_) => Err(anyhow!("answered with a report")),
+        }
+    }
+
+    fn ready(body: &Value, accounts: bool) -> Result<Submission> {
+        match decode_http(&serde_json::to_vec(body)?, false, accounts, false)? {
+            Decoded::Ready(submission) => Ok(submission),
+            Decoded::Rejected(_) => Err(anyhow!("answered with a report")),
+        }
+    }
+
+    async fn post(state: &HttpState, method: &str, body: Value) -> Result<Value> {
+        let request = Request::builder()
+            .method(method)
+            .uri("/v1/submit/")
+            .body(Body::from(body.to_string()))?;
+        let response = submit(State(state.clone()), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = read_body(response.into_body())
+            .await
+            .map_err(|_| anyhow!("invalid response body"))?;
+        let report: Value = serde_json::from_slice(&bytes)?;
+        // The breakdown always sums and a batch is all-or-nothing.
+        let summary = &report["summary"];
+        let sum = |names: [&str; 3]| -> u64 {
+            names
+                .iter()
+                .map(|name| summary[*name].as_u64().unwrap())
+                .sum()
+        };
+        assert_eq!(
+            sum([
+                "successful_create",
+                "successful_modify",
+                "successful_delete"
+            ]),
+            summary["successful"]
+        );
+        // As in IRRd, an object without a known type is in no breakdown.
+        let typed = report["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|object| object["type"].is_string());
+        if typed {
+            assert_eq!(
+                sum(["failed_create", "failed_modify", "failed_delete"]),
+                summary["failed"]
+            );
+        }
+        assert!(summary["successful"] == 0 || summary["failed"] == 0);
+        Ok(report)
+    }
+
+    #[tokio::test]
+    async fn reports_name_each_object_and_category_without_echoing_rejected_text() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("registry.redb"))?);
+        let password = "synthetic report proof";
+        let hash = bcrypt::hash(password, 4)?;
+        let maintainer = parse(&format!(
+            "mntner: TEST-MNT\nauth: BCRYPT-PW {hash}\nmnt-by: TEST-MNT\nsource: TEST\n"
+        ))
+        .map_err(anyhow::Error::msg)?;
+        store.replace_source("TEST", [Ok(maintainer)])?;
+        let state = HttpState {
+            store,
+            sources: Arc::new(HashSet::from([String::from("TEST")])),
+            timeout: Duration::from_secs(2),
+            body_slots: Arc::new(Semaphore::new(MAX_BODY_READERS)),
+            write_slot: Arc::new(Semaphore::new(1)),
+        };
+        let person = |handle: &str| {
+            format!(
+                "person: Synthetic Contact\naddress: Example Road\nphone: +1 202 555 0100\ne-mail: noc@example.invalid\nnic-hdl: {handle}\nmnt-by: TEST-MNT\nlast-modified: 2020-01-01T00:00:00Z\nsource: TEST\n"
+            )
+        };
+        let batch = |objects: &[String], password: &str| json!({"objects": objects.iter().map(|text| json!({"object_text": text})).collect::<Vec<_>>(), "passwords": [password]});
+        let invalid =
+            person("BAD-TEST").replace("phone: +1 202 555 0100\n", "remarks: pasted-secret\n");
+        let report = post(
+            &state,
+            "POST",
+            batch(&[person("ONE-TEST"), invalid], password),
+        )
+        .await?;
+        assert_eq!(report["summary"]["failed_create"], 2);
+        for (index, key, error) in [(0, "ONE-TEST", NOT_APPLIED), (1, "BAD-TEST", INVALID)] {
+            let object = &report["objects"][index];
+            assert_eq!(object["successful"], false);
+            assert_eq!(object["type"], "create");
+            assert_eq!(object["object_class"], "person");
+            assert_eq!(object["rpsl_pk"], key);
+            assert_eq!(object["error_messages"], json!([error]));
+            assert!(object["new_object_text"].is_null());
+            assert!(object["submitted_object_text"].is_null());
+        }
+        assert!(!report.to_string().contains("pasted-secret"));
+        // A busy write slot bounds classification: the report stays untyped.
+        let busy = state.write_slot.clone().try_acquire_owned()?;
+        let untyped = person("BAD-TEST").replace("phone:", "bogus:");
+        let report = post(
+            &state,
+            "POST",
+            batch(std::slice::from_ref(&untyped), password),
+        )
+        .await?;
+        assert_eq!(report["objects"][0]["error_messages"], json!([INVALID]));
+        assert!(report["objects"][0]["type"].is_null());
+        assert_eq!(report["summary"]["failed_create"], 0);
+        drop(busy);
+        let report = post(&state, "POST", batch(&[untyped], password)).await?;
+        assert_eq!(report["summary"]["failed_create"], 1);
+
+        let report = post(&state, "POST", batch(&[person("ONE-TEST")], password)).await?;
+        assert_eq!(report["summary"]["successful_create"], 1);
+        let object = &report["objects"][0];
+        assert_eq!(object["error_messages"], json!([]));
+        assert_eq!(object["submitted_object_text"], person("ONE-TEST"));
+        let stored = person("ONE-TEST").replace("last-modified: 2020-01-01T00:00:00Z\n", "");
+        assert_eq!(object["new_object_text"], stored);
+
+        // Wrong credentials stay one generic category; the type is public state.
+        let changed = person("ONE-TEST").replace("Example Road", "Other Road");
+        let report = post(
+            &state,
+            "POST",
+            batch(&[changed.clone(), person("TWO-TEST")], "wrong"),
+        )
+        .await?;
+        assert_eq!(report["summary"]["failed_modify"], 1);
+        assert_eq!(report["summary"]["failed_create"], 1);
+        assert_eq!(report["objects"][0]["error_messages"], json!([REJECTED]));
+        assert!(!report.to_string().contains("Other Road"));
+        let report = post(&state, "DELETE", batch(&[changed], "wrong")).await?;
+        assert_eq!(report["summary"]["failed_delete"], 1);
+        assert!(report["objects"][0]["submitted_object_text"].is_null());
+
+        // Unparsable text and a second source are answered with a report too.
+        let other = person("TWO-TEST").replace("source: TEST", "source: OTHER");
+        let report = post(
+            &state,
+            "POST",
+            batch(
+                &[person("ONE-TEST"), "no attributes here".into(), other],
+                password,
+            ),
+        )
+        .await?;
+        assert_eq!(report["summary"]["failed"], 3);
+        assert_eq!(report["summary"]["failed_create"], 0);
+        let errors = report["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|object| object["error_messages"][0].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(errors, [NOT_APPLIED, INVALID, ONE_SOURCE]);
+        assert!(report["objects"][1]["rpsl_pk"].is_null());
+        assert!(report["objects"][1]["object_class"].is_null());
+        // A source without HTTP writes is one generic rejection, never a category.
+        let foreign = person("ONE-TEST")
+            .replace("source: TEST", "source: OTHER")
+            .replace("phone:", "bogus:");
+        let report = post(&state, "POST", batch(&[foreign], password)).await?;
+        assert_eq!(report["objects"][0]["error_messages"], json!([REJECTED]));
+        assert!(report["objects"][0]["type"].is_null());
+        Ok(())
     }
 
     fn rejected(body: &Value, delete: bool) -> String {
@@ -650,14 +926,34 @@ mod tests {
             );
             assert!(!message.contains("synthetic"));
         }
+        // Free text folded under an attribute is not metadata.
+        for text in [
+            "+ Delete: old entry, see website",
+            "  API-Key: rotation is described at example.net",
+            "\tsuspension: none",
+            "+ contact: override desk",
+        ] {
+            let mut object = contact("TEST");
+            object["object_text"] = json!(format!(
+                "{}remarks: Peering policy\n{text}\n",
+                object["object_text"].as_str().unwrap()
+            ));
+            let decoded = run(&body(vec![object]), false)?;
+            assert!(decoded.changes[0].object().text.contains(text));
+        }
+        assert!(inline_metadata("  password: synthetic") && inline_metadata("+Override : x"));
         Ok(())
     }
 
     #[test]
     fn rejects_ambiguous_shapes_mixed_sources_and_injected_attributes() {
+        let mixed = serde_json::to_vec(&body(vec![contact("TEST"), contact("OTHER")])).unwrap();
+        let Ok(Decoded::Rejected(lines)) = decode_http(&mixed, false, false, false) else {
+            panic!("mixed sources must be answered with a report");
+        };
         assert_eq!(
-            rejected(&body(vec![contact("TEST"), contact("OTHER")]), false),
-            "HTTP submission must use one source"
+            lines.iter().map(|line| line.error).collect::<Vec<_>>(),
+            [Some(NOT_APPLIED), Some(ONE_SOURCE)]
         );
         let mut both = contact("TEST");
         both["attributes"] = json!([{"name":"source", "value":"TEST"}]);
@@ -682,8 +978,8 @@ mod tests {
     fn scoped_api_token_requires_explicit_enablement_and_no_other_credential() -> Result<()> {
         let key = format!("{}-0000-4000-8000-{}", "0".repeat(8), "0".repeat(12));
         let mut input = json!({"objects":[contact("TEST")],"api_keys":[key]});
-        assert!(decode_http(&serde_json::to_vec(&input)?, false, false, false).is_err());
-        let parsed = decode_http(&serde_json::to_vec(&input)?, false, true, false)?;
+        assert!(ready(&input, false).is_err());
+        let parsed = ready(&input, true)?;
         assert!(parsed.passwords.is_empty());
         assert!(parsed.api_key.is_some());
         for (field, value) in [
@@ -693,7 +989,7 @@ mod tests {
             ("api_keys", json!(["invalid"])),
         ] {
             input[field] = value;
-            assert!(decode_http(&serde_json::to_vec(&input)?, false, true, false).is_err());
+            assert!(ready(&input, true).is_err());
             input.as_object_mut().unwrap().remove(field);
         }
         Ok(())
@@ -727,7 +1023,7 @@ mod tests {
         assert_eq!(
             decode_http(&oversized, false, false, false)
                 .err()
-                .unwrap()
+                .expect("oversized body accepted")
                 .to_string(),
             "HTTP submission exceeds byte limit"
         );
@@ -735,7 +1031,7 @@ mod tests {
         assert_eq!(
             decode_http(malformed, false, false, false)
                 .err()
-                .unwrap()
+                .expect("malformed body accepted")
                 .to_string(),
             "invalid HTTP submission JSON"
         );
@@ -750,11 +1046,20 @@ mod tests {
         let body = read_body(Body::from("test input")).await.unwrap();
         assert_eq!(&*body, b"test input");
 
-        let objects = vec![
-            ("person".into(), "TEST1-TEST".into()),
-            ("mntner".into(), "TEST-MNT".into()),
-        ];
-        let success = report(objects.clone(), false, Some(vec!["create", "modify"]));
+        let lines = |actions: [&'static str; 2]| {
+            [("person", "TEST1-TEST"), ("mntner", "TEST-MNT")]
+                .into_iter()
+                .zip(actions)
+                .map(|((class, key), action)| Line {
+                    class: Some(class.into()),
+                    key: Some(key.into()),
+                    action: Some(action),
+                    submitted: Some("auth: synthetic".into()),
+                    ..Line::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let success = report(lines(["create", "modify"]));
         assert_eq!(success.status(), StatusCode::OK);
         let payload: Value = serde_json::from_slice(
             &axum::body::to_bytes(success.into_body(), MAX_BODY_BYTES).await?,
@@ -763,16 +1068,20 @@ mod tests {
         assert_eq!(payload["summary"]["successful_modify"], 1);
         assert_eq!(payload["objects"][1]["type"], "modify");
         assert_eq!(payload["objects"][1]["rpsl_pk"], "TEST-MNT");
-        assert!(payload["objects"][1]["submitted_object_text"].is_null());
+        assert_eq!(
+            payload["objects"][1]["submitted_object_text"],
+            "auth: synthetic"
+        );
         assert!(payload["objects"][1]["new_object_text"].is_null());
 
-        let failed = report(objects, true, None);
+        let failed = report(fail(lines(["delete", "delete"]), REJECTED));
         let payload: Value = serde_json::from_slice(
             &axum::body::to_bytes(failed.into_body(), MAX_BODY_BYTES).await?,
         )?;
         assert_eq!(payload["summary"]["failed_delete"], 2);
         assert_eq!(payload["objects"][0]["type"], "delete");
-        assert!(payload["objects"][0]["rpsl_pk"].is_null());
+        assert_eq!(payload["objects"][0]["rpsl_pk"], "TEST1-TEST");
+        assert!(payload["objects"][0]["submitted_object_text"].is_null());
         assert_eq!(
             payload["objects"][0]["error_messages"],
             json!(["submission rejected"])
