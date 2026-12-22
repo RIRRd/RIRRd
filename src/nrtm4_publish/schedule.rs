@@ -16,7 +16,7 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
-use super::{Daemon, Options, Pending, Publisher, State, files, writer};
+use super::{Daemon, Options, Pending, Publisher, SnapshotRequired, State, files, writer};
 use crate::{
     mirror_worker::stopped,
     rpki::Snapshot,
@@ -26,6 +26,10 @@ use crate::{
 
 /// A failed publication is repeated after this time, or its shorter interval.
 const RETRY: Duration = Duration::from_secs(60);
+/// A failed snapshot wrote up to a whole copy of the source, so the wait
+/// doubles from the first value up to the second.
+const SNAPSHOT_RETRY: Duration = Duration::from_secs(120);
+const MAX_SNAPSHOT_RETRY: Duration = Duration::from_secs(3600);
 
 fn default_interval_seconds() -> u64 {
     60
@@ -174,6 +178,8 @@ pub(crate) struct Status {
     /// `starting`, `waiting`, `published` or `failing`.
     pub(crate) state: &'static str,
     pub(crate) consecutive_failures: u32,
+    /// Snapshots which failed since the last one. Changes can still go out.
+    pub(crate) snapshot_failures: u32,
     /// Fixed category of the latest failure; the log has the details.
     pub(crate) last_error: Option<&'static str>,
 }
@@ -188,6 +194,8 @@ pub(crate) struct Publication {
     pub(crate) serial: u64,
     /// Time of the current notification, in microseconds since the epoch.
     pub(crate) updated: u64,
+    /// Sessions which ended in this directory.
+    pub(crate) ended_sessions: usize,
 }
 
 impl Publication {
@@ -204,6 +212,7 @@ impl Publication {
             deltas: files.len() - 1,
             serial: state.serial,
             updated: state.nanos / 1000,
+            ended_sessions: state.trust.retired_sessions.len(),
         })
     }
 
@@ -242,12 +251,64 @@ pub struct Source {
     pub local: bool,
     pub config: Config,
     pub max_bytes: u64,
+    #[cfg(test)]
+    pub(crate) broken_snapshots: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One publication of changes and one snapshot can run at a time, whatever
+/// the number of sources. This bounds memory, and the space for staged files,
+/// without holding up the changes of one source for the snapshot of another.
+#[derive(Clone)]
+pub struct Admission {
+    changes: Arc<Semaphore>,
+    snapshots: Arc<Semaphore>,
+}
+
+impl Admission {
+    pub fn new() -> Self {
+        Self {
+            changes: Arc::new(Semaphore::new(1)),
+            snapshots: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+/// What remains to be done once the changes are published.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wanted {
+    Nothing,
+    /// A newer snapshot. Until then this many versions can follow.
+    Snapshot(usize),
+    /// Nothing can be published before a new snapshot.
+    SnapshotFirst,
+}
+
+#[derive(Clone, Copy)]
+enum Work {
+    Changes,
+    /// With the versions which can follow if it fails.
+    Snapshot(Option<usize>),
+}
+
+/// The wait after failed snapshots.
+#[derive(Default)]
+struct Backoff {
+    failures: u32,
+    until: Option<tokio::time::Instant>,
+}
+
+impl Backoff {
+    fn failed(&mut self) {
+        let wait = SNAPSHOT_RETRY * 2_u32.pow(self.failures.min(5));
+        self.failures = self.failures.saturating_add(1);
+        self.until = Some(tokio::time::Instant::now() + wait.min(MAX_SNAPSHOT_RETRY));
+    }
 }
 
 pub async fn run(
     store: Arc<Store>,
     source: Source,
-    admission: Arc<Semaphore>,
+    admission: Admission,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let source = Arc::new(source);
@@ -256,16 +317,39 @@ pub async fn run(
     let memory = Arc::new(Mutex::new(Memory::default()));
     let mut timer = tokio::time::interval(interval);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut failed = false;
+    let mut retry = false;
+    let mut backoff = Backoff::default();
+    let watching = shutdown.clone();
+    // Minutes of reading for a large source; never on a query worker.
+    let work = async |work: Work| {
+        let job = {
+            let (store, source) = (store.clone(), source.clone());
+            let (memory, watching) = (memory.clone(), watching.clone());
+            crate::runtime::dedicated("rirrd-nrtm4", move || {
+                let mut memory = memory.lock().unwrap_or_else(|error| error.into_inner());
+                perform(&store, &source, &mut memory, work, &|| stopped(&watching))
+            })
+        };
+        job.await.unwrap_or_else(|_| {
+            let error = anyhow::anyhow!("publication thread ended early");
+            failure(&store, name, work, &error);
+            None
+        })
+    };
     loop {
+        let until = backoff.until.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
             _ = timer.tick() => {}
-            _ = tokio::time::sleep(RETRY.min(interval)), if failed => {}
+            _ = tokio::time::sleep(RETRY.min(interval)), if retry => {}
+            _ = tokio::time::sleep_until(until), if backoff.until.is_some() => {}
+        }
+        if until <= tokio::time::Instant::now() {
+            backoff.until = None;
         }
         let mut waiting = None;
-        let _permit = loop {
+        let permit = loop {
             let missing = if !store.export_ready(name) {
                 Some("current RPKI data")
             } else if !has_serial(&store, name) {
@@ -277,7 +361,7 @@ pub async fn run(
                 break tokio::select! {
                     biased;
                     _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
-                    permit = admission.acquire() => permit.context("publication admission closed")?,
+                    permit = admission.changes.acquire() => permit.context("publication admission closed")?,
                 };
             }
             if waiting != missing {
@@ -295,35 +379,57 @@ pub async fn run(
                 _ = tokio::time::sleep(RPKI_POLL) => {}
             }
         };
-        let job = {
-            let (store, source) = (store.clone(), source.clone());
-            let (memory, shutdown) = (memory.clone(), shutdown.clone());
-            // A first snapshot takes minutes for a large source.
-            crate::runtime::dedicated("rirrd-nrtm4", move || {
-                let mut memory = memory.lock().unwrap_or_else(|error| error.into_inner());
-                let stopped = || stopped(&shutdown);
-                let result = publish(&store, &source, &mut memory, SystemTime::now, &stopped);
-                match result {
-                    Err(_) if stopped() => true,
-                    Err(error) => {
-                        failure(&store, &source.name, &error);
-                        false
-                    }
-                    Ok(()) => true,
+        let done = work(Work::Changes).await;
+        drop(permit);
+        retry = done.is_none();
+        let (left, permit) = match done {
+            None | Some(Wanted::Nothing) => continue,
+            Some(_) if backoff.until.is_some() => continue,
+            // The changes of this source must not wait for another source.
+            Some(Wanted::Snapshot(left)) => match admission.snapshots.try_acquire() {
+                Ok(permit) => (Some(left), permit),
+                Err(_) => {
+                    retry = true;
+                    continue;
                 }
-            })
+            },
+            Some(Wanted::SnapshotFirst) => tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
+                permit = admission.snapshots.acquire() => (None, permit.context("snapshot admission closed")?),
+            },
         };
-        failed = match job.await {
-            Ok(done) => !done,
-            Err(_) => {
-                failure(
-                    &store,
-                    name,
-                    &anyhow::anyhow!("publication thread ended early"),
-                );
-                true
-            }
-        };
+        if work(Work::Snapshot(left)).await.is_some() {
+            backoff = Backoff::default();
+        } else {
+            backoff.failed();
+        }
+        drop(permit);
+    }
+}
+
+/// Run one part of a publication and report it. `None` if it failed.
+fn perform(
+    store: &Store,
+    source: &Source,
+    memory: &mut Memory,
+    work: Work,
+    stopped: &dyn Fn() -> bool,
+) -> Option<Wanted> {
+    let now = SystemTime::now();
+    let result = match work {
+        Work::Changes => changes(store, source, memory, now, stopped),
+        Work::Snapshot(_) => {
+            snapshot(store, source, memory, now, stopped).map(|()| Wanted::Nothing)
+        }
+    };
+    match result {
+        Ok(wanted) => Some(wanted),
+        Err(_) if stopped() => Some(Wanted::Nothing),
+        Err(error) => {
+            failure(store, &source.name, work, &error);
+            None
+        }
     }
 }
 
@@ -337,8 +443,22 @@ fn has_serial(store: &Store, source: &str) -> bool {
     serial.map_or(true, |serial| serial.is_some())
 }
 
-fn failure(store: &Store, source: &str, error: &anyhow::Error) {
-    tracing::error!(source, error = %format!("{error:#}"), "NRTMv4 publication failed; published files kept");
+fn failure(store: &Store, source: &str, work: Work, error: &anyhow::Error) {
+    let reason = format!("{error:#}");
+    let left = match work {
+        Work::Changes => {
+            tracing::error!(source, error = %reason, "NRTMv4 publication failed; published files kept");
+            None
+        }
+        Work::Snapshot(None) => {
+            tracing::error!(source, error = %reason, "NRTMv4 snapshot failed; nothing is published until one succeeds");
+            None
+        }
+        Work::Snapshot(Some(left)) => {
+            tracing::error!(source, versions_left = left, error = %reason, "NRTMv4 snapshot failed; changes are published until versions_left is used up");
+            Some(left)
+        }
+    };
     let full = error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -357,29 +477,64 @@ fn failure(store: &Store, source: &str, error: &anyhow::Error) {
         "see the server log"
     };
     store.update_nrtm4_server(source, |status| {
-        status.state = "failing";
-        status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+        if left.is_none() {
+            status.state = "failing";
+            status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+        }
+        if matches!(work, Work::Snapshot(_)) {
+            status.snapshot_failures = status.snapshot_failures.saturating_add(1);
+        }
         status.last_error = Some(category);
     });
 }
 
-/// Publish the changes since the last time, then a new snapshot if one is
-/// due. Readers get the changes first: a snapshot can take long, or fail.
-fn publish(
+/// Publish the changes since the last time. Readers get them before a new
+/// snapshot, which can take long, or fail.
+fn changes(
     store: &Store,
     source: &Source,
     memory: &mut Memory,
-    now: impl Fn() -> SystemTime,
+    now: SystemTime,
     stopped: &dyn Fn() -> bool,
-) -> Result<()> {
-    let first = step(store, source, memory, now(), stopped, true)?;
-    if first.snapshot_due {
-        step(store, source, memory, now(), stopped, false)
-            .context("changes are published, but the snapshot could not be replaced")?;
-    }
+) -> Result<Wanted> {
+    let done = match step(store, source, memory, now, stopped, true) {
+        Err(error) if error.is::<SnapshotRequired>() => return Ok(Wanted::SnapshotFirst),
+        done => done?,
+    };
     store.update_nrtm4_server(&source.name, |status| {
         status.state = "published";
         status.consecutive_failures = 0;
+        if status.snapshot_failures == 0 {
+            status.last_error = None;
+        }
+    });
+    Ok(if done.snapshot_due {
+        Wanted::Snapshot(done.versions_left)
+    } else {
+        Wanted::Nothing
+    })
+}
+
+/// Publish a new snapshot, with a new session if one is needed.
+fn snapshot(
+    store: &Store,
+    source: &Source,
+    memory: &mut Memory,
+    now: SystemTime,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
+    #[cfg(test)]
+    ensure!(
+        !source
+            .broken_snapshots
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "snapshot broken by a test"
+    );
+    step(store, source, memory, now, stopped, false)?;
+    store.update_nrtm4_server(&source.name, |status| {
+        status.state = "published";
+        status.consecutive_failures = 0;
+        status.snapshot_failures = 0;
         status.last_error = None;
     });
     Ok(())

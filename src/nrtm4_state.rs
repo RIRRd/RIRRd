@@ -13,10 +13,10 @@ use crate::nrtm4::{FileReference, Notification, is_uuid_v4, parse_public_key, ve
 
 // Reaching a history cap requires explicit operator intervention. Evicting
 // entries here would make retired sessions or signing keys usable again.
-const MAX_RETIRED_SESSIONS: usize = 1024;
+pub(crate) const MAX_RETIRED_SESSIONS: usize = 1024;
 const MAX_RETIRED_KEYS: usize = 1024;
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommittedState {
     pub source: String,
@@ -26,7 +26,7 @@ pub struct CommittedState {
     signed_body_sha256: [u8; 32],
     current_key: String,
     next_key: Option<String>,
-    retired_sessions: BTreeSet<String>,
+    pub(crate) retired_sessions: BTreeSet<String>,
     retired_keys: BTreeSet<[u8; 32]>,
     snapshot: FileReference,
     deltas: Vec<FileReference>,

@@ -20,6 +20,7 @@ use p256::pkcs8::{EncodePublicKey, LineEnding};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
@@ -250,6 +251,11 @@ impl Loaded {
             Discontinuity("publisher root belongs to another source or mode")
         );
         let copied = !repo.wrote(state.file)?;
+        // Readers may know a newer version than this copy does.
+        ensure!(
+            !copied || reset || daemon.is_some(),
+            "the publisher state was copied or restored, inspect the publication before using --new-session"
+        );
         let signed = state.compact.as_bytes();
         // Verify an expired local checkpoint at its original publication time.
         // External clients still enforce their normal 24-hour freshness limit.
@@ -308,14 +314,56 @@ struct Pending {
     /// Why an existing session could not continue.
     reason: Option<&'static str>,
     snapshot_due: bool,
+    /// Versions which can follow before a new snapshot is required.
+    versions_left: usize,
+    /// Complete data files, not yet placed under the web root.
+    staged: Vec<(NamedTempFile, nrtm4::FileReference)>,
+    keys: Option<(NamedTempFile, String)>,
 }
+
+impl Pending {
+    /// Place the data files, then commit the checkpoint which names them.
+    fn commit(&mut self, repo: &Repo) -> Result<()> {
+        let mut placed = Vec::new();
+        let done = self
+            .place(repo, &mut placed)
+            .and_then(|()| repo.commit(&mut self.state));
+        if done.is_err() {
+            repo.discard(&placed, &self.state.compact);
+        }
+        done
+    }
+
+    fn place(&mut self, repo: &Repo, placed: &mut Vec<PathBuf>) -> Result<()> {
+        if let Some((file, name)) = self.keys.take() {
+            repo.store_keys(file, &name, placed)?;
+        }
+        for (file, reference) in self.staged.drain(..) {
+            repo.store(file, &reference, placed)?;
+        }
+        Ok(())
+    }
+}
+
+/// Only a new snapshot, which can take long, lets the publication go on.
+#[derive(Debug)]
+struct SnapshotRequired;
+
+impl std::fmt::Display for SnapshotRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a new snapshot is required")
+    }
+}
+
+impl std::error::Error for SnapshotRequired {}
 
 /// What a publication by the running daemon does differently.
 struct Daemon<'a> {
     space: Space<'a>,
     /// Announce exactly this successor, or none.
     next_key: Option<String>,
-    /// Leave a due snapshot to a publication of its own.
+    /// Leave a due snapshot to a publication of its own, and stop with
+    /// `SnapshotRequired` where there is no way without one.
     defer_snapshot: bool,
     /// Neither the source nor the policy which hides objects has changed
     /// since the last publication.
@@ -342,7 +390,7 @@ impl Publisher<'_> {
         let repo = Repo::open(&self.options.directory)?;
         let mut pending = self.prepare(view, &repo, &signer, now)?;
         // All immutable data and its directory are durable before this point.
-        repo.commit(&mut pending.state)?;
+        pending.commit(&repo)?;
         repo.expose(&pending.state.compact)
             .context("publication checkpoint ready, rerun to finish notification")?;
         let keys = pending.state.published.as_ref();
@@ -456,6 +504,8 @@ impl Publisher<'_> {
             change_from = (!reset && view.serial > old.state.serial).then_some(start);
         }
         let continuing = prior.filter(|_| !reset);
+        let defer = daemon.is_some_and(|daemon| daemon.defer_snapshot);
+        ensure!(continuing.is_some() || !defer, SnapshotRequired);
         let writer = Writer {
             repo,
             view,
@@ -472,6 +522,7 @@ impl Publisher<'_> {
             .unwrap_or_default();
         let mut published = continuing.and_then(|old| old.state.published.clone());
         let mut changes = 0;
+        let mut key_file = None;
         let (session, version) = if let Some(old) = continuing {
             let session = old.notification.session_id.clone();
             let next = old
@@ -514,7 +565,7 @@ impl Publisher<'_> {
                 deltas.push(delta.reference);
                 if let Some(keys) = keys {
                     let (file, list) = keys.finish(files::keys_name(&session, next))?;
-                    repo.store_keys(file, &list.file)?;
+                    key_file = Some((file, list.file.clone()));
                     published = Some(list);
                 }
                 (session, next)
@@ -525,18 +576,19 @@ impl Publisher<'_> {
             let session = writer::session_id()?;
             if view.filtered() {
                 let (file, list) = writer.keys()?.finish(files::keys_name(&session, 1))?;
-                repo.store_keys(file, &list.file)?;
+                key_file = Some((file, list.file.clone()));
                 published = Some(list);
             }
             (session, 1)
         };
         let base = continuing.map(|old| old.notification.snapshot.clone());
-        let refresh = match &base {
+        let (refresh, versions_left) = match &base {
             Some(base) => self.refresh(base, &deltas, &meta, seconds)?,
-            None => Refresh::Required,
+            None => (Refresh::Required, 0),
         };
+        ensure!(refresh != Refresh::Required || !defer, SnapshotRequired);
         let snapshot_due = refresh == Refresh::Due;
-        let deferred = daemon.is_some_and(|daemon| daemon.defer_snapshot) && snapshot_due;
+        let deferred = defer && snapshot_due;
         let mut objects = None;
         let snapshot = match base {
             Some(base) if refresh == Refresh::Current || deferred => base,
@@ -592,12 +644,21 @@ impl Publisher<'_> {
             payload["next_signing_key"] = Value::String(next);
         }
         let compact = writer::sign(signer, &payload)?;
-        let trust = prior.map_or(
+        let mut known = prior.map(|old| old.state.trust.clone());
+        if let Some(known) = &mut known
+            && continuing.is_none()
+            && known.retired_sessions.len() >= nrtm4_state::MAX_RETIRED_SESSIONS
+        {
+            // Readers need this list to refuse a replay. The publisher made
+            // these random identifiers itself and never uses one again.
+            known.retired_sessions.clear();
+        }
+        let trust = known.as_ref().map_or(
             Trust::Initial {
                 source,
                 key_pem: &public,
             },
-            |old| Trust::Established(&old.state.trust),
+            Trust::Established,
         );
         let transition = nrtm4_state::plan(trust, compact.as_bytes(), now)?;
         let current = &transition.notification;
@@ -638,17 +699,17 @@ impl Publisher<'_> {
             history: Some(history),
             published,
         };
-        // Admit every record and validate the signed transition before placing
-        // even an unreferenced data file under the web root.
-        for (file, reference) in staged {
-            repo.store(file, &reference)?;
-        }
+        // Every record is admitted and the signed transition valid before even
+        // an unreferenced data file is placed under the web root.
         Ok(Pending {
             state,
             remove,
             report,
             reason,
             snapshot_due,
+            versions_left,
+            staged,
+            keys: key_file,
         })
     }
 
@@ -658,7 +719,7 @@ impl Publisher<'_> {
         deltas: &[nrtm4::FileReference],
         meta: &BTreeMap<String, Metadata>,
         seconds: u64,
-    ) -> Result<Refresh> {
+    ) -> Result<(Refresh, usize)> {
         let file = &meta[&base.url];
         ensure!(
             file.bytes <= self.limit,
@@ -676,7 +737,7 @@ impl Publisher<'_> {
             MAX_TAIL
         };
         let age = seconds.saturating_sub(file.created);
-        Ok(if count == 0 {
+        let refresh = if count == 0 {
             Refresh::Current
         } else if count > tail || size > self.limit {
             Refresh::Required
@@ -684,7 +745,8 @@ impl Publisher<'_> {
             Refresh::Due
         } else {
             Refresh::Current
-        })
+        };
+        Ok((refresh, tail.saturating_sub(count)))
     }
 }
 

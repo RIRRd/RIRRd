@@ -1666,13 +1666,15 @@ async fn serve(
         ));
     }
     nrtm4_publish::schedule::restore(&store, &config.nrtm4_publish);
-    let admission = Arc::new(Semaphore::new(1));
+    let admission = nrtm4_publish::schedule::Admission::new();
     for (source, publish) in &config.nrtm4_publish {
         let source = nrtm4_publish::schedule::Source {
             name: source.clone(),
             local: config.authoritative_sources.contains(source),
             config: publish.clone(),
             max_bytes: config.max_snapshot_bytes,
+            #[cfg(test)]
+            broken_snapshots: Default::default(),
         };
         services.spawn(nrtm4_publish::schedule::run(
             store.clone(),

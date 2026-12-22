@@ -287,10 +287,39 @@ impl Repo {
     }
 
     /// Keep the list of published keys beside the state which will name it.
-    pub(super) fn store_keys(&self, temp: NamedTempFile, name: &str) -> Result<()> {
+    pub(super) fn store_keys(
+        &self,
+        temp: NamedTempFile,
+        name: &str,
+        placed: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        let path = self.root.join(name);
         sync_file(temp.as_file(), false)?;
-        temp.persist(self.root.join(name)).map_err(|e| e.error)?;
+        temp.persist(&path).map_err(|e| e.error)?;
+        placed.push(path);
         sync_directory(&self.root)
+    }
+
+    /// Remove what a failed publication placed. No later one would name these
+    /// files if it needs a new session or finds other changes, and only a
+    /// successful one notes when unknown files may be removed.
+    pub(super) fn discard(&self, placed: &[PathBuf], compact: &str) {
+        // The checkpoint can be in place although its directory did not sync.
+        let committed = match self.read_state() {
+            Ok(Some(bytes)) => match super::State::decode(&bytes) {
+                Ok(state) => state.compact == compact,
+                Err(_) => false,
+            },
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if !committed {
+            for path in placed {
+                if let Err(error) = fs::remove_file(path) {
+                    tracing::warn!(path = %path.display(), %error, "unused NRTMv4 file not removed");
+                }
+            }
+        }
     }
 
     pub(super) fn prune_keys(&self, current: Option<&str>) -> Result<()> {
@@ -310,14 +339,21 @@ impl Repo {
         self.replace(&self.public, UNF, jws.as_bytes())
     }
 
-    pub(super) fn store(&self, temp: NamedTempFile, reference: &FileReference) -> Result<()> {
+    /// Place an immutable data file. A path this call created goes to `placed`.
+    pub(super) fn store(
+        &self,
+        temp: NamedTempFile,
+        reference: &FileReference,
+        placed: &mut Vec<PathBuf>,
+    ) -> Result<()> {
         let path = self.public.join(&reference.url);
         if regular(&path)?.is_some() {
             // An interrupted attempt may have completed this same immutable file.
             check_hash(&path, reference)?;
         } else {
             sync_file(temp.as_file(), true)?;
-            temp.persist_noclobber(path).map_err(|e| e.error)?;
+            temp.persist_noclobber(&path).map_err(|e| e.error)?;
+            placed.push(path);
         }
         sync_directory(&self.public)
     }

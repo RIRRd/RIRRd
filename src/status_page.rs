@@ -332,6 +332,11 @@ fn detail(
         )?;
         writeln!(
             out,
+            "    NRTMv4 server: snapshot failures: {}",
+            server.snapshot_failures
+        )?;
+        writeln!(
+            out,
             "    NRTMv4 server: last error: {}",
             known(server.last_error)
         )?;

@@ -192,6 +192,8 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
     published!("serial", s => s.publication.as_ref().map(|p| p.serial));
     published!("notification_timestamp_seconds", s => s.publication.as_ref().map(|p| p.updated / 1_000_000));
     published!("consecutive_failures", s => Some(s.consecutive_failures));
+    published!("snapshot_failures", s => Some(s.snapshot_failures));
+    published!("ended_sessions", s => s.publication.as_ref().map(|p| p.ended_sessions));
     if let Some(view) = m.store.bgp.get() {
         let rib = view.try_read().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let sessions = rib.sessions();

@@ -3,6 +3,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::Read,
+    sync::atomic::Ordering,
     time::UNIX_EPOCH,
 };
 
@@ -73,6 +74,7 @@ impl Lab {
                 min_free_bytes: 1,
             },
             max_bytes: LIMIT,
+            broken_snapshots: Default::default(),
         };
         let mut lab = Self {
             dir,
@@ -153,7 +155,11 @@ impl Lab {
     fn publish_until(&mut self, stopped: &dyn Fn() -> bool) -> Result<()> {
         self.now += Duration::from_secs(60);
         let now = self.now;
-        publish(&self.store, &self.source, &mut self.memory, || now, stopped)
+        let (store, source, memory) = (&self.store, &self.source, &mut self.memory);
+        if changes(store, source, memory, now, stopped)? != Wanted::Nothing {
+            snapshot(store, source, memory, now, stopped)?;
+        }
+        Ok(())
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -936,7 +942,7 @@ fn a_due_snapshot_follows_the_changes_and_low_space_keeps_the_files() -> Result<
     lab.change(&[(true, "aut-num: AS64498")])?;
     lab.source.config.min_free_bytes = 1 << 50;
     let error = lab.publish().unwrap_err();
-    failure(&lab.store, SOURCE, &error);
+    failure(&lab.store, SOURCE, Work::Changes, &error);
     let status = lab.store.nrtm4_server(SOURCE).unwrap();
     assert_eq!(status.last_error, Some("insufficient disk space"));
     assert_eq!((status.state, status.consecutive_failures), ("failing", 1));
@@ -988,13 +994,9 @@ async fn follow_worker(mut lab: Lab) -> Result<()> {
         local: false,
         config: lab.source.config.clone(),
         max_bytes: LIMIT,
+        broken_snapshots: Default::default(),
     };
-    let worker = tokio::spawn(run(
-        store.clone(),
-        source,
-        Arc::new(Semaphore::new(1)),
-        stopped,
-    ));
+    let worker = tokio::spawn(run(store.clone(), source, Admission::new(), stopped));
     let reaches = async |wanted: &str| {
         tokio::time::timeout(Duration::from_secs(60), async {
             while store
@@ -1016,5 +1018,149 @@ async fn follow_worker(mut lab: Lab) -> Result<()> {
     assert_eq!(lab.cursor().1, 1);
     stop.send(true)?;
     tokio::time::timeout(Duration::from_secs(10), worker).await???;
+    Ok(())
+}
+
+#[test]
+fn a_failing_or_waiting_snapshot_leaves_changes_on_schedule() -> Result<()> {
+    let mut lab = Lab::new(false)?;
+    lab.now = SystemTime::now() - Duration::from_secs(20_000);
+    lab.publish()?;
+    lab.change(&[(true, "aut-num: AS64496")])?;
+    let mut others = Lab::new(false)?;
+    others
+        .source
+        .broken_snapshots
+        .store(true, Ordering::Relaxed);
+    // Virtual time: every wait of the workers ends at once.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()?
+        .block_on(async {
+            let admission = Admission::new();
+            let (stop, stopped) = watch::channel(false);
+            let start = |lab: &mut Lab| {
+                let unused = Store::open(&lab.dir.path().join("unused.redb")).unwrap();
+                let store = Arc::new(std::mem::replace(&mut lab.store, unused));
+                let source = Source {
+                    name: SOURCE.into(),
+                    local: false,
+                    config: lab.source.config.clone(),
+                    max_bytes: LIMIT,
+                    broken_snapshots: lab.source.broken_snapshots.clone(),
+                };
+                let worker = run(store.clone(), source, admission.clone(), stopped.clone());
+                (store, tokio::spawn(worker))
+            };
+            async fn reaches(store: &Store, wanted: impl Fn(&Status) -> bool) {
+                let started = Instant::now();
+                while !store.nrtm4_server(SOURCE).is_some_and(|now| wanted(&now)) {
+                    assert!(started.elapsed() < Duration::from_secs(60));
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            let version = |status: &Status| {
+                let now = status.publication.as_ref()?;
+                Some((now.version, now.snapshot_version))
+            };
+            let change = |store: &Store, serial: u64| {
+                let text = format!("aut-num: AS64497\nremarks: {serial}");
+                let change = [operation(serial, true, &text)];
+                // Writers block, which the thread of a runtime must not.
+                std::thread::scope(|scope| {
+                    let write = || store.apply_nrtm3(SOURCE, (serial, serial), None, change);
+                    scope.spawn(write).join().unwrap().unwrap();
+                });
+            };
+
+            // Another source takes long to write its snapshot.
+            let long = admission.snapshots.clone().acquire_owned().await?;
+            let (store, worker) = start(&mut lab);
+            reaches(&store, |now| version(now) == Some((2, 1))).await;
+            change(&store, 3);
+            reaches(&store, |now| version(now) == Some((3, 1))).await;
+            // Then its own snapshots fail, less and less often.
+            lab.source.broken_snapshots.store(true, Ordering::Relaxed);
+            drop(long);
+            reaches(&store, |now| now.snapshot_failures == 1).await;
+            let first = tokio::time::Instant::now();
+            for serial in 4..8 {
+                change(&store, serial);
+                reaches(&store, |now| version(now) == Some((serial, 1))).await;
+                let status = store.nrtm4_server(SOURCE).unwrap();
+                assert_eq!(
+                    (status.state, status.consecutive_failures),
+                    ("published", 0)
+                );
+                assert!(status.last_error.is_some());
+            }
+            reaches(&store, |now| now.snapshot_failures == 4).await;
+            let elapsed = first.elapsed().as_secs();
+            // More, because virtual time also passes while a thread works.
+            assert!(elapsed >= 840, "{elapsed}");
+            lab.source.broken_snapshots.store(false, Ordering::Relaxed);
+            reaches(&store, |now| now.snapshot_failures == 0).await;
+            let status = store.nrtm4_server(SOURCE).unwrap();
+            assert_eq!((version(&status), status.last_error), (Some((7, 7)), None));
+
+            // Without any snapshot there is nothing else to publish, and the
+            // failures must not hold up the first source.
+            let (store2, worker2) = start(&mut others);
+            reaches(&store2, |now| now.snapshot_failures == 2).await;
+            assert_eq!(store2.nrtm4_server(SOURCE).unwrap().state, "failing");
+            change(&store, 8);
+            reaches(&store, |now| version(now) == Some((8, 7))).await;
+            others
+                .source
+                .broken_snapshots
+                .store(false, Ordering::Relaxed);
+            reaches(&store2, |now| version(now) == Some((1, 1))).await;
+            stop.send(true)?;
+            worker.await??;
+            worker2.await?
+        })
+}
+
+#[test]
+fn failed_snapshots_leave_no_files_behind() -> Result<()> {
+    let mut lab = Lab::new(true)?;
+    lab.source.config.min_free_bytes = 1 << 50;
+    let names = |lab: &Lab| -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        for path in [lab.path("."), lab.path("public")] {
+            for entry in fs::read_dir(path)? {
+                names.insert(entry?.file_name().into_string().unwrap());
+            }
+        }
+        Ok(names)
+    };
+    for _ in 0..3 {
+        assert!(lab.publish().is_err());
+        let expected = ["public", "publisher.lock"].map(str::to_owned);
+        assert_eq!(names(&lab)?, expected.into());
+    }
+    lab.source.config.min_free_bytes = 1;
+    lab.publish()
+}
+
+#[test]
+fn the_list_of_ended_sessions_never_stops_the_daemon() -> Result<()> {
+    let mut lab = Lab::new(false)?;
+    lab.publish()?;
+    let session = lab.cursor().0;
+    let mut state = State::decode(&fs::read(lab.path("publisher.json"))?)?;
+    while state.trust.retired_sessions.len() < crate::nrtm4_state::MAX_RETIRED_SESSIONS {
+        state.trust.retired_sessions.insert(writer::session_id()?);
+    }
+    state.file = None;
+    fs::write(lab.path("publisher.json"), state.encode()?)?;
+    lab.load(&["mntner: OTHER-MNT\nauth: CRYPT-PW secret"])?;
+    lab.publish()?;
+    let state = State::decode(&fs::read(lab.path("publisher.json"))?)?;
+    assert_eq!(state.trust.retired_sessions, [session].into());
+    let mut reader = Reader::default();
+    reader.poll(&lab);
+    assert_eq!(reader.objects, lab.visible()?);
     Ok(())
 }
