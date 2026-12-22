@@ -425,7 +425,8 @@ fn warm_point_reads_recheck_route_origin_validation() -> Result<()> {
 
 #[test]
 fn authoritative_writes_never_change_a_churning_readers_view() -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let dir = tempfile::tempdir()?;
     let store = Store::open_compact(&dir.path().join("registry.redb"))?;
     let passwords = ["fixture password".to_owned()];
@@ -447,14 +448,26 @@ fn authoritative_writes_never_change_a_churning_readers_view() -> Result<()> {
     let sources = ["OTHER".to_owned(), "AUTH".to_owned()];
     let done = AtomicBool::new(false);
     const ROUNDS: usize = 24;
+    const READERS: usize = 3;
+    // The writer starts once every reader holds its first view.
+    let start = std::sync::Barrier::new(READERS + 1);
+    let opened = AtomicUsize::new(0);
     std::thread::scope(|scope| -> Result<()> {
-        let readers: Vec<_> = (0..3)
+        let readers: Vec<_> = (0..READERS)
             .map(|reader| {
                 let (store, sources, done) = (&store, &sources, &done);
-                scope.spawn(move || -> Result<usize> {
+                let (start, opened) = (&start, &opened);
+                scope.spawn(move || -> Result<BTreeSet<Vec<bool>>> {
                     let mut views = 0;
+                    let mut states = BTreeSet::new();
                     while !done.load(Ordering::Relaxed) {
-                        let view = store.public_query_view()?;
+                        let view = store.public_query_view();
+                        if views == 0 {
+                            // Also on failure, or the writer waits forever.
+                            start.wait();
+                        }
+                        let view = view?;
+                        opened.fetch_add(1, Ordering::Relaxed);
                         let present = |n: usize| -> Result<bool> {
                             let key = format!("EO{n}-AUTH");
                             Ok(view.run(|| store.first("person", &key, sources))?.is_some())
@@ -482,14 +495,26 @@ fn authoritative_writes_never_change_a_churning_readers_view() -> Result<()> {
                         }
                         let after = (0..ROUNDS).map(present).collect::<Result<Vec<_>>>()?;
                         assert_eq!(before, after);
+                        states.insert(before);
                         views += 1;
                     }
-                    Ok(views)
+                    Ok(states)
                 })
             })
             .collect();
         let written = (|| -> Result<()> {
+            start.wait();
             for n in 0..ROUNDS {
+                // Let the readers open views between commits. Each reader may
+                // have opened one view before the last commit and counted it
+                // after, so wait for one more than that. A reader that has
+                // already failed is reported below.
+                let seen = opened.load(Ordering::Relaxed);
+                while opened.load(Ordering::Relaxed) <= seen + READERS
+                    && !readers.iter().any(|reader| reader.is_finished())
+                {
+                    std::thread::yield_now();
+                }
                 let mut changes = vec![super::Change::Upsert(person(n)?)];
                 if n > 0 {
                     changes.push(super::Change::Delete(person(n - 1)?));
@@ -512,9 +537,15 @@ fn authoritative_writes_never_change_a_churning_readers_view() -> Result<()> {
             Ok(())
         })();
         done.store(true, Ordering::Relaxed);
+        let mut states = BTreeSet::new();
         for reader in readers {
-            assert!(reader.join().unwrap()? > 0);
+            let seen = reader.join().unwrap()?;
+            assert!(!seen.is_empty());
+            states.extend(seen);
         }
-        written
+        written?;
+        // No single view changed, yet the readers did not all see one state.
+        assert!(states.len() > 1, "{states:?}");
+        Ok(())
     })
 }
