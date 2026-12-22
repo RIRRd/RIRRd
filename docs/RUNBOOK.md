@@ -530,7 +530,7 @@ md5-pw = "legacy"
 - `legacy` verifies stored hashes. A submitted maintainer that contains one is refused, even if the hash is unchanged.
 - `enabled` also accepts them in submitted maintainers.
 
-IRRd's own defaults are `legacy` for `crypt-pw` and `enabled` for `md5-pw`. `BCRYPT-PW` is always enabled. As in IRRd, only the first eight bytes of a `CRYPT-PW` password count, so anyone who learns or guesses those can authenticate. Passwords longer than 72 bytes are refused for every scheme. `legacy_md5_sources` still lists single sources whose stored `MD5-PW` hashes verify.
+IRRd's own defaults are `legacy` for `crypt-pw` and `enabled` for `md5-pw`. `BCRYPT-PW` is always enabled. As in IRRd, only the first eight bytes of a `CRYPT-PW` password count, and only seven bits of each, so anyone who learns or guesses those can authenticate. Accented and other non-ASCII characters add less than they seem to. Passwords longer than 72 bytes are refused for every scheme. `legacy_md5_sources` still lists single sources whose stored `MD5-PW` hashes verify.
 
 To rotate a self-maintained record to bcrypt, supply the current password and the password matching the proposed bcrypt hash, or submit a placeholder as described below. Set the scheme back to `disabled` once migration is complete.
 

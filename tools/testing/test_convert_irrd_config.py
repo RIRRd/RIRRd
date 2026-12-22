@@ -235,15 +235,15 @@ class ConverterTest(unittest.TestCase):
         self.assertNotIn('nrtm3_sync', config)
         self.assertEqual(config['compatibility'], {'asdot_queries': True})
 
-    def test_password_hashers_keep_their_modes_and_default_to_verification_only(self):
+    def test_password_hashers_keep_their_modes_and_stay_off_when_unset(self):
         def convert(hashers, authoritative='true', *options):
             self.output.unlink(missing_ok=True)
             return self.run_tool(
                 f'irrd:\n  rpki: {{roa_source: null}}\n  auth: {{password_hashers: {hashers}}}\n'
                 f'  sources: {{LOCAL: {{authoritative: {authoritative}}}}}\n', *options)
         for given, expected in (
-                ('{}', {'crypt-pw': 'legacy', 'md5-pw': 'legacy'}),
-                ('{md5-pw: Enabled}', {'crypt-pw': 'legacy', 'md5-pw': 'enabled'}),
+                ('{}', {'crypt-pw': 'disabled', 'md5-pw': 'disabled'}),
+                ('{md5-pw: Enabled}', {'crypt-pw': 'disabled', 'md5-pw': 'enabled'}),
                 ('{md5-pw: disabled, crypt-pw: enabled, bcrypt-pw: enabled}',
                  {'crypt-pw': 'enabled', 'md5-pw': 'disabled'})):
             code, report, _ = convert(given)

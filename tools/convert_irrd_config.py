@@ -664,14 +664,12 @@ class Converter:
             self.note(DIFFERS, ('auth', 'set_creation'), "IRRd's default is opportunistic aut-num authentication; "
                       'RIRRd requires it')
 
-        # An unset scheme keeps verifying, as in IRRd, but new hashes are refused.
-        hashers = {'crypt-pw': 'legacy', 'md5-pw': 'legacy'} if self.authoritative else {}
+        # Both schemes are weak, so only an explicit setting turns them on.
+        hashers = {'crypt-pw': 'disabled', 'md5-pw': 'disabled'} if self.authoritative else {}
 
         def hasher(path, value):
             kind, mode = path[-1], str(value).lower()
             if mode not in ('enabled', 'legacy', 'disabled'):
-                if kind in hashers:
-                    hashers[kind] = 'disabled'
                 raise ConversionError('the value has an unexpected form')
             if kind == 'bcrypt-pw':
                 if mode != 'enabled':
@@ -685,8 +683,8 @@ class Converter:
         for kind in ('crypt-pw', 'md5-pw', 'bcrypt-pw'):
             path = ('auth', 'password_hashers', kind)
             if not self.setting(path, hasher) and kind in hashers:
-                self.note(ADDED, ('password_hashers', kind), 'legacy: existing hashes verify, as in IRRd; '
-                          'new ones are refused')
+                self.note(ADDED, ('password_hashers', kind), 'disabled, where IRRd verifies existing hashes; '
+                          'set "legacy" if maintainers still use them')
         if hashers:
             self.tables['password_hashers'] = hashers
 

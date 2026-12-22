@@ -6,7 +6,7 @@
 
 ### Maintainer authentication
 
-- **Configuration** — `[password_hashers]` accepts IRRd's `CRYPT-PW` and `MD5-PW` hashes with the modes of `auth.password_hashers`: `disabled`, `legacy` or `enabled`. Both are disabled unless set, and `legacy_md5_sources` still works. The configuration converter carries the modes over; a mode `irrd.yaml` leaves unset becomes `legacy`. [Password schemes](docs/RUNBOOK.md#authoritative-submissions)
+- **Configuration** — `[password_hashers]` accepts IRRd's `CRYPT-PW` and `MD5-PW` hashes with the modes of `auth.password_hashers`: `disabled`, `legacy` or `enabled`. Both are disabled unless set, and `legacy_md5_sources` still works. The configuration converter carries the modes over; a scheme `irrd.yaml` leaves unset stays disabled, and the report says so. [Password schemes](docs/RUNBOOK.md#authoritative-submissions)
 - **Configuration** — `[pgpkey_auth.SOURCE]` lets the `auth: PGPKEY-` lines of a maintainer authorize `signed-update` requests without a delegation, when that maintainer alone maintains the key-cert. Off by default. [PGPKEY lines](docs/compatibility/SIGNED_CLI_UPDATES.md#use-the-pgpkey-lines-of-a-maintainer)
 
 ### NRTM mirroring and export
