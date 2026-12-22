@@ -11,6 +11,8 @@
 
 ### NRTM mirroring and export
 
+- **Configuration** — `[imports.SOURCE]` lets the running daemon download and load snapshots over HTTPS or from local files, like IRRd's `import_source`, `import_serial_source` and `import_timer`. An NRTMv3 mirror with this table loads its first snapshot itself, and reloads when its upstream no longer has the changes it needs. A failed, incomplete or much smaller snapshot leaves the present data in place. It is off by default and needs a compact database. The configuration converter writes the table. [Scheduled imports](docs/operations/SCHEDULED_IMPORTS.md)
+- **Configuration** — `nrtm3_sync.SOURCE.endpoint` and `source sync-nrtm3 --endpoint` accept host names. 0.1.6 refuses to start with one: use an address again before rolling back.
 - **Configuration** — `[nrtm4_publish.SOURCE]` publishes a source over NRTMv4 from the running daemon every minute, like IRRd's `nrtm4_server_*` settings. It is off by default. Hidden objects are left out, and deleted or added when their visibility changes. A session survives restarts and crashes; when the history cannot be continued, a new session with a fresh snapshot starts. Renaming the next key file over the active one rotates the key without a restart. `!J`, GraphQL, the status page and metrics report the publication. The `source publish-nrtm4` command still works, with existing directories too. [Scheduled publication](docs/operations/NRTMV4_PUBLISHER.md#scheduled-publication)
 
 ## [0.1.6](docs/releases/v0.1.6.md) · 22 December 2026
