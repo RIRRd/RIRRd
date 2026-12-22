@@ -40,6 +40,7 @@ irrd:
       interface: '::1'
       port: 8080
       status_access_list: monitoring
+      event_stream_access_list: monitoring
       url: https://irrd.example.net/
     whois:
       interface: '::0'
@@ -99,7 +100,7 @@ irrd:
     broken: [not-an-address]
     everyone: ['0.0.0.0/0']
   server:
-    http: {event_stream_access_list: everyone}
+    http: {event_stream_access_list: missing}
     whois: {access_list: broken}
   compatibility: {asdot_queries: true, inetnum_search_disabled: false}
   email: {footer: hello}
@@ -179,6 +180,7 @@ class ConverterTest(unittest.TestCase):
         admitted = ['127.0.0.1', '::1', '192.0.2.0/24']
         self.assertEqual(config['whois_access_list'], admitted)
         self.assertEqual(config['status_access_list'], admitted)
+        self.assertEqual(config['event_stream_access_list'], admitted)
         self.assertEqual(config['nrtm3_serve'], {'LOCAL': ['203.0.113.7', '2001:db8::/48']})
         self.assertEqual(config['nrtm3_sync']['MIRROR'], {
             'endpoint': '192.0.2.53:4343', 'interval_seconds': 120,
@@ -224,6 +226,7 @@ class ConverterTest(unittest.TestCase):
         # A restricted WHOIS service never becomes an open one.
         self.assertEqual(config['whois_access_list'], ['127.0.0.1', '::1'])
         self.assertNotIn('status_access_list', config)
+        self.assertNotIn('event_stream_access_list', config)
         self.assertNotIn('rpki', config)
         self.assertNotIn('nrtm3_sync', config)
         self.assertEqual(config['compatibility'], {'asdot_queries': True})

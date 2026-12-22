@@ -2520,6 +2520,7 @@ pub struct HttpServiceConfig {
     pub public_policy: crate::config::PublicHttpPolicy,
     pub prefix_lists: crate::prefix_lists::Config,
     pub status: crate::status_page::Settings,
+    pub event_stream: Option<crate::event_stream::Settings>,
 }
 
 pub async fn serve(
@@ -2543,6 +2544,7 @@ pub async fn serve(
         public_policy,
         prefix_lists,
         status,
+        event_stream,
     } = config;
     journal::validate(
         &journal_sources,
@@ -2613,6 +2615,13 @@ pub async fn serve(
         public_queries,
         timeout,
     ));
+    let events = event_stream.map(|settings| {
+        crate::event_stream::router(store.clone(), sources.clone(), settings, public_queries)
+    });
+    let events = events.map(|(router, hub)| {
+        app = std::mem::take(&mut app).merge(router);
+        hub
+    });
     app = app.merge(crate::irr_api::router(store.clone(), sources, timeout));
     if let Some(public) = public {
         app = public.wrap(app);
@@ -2631,7 +2640,11 @@ pub async fn serve(
     )
     .with_graceful_shutdown(shutdown)
     .await
-    .context("serving GraphQL")
+    .context("serving GraphQL")?;
+    if let Some(events) = events {
+        events.drained().await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3046,6 +3059,7 @@ mod tests {
         update_sources: Option<HashSet<String>>,
     ) -> HttpServiceConfig {
         HttpServiceConfig {
+            event_stream: None,
             source_aliases: SourceAliases::new(),
             sources: vec!["TEST".into()],
             authoritative_sources: HashSet::new(),

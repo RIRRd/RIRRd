@@ -8,6 +8,7 @@ mod bgp;
 mod config;
 mod dashboard;
 mod delivery;
+mod event_stream;
 mod graphql;
 mod import;
 mod irr_api;
@@ -1696,6 +1697,13 @@ async fn serve(
                 public_policy: config.http_public_policy,
                 prefix_lists: config.prefix_lists.clone(),
                 status: status_page::Settings::new(&config, live.clone(), whois.local_addr()?),
+                event_stream: Some(event_stream::Settings {
+                    config: config.event_stream,
+                    live: live.clone(),
+                    shutdown: stopped.clone(),
+                    authoritative: config.authoritative_sources.clone(),
+                    generated_on: config.node.name.clone(),
+                }),
                 dashboard: dashboard::Metadata {
                     mode: "live",
                     version: env!("CARGO_PKG_VERSION"),

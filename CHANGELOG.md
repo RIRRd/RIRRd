@@ -30,7 +30,8 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 
 - **Configuration** — `whois_access_list` restricts TCP WHOIS to listed addresses and prefixes, like IRRd's `server.whois.access_list`. Unset, the listener stays open.
 - `GET /v1/status/` returns IRRd's text status page. It is closed to everyone until `status_access_list` admits the client. [Access lists and the status page](docs/RUNBOOK.md#access-lists-and-the-status-page)
-- Both lists reload on `SIGHUP`.
+- **Configuration** — `event_stream_access_list` opens IRRd's event stream: `GET /v1/event-stream/initial/` downloads all objects, and the WebSocket `/v1/event-stream/` sends later changes. It is closed to everyone by default. Clients must download again after a daemon restart. [Event stream](docs/operations/EVENT_STREAM.md)
+- All three lists reload on `SIGHUP`.
 - `tools/convert_irrd_config.py` converts `irrd.yaml` to RIRRd TOML and reports every setting, including the unsupported ones. IRRd export settings become `[exports.SOURCE]`; create the directories first. [Converting](docs/RUNBOOK.md#converting-an-irrd-configuration)
 
 ### Runtime, signals and reload

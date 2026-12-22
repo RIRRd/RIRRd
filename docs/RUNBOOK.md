@@ -202,8 +202,8 @@ checked when it is next opened. Keep the supervisor's stop timeout above
 
 `SIGHUP` (`systemctl reload rust-irrd`) reads the configuration file again and
 validates all of it. These keys then apply without a restart:
-`whois_access_list`, `status_access_list`, `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
-`http_public_policy` (`rate_per_second`, `burst` and `max_response_bytes`) and
+`whois_access_list`, `status_access_list`, `event_stream_access_list`, `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
+`http_public_policy` (`rate_per_second`, `burst`, `max_response_bytes` and `event_stream`) and
 `log_level`. Open WHOIS sessions are not closed and keep the access lists they
 started with, for at most `whois.session_seconds`; they count against the
 reloaded per-client limit. If the file is invalid, or any other
@@ -251,9 +251,10 @@ Set the recovery configuration's `database` to the new file path. Preserve the c
 
 ## Access lists and the status page
 
-Both lists take addresses and CIDR prefixes without host bits, 1 to 4,096
+The lists take addresses and CIDR prefixes without host bits, 1 to 4,096
 entries. IPv4-mapped peers and entries are compared as IPv4. IPv4 and IPv6 are
-matched separately. Both reload on `SIGHUP`.
+matched separately. They reload on `SIGHUP`. `event_stream_access_list` works
+like the status list; see the [event stream](operations/EVENT_STREAM.md).
 
 ```toml
 whois_access_list = ["127.0.0.1", "::1", "192.0.2.0/24", "2001:db8::/32"]

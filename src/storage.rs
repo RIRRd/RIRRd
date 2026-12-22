@@ -71,6 +71,9 @@ pub(crate) mod graphql;
 #[path = "storage_names.rs"]
 mod names;
 
+#[path = "storage_events.rs"]
+pub(crate) mod events;
+
 #[path = "storage_reconcile.rs"]
 mod reconcile;
 
@@ -454,6 +457,8 @@ pub struct Store {
     export_serials: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
     snapshot_comparisons:
         std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<AtomicBool>>>,
+    /// Set by the first admitted event stream client, never otherwise.
+    events: std::sync::OnceLock<Arc<events::Log>>,
 }
 
 impl Store {
@@ -655,6 +660,7 @@ impl Store {
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             export_serials: Default::default(),
             snapshot_comparisons: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            events: Default::default(),
         })
     }
 
@@ -3049,12 +3055,20 @@ impl Store {
     /// Pin the registry, validator view and suppression policy for a scheduled
     /// export. The scan has no query budget: it visits every object once.
     pub(crate) fn export_view(&self, source: &str) -> Result<QueryView> {
+        let rpki = self.current_rpki();
+        ensure!(
+            !self.rpki_rov_filter || rpki.is_some() || self.rpki_excluded.contains(source),
+            crate::rov_filter::Unavailable
+        );
+        self.complete_view(rpki)
+    }
+
+    /// The present registry as public queries see it under a given validator
+    /// view, without their scan budgets.
+    fn complete_view(&self, rpki: Option<Arc<crate::rpki::Snapshot>>) -> Result<QueryView> {
         let mut view = self.query_view()?;
+        view.rpki = rpki;
         if self.rpki_rov_filter {
-            ensure!(
-                view.rpki.is_some() || self.rpki_excluded.contains(source),
-                crate::rov_filter::Unavailable
-            );
             view.visibility = crate::rov_filter::Visibility::complete(
                 view.rpki.clone(),
                 self.rpki_excluded.clone(),

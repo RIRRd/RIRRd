@@ -23,9 +23,10 @@ fn default_http_max_connections() -> usize {
 }
 
 /// Top-level keys applied by SIGHUP; a change to any other needs a restart.
-pub const RELOADABLE_KEYS: [&str; 7] = [
+pub const RELOADABLE_KEYS: [&str; 8] = [
     "whois_access_list",
     "status_access_list",
+    "event_stream_access_list",
     "max_connections_per_ip",
     "connection_limit_exempt_ips",
     "nrtm3_serve",
@@ -45,6 +46,7 @@ pub struct Reloadable {
     pub log_level: Option<String>,
     pub whois_access_list: Option<HashSet<PeerNet>>,
     pub status_access_list: Option<HashSet<PeerNet>>,
+    pub event_stream_access_list: Option<HashSet<PeerNet>>,
 }
 
 impl Reloadable {
@@ -58,6 +60,13 @@ impl Reloadable {
     /// IRRd `server.http.status_access_list`: without a list nobody is served.
     pub fn permits_status(&self, client: IpAddr) -> bool {
         self.status_access_list
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|net| net.contains(client)))
+    }
+
+    /// IRRd `server.http.event_stream_access_list`: as for the status page.
+    pub fn permits_event_stream(&self, client: IpAddr) -> bool {
+        self.event_stream_access_list
             .as_ref()
             .is_some_and(|list| list.iter().any(|net| net.contains(client)))
     }
@@ -150,6 +159,11 @@ pub struct Config {
     pub whois_access_list: Option<HashSet<PeerNet>>,
     /// Clients admitted to `/v1/status/`. Unset admits nobody.
     pub status_access_list: Option<HashSet<PeerNet>>,
+    /// Clients admitted to `/v1/event-stream/`. Unset admits nobody.
+    pub event_stream_access_list: Option<HashSet<PeerNet>>,
+    /// Budgets of the event stream.
+    #[serde(default)]
+    pub event_stream: crate::event_stream::Config,
     /// Per-source NRTMv3 export peers: addresses or CIDR prefixes.
     #[serde(default)]
     pub nrtm3_serve: HashMap<String, HashSet<PeerNet>>,
@@ -329,6 +343,8 @@ pub struct PublicHttpPolicy {
     pub max_active: usize,
     pub max_response_bytes: usize,
     pub max_response_buffer_bytes: usize,
+    /// Forward the event stream too. Its own access list still decides.
+    pub event_stream: bool,
 }
 
 impl Default for PublicHttpPolicy {
@@ -341,6 +357,7 @@ impl Default for PublicHttpPolicy {
             // Their shared heavy-query lease also bounds retained work.
             max_response_bytes: 128 * 1024 * 1024,
             max_response_buffer_bytes: 256 * 1024 * 1024,
+            event_stream: false,
         }
     }
 }
@@ -476,6 +493,7 @@ impl Config {
             log_level: self.log_level.clone(),
             whois_access_list: self.whois_access_list.clone(),
             status_access_list: self.status_access_list.clone(),
+            event_stream_access_list: self.event_stream_access_list.clone(),
         }
     }
 
@@ -513,6 +531,7 @@ impl Config {
         let table = toml::from_str(&contents).context("invalid configuration")?;
         config.http_public_policy.validate()?;
         config.whois.validate()?;
+        config.event_stream.validate()?;
         crate::storage::policy::Policy::load(&config)?;
         if let Some(bgp) = &config.bgp {
             bgp.checked()?;
@@ -709,6 +728,7 @@ impl Config {
         for (key, list) in [
             ("whois_access_list", &config.whois_access_list),
             ("status_access_list", &config.status_access_list),
+            ("event_stream_access_list", &config.event_stream_access_list),
         ] {
             // An empty list is refused: IRRd reads it as open for WHOIS.
             ensure!(
@@ -717,6 +737,12 @@ impl Config {
                 "{key} requires 1–4096 entries"
             );
         }
+        ensure!(
+            config.event_stream_access_list.is_none()
+                || config.event_stream.max_connections + config.event_stream.max_downloads
+                    < config.http_max_connections,
+            "event_stream.max_connections and max_downloads must leave some of http_max_connections"
+        );
         crate::rpsl_export::validate(&config.exports, &config.sources)?;
         ensure!(
             config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
@@ -985,6 +1011,33 @@ mod tests {
             "status_access_list=[]",
             "whois_access_list=['192.0.2.1/24']",
             "status_access_list=['localhost']",
+        ] {
+            assert!(load(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_stream_defaults_closed_and_keeps_http_connections_free() -> Result<()> {
+        let client = "192.0.2.7".parse()?;
+        assert!(!load("")?.reloadable().permits_event_stream(client));
+        let listed = "event_stream_access_list=['192.0.2.0/24']\n";
+        assert!(load(listed)?.reloadable().permits_event_stream(client));
+        // Existing small listeners stay valid while the stream is closed.
+        let small = "http_max_connections=34\n";
+        assert!(load(small).is_ok());
+        assert!(load(&format!("{listed}{small}")).is_err());
+        assert!(
+            load(&format!(
+                "{listed}{small}[event_stream]\nmax_connections=8\n"
+            ))
+            .is_ok()
+        );
+        for invalid in [
+            "event_stream_access_list=[]",
+            "[event_stream]\nmax_downloads=0",
+            "[event_stream]\nidle_timeout_seconds=3601",
+            "[event_stream]\nunknown=1",
         ] {
             assert!(load(invalid).is_err(), "{invalid}");
         }

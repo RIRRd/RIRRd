@@ -102,6 +102,29 @@ impl Drop for Handling {
     }
 }
 
+/// Suspends the deadline of a connection which left HTTP. Its new protocol
+/// must time every read and write itself.
+pub struct Upgraded(Option<Arc<Gate>>);
+
+impl Upgraded {
+    /// Call when the upgrade has completed, after its handler returned.
+    pub fn new(peer: SocketAddr) -> Self {
+        let gate = gates().get(&peer).cloned();
+        if let Some(gate) = &gate {
+            gate.busy.store(true, Ordering::Relaxed);
+        }
+        Self(gate)
+    }
+}
+
+impl Drop for Upgraded {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.0 {
+            gate.busy.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Marks the connection busy once the request body has been received.
 struct Received {
     body: Body,

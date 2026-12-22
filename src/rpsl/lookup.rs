@@ -240,7 +240,7 @@ fn push_text(destination: &mut Vec<String>, value: &str) {
     }
 }
 
-fn parse_member(class: &str, multiprotocol: bool, member: &str) -> Option<SetMember> {
+pub(super) fn parse_member(class: &str, multiprotocol: bool, member: &str) -> Option<SetMember> {
     if class == "rtr-set" {
         let name = member.to_ascii_uppercase();
         if name.split(':').any(|part| part.starts_with("RTRS-")) {
