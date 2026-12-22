@@ -270,14 +270,15 @@ def connected(args, profiles):
         for profile in profiles:
             count = 8 if profile == 'reproducer' else args.batches
             offset = args.offset + (trial - 1) * count
-            result = drive(address, profile, count, offset, args.pid)
+            # Nothing is starting up here, so an unreachable server fails at once.
+            result = drive(address, profile, count, offset, args.pid, alive=lambda: False)
             report(trial, profile, 'connected', result)
-            runs.append(dict(trial=trial, profile=profile, binary='connected', first_batch=offset, **result))
+            runs.append(dict(trial=trial, profile=profile, binary='connected', first_batch=offset, batches=count, **result))
     medians = {profile: summary([row for row in runs if row['profile'] == profile]) for profile in profiles}
     for values in medians.values():
         # A digest covers one run. Compare builds run by run.
         del values['reply_sha256']
-    print(json.dumps(dict(mode='connect', batch=BATCH, batches=args.batches, trials=args.trials,
+    print(json.dumps(dict(mode='connect', batch=BATCH, trials=args.trials,
                           offset=args.offset, runs=runs, medians=medians), indent=2))
 
 
