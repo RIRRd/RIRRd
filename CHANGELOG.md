@@ -2,11 +2,12 @@
 
 [Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.5](https://github.com/RIRRd/RIRRd/compare/v0.1.5...dev)
 
-## [0.1.5](docs/releases/v0.1.5.md) · 21 December 2026
+## [0.1.5](docs/releases/v0.1.5.md) · 22 December 2026
 
+- **Security:** a small GraphQL request without a login could stop the daemon or exhaust its memory. Upgrade servers that accept GraphQL from untrusted clients. [Details](docs/releases/v0.1.5.md)
 - Small exact TCP WHOIS lookups (`!m`) can use a compact page already in memory. This saves a worker dispatch on eligible hits while preserving source order, visibility, redaction and response framing.
 - Multi-source lookups can retain individual results to reduce memory use. New queries see a fresh view after a registry commit.
-- Multi-source lookups of absent keys no longer expand a leaf in every source for each new key. Readers keep bounded per-leaf key digests that prove a key absent. On a synthetic 21-source registry this removes a slowdown found in an earlier 0.1.5 build; real-data measurements are pending. [Measurements and limits](docs/benchmarks/NEGATIVE_CHURN_2026_12_21.md)
+- Multi-source lookups of absent keys no longer expand a leaf in every source for each new key. Readers keep bounded per-leaf key digests that prove a key absent. On a synthetic 21-source registry this removes a slowdown found in an earlier 0.1.5 build, also confirmed on a copy of real registry data. [Measurements and limits](docs/benchmarks/NEGATIVE_CHURN_2026_12_21.md)
 - Compact readers share decoded pages across workers. Origin-only prefix queries can reuse validated keys and lengths while checking visibility and response limits for each request.
 - Writable compact imports group inverse attributes before sorting, limit buffer growth and adjust block sizes to fit the storage allocator. Existing databases remain readable and writable without conversion. [Storage and memory](docs/operations/COMPACT_SNAPSHOTS.md#space-and-performance)
 - A failed `accept` on the WHOIS port or the snapshot control socket no longer stops the daemon. The listener logs resource errors and retries.
