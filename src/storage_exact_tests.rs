@@ -187,10 +187,11 @@ fn unseen_absent_keys_expand_each_leaf_at_most_once() -> Result<()> {
     };
     let view = store.public_query_view()?;
     assert!(leaves(&view)? >= 4 * sources.len());
-    // Each batch has eight new controls. The exact lookup expands one leaf
-    // and the origin lookup one per source holding the origin, at most two.
-    // All other work is bounded by the number of leaves, not by the 504
-    // absent keys times six sources of every batch.
+    // Each batch has eight new controls. The exact lookup expands one leaf.
+    // The origin lookup expands one per source holding the origin, at most
+    // two, and the following leaf where the origin's rows end a leaf. All
+    // other work is bounded by the number of leaves, not by the 504 absent
+    // keys times six sources of every batch.
     let mut total = 0;
     for (count, (number, interleaved)) in (0..8).map(|i| (i, i >= 4)).enumerate() {
         total += batch(&view, number, interleaved)?;

@@ -118,9 +118,8 @@ impl Read {
     }
 
     /// Expand the only leaf that can hold the first row of this key, unless
-    /// it is provably absent. Also report whether the leaf ends in the key,
-    /// as only then can more of its rows follow in the next leaf.
-    fn leaf<K: Key>(&self, raw: &[u8]) -> Result<Option<(Arc<Run>, bool)>> {
+    /// it is provably absent.
+    fn leaf<K: Key>(&self, raw: &[u8]) -> Result<Option<Leaf>> {
         let lower = fence(self.kind, raw, &[]);
         let Some((upper, data)) = self.table.range(lower.as_slice()..)?.next().transpose()? else {
             return Ok(None);
@@ -136,12 +135,23 @@ impl Read {
             return Ok(None);
         }
         check_query_deadline()?;
-        let run = Arc::new(decode::<K, false>(self.kind, upper.value(), data.value())?);
+        let page = Arc::new(decode::<K, false>(self.kind, upper.value(), data.value())?);
         if known.is_none() {
-            digests.remember(upper.value(), &run);
+            digests.remember(upper.value(), &page);
         }
-        Ok(Some((run, upper.value().starts_with(&lower))))
+        Ok(Some(Leaf {
+            page,
+            more: upper.value().starts_with(&lower),
+            upper: upper.value().to_vec(),
+        }))
     }
+}
+
+struct Leaf {
+    page: Arc<Run>,
+    upper: Vec<u8>,
+    // The leaf ends in the key. Only then can more of its rows follow.
+    more: bool,
 }
 
 pub(in crate::storage) struct Objects<'a>(
@@ -163,7 +173,7 @@ impl ObjectLookup for Objects<'_> {
 
         // A proven miss is cheap to prove again. Retaining it would only
         // displace values, which cost an expansion to recover.
-        let Some((page, _)) = reader.leaf::<IdentityKey>(raw)? else {
+        let Some(Leaf { page, .. }) = reader.leaf::<IdentityKey>(raw)? else {
             return Ok(None);
         };
         let mut result = Run::default();
@@ -221,26 +231,26 @@ pub(in crate::storage) fn visit_origin(
         }
         Ok(false)
     };
+    let Some(leaf) = reader.leaf::<IdentityKey>(raw)? else {
+        return Ok(false);
+    };
     let mut stopped = false;
-    match reader.leaf::<IdentityKey>(raw)? {
-        None => return Ok(false),
-        Some((page, false)) => {
-            for i in equal_range::<IdentityKey>(&page, raw) {
-                if each(std::str::from_utf8(page.value(i))?)? {
-                    stopped = true;
-                    break;
-                }
-            }
+    for i in equal_range::<IdentityKey>(&leaf.page, raw) {
+        if each(std::str::from_utf8(leaf.page.value(i))?)? {
+            stopped = true;
+            break;
         }
-        // The origin reaches the end of its first leaf. Stream every leaf.
-        Some((_, true)) => {
-            let mut rows = cursor::<IdentityKey>(&reader.table, ORIGIN, id..=id)?;
-            rows.stream = true;
-            while let Some(row) = rows.next_value(false) {
-                if each(row?.value())? {
-                    stopped = true;
-                    break;
-                }
+    }
+    // The origin reaches the end of its first leaf. Stream the leaves after
+    // it. The first one is already expanded and its digest recorded.
+    if leaf.more && !stopped {
+        let after = Some(leaf.upper.as_slice());
+        let mut rows = cursor_after::<IdentityKey>(&reader.table, ORIGIN, id..=id, after)?;
+        rows.stream = true;
+        while let Some(row) = rows.next_value(false) {
+            if each(row?.value())? {
+                stopped = true;
+                break;
             }
         }
     }
@@ -497,6 +507,74 @@ mod tests {
         assert_eq!(decodes(), start);
         let points = read.points.get().unwrap().lock().unwrap();
         assert!(points.rows.len() <= MAX_KEYS && points.bytes <= ORIGIN_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn origins_ending_a_leaf_expand_every_leaf_once() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        fn id(origin: &str) -> Identity<'_> {
+            ("TEST", "route", origin)
+        }
+        // AS2 ends its first leaf and continues over three. AS4 ends a leaf
+        // without continuing. AS6 ends the last leaf of its source.
+        leaves(
+            &db,
+            ORIGIN,
+            &[
+                &[(id("AS1"), "10.0.1.0/24"), (id("AS2"), "10.0.2.0/24")],
+                &[(id("AS2"), "10.0.3.0/24")],
+                &[(id("AS2"), "10.0.4.0/24"), (id("AS4"), "10.0.5.0/24")],
+                &[(id("AS5"), "10.0.6.0/24"), (id("AS6"), "10.0.7.0/24")],
+                &[(("TEST2", "route", "AS3"), "10.0.8.0/24")],
+            ],
+        )?;
+        let read = db.begin_read()?;
+        // A new reader has neither digests nor retained rows.
+        let count = |origin: &str, stop: usize, rows: &[&str]| -> Result<usize> {
+            let reader = ReadMulti::Leaf(Read::open(&read, ORIGINS.name())?);
+            let mut seen = Vec::new();
+            let mut scan = || {
+                seen.clear();
+                let start = decodes();
+                let stopped = visit_origin(&reader, id(origin), |prefix| {
+                    seen.push(prefix.to_owned());
+                    Ok(seen.len() == stop)
+                })?;
+                assert_eq!(stopped, stop != 0, "{origin}");
+                assert_eq!(seen, rows, "{origin}");
+                anyhow::Ok(decodes() - start)
+            };
+            let first = scan()?;
+            // Only a complete scan is retained. An interrupted one repeats.
+            assert_eq!(scan()?, if stop == 0 { 0 } else { first }, "{origin}");
+            Ok(first)
+        };
+        let all = ["10.0.2.0/24", "10.0.3.0/24", "10.0.4.0/24"];
+        assert_eq!(count("AS2", 0, &all)?, 3);
+        assert_eq!(count("AS2", 1, &all[..1])?, 1);
+        assert_eq!(count("AS2", 2, &all[..2])?, 2);
+        // The next leaf must be read to learn that AS4 does not continue.
+        assert_eq!(count("AS4", 0, &["10.0.5.0/24"])?, 2);
+        assert_eq!(count("AS4", 1, &["10.0.5.0/24"])?, 1);
+        assert_eq!(count("AS6", 0, &["10.0.7.0/24"])?, 1);
+        assert_eq!(count("AS6", 1, &["10.0.7.0/24"])?, 1);
+        assert_eq!(count("AS1", 0, &["10.0.1.0/24"])?, 1);
+        assert_eq!(count("AS5", 0, &["10.0.6.0/24"])?, 1);
+
+        // The first leaf of a continuing origin still teaches its keys.
+        let reader = ReadMulti::Leaf(Read::open(&read, ORIGINS.name())?);
+        let ReadMulti::Leaf(inner) = &reader else {
+            unreachable!()
+        };
+        assert!(visit_origin(&reader, id("AS2"), |_| Ok(true))?);
+        let start = decodes();
+        for origin in ["AS0", "AS1\0", "AS11"] {
+            assert!(!visit_origin(&reader, id(origin), |_| Ok(true))?);
+        }
+        assert_eq!(decodes(), start);
+        let digests = inner.absent.get().unwrap().pages.read().unwrap();
+        assert_eq!(digests.pages.len(), 1);
         Ok(())
     }
 

@@ -709,6 +709,16 @@ fn cursor<'a, 'b, K: Key + 'static>(
     kind: u8,
     bounds: impl RangeBounds<K::SelfType<'b>> + 'b,
 ) -> Result<Box<Cursor<'a>>> {
+    cursor_after::<K>(table, kind, bounds, None)
+}
+// As `cursor`, but skip every leaf up to and including the fence `after`.
+// The caller has already read the rows of that leaf.
+fn cursor_after<'a, 'b, K: Key + 'static>(
+    table: &'a impl ReadableTable<Bytes, Bytes>,
+    kind: u8,
+    bounds: impl RangeBounds<K::SelfType<'b>> + 'b,
+    after: Option<&[u8]>,
+) -> Result<Box<Cursor<'a>>> {
     let start = bound::<K>(bounds.start_bound(), false);
     let end = bound::<K>(bounds.end_bound(), true);
     let first = start.as_ref().map(|(k, _)| fence(kind, k, &[]));
@@ -728,10 +738,11 @@ fn cursor<'a, 'b, K: Key + 'static>(
     } else {
         Bound::Unbounded
     };
-    let pages = table.range::<&[u8]>((
-        first.as_deref().map_or(Bound::Unbounded, Bound::Included),
-        last.as_ref().map(Vec::as_slice),
-    ))?;
+    let first = match after {
+        Some(fence) => Bound::Excluded(fence),
+        None => first.as_deref().map_or(Bound::Unbounded, Bound::Included),
+    };
+    let pages = table.range::<&[u8]>((first, last.as_ref().map(Vec::as_slice)))?;
     Ok(Box::new(Cursor {
         stream: false,
         pages,
