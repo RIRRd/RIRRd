@@ -105,7 +105,7 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 | `-s <source-list>`, `-a`, `-V <client>` | RIPE-style source selection, source reset and client identification. |
 | `-q sources` | List configured sources, retained NRTMv3 journal bounds and whether the peer may mirror each source. |
 | `!v`, `!n<client>` | Report version or acknowledge client identification. |
-| `!j<source-list>`, `!j-*` | Report retained journal availability and serial bounds, or unknown-source status. Export serials are omitted because they are not persisted. |
+| `!j<source-list>`, `!j-*` | Report retained journal availability and serial bounds, or unknown-source status. The serial of the last [scheduled export](operations/SCHEDULED_EXPORTS.md) follows when there is one. |
 | `!J<source-list>`, `!J-*` | The same sources as indented JSON with authority, filter, journal and mirror fields. Values RIRRd does not record are null. |
 
 Bare, route and inverse WHOIS lookups return up to 262,144 objects and 96 MiB of raw
@@ -226,6 +226,8 @@ cargo run --locked -- --config examples/irrd.toml export snapshot --source EXAMP
 
 Export reads one committed view, writes raw objects to a temporary file, then publishes it without overwriting an existing file. You can import the snapshot into a new database configured for that source. This source-level round trip carries the stored RPSL, with blank object separators added as needed. Use the full database backup below when you need replication and recovery metadata.
 
+The running daemon can also write compressed exports with a `CURRENTSERIAL` file on a timer. See [scheduled exports](operations/SCHEDULED_EXPORTS.md).
+
 Use the example on a trusted local machine. Keep database and snapshot files private because stored raw text can contain maintainer credentials. Public WHOIS rendering removes `auth` and supplied `rpki-ov-state` fields.
 When RPKI is configured, a fresh validator view can append
 a generated route status; it does not trust the supplied attribute.
@@ -312,7 +314,7 @@ A prefix must not have host bits set. IPv4 and IPv6 are matched separately, so p
 
 Peers can request `-g EXAMPLE:3:42-LAST` or give an explicit end serial. Responses allow at most 1,024 operations and 4 MiB of raw object text per request. A `LAST` request with a larger backlog is answered with the first operations that fit, and the `%START` header names the last serial served; the mirror resumes after it on its next poll. An explicit range over either limit is refused. `-g EXAMPLE:1:42-LAST` returns the version 1 framing without per-operation serials, and any other version returns `%% ERROR: Invalid NRTM version`. The server checks the source-specific peer list independently of the connection's WHOIS source selection. Journal text uses the same credential redaction as public WHOIS. Snapshot replacement and source purge clear retained journal history.
 
-Authoritative submissions add local operations in the same transaction as the registry change. `source status` reports their cursor as `local_serial`. A trusted snapshot replacement or purge creates a gap in the serial history so peers requesting across it must reload a snapshot. To bootstrap a peer, use `export snapshot --source EXAMPLE --public --file example.rpsl` and give the peer the `serial` reported by the command along with that file.
+Authoritative submissions add local operations in the same transaction as the registry change. `source status` reports their cursor as `local_serial`. A trusted snapshot replacement or purge creates a gap in the serial history so peers requesting across it must reload a snapshot. To bootstrap a peer, use `export snapshot --source EXAMPLE --public --file example.rpsl` and give the peer the `serial` reported by the command along with that file, or publish [scheduled exports](operations/SCHEDULED_EXPORTS.md).
 
 After restoring an older whole database backup, keep mirroring disabled while rebuilding a previously published source. Reimport a trusted raw snapshot with `--authoritative-restore --serial-floor` set to the last serial published before recovery. The next snapshot carries a serial above that floor.
 

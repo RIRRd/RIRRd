@@ -34,6 +34,7 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - A failed NRTMv3 poll logs its reason, including the upstream's error line. `/ui/mirrors.json` adds a fixed `last_error` category.
 - **Configuration** — `allow_serial_gaps = true` on an NRTMv3 mirror accepts upstreams that omit serials. Such a source keeps no downstream journal. The default stays strict.
 - **Configuration** — `nrtm3_serve` entries can be CIDR prefixes as well as single addresses.
+- **Configuration** — `[exports.SOURCE]` writes `source.db.gz` and `SOURCE.CURRENTSERIAL` from the running daemon on a timer, like IRRd's `export_destination` and `export_timer`. It is off by default. Credentials are removed unless `destination_unfiltered` is set. `!j`, `!J` and GraphQL `serialLastExport` report the last exported serial. [Scheduled exports](docs/operations/SCHEDULED_EXPORTS.md)
 - `-g SOURCE:1:…` returns NRTM version 1 framing, and other versions return `%% ERROR: Invalid NRTM version`.
 
 ### RPKI
