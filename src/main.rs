@@ -35,6 +35,7 @@ mod route_policy;
 mod rov_filter;
 mod rpki;
 mod rpsl;
+mod rpsl_export;
 mod runtime;
 mod scope;
 mod sets;
@@ -534,6 +535,7 @@ impl ConfigFiles {
         if self.compact {
             storage::compact::validate(&config, &config.sources[0])?;
         }
+        rpsl_export::check_directories(&config.exports)?;
         let mut restart: Vec<_> = Config::changed_keys(&self.started.main, &new.main)
             .into_iter()
             .filter(|key| !config::RELOADABLE_KEYS.contains(&key.as_str()))
@@ -868,6 +870,7 @@ fn main() -> Result<()> {
             command: ConfigCommand::Check,
         } => {
             RoutePolicy::load(&config)?;
+            rpsl_export::check_directories(&config.exports)?;
             println!("configuration valid");
         }
         Command::Database {
@@ -1133,6 +1136,7 @@ fn main() -> Result<()> {
                 config.prefix_lists.enabled = true;
                 config.check_prefix_lists()?;
             }
+            rpsl_export::check_directories(&config.exports)?;
             let maintenance = repack_to
                 .map(|path| -> Result<_> {
                     backup::require_absent(&path)?;
@@ -1645,6 +1649,17 @@ async fn serve(
                 stopped.clone(),
             ));
         }
+    }
+    rpsl_export::restore(&store, &config.exports);
+    let admission = Arc::new(Semaphore::new(1));
+    for (source, export) in &config.exports {
+        services.spawn(rpsl_export::run(
+            store.clone(),
+            source.clone(),
+            export.clone(),
+            admission.clone(),
+            stopped.clone(),
+        ));
     }
     if let Some(http) = http {
         let store = store.clone();
