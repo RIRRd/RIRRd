@@ -197,7 +197,7 @@ checked when it is next opened. Keep the supervisor's stop timeout above
 
 `SIGHUP` (`systemctl reload rust-irrd`) reads the configuration file again and
 validates all of it. These keys then apply without a restart:
-`max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
+`whois_access_list`, `status_access_list`, `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
 `http_public_policy` (`rate_per_second`, `burst` and `max_response_bytes`) and
 `log_level`. Open WHOIS sessions are not closed and keep the access lists they
 started with, for at most `whois.session_seconds`; they count against the
@@ -241,6 +241,60 @@ rust-irrd --config private/recovery.toml database verify
 ```
 
 Set the recovery configuration's `database` to the new file path. Preserve the configuration and external policy files separately, and use a release compatible with the stored schema.
+
+## Access lists and the status page
+
+Both lists take addresses and CIDR prefixes without host bits, 1 to 4,096
+entries. IPv4-mapped peers and entries are compared as IPv4. IPv4 and IPv6 are
+matched separately. Both reload on `SIGHUP`.
+
+```toml
+whois_access_list = ["127.0.0.1", "::1", "192.0.2.0/24", "2001:db8::/32"]
+status_access_list = ["127.0.0.1", "::1"]
+```
+
+`whois_access_list` is IRRd's `server.whois.access_list`. Unset, every client
+may connect. Otherwise an unlisted client receives `%% Access denied` and the
+connection closes, before any query is read. The list also covers NRTMv3
+requests, so include your mirrors, and local health checks which use WHOIS. It
+does not cover HTTP, including `/v1/whois/`. Refusals are counted in
+`rirrd_whois_rejected_total{reason="access_list"}`.
+
+`GET /v1/status/` on the HTTP listener is IRRd's text status page: object
+counts, serials, journal and mirror state for each HTTP-visible source, and the
+version. It names configured mirror peers. Unlike the WHOIS list, an unset
+`status_access_list` denies everyone with HTTP 403. The page does not query
+upstream servers.
+
+The client is the connecting address. Only with `http_public_queries = true`,
+a loopback proxy may name the client in one `X-RIRRd-Client` header, which it
+must overwrite on every request. With public queries off, a request carrying
+that header is refused. `X-Forwarded-For` and `Forwarded` are ignored. A proxy
+which forwards `/v1/status/` without setting the header makes every visitor
+look like loopback, so do not forward the path through such a proxy. To
+publish the page, add GET `/v1/status/` to the proxy's allowed paths; the public
+rate limit applies to it.
+
+## Converting an IRRd configuration
+
+`tools/convert_irrd_config.py` reads an IRRd 4.4 or 4.5 `irrd.yaml`. It needs
+Python 3.11 or later and PyYAML (`python3-yaml` on Debian and Ubuntu).
+
+```sh
+python3 tools/convert_irrd_config.py /etc/irrd.yaml -o rirrd.toml
+rust-irrd --config rirrd.toml config check
+```
+
+The report lists every setting as unsupported, needing manual action, different
+in meaning, added by the converter, converted or not needed. It prints setting
+names and no values. If any setting is unsupported, nothing is written and the
+exit status is 1; review the list and repeat with `--allow-unsupported`. Status
+2 means the input or output could not be used. Existing files are never
+overwritten. A configured NRTMv4 client key is written beside the output.
+
+The result is a configuration only. It points at an empty database, so import
+your data before starting. Check `--database` and `--rpki-export`, which set the
+two paths the converter cannot take from IRRd.
 
 ## HTTP WHOIS
 
