@@ -199,9 +199,10 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
     .unwrap();
     writeln!(
         out,
-        "# TYPE rirrd_whois_rejected_total counter\nrirrd_whois_rejected_total{{reason=\"global\"}} {}\nrirrd_whois_rejected_total{{reason=\"per_ip\"}} {}",
+        "# TYPE rirrd_whois_rejected_total counter\nrirrd_whois_rejected_total{{reason=\"global\"}} {}\nrirrd_whois_rejected_total{{reason=\"per_ip\"}} {}\nrirrd_whois_rejected_total{{reason=\"access_list\"}} {}",
         crate::whois::REJECTED_GLOBAL.load(std::sync::atomic::Ordering::Relaxed),
-        crate::whois::REJECTED_PER_IP.load(std::sync::atomic::Ordering::Relaxed)
+        crate::whois::REJECTED_PER_IP.load(std::sync::atomic::Ordering::Relaxed),
+        crate::whois::REJECTED_ACCESS.load(std::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
     let rpki = counts.rpki;
