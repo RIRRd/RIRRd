@@ -226,11 +226,14 @@ max_snapshot_bytes = 65536
                       "nrtm4": publication.cursor}, "persisted cursor")
         verified = self.command("database", "verify")
         same(verified["objects"], len(publication.objects), "database verification")
+        same(self.public_objects(len(publication.objects)), publication.objects, "public records")
+
+    def public_objects(self, count):
         self.export.unlink(missing_ok=True)
         self.command("export", "snapshot", "--source", SOURCE, "--public", "--file", self.export)
         records = self.export.read_text().strip().split("\n\n")
-        same(len(records), len(publication.objects), "public export count")
-        same(dict(canonical(record) for record in records), publication.objects, "public records")
+        same(len(records), count, "public export count")
+        return dict(canonical(record) for record in records)
 
 
 def wait_for_services():
@@ -379,7 +382,7 @@ def service(user, image, network, memory, volume, command, lifetime=150):
                        timeout=10, check=True, stdout=subprocess.DEVNULL)
 
 
-def run_isolated(candidate, image, case=None, seconds=90):
+def run_isolated(candidate, image, case=None, seconds=90, helpers=()):
     postgres = [
         "/bin/sh", "-ec",
         "initdb -D /tmp/db -U publisher --locale=C --encoding=UTF8 --auth=trust --no-sync "
@@ -399,6 +402,8 @@ def run_isolated(candidate, image, case=None, seconds=90):
             if case:
                 fixture = Path(__file__).resolve().with_name(case)
                 extra = ["--mount", f"type=bind,src={fixture},dst=/consumer.py,readonly"]
+            for name in helpers:  # Modules which the case loads by path.
+                extra += ["--mount", f"type=bind,src={fixture.with_name(name)},dst=/{name},readonly"]
             subprocess.run(container("irrd", namespace, 384) + extra + [
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
                 "--mount", f"type=bind,src={candidate},dst={BINARY},readonly",
@@ -420,6 +425,8 @@ def main():
                         help="Consume Rust publications using IRRd's NRTM4Client")
     cases.add_argument("--rust-daemon", action="store_true",
                        help="Follow the scheduled publication of a running daemon with IRRd's NRTM4Client")
+    cases.add_argument("--nrtm3-reload", action="store_true",
+                       help="Mirror IRRd over NRTMv3 and reload from its exports after serial gaps")
     args = parser.parse_args()
     candidate = args.binary.resolve(strict=True)
     with candidate.open("rb") as binary:
@@ -435,6 +442,8 @@ def main():
     print("Candidate SHA-256", digest, flush=True)
     if args.rust_daemon:  # Some changes wait for the timer of a minute.
         run_isolated(candidate, image, "nrtm4_daemon_case.py", 480)
+    elif args.nrtm3_reload:
+        run_isolated(candidate, image, "nrtm3_reload_case.py", 240, ["nrtm4_daemon_case.py"])
     elif args.rust_publisher:
         run_isolated(candidate, image, "nrtm4_consumer.py")
     else:
