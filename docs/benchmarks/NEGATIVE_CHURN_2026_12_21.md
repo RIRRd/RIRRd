@@ -116,6 +116,6 @@ compares a SHA-256 digest of all reply headers and bodies.
   and each first touch still costs one expansion per table snapshot. A commit
   discards the digests, so the first batch after every commit pays again.
 
-The unit test `unseen_absent_keys_expand_each_leaf_at_most_once` asserts the
+The unit test `unseen_absent_keys_expand_each_leaf_once_within_the_digest_budget` asserts the
 same property without timing. It counts leaf expansions per batch of 512
 queries over six sources.

@@ -119,8 +119,10 @@ fn leaf_decodes() -> usize {
 
 // The regression workload. A batch of new, absent keys over several sources
 // once expanded a leaf per source and query. Count expansions, not seconds.
+// Every leaf of this fixture fits the digest budget of its table. The sparse
+// tests cover a table with more leaves than fit.
 #[test]
-fn unseen_absent_keys_expand_each_leaf_at_most_once() -> Result<()> {
+fn unseen_absent_keys_expand_each_leaf_once_within_the_digest_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::open_compact(&dir.path().join("registry.redb"))?;
     let sources: Vec<String> = (0..6).map(|i| format!("TEST{i}")).collect();
@@ -203,7 +205,7 @@ fn unseen_absent_keys_expand_each_leaf_at_most_once() -> Result<()> {
     assert!(total >= 8 * 16);
     assert_eq!(batch(&view, 7, true)?, 0);
     assert_eq!(batch(&view, 0, false)?, 0);
-    // A commit starts again from nothing, once. A pinned view keeps its proofs.
+    // A commit starts again from nothing. A pinned view keeps its proofs.
     store.replace_source("TEST0", [parsed("aut-num: AS1\nsource: TEST0\n")])?;
     let current = store.public_query_view()?;
     let start = leaf_decodes();

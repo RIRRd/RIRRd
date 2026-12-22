@@ -37,15 +37,35 @@ impl Points {
 // listed proves the key absent. Anything else expands the leaf again, so a
 // collision costs time, never correctness. The fence identifies one leaf of
 // one immutable table. The next commit starts from an empty reader.
+//
+// The budget holds about 900 leaves of 550 keys. A leaf whose digest was
+// evicted is expanded again when it is next asked, so misses spread evenly
+// over more leaves than fit are not bounded to one expansion per leaf.
 const DIGEST_PAGES: usize = 4096;
 const DIGEST_BYTES: usize = 2 << 20;
-const DIGEST_PAGE_BYTES: usize = DIGEST_BYTES / 8;
 
-#[derive(Default)]
+struct Digest {
+    keys: Box<[u32]>,
+    // Set by lookups under the shared lock, cleared by eviction.
+    used: AtomicBool,
+}
+
 struct DigestPages {
-    pages: HashMap<Arc<[u8]>, Box<[u32]>>,
+    pages: HashMap<Arc<[u8]>, Digest>,
     order: VecDeque<Arc<[u8]>>,
     bytes: usize,
+    limit: usize,
+}
+
+impl Default for DigestPages {
+    fn default() -> Self {
+        Self {
+            pages: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            limit: DIGEST_BYTES,
+        }
+    }
 }
 
 impl DigestPages {
@@ -55,19 +75,28 @@ impl DigestPages {
 
     fn insert(&mut self, upper: &[u8], keys: Box<[u32]>) {
         let bytes = Self::cost(upper, keys.len());
-        if bytes > DIGEST_PAGE_BYTES || self.pages.contains_key(upper) {
+        if bytes > self.limit / 8 || self.pages.contains_key(upper) {
             return;
         }
-        // Hits never reorder the eviction queue.
-        while self.bytes + bytes > DIGEST_BYTES || self.pages.len() >= DIGEST_PAGES {
+        // Second chance. A leaf that proved a miss since it was last
+        // considered goes to the back of the queue once, so leaves that are
+        // asked often outlive a scan over cold ones. Nobody can set a mark
+        // while this holds the exclusive lock, so the queue is walked at
+        // most twice.
+        while self.bytes + bytes > self.limit || self.pages.len() >= DIGEST_PAGES {
             let old = self.order.pop_front().unwrap();
-            let keys = self.pages.remove(&old).unwrap();
-            self.bytes -= Self::cost(&old, keys.len());
+            if self.pages[&old].used.swap(false, AtomicOrdering::Relaxed) {
+                self.order.push_back(old);
+                continue;
+            }
+            let page = self.pages.remove(&old).unwrap();
+            self.bytes -= Self::cost(&old, page.keys.len());
         }
         let upper: Arc<[u8]> = upper.into();
         self.bytes += bytes;
         self.order.push_back(upper.clone());
-        self.pages.insert(upper, keys);
+        let used = AtomicBool::new(false);
+        self.pages.insert(upper, Digest { keys, used });
     }
 }
 
@@ -78,15 +107,27 @@ pub(super) struct Digests {
 }
 
 impl Digests {
+    #[cfg(test)]
+    fn with_limit(limit: usize) -> Box<Self> {
+        let digests = Box::<Self>::default();
+        digests.pages.write().unwrap().limit = limit;
+        digests
+    }
+
     fn digest(&self, key: &[u8]) -> u32 {
         self.hash.hash_one(key) as u32
     }
 
     /// Whether the leaf is known, and if so whether it can hold the key.
-    fn find(&self, upper: &[u8], key: &[u8]) -> Option<bool> {
+    /// Only a lookup that could be spared an expansion counts as a use.
+    fn find(&self, upper: &[u8], key: &[u8], lookup: bool) -> Option<bool> {
         let pages = self.pages.read().unwrap_or_else(|e| e.into_inner());
-        let keys = pages.pages.get(upper)?;
-        Some(keys.binary_search(&self.digest(key)).is_ok())
+        let page = pages.pages.get(upper)?;
+        // Readers share this line. Write it only when it changes.
+        if lookup && !page.used.load(AtomicOrdering::Relaxed) {
+            page.used.store(true, AtomicOrdering::Relaxed);
+        }
+        Some(page.keys.binary_search(&self.digest(key)).is_ok())
     }
 
     // Only a completely decoded and validated leaf reaches this point.
@@ -130,7 +171,7 @@ impl Read {
             return Ok(None);
         }
         let digests = self.absent.get_or_init(Default::default);
-        let known = digests.find(upper.value(), raw);
+        let known = digests.find(upper.value(), raw, true);
         if known == Some(false) {
             return Ok(None);
         }
@@ -150,7 +191,7 @@ impl Read {
     /// does not if the digest was not recorded, or lists the key by collision.
     fn proves_absent(&self, upper: &[u8], raw: &[u8]) -> bool {
         let digests = self.absent.get();
-        digests.is_some_and(|digests| digests.find(upper, raw) == Some(false))
+        digests.is_some_and(|digests| digests.find(upper, raw, false) == Some(false))
     }
 }
 
@@ -292,31 +333,71 @@ mod tests {
     }
 
     #[test]
-    fn digests_obey_page_and_byte_bounds_in_arrival_order() {
+    fn digests_obey_page_and_byte_bounds_and_spare_used_leaves_once() {
         let mut pages = DigestPages::default();
         let fence = |i: usize| i.to_be_bytes();
+        let exact = |pages: &DigestPages| {
+            let costs = pages.pages.iter();
+            let total: usize = costs.map(|(k, v)| DigestPages::cost(k, v.keys.len())).sum();
+            assert_eq!(total, pages.bytes);
+            assert_eq!(pages.pages.len(), pages.order.len());
+            assert!(pages.bytes <= pages.limit && pages.pages.len() <= DIGEST_PAGES);
+        };
+        // Without lookups, leaves leave in arrival order.
         for i in 0..DIGEST_PAGES + 10 {
             pages.insert(&fence(i), Box::new([i as u32]));
             pages.insert(&fence(i), Box::new([0, 1]));
         }
         assert_eq!(pages.pages.len(), DIGEST_PAGES);
-        assert_eq!(pages.order.len(), DIGEST_PAGES);
         assert!(!pages.pages.contains_key(&fence(9)[..]));
-        assert_eq!(pages.pages[&fence(10)[..]][..], [10]);
-        let large = || vec![0; DIGEST_PAGE_BYTES / 4 - 64].into_boxed_slice();
+        assert_eq!(pages.pages[&fence(10)[..]].keys[..], [10]);
+        exact(&pages);
+        // A used leaf is passed over once, then leaves like any other.
+        fn used(pages: &DigestPages, i: usize) -> &AtomicBool {
+            &pages.pages[&i.to_be_bytes()[..]].used
+        }
+        used(&pages, 10).store(true, AtomicOrdering::Relaxed);
+        used(&pages, 12).store(true, AtomicOrdering::Relaxed);
+        for i in 0..3 {
+            pages.insert(&fence(10_000 + i), Box::new([0]));
+        }
+        for (i, kept) in [
+            (10, true),
+            (11, false),
+            (12, true),
+            (13, false),
+            (14, false),
+        ] {
+            assert_eq!(pages.pages.contains_key(&fence(i)[..]), kept, "{i}");
+        }
+        assert!(!used(&pages, 10).load(AtomicOrdering::Relaxed));
+        for i in 0..DIGEST_PAGES - 5 {
+            pages.insert(&fence(20_000 + i), Box::new([0]));
+        }
+        assert!(pages.pages.contains_key(&fence(10)[..]));
+        pages.insert(&fence(30_000), Box::new([0]));
+        assert!(!pages.pages.contains_key(&fence(10)[..]));
+        assert!(pages.pages.contains_key(&fence(12)[..]));
+        exact(&pages);
+        // Even if every leaf is used, one insertion evicts and terminates.
+        for page in pages.pages.values() {
+            page.used.store(true, AtomicOrdering::Relaxed);
+        }
+        pages.insert(&fence(40_000), Box::new([0]));
+        assert!(!pages.pages.contains_key(&fence(10_000)[..]));
+        assert!(pages.pages.contains_key(&fence(12)[..]));
+        assert!(pages.pages.contains_key(&fence(40_000)[..]));
+        exact(&pages);
+
+        let large = || vec![0; DIGEST_BYTES / 32 - 64].into_boxed_slice();
         for i in 0..32 {
             pages.insert(&[i], large());
             assert!(pages.bytes <= DIGEST_BYTES);
         }
         assert!(pages.pages.len() <= 9 && pages.pages.contains_key(&[31][..]));
-        assert_eq!(pages.pages.len(), pages.order.len());
-        let total = pages
-            .pages
-            .iter()
-            .map(|(k, v)| DigestPages::cost(k, v.len()));
-        assert_eq!(total.sum::<usize>(), pages.bytes);
+        exact(&pages);
         let before = pages.bytes;
-        pages.insert(b"oversized", vec![0; DIGEST_PAGE_BYTES / 4].into());
+        pages.insert(b"oversized", vec![0; DIGEST_BYTES / 32].into());
         assert!(!pages.pages.contains_key(&b"oversized"[..]));
         assert_eq!(pages.bytes, before);
     }
@@ -429,13 +510,9 @@ mod tests {
             }
             // Neither the largest value nor the longest key is retained.
             assert_eq!(decodes() - start, first + 2);
-            let ReadTable::Leaf(read) = &reader else {
-                unreachable!()
-            };
-            assert_eq!(
-                read.absent.get().unwrap().pages.read().unwrap().pages.len(),
-                5
-            );
+            let digests = texts(&reader).absent.get().unwrap().pages.read().unwrap();
+            assert_eq!(digests.pages.len(), 5);
+            drop(digests);
             assert!(objects.text_at(("TEST2", "route", "A")).is_err());
         }
         Ok(())
@@ -664,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn misses_listed_by_a_colliding_digest_are_retained() -> Result<()> {
+    fn misses_that_no_digest_proves_are_retained() -> Result<()> {
         let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         let names: Vec<String> = (0..3000).map(|i| format!("K{i:04}")).collect();
         let page: Vec<(Identity<'_>, &str)> = names
@@ -691,6 +768,30 @@ mod tests {
                 }
                 Ok(counts)
             };
+
+        // A digest that exceeds its share of the budget is not recorded.
+        let reader = ReadTable::Leaf(Read::open(&read, OBJECTS.name())?);
+        let origins = ReadMulti::Leaf(Read::open(&read, ORIGINS.name())?);
+        let ReadMulti::Leaf(inner) = &origins else {
+            unreachable!()
+        };
+        for read in [texts(&reader), inner] {
+            assert!(read.absent.set(Digests::with_limit(64 * 1024)).is_ok());
+        }
+        assert_eq!(twice(&reader, &origins, "A1")?, [2, 0]);
+        for read in [texts(&reader), inner] {
+            assert!(
+                read.absent
+                    .get()
+                    .unwrap()
+                    .pages
+                    .read()
+                    .unwrap()
+                    .pages
+                    .is_empty()
+            );
+            assert_eq!(read.points.get().unwrap().lock().unwrap().rows.len(), 1);
+        }
 
         // An absent key that shares its digest with a stored key of the
         // covering leaf expands that leaf. The answer is then retained.
@@ -719,6 +820,89 @@ mod tests {
             assert_eq!(digests.pages.read().unwrap().pages.len(), 1);
             let points = read.points.get().unwrap().lock().unwrap();
             assert_eq!(points.rows.len(), before + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn misses_over_more_leaves_than_the_digest_budget_stay_correct_and_bounded() -> Result<()> {
+        const LEAVES: usize = 64;
+        const FIT: usize = 16;
+        const HOT: usize = 8;
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let names: Vec<Vec<String>> = (0..LEAVES)
+            .map(|leaf| (0..8).map(|k| format!("AS{leaf:03}{k}0")).collect())
+            .collect();
+        let pages: Vec<Vec<(Identity<'_>, &str)>> = names
+            .iter()
+            .map(|page| {
+                let rows = page.iter();
+                rows.map(|name| (("TEST", "aut-num", &name[..]), &name[2..]))
+                    .collect()
+            })
+            .collect();
+        let pages: Vec<&[(Identity<'_>, &str)]> = pages.iter().map(|page| &page[..]).collect();
+        leaves(&db, TEXT, &pages)?;
+        let oracle: HashSet<&str> = names.iter().flatten().map(|name| &name[..]).collect();
+        let reader = ReadTable::Leaf(Read::open(&db.begin_read()?, OBJECTS.name())?);
+        let read = texts(&reader);
+        // Every digest costs the same. Leave room for a quarter of them.
+        let upper = fence(TEXT, IdentityKey::as_bytes(&pages[0][7].0).as_ref(), &[]);
+        let limit = FIT * DigestPages::cost(&upper, 8);
+        assert!(read.absent.set(Digests::with_limit(limit)).is_ok());
+        // One lookup, checked against the oracle. Returns its expansions.
+        let objects = Objects(&reader, true);
+        let ask = |key: &str| -> Result<usize> {
+            let start = decodes();
+            let found = objects.text_at(("TEST", "aut-num", key))?;
+            let found = found.as_ref().map(|text| text.value());
+            assert_eq!(found, oracle.get(key).map(|name| &name[2..]), "{key}");
+            let digests = read.absent.get().unwrap().pages.read().unwrap();
+            assert!(digests.bytes <= limit && digests.pages.len() <= FIT);
+            let costs = digests.pages.iter();
+            let total: usize = costs.map(|(k, v)| DigestPages::cost(k, v.keys.len())).sum();
+            assert_eq!(total, digests.bytes);
+            assert_eq!(digests.order.len(), digests.pages.len());
+            Ok(decodes() - start)
+        };
+        // New absent keys sort between the stored keys of one leaf.
+        let absent = |leaf: usize, serial: usize| format!("AS{leaf:03}{}5{serial}", serial % 7);
+
+        // Skewed. A few leaves are asked all the time while single lookups
+        // walk over more cold leaves than fit. Only the cold ones expand.
+        let (mut hot, mut cold) = (0, 0);
+        for round in 0..400 {
+            for leaf in 0..HOT {
+                hot += ask(&absent(leaf, round))?;
+            }
+            cold += ask(&absent(HOT + round % (LEAVES - HOT), round))?;
+        }
+        assert_eq!((hot, cold), (HOT, 400));
+
+        // Even. Every leaf in turn, more than fit, so each new absent key
+        // finds its digest evicted and expands its leaf again. One lookup
+        // never costs more than one expansion.
+        let mut expansions = 0;
+        for pass in 0..3 {
+            for leaf in 0..LEAVES {
+                let cost = ask(&absent(leaf, 1000 + pass))?;
+                assert!(cost <= 1);
+                expansions += cost;
+            }
+        }
+        assert!(expansions > 3 * (LEAVES - FIT), "{expansions}");
+        // Stored keys are answered correctly throughout, expand a leaf once
+        // and are then retained whether or not the digest is still held.
+        let mut first = 0;
+        for name in &oracle {
+            first += ask(name)?;
+        }
+        assert_eq!(first, oracle.len());
+        for leaf in 0..LEAVES {
+            ask(&absent(leaf, 2000))?;
+        }
+        for name in &oracle {
+            assert_eq!(ask(name)?, 0);
         }
         Ok(())
     }
