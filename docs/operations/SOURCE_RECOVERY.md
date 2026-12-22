@@ -70,8 +70,9 @@ staged START header and retries the same first serial with a finite range of
 at most 1,024 serials. Oversized finite responses halve the range down to one
 serial, with at most eleven retries. Each rejected body is discarded before
 retrying. The range that fitted is remembered: later polls request it directly,
-widen it while replies leave room, and follow each batch at once until the
-backlog is gone. Only a
+widen it only after a reply that used at most half the byte cap and half its
+deadline, never in the poll that narrowed it, and follow each batch at once
+until the backlog is gone. Only a
 complete response with the expected first serial, an ending serial within the
 requested range, valid operations, matching END and EOF can advance the cursor.
 Ordinary polls retain their existing `LAST` request, as does the first poll after any other failure. A single oversized object,

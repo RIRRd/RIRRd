@@ -418,6 +418,7 @@ fn fetch_cycle(
             .saturating_duration_since(Instant::now())
             .min(timeout);
         ensure!(!remaining_time.is_zero(), "NRTMv3 fetch deadline exceeded");
+        let requested = Instant::now();
         let Some(mut response) = nrtm_client::fetch_until(
             config.endpoint,
             source,
@@ -508,8 +509,11 @@ fn fetch_cycle(
         if !oversized {
             let staged = max_bytes - remaining;
             if let Some(serials) = window.filter(|_| range.1 < upper) {
-                // Widen only when the reply left room for twice as much.
-                let window = if requested_end.is_some() && staged <= max_bytes / 2 {
+                // Widen only when the reply left room for twice as much, in
+                // bytes and in time, and never in the cycle that narrowed the
+                // window: the wider request is the one that just failed.
+                let roomy = staged <= max_bytes / 2 && requested.elapsed() <= remaining_time / 2;
+                let window = if requested_end.is_some() && retries == 0 && roomy {
                     serials.saturating_mul(2).min(MAX_CATCHUP_WINDOW)
                 } else {
                     serials
@@ -925,13 +929,79 @@ mod tests {
         );
         let _ = done.send(());
         assert_eq!(result?, Some(11));
+        // The window that fitted, not the one that was too slow.
         assert_eq!(
             catchup,
             Some(Catchup {
                 upper: 13,
-                window: 4
+                window: 2
             })
         );
+        peer.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_narrowed_for_time_is_not_widened_until_a_reply_is_quick() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let endpoint = listener.local_addr()?;
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let peer = thread::spawn(move || -> Result<()> {
+            // The LAST reply and the first finite range stall after their
+            // header. The second finite range is small and arrives at once.
+            let mut stalled = Vec::new();
+            for (query, last) in [("10-LAST", 49), ("10-29", 29)] {
+                let mut reply = request(&listener, &format!("-g TEST:3:{query}\n"))?;
+                reply.write_all(
+                    format!("%START Version: 3 TEST 10-{last}\n\nADD 10\n\n").as_bytes(),
+                )?;
+                stalled.push(reply);
+            }
+            request(&listener, "-g TEST:3:10-19\n")?.write_all(&catchup_transcript(10, 19, 1))?;
+            // Ten serials fitted. Twenty were too slow and are not asked for
+            // again, and a reply that takes most of its deadline widens nothing.
+            let mut slow = request(&listener, "-g TEST:3:20-29\n")?;
+            thread::sleep(Duration::from_millis(800));
+            slow.write_all(&catchup_transcript(20, 29, 1))?;
+            drop(slow);
+            // A quick reply does.
+            request(&listener, "-g TEST:3:30-39\n")?.write_all(&catchup_transcript(30, 39, 1))?;
+            request(&listener, "-g TEST:3:40-LAST\n")?.write_all(&catchup_transcript(40, 49, 1))?;
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            drop(stalled);
+            Ok(())
+        });
+        let config = MirrorConfig {
+            endpoint,
+            interval_seconds: 60,
+            base_serial: Some(9),
+            encoding: Default::default(),
+            object_class_filter: Default::default(),
+            allow_serial_gaps: false,
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let mut catchup = None;
+        let mut poll = || {
+            let result = sync_with(
+                &store,
+                "TEST",
+                &config,
+                4096,
+                Duration::from_millis(1200),
+                &mut catchup,
+                &shutdown,
+            );
+            result.map(|serial| (serial, catchup.map(|state| state.window)))
+        };
+        let polls = [poll(), poll(), poll(), poll()];
+        let _ = done.send(());
+        let [narrowed, slow, quick, last] = polls;
+        assert_eq!(narrowed?, (Some(19), Some(10)));
+        assert_eq!(slow?, (Some(29), Some(10)));
+        assert_eq!(quick?, (Some(39), Some(20)));
+        assert_eq!(last?, (Some(49), None));
         peer.join().unwrap()?;
         Ok(())
     }
