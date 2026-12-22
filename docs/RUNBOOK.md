@@ -11,6 +11,7 @@ Run shell examples from the repository root.
 - [Full database backup and restore](#full-database-backup-and-restore)
 - [HTTP WHOIS](#http-whois)
 - [GraphQL](#graphql)
+- [Rolling back to 0.1.5](#rolling-back-to-015)
 - [Index upgrades and source purge](#index-upgrades-and-source-purge)
 - [Offline NRTMv3 mirroring](#offline-nrtmv3-mirroring)
 - [NRTMv4 verification and mirroring](#nrtmv4-verification-and-mirroring)
@@ -110,10 +111,23 @@ printf '!mroute,192.0.2.0/24AS64496\n' | nc 127.0.0.1 4343
 
 Bare, route and inverse WHOIS lookups return up to 262,144 objects and 96 MiB of raw
 text and identities by default, checked before copying database values. Set
-`whois.max_objects` and `whois.max_object_bytes` to change these budgets. Lower the
-byte budget on small hosts: a large reply can briefly need about twice that memory.
-A reply above either budget fails as a whole. GraphQL lookups keep a separate fixed
+`whois.max_objects` and `whois.max_object_bytes` to change these budgets. A reply
+above either budget fails as a whole. GraphQL lookups keep a separate fixed
 2 MiB budget.
+
+All WHOIS replies together are bounded as well. A lookup reserves memory from
+`whois.reply_memory_bytes` as its reply grows, needs twice
+that for a moment to put the objects in order, and keeps the size of the reply until the client has
+read the reply. Replies up to 256 KiB need no reservation. Several replies to one
+address (or IPv6 /64) may hold a quarter of the pool, a single one may hold more,
+and loopback clients share only the pool. HTTP WHOIS clients count as one address.
+At most four lookups that pass 4,096 objects collect at the same time, or a quarter
+of `max_blocking_threads` if that is less, so small queries find a free worker.
+While all of these are taken, a lookup already gives up after 1,024 objects.
+A lookup that does not fit answers `Large query capacity busy; retry later` at once
+(HTTP status 503); one that could never fit answers `Too many results`. NRTMv3
+replies to admitted mirrors are exempt.
+
 Single-AS origin lookups and set-member queries allow up to 262,144 values and
 16 MiB of unframed output. AS-set **prefix** expansion has a separate finite
 budget of 4,000,000 distinct prefixes and 96 MiB, so large transit sets can return
@@ -173,9 +187,10 @@ source list in the desired priority order rather than selecting that source alon
 | `whois.max_idle_timeout_seconds` | Largest idle wait a client can request with `!t`, 1–1000 seconds. Default 1000. Larger requests are accepted and capped. |
 | `whois.session_seconds` | Lifetime of one WHOIS connection, 1–86400 seconds; default 600. No query is read after it, pipelined or not. A query already running still gets its reply. After the lifetime, 5 seconds replace `io_timeout_seconds` in the limit on a client that stops reading it, and the minimum rate below still applies. |
 | `whois.max_session_queries` | Lines served on one persistent WHOIS connection before an explicit error closes it. Default 1,000,000. |
-| `whois.min_write_bytes_per_second` | Slowest average rate at which a client may read one WHOIS reply, 1 KiB–1 GiB. Default 64 KiB. The connection closes once a reply takes `io_timeout_seconds` plus its size divided by this rate. Large set expansions run one at a time, and a slow reader keeps that slot until its reply ends. Raise the rate if this blocks other clients. |
+| `whois.min_write_bytes_per_second` | Slowest average rate at which a client may read one WHOIS reply, 1 KiB–1 GiB. Default 64 KiB. The connection closes once a reply takes `io_timeout_seconds` plus its size divided by this rate. A reply above 256 KiB must also be read within five minutes plus `io_timeout_seconds`, because it holds shared memory: that is a higher rate for replies above about 19 MiB. |
 | `whois.max_objects` | Objects in one TCP or HTTP WHOIS reply, 1–4,000,000. Default 262,144. |
 | `whois.max_object_bytes` | Raw object text and identities in one WHOIS reply, 64 KiB–512 MiB. Default 96 MiB. The reply must also finish within `io_timeout_seconds` of lookup time. |
+| `whois.reply_memory_bytes` | Memory shared by all WHOIS replies above 256 KiB until they are delivered, 16 MiB–64 GiB. Default 256 MiB, enough for one reply at both default budgets. Lower it on small hosts, and keep it above two and a half times `whois.max_object_bytes` for replies of that size. |
 | `max_snapshot_bytes` | Uncompressed input byte limit, 1 byte–64 GiB. Authoritative submission records are limited to 64 KiB; mirror snapshot records can be up to 8 MiB. GraphQL object lookups have a separate 2 MiB materialization budget; WHOIS uses `whois.max_object_bytes`. |
 
 When upgrading from 0.1.5 or earlier, check the idle limits. `io_timeout_seconds`
@@ -338,6 +353,13 @@ The optional [GraphQL journal](operations/GRAPHQL_JOURNAL.md) exposes
 redacted history for selected authoritative sources on a direct, private
 loopback listener. It is disabled by default.
 
+## Rolling back to 0.1.5
+
+0.1.5 refuses to start with a configuration key it does not know. Before adding
+keys of a later release, such as the `[whois]` table, `sources_default`, `[exports.SOURCE]`
+or an access list, keep a copy of the file. To roll back, install the 0.1.5 package
+and restore that copy with it. A file without new keys works with both.
+
 ## Index upgrades and source purge
 
 On opening an existing registry database, the server adds missing lookup indexes in one transaction. Back up the database before upgrading. To roll back the binary, restore a pre-upgrade copy before importing or purging sources.
@@ -388,7 +410,7 @@ interval_seconds = 300
 base_serial = 41
 ```
 
-The first update uses the snapshot's base serial. Subsequent attempts read the committed serial. The worker stages each response privately before acquiring the write gate, retries on the configured interval, and publishes only complete, valid transcripts. Each scheduled response is capped at 64 MiB. Each request has a deadline of `io_timeout_seconds`, at most 15 seconds, and one poll may spend four of them. A reply that is too large or too slow is narrowed to a finite serial range; the worker remembers the range that fitted, requests it directly on later polls and fetches the next batch at once, up to 256 batches before the interval applies again. A failed poll logs its full reason. `/ui/mirrors.json` reports only a fixed `last_error` category: `deadline`, `oversized`, `server-error`, `serial-gap`, `filter-changed`, `transport` or `invalid-response`.
+The first update uses the snapshot's base serial. Subsequent attempts read the committed serial. The worker stages each response privately before acquiring the write gate, retries on the configured interval, and publishes only complete, valid transcripts. Each scheduled response is capped at 64 MiB. Each request has a deadline of `io_timeout_seconds`, at most 15 seconds, and one poll may spend four of them. A reply that is too large or too slow is narrowed to a finite serial range; the worker remembers the range that fitted, requests it directly on later polls and fetches the next batch at once, up to 256 batches before the interval applies again. A failed poll logs its full reason. `/ui/mirrors.json` reports only a fixed `last_error` category: `deadline`, `oversized`, `server-error`, `serial-gap`, `filter-changed`, `not-started` (no thread for the poll), `transport` or `invalid-response`.
 
 ## NRTMv4 verification and mirroring
 

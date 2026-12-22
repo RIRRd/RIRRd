@@ -309,18 +309,37 @@ mod unix {
             let database = database.clone();
             let shutdown = stopped.clone();
             // Up to the reconcile deadline; never on a query worker.
-            crate::runtime::dedicated("rirrd-snapshot", move || -> Result<()> {
-                let result = receive(&mut stream, &store, &sources, &database, max_bytes, reserve, &shutdown);
+            let served = crate::runtime::dedicated("rirrd-snapshot", move || {
+                let result = receive(
+                    &mut stream,
+                    &store,
+                    &sources,
+                    &database,
+                    max_bytes,
+                    reserve,
+                    &shutdown,
+                );
                 let reply = match result {
-                    Ok(value) => { tracing::info!(source = value["source"].as_str(), "trusted snapshot reconciled");value }
-                    Err(error) => { tracing::warn!(error = %error, "trusted snapshot reconciliation rejected");
-                        serde_json::json!({"ok":false,"error":"snapshot reconciliation rejected; source retained"}) }
+                    Ok(value) => {
+                        tracing::info!(
+                            source = value["source"].as_str(),
+                            "trusted snapshot reconciled"
+                        );
+                        value
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "trusted snapshot reconciliation rejected");
+                        serde_json::json!({"ok":false,"error":"snapshot reconciliation rejected; source retained"})
+                    }
                 };
                 // A disconnected operator must not turn a committed reconciliation into a listener failure.
                 let _ = serde_json::to_writer(&mut stream, &reply);
                 let _ = stream.flush();
-                Ok(())
-            }).await??;
+            });
+            if served.await.is_err() {
+                // The operator's connection closed without a reply.
+                tracing::warn!("trusted snapshot reconciliation did not run");
+            }
         }
     }
 
@@ -378,6 +397,16 @@ mod unix {
                 1024 * 1024,
                 stopped,
             ));
+            // Without a thread for it, one request goes unanswered and the
+            // listener stays.
+            crate::runtime::REFUSED_STARTS.set(1);
+            let path = socket.clone();
+            let unanswered = tokio::task::spawn_blocking(move || -> Result<String> {
+                let mut reply = String::new();
+                UnixStream::connect(path)?.read_to_string(&mut reply)?;
+                Ok(reply)
+            });
+            assert_eq!(unanswered.await??, "");
             for source in feeds {
                 let file = directory.path().join(format!("{source}.rpsl"));
                 fs::write(

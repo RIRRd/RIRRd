@@ -25,6 +25,12 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
+#[cfg(test)]
+thread_local! {
+    /// How many of the next dedicated jobs asked for on this thread do not start.
+    pub(crate) static REFUSED_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Dedicated jobs which have not returned. No task or runtime shutdown waits
 /// for their threads, so `settled` does before the process exits.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -51,7 +57,8 @@ pub async fn settled(by: Instant) -> bool {
 
 /// Run a long job on its own named thread. The blocking pool sizes query
 /// concurrency; a repack, reconcile or mirror poll must not take its workers.
-/// A panic or a failed thread start closes the channel.
+/// A panic or a failed thread start closes the channel. Thread shortages pass,
+/// so a service that repeats its job must retry instead of returning.
 pub fn dedicated<T: Send + 'static>(
     name: &str,
     job: impl FnOnce() -> T + Send + 'static,
@@ -61,18 +68,37 @@ pub fn dedicated<T: Send + 'static>(
     RUNNING.fetch_add(1, Ordering::Relaxed);
     // Released when the job returns, panics or its thread fails to start.
     let running = Running;
-    let started = std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            let _running = running;
-            // Same context as a blocking-pool worker for code that needs a handle.
-            let _context = runtime.as_ref().map(|runtime| runtime.enter());
-            let _ = done.send(job());
-        });
+    let thread = std::thread::Builder::new().name(name.into());
+    #[cfg(test)]
+    let thread = if REFUSED_STARTS.with(|left| left.replace(left.get().saturating_sub(1))) > 0 {
+        // More address space than there is: the start fails as in production.
+        thread.stack_size(1 << 60)
+    } else {
+        thread
+    };
+    let started = thread.spawn(move || {
+        let _running = running;
+        // Same context as a blocking-pool worker for code that needs a handle.
+        let _context = runtime.as_ref().map(|runtime| runtime.enter());
+        let _ = done.send(job());
+    });
     if let Err(error) = started {
         tracing::error!(%error, thread = name, "starting maintenance thread failed");
     }
     result
+}
+
+/// Longest delivery of a reply which holds capacity shared with other clients,
+/// besides the pause its client may take.
+const SCARCE_REPLY_SECONDS: usize = 300;
+/// Slowest reader of such a reply over HTTP, as `min_write_bytes_per_second`.
+const SCARCE_READER_RATE: usize = 64 * 1024;
+
+/// Bytes a second that deliver a reply of `len` bytes within that time.
+pub fn scarce_reply_rate(len: usize) -> u32 {
+    len.div_ceil(SCARCE_REPLY_SECONDS)
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 /// What the request handler of a connection tells its I/O deadline.
@@ -83,6 +109,15 @@ struct Gate {
     busy: AtomicBool,
     /// Handlers returned; each gives the response a fresh deadline.
     served: AtomicUsize,
+    /// When the client must have read a response that holds shared capacity,
+    /// the connection deadline not included.
+    deliver_by: Mutex<Option<Instant>>,
+}
+
+impl Gate {
+    fn deliver_by(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.deliver_by.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 // By peer address, which is what a request knows of its connection. Bounded
@@ -166,13 +201,27 @@ pub async fn in_flight(request: Request, next: Next) -> Response {
         return next.run(request).await;
     };
     let _handling = Handling(gate.clone());
+    *gate.deliver_by() = None;
+    let delivery = gate.clone();
     let request = request.map(|body| {
         if body.is_end_stream() {
             gate.busy.store(true, Ordering::Relaxed);
         }
         Body::new(Received { body, gate })
     });
-    next.run(request).await
+    let response = next.run(request).await;
+    if response
+        .extensions()
+        .get::<crate::storage::QueryControl>()
+        .is_some_and(crate::storage::QueryControl::holds_capacity)
+    {
+        // Rendered in full, so only the client decides how long this takes.
+        let len = response.body().size_hint().lower() as usize;
+        let rate = SCARCE_READER_RATE.max(scarce_reply_rate(len) as usize);
+        let time = Duration::from_secs_f64(len as f64 / rate as f64);
+        *delivery.deliver_by() = Some(Instant::now() + time);
+    }
+    response
 }
 
 /// Loopback HTTP listener with a connection cap and a request deadline.
@@ -295,7 +344,12 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.expired(cx) {
+        // A client which reads a little now and then never stalls.
+        let late = self
+            .gate
+            .deliver_by()
+            .is_some_and(|by| Instant::now() >= by + self.deadline);
+        if late || self.expired(cx) {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
         let written = Pin::new(&mut self.tcp).poll_write(cx, buf);
@@ -428,6 +482,62 @@ mod tests {
         // A connection closed by its deadline reads as empty.
         let n = client.read(&mut reply).await.unwrap_or(0);
         (client, String::from_utf8_lossy(&reply[..n]).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_trickling_reader_cannot_keep_shared_capacity() {
+        use crate::storage::{QueryControl, settle_reply};
+        const LEN: usize = 16 * 1024 * 1024;
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = Listener::new(tcp, 4, Duration::from_millis(200));
+        // The second answer is as long but holds nothing.
+        let answer = |request: Request| async move {
+            let control = QueryControl::with_objects(
+                Duration::from_secs(60),
+                crate::config::WhoisConfig::default().max_object_bytes,
+                &Default::default(),
+                std::net::Ipv4Addr::LOCALHOST.into(),
+            );
+            let held = if request.uri() == "/held" { LEN } else { 0 };
+            control.run(|| settle_reply(held)).unwrap();
+            let mut response = Response::new(Body::from(vec![b'x'; LEN]));
+            response.extensions_mut().insert(control);
+            response
+        };
+        let app = axum::Router::new()
+            .route("/{name}", axum::routing::get(answer))
+            .layer(axum::middleware::from_fn(in_flight));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                axum::serve::ListenerExt::tap_io(listener, |_| ()),
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        for (path, whole) in [("held", false), ("free", true)] {
+            let get = format!("GET /{path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+            let started = Instant::now();
+            let (mut client, _) = request(address, get.as_bytes()).await;
+            let gate = gates()[&client.local_addr().unwrap()].clone();
+            let by = *gate.deliver_by();
+            // 256 seconds at the slowest rate; pretend that they have passed.
+            assert_eq!(by.is_some(), !whole);
+            if let Some(by) = by {
+                assert!((250..260).contains(&(by - started).as_secs()));
+                *gate.deliver_by() = Some(started - Duration::from_secs(1));
+            }
+            // Never pauses for as long as the connection deadline.
+            let (mut chunk, mut total) = (vec![0; 512 * 1024], 0);
+            while let Ok(read @ 1..) = client.read(&mut chunk).await {
+                total += read;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(total > LEN - 512, whole, "{path}: {total}");
+        }
+        server.abort();
+        assert_eq!(scarce_reply_rate(300), 1);
+        assert_eq!(scarce_reply_rate(96 * 1024 * 1024), 335_545);
     }
 
     #[tokio::test]

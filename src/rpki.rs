@@ -1581,7 +1581,10 @@ pub(crate) async fn serve(
                 _=tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some()=> {
                     rotation.rotate(&store,&rtr,age).await?;
                 }
-                outcome=&mut reload=>break outcome.context("RPKI snapshot loader stopped")?,
+                // A thread that could not start is a failed reload like any other.
+                outcome=&mut reload=>break outcome.unwrap_or_else(|_| {
+                    (None, Err(anyhow::anyhow!("RPKI snapshot loader did not run")))
+                }),
             }
         };
         let updated = match loaded_snapshot {
@@ -1961,6 +1964,29 @@ mod tests {
         std::fs::write(accepted_loss_path(&cfg), "all")?;
         assert!(!loss_accepted(&cfg, old.built, t));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_loader_thread_defers_the_reload_and_keeps_the_service() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        cfg.reload_seconds = 1;
+        cfg.rtr_listen = None;
+        std::fs::write(&cfg.export, publication(64496, now()).to_string())?;
+        let store = Arc::new(Store::open(&dir.path().join("registry.redb"))?);
+        let (stop, stopped) = watch::channel(false);
+        crate::runtime::REFUSED_STARTS.set(1);
+        let service = tokio::spawn(serve(cfg, store.clone(), stopped));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while store.current_rpki().is_none() {
+                assert!(!service.is_finished());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(crate::runtime::REFUSED_STARTS.get(), 0);
+        stop.send(true)?;
+        service.await?
     }
 
     #[test]

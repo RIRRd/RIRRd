@@ -94,13 +94,7 @@ impl Store {
         let records = self.objects_table(&read)?;
         let inverse = self.inverse_table(&read)?;
         let origins = self.origins_table(&read)?;
-        // WHOIS classes narrow the driving index, so candidates track results.
-        let (max_candidates, max_work) =
-            object_limits().map_or((MAX_FILTER_CANDIDATES, MAX_FILTER_WORK), |limits| {
-                let candidates = MAX_FILTER_CANDIDATES.max(limits.objects + 1);
-                (candidates, MAX_FILTER_WORK + 4 * candidates)
-            });
-        let work = std::cell::Cell::new(max_work);
+        let work = std::cell::Cell::new(MAX_FILTER_WORK);
         // Visit only index identities. Probes never decode object text, and
         // stop as soon as the current best cardinality has been exceeded.
         let visit = |filter: &InverseFilter,
@@ -162,7 +156,7 @@ impl Store {
         // a single-field inverse lookup needs no per-result B-tree probes.
         let driver = if keys.is_none() && !filters.is_empty() && !options.indexed_ip() {
             let mut driver = &filters[0];
-            let mut best = max_candidates + 1;
+            let mut best = MAX_FILTER_CANDIDATES + 1;
             if filters.len() > 1 {
                 for filter in filters {
                     let mut count = 0;
@@ -194,7 +188,7 @@ impl Store {
         let mut consider = |source: &str, class: &str, key: &str| -> Result<bool> {
             charge_work(&work)?;
             examined += 1;
-            if examined > max_candidates {
+            if examined > MAX_FILTER_CANDIDATES {
                 return Err(QueryScanLimit.into());
             }
             if !classes.is_empty() && !classes.iter().any(|c| c == class) {
