@@ -295,6 +295,17 @@ fn a_bad_snapshot_keeps_the_data_and_is_not_downloaded_again_soon() -> Result<()
 }
 
 #[test]
+fn later_polls_keep_the_reason_of_a_failed_reload() -> Result<()> {
+    let lab = Lab::new("", "")?;
+    lab.publish("100", &objects(20, "NEW"));
+    // The import counts one failure, so three are from polls after it.
+    let status = lab.follow(|_, status| status.consecutive_failures >= 3)?;
+    assert_eq!(status.last_error, Some("snapshot-rejected"));
+    assert_eq!((status.state, lab.downloads()), ("error", 1));
+    Ok(())
+}
+
+#[test]
 fn a_failed_import_is_repeated_after_its_delay() -> Result<()> {
     let lab = Lab::new("interval_seconds=1", "")?;
     lab.publish("100", &objects(2, "NEW"));

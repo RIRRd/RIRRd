@@ -1157,7 +1157,21 @@ fn main() -> Result<()> {
                 .transpose()?;
             let route_policy = RoutePolicy::load(&config)?;
             // The daemon loads the first snapshot itself, so there may be no file yet.
+            // The file can also be absent because its volume is not mounted: a new
+            // one is right only if every source can be downloaded again.
             if !config.imports.is_empty() && !config.database.try_exists()? {
+                let kept: Vec<_> = config
+                    .sources
+                    .iter()
+                    .filter(|source| !config.imports.contains_key(*source))
+                    .map(String::as_str)
+                    .collect();
+                ensure!(
+                    kept.is_empty(),
+                    "database {} is missing, and [imports] cannot load {}: mount or restore it, or create it with `import snapshot --compact`",
+                    config.database.display(),
+                    kept.join(", ")
+                );
                 let stage = backup::stage_for(&config.database)?;
                 Store::create_compact(stage.as_file().try_clone()?, config.database_cache_bytes())?;
                 backup::publish(stage, &config.database).context("creating the registry")?;

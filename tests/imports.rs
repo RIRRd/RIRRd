@@ -103,6 +103,22 @@ impl Lab {
         server
     }
 
+    /// What the daemon says when it does not start.
+    fn refusal(&self) -> String {
+        let mut child = self.command().stderr(Stdio::piped()).spawn().unwrap();
+        let end = Instant::now() + DEADLINE;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > end {
+                let _ = child.kill();
+                panic!("the daemon started");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
     fn failures(&self) -> u64 {
         let record = fs::read(self.path("registry.redb.imports/TEST.json")).unwrap();
         let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
@@ -178,18 +194,7 @@ fn a_database_which_is_not_compact_is_refused_at_start() {
         .status()
         .unwrap();
     assert!(status.success());
-    let mut child = lab.command().stderr(Stdio::piped()).spawn().unwrap();
-    let end = Instant::now() + DEADLINE;
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > end {
-            let _ = child.kill();
-            panic!("the daemon started");
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let output = child.wait_with_output().unwrap();
-    assert!(!output.status.success());
-    let text = String::from_utf8_lossy(&output.stderr);
+    let text = lab.refusal();
     assert!(
         text.contains("[imports] requires a compact database"),
         "{text}"
@@ -199,4 +204,25 @@ fn a_database_which_is_not_compact_is_refused_at_start() {
     let server = lab.start();
     server.log("snapshot imported");
     assert_eq!(server.name(), "FIRST");
+}
+
+#[test]
+fn a_missing_database_with_other_sources_is_not_replaced_by_an_empty_one() {
+    let lab = Lab::new();
+    lab.publish(10, "FIRST");
+    let config = fs::read_to_string(lab.path("irrd.toml")).unwrap();
+    for (sources, more) in [
+        ("[\"TEST\", \"OWN\"]", "authoritative_sources = [\"OWN\"]\n"),
+        ("[\"TEST\", \"OWN\"]", ""),
+    ] {
+        let changed = config.replace(
+            "sources = [\"TEST\"]\n",
+            &format!("sources = {sources}\n{more}"),
+        );
+        assert_ne!(changed, config);
+        fs::write(lab.path("irrd.toml"), changed).unwrap();
+        let text = lab.refusal();
+        assert!(text.contains("[imports] cannot load OWN"), "{text}");
+        assert!(!lab.path("registry.redb").exists());
+    }
 }

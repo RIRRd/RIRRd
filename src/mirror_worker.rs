@@ -251,6 +251,8 @@ pub async fn run(
     let mut followups = 0;
     let mut reload = false;
     let mut restarted: Option<(Instant, u32)> = None;
+    // Why the latest reload failed; polls meanwhile only repeat the range error.
+    let mut reload_error = None;
     while !stopped(&shutdown) {
         if let Some(import) = &import {
             let missing = store.source_serial(&source)?.is_none()
@@ -268,8 +270,12 @@ pub async fn run(
                         catchup = None;
                         reload = false;
                         restarted = None;
+                        reload_error = None;
                     }
-                    Some(Err(_)) => wait = import.wait(missing),
+                    Some(Err(_)) => {
+                        wait = import.wait(missing);
+                        reload_error = status.last_error;
+                    }
                 }
             }
             // Without a serial there is nothing to ask the upstream for.
@@ -430,6 +436,10 @@ pub async fn run(
             // Reload as soon as the limit on reloads permits; until then the
             // stream is polled as usual, in case the upstream recovers.
             wait = wait.min(import.wait(false));
+            status.last_error = reload_error.or(status.last_error);
+        }
+        if !failed {
+            reload_error = None;
         }
         // A finite or clamped batch leaves a known backlog: fetch the next one
         // now. The peer permit is already released and shutdown is rechecked.

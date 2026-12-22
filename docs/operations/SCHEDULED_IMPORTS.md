@@ -40,10 +40,14 @@ restart. Authoritative sources and NRTMv4 mirrors cannot be listed.
 
 ## Requirements
 
-`[imports]` needs a [compact database](COMPACT_SNAPSHOTS.md). The daemon creates
-one if the database file is missing, and does not start with another format:
-there, one large import would block every other write for minutes. Convert an
-existing database with `database to-compact`.
+`[imports]` needs a [compact database](COMPACT_SNAPSHOTS.md). The daemon
+does not start with another format: there, one large import would block every
+other write for minutes. Convert an existing database with `database to-compact`.
+
+If the database file is missing, the daemon creates one only when every source
+is listed under `[imports]`. With any other source it does not start, because
+the volume might not be mounted and that source would be served empty. Mount or
+restore the database, or create it with `import snapshot --compact`.
 
 The downloaded files and the comparison files are private, in
 `DATABASE.imports/` beside the database, never in `TMPDIR`. Allow for the
@@ -117,5 +121,7 @@ hand, and have its mirrors reload.
 
 `/ui/mirrors.json` shows the state `importing` during an import and `snapshot`
 for a source which is up to date without a mirror. After a failure `last_error`
-is `snapshot-download`, `snapshot-outdated` or `snapshot-rejected`. The log has
+is `snapshot-download`, `snapshot-outdated` or `snapshot-rejected`. A mirror
+shows it until it reloads or its upstream recovers; after a restart of the
+daemon, only from the next attempt. The log has
 the full reason in `snapshot import failed; present data kept`.

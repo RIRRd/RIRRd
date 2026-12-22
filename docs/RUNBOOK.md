@@ -324,8 +324,8 @@ exit status is 1; review the list and repeat with `--allow-unsupported`. Status
 overwritten. A configured NRTMv4 client key is written beside the output.
 
 The result is a configuration only. It points at an empty database, so import
-your data before starting, except for sources in `[imports.SOURCE]`, which the
-daemon loads itself. Directories in `[exports.SOURCE]` must already exist,
+your data before starting. If every source is in `[imports.SOURCE]`, the daemon
+creates the database and loads them itself. Directories in `[exports.SOURCE]` must already exist,
 or `config check` and startup fail. Check `--database` and `--rpki-export`, which set the
 two paths the converter cannot take from IRRd.
 
