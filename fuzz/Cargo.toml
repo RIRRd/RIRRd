@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+time = { version = "=0.3.55", features = ["parsing", "formatting"] }
 
 [[bin]]
 name = "rpsl"
