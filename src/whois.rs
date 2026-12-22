@@ -39,8 +39,8 @@ const MAX_HTTP_LOOKUPS: usize = 8;
 /// Let a worker that notices its own deadline answer before the waiter gives up.
 const DEADLINE_GRACE: Duration = Duration::from_millis(250);
 const WRITE_CHUNK_BYTES: usize = 64 * 1024;
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
-const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+pub(crate) const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
 const QUERY_TIMED_OUT: &str = "Query timed out";
 const NO_ENTRIES: &str = "%  No entries found for the selected source(s).\n\n\n";
@@ -523,7 +523,7 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
 }
 
 /// These errors end one incoming connection and leave the listener healthy.
-fn lost_connection(error: &std::io::Error) -> bool {
+pub(crate) fn lost_connection(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
     matches!(
         error.kind(),

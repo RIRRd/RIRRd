@@ -13,7 +13,9 @@ uses the corrected positive controls and the reviewed candidate.
 0.1.5 (`678c56e`) answers a batch of lookups of new, absent keys over many
 sources far more slowly than 0.1.4 (`30ed00f`), while using less memory. The
 `reproducer` profile below shows both on a synthetic 21-source registry.
-Nothing in this document comes from another host.
+Nothing in this document comes from another host. Throughout, 0.1.5 means that
+earlier build. The 0.1.5 release includes the change measured here as the
+candidate.
 
 `f1104e3` stopped multi-source point lookups from filling the shared 16 MiB
 decoded page cache. Each lookup instead expanded the covering leaf privately

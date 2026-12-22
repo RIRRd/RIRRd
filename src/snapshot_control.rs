@@ -108,7 +108,11 @@ pub fn request(
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use crate::{import, storage::Store};
+    use crate::{
+        import,
+        storage::Store,
+        whois::{ACCEPT_BACKOFF, ACCEPT_WARNING_INTERVAL, lost_connection},
+    };
     use std::{
         collections::HashSet,
         fs,
@@ -273,10 +277,26 @@ mod unix {
         reserve: u64,
         mut stopped: watch::Receiver<bool>,
     ) -> Result<()> {
+        let mut warned: Option<Instant> = None;
         loop {
-            let (stream, _) = tokio::select! {
+            let accepted = tokio::select! {
                 _ = stopped.changed() => return Ok(()),
-                accepted = listener.listener.accept() => accepted?,
+                accepted = listener.listener.accept() => accepted,
+            };
+            let (stream, _) = match accepted {
+                Ok(accepted) => accepted,
+                Err(error) if lost_connection(&error) => continue,
+                // Returning here would stop every service in the daemon.
+                Err(error) => {
+                    if warned.is_none_or(|last| last.elapsed() >= ACCEPT_WARNING_INTERVAL) {
+                        tracing::warn!(%error, "snapshot control accept failed; retrying");
+                        warned = Some(Instant::now());
+                    }
+                    tokio::select! {
+                        _ = stopped.changed() => return Ok(()),
+                        _ = tokio::time::sleep(ACCEPT_BACKOFF) => continue,
+                    }
+                }
             };
             let uid = stream.peer_cred()?.uid();
             if uid != 0 && uid != listener.owner {
