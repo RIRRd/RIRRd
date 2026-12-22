@@ -259,8 +259,16 @@ class Converter:
         self.setting(('server', 'http', 'status_access_list'), status_list)
 
         def event_list(path, name):
-            self.access_list(path, name)
-            self.note(UNSUPPORTED, path, 'there is no event stream')
+            entries, _ = self.access_list(path, name)
+            if not entries:
+                self.note(UNNEEDED, path, 'no usable entry; the event stream stays closed, as when unset')
+                return
+            self.top['event_stream_access_list'] = entries
+            self.note(CONVERTED, path, 'event_stream_access_list')
+            if not all(ipaddress.ip_network(entry).is_loopback for entry in entries):
+                self.note(DIFFERS, path, 'remote clients need a reverse proxy which sets X-RIRRd-Client, with '
+                          'http_public_queries = true and http_public_policy.event_stream = true')
+            self.note(DIFFERS, path, 'global serials end with the process: clients download again after each restart')
         self.setting(('server', 'http', 'event_stream_access_list'), event_list)
 
         def forwarded(path, value):

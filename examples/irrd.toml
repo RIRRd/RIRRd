@@ -11,6 +11,8 @@ max_connections_per_ip = 32
 # whois_access_list = ["127.0.0.1", "192.0.2.0/24", "2001:db8::/32"]
 # Clients of GET /v1/status/; unset admits nobody.
 # status_access_list = ["127.0.0.1", "::1"]
+# Clients of /v1/event-stream/; unset admits nobody.
+# event_stream_access_list = ["127.0.0.1", "::1"]
 io_timeout_seconds = 5
 max_snapshot_bytes = 1073741824
 
