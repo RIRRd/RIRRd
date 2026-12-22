@@ -25,6 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::config::PublicHttpPolicy;
 
 const MAX_CLIENTS: usize = 4096;
+const CLIENT_HEADER: &str = "x-rirrd-client";
 const SAMPLES: usize = 512;
 const OVERFLOW_SHARE: f64 = 8.0;
 
@@ -385,10 +386,34 @@ fn prepared_error(status: StatusCode, text: &'static str) -> (axum::http::respon
     (parts, Bytes::from_static(text.as_bytes()))
 }
 
+/// The client a request on the loopback listener is made for. Only a loopback
+/// peer, and only with public queries on, may name one: the proxy contract
+/// makes that proxy overwrite the header. `None` refuses the request.
+pub(crate) fn client_address(
+    peer: IpAddr,
+    headers: &axum::http::HeaderMap,
+    public_queries: bool,
+) -> Option<IpAddr> {
+    let peer = peer.to_canonical();
+    // A header from anywhere else is not evidence of anything.
+    if !peer.is_loopback() {
+        return Some(peer);
+    }
+    let mut clients = headers.get_all(CLIENT_HEADER).iter();
+    let Some(client) = clients.next() else {
+        return Some(peer);
+    };
+    if !public_queries || clients.next().is_some() {
+        return None;
+    }
+    let client = client.to_str().ok()?.parse::<IpAddr>().ok()?;
+    Some(client.to_canonical())
+}
+
 async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Next) -> Response {
     // The listener is validated as loopback-only. The public reverse proxy must
     // overwrite this header from its immediate connection; never expose /ui/*.
-    let mut clients = request.headers().get_all("x-rirrd-client").iter();
+    let mut clients = request.headers().get_all(CLIENT_HEADER).iter();
     let Some(client) = clients.next() else {
         return next.run(request).await;
     };
@@ -404,6 +429,7 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
             || [
                 "/v1/whois/",
                 "/v1/irr/objects",
+                crate::status_page::PATH,
                 crate::rpki::STATUS_PATH,
                 crate::rpki::VALIDATE_PATH,
                 crate::rpki::ASPA_PATH,
@@ -578,6 +604,34 @@ mod tests {
             PublicHttpPolicy::default()
         ));
         assert!(!limiter.allow(ip.into(), now, PublicHttpPolicy::default()));
+    }
+    #[test]
+    fn only_a_loopback_proxy_with_public_queries_names_the_client() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        for public in [false, true] {
+            assert_eq!(
+                client_address(ip("::ffff:127.0.0.1"), &headers, public),
+                Some(ip("127.0.0.1"))
+            );
+        }
+        headers.insert(CLIENT_HEADER, "::ffff:192.0.2.9".parse().unwrap());
+        // A remote peer cannot speak for anyone else.
+        for public in [false, true] {
+            assert_eq!(
+                client_address(ip("198.51.100.1"), &headers, public),
+                Some(ip("198.51.100.1"))
+            );
+        }
+        assert_eq!(
+            client_address(ip("::1"), &headers, true),
+            Some(ip("192.0.2.9"))
+        );
+        assert_eq!(client_address(ip("127.0.0.1"), &headers, false), None);
+        headers.append(CLIENT_HEADER, "192.0.2.9".parse().unwrap());
+        assert_eq!(client_address(ip("127.0.0.1"), &headers, true), None);
+        headers.insert(CLIENT_HEADER, "192.0.2.9, 127.0.0.1".parse().unwrap());
+        assert_eq!(client_address(ip("127.0.0.1"), &headers, true), None);
     }
     #[test]
     fn mapped_v4_and_ipv6_subnets_share_the_correct_budget() {

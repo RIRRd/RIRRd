@@ -1873,18 +1873,51 @@ async fn validate_origin(
     Ok(Some(FieldValue::owned_any(value)))
 }
 
-struct DatabaseStatus {
-    scope: bool,
-    preference: Option<i32>,
-    source: String,
-    rpki_rov_filter: bool,
+/// One source's state, shared by GraphQL and the `/v1/status/` page.
+pub(crate) struct DatabaseStatus {
+    pub(crate) scope: bool,
+    pub(crate) preference: Option<i32>,
+    pub(crate) source: String,
+    pub(crate) rpki_rov_filter: bool,
     alias: Option<Vec<String>>,
-    authoritative: bool,
-    serial: Option<u64>,
-    local_serial: Option<u64>,
-    journal: Option<(u64, u64)>,
-    nrtm4: Option<(String, u64)>,
-    class_filter: Option<Vec<String>>,
+    pub(crate) authoritative: bool,
+    pub(crate) serial: Option<u64>,
+    pub(crate) local_serial: Option<u64>,
+    pub(crate) journal: Option<(u64, u64)>,
+    pub(crate) nrtm4: Option<(String, u64)>,
+    pub(crate) class_filter: Option<Vec<String>>,
+}
+
+impl DatabaseStatus {
+    /// Committed state of one physical source.
+    pub(crate) fn read(store: &Store, source: String, authoritative: bool) -> Result<Self> {
+        let serial = store.source_serial(&source)?;
+        let local_serial = store.source_local_serial(&source)?;
+        let journal = store.nrtm3_journal_bounds(&source)?;
+        let nrtm4 = store
+            .nrtm4_state(&source)?
+            .map(|state| (state.session_id, state.version));
+        let class_filter = store.mirror_class_filter(&source)?;
+        Ok(Self {
+            scope: store
+                .query_policy
+                .as_ref()
+                .is_some_and(|p| p.scope_enabled(&source)),
+            preference: store
+                .query_policy
+                .as_ref()
+                .and_then(|p| p.priority(&source)),
+            rpki_rov_filter: store.rpki_rov_filter && !store.rpki_excluded.contains(&source),
+            source,
+            alias: None,
+            authoritative,
+            serial,
+            local_serial,
+            journal,
+            nrtm4,
+            class_filter,
+        })
+    }
 }
 
 fn status_int(serial: Option<u64>) -> Option<Value> {
@@ -2054,33 +2087,7 @@ async fn database_status(
                             });
                         }
                         let authoritative = authoritative_sources.contains(&source);
-                        let serial = store.source_serial(&source)?;
-                        let local_serial = store.source_local_serial(&source)?;
-                        let journal = store.nrtm3_journal_bounds(&source)?;
-                        let nrtm4 = store
-                            .nrtm4_state(&source)?
-                            .map(|state| (state.session_id, state.version));
-                        let class_filter = store.mirror_class_filter(&source)?;
-                        Ok(DatabaseStatus {
-                            scope: store
-                                .query_policy
-                                .as_ref()
-                                .is_some_and(|p| p.scope_enabled(&source)),
-                            preference: store
-                                .query_policy
-                                .as_ref()
-                                .and_then(|p| p.priority(&source)),
-                            rpki_rov_filter: store.rpki_rov_filter
-                                && !store.rpki_excluded.contains(&source),
-                            source,
-                            alias: None,
-                            authoritative,
-                            serial,
-                            local_serial,
-                            journal,
-                            nrtm4,
-                            class_filter,
-                        })
+                        DatabaseStatus::read(store, source, authoritative)
                     })
                     .collect::<Result<Vec<_>>>()
             },
@@ -2433,6 +2440,7 @@ pub struct HttpServiceConfig {
     pub journal_sources: Vec<String>,
     pub public_policy: crate::config::PublicHttpPolicy,
     pub prefix_lists: crate::prefix_lists::Config,
+    pub status: crate::status_page::Settings,
 }
 
 pub async fn serve(
@@ -2454,6 +2462,7 @@ pub async fn serve(
         journal_sources,
         public_policy,
         prefix_lists,
+        status,
     } = config;
     journal::validate(
         &journal_sources,
@@ -2512,6 +2521,13 @@ pub async fn serve(
         store.clone(),
         sources.clone(),
         public.clone(),
+    ));
+    app = app.merge(crate::status_page::router(
+        store.clone(),
+        sources.clone(),
+        status,
+        public_queries,
+        timeout,
     ));
     app = app.merge(crate::irr_api::router(store.clone(), sources, timeout));
     if let Some(public) = public {
@@ -2926,6 +2942,7 @@ mod tests {
             journal_sources: Vec::new(),
             public_policy: Default::default(),
             prefix_lists: crate::prefix_lists::Config::default(),
+            status: Default::default(),
             dashboard: crate::dashboard::Metadata {
                 mode: "live",
                 version: env!("CARGO_PKG_VERSION"),
