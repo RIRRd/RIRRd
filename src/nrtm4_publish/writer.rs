@@ -167,7 +167,7 @@ pub(super) enum Content<'a> {
     Visible {
         start: u64,
         touched: &'a mut Touched,
-        published: KeyReader,
+        published: &'a mut KeyReader,
         keys: &'a mut KeyWriter,
     },
 }
@@ -225,7 +225,7 @@ impl Writer<'_> {
                 Content::Visible {
                     start,
                     touched,
-                    mut published,
+                    published,
                     keys,
                 } => {
                     self.view.compare(

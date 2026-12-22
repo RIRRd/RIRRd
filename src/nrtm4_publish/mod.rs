@@ -493,7 +493,7 @@ impl Publisher<'_> {
                         Content::Visible {
                             start,
                             touched: &mut touched,
-                            published: KeyReader::open(&repo.root, list)?,
+                            published: &mut KeyReader::open(&repo.root, list)?,
                             keys: keys.insert(KeyWriter::new(repo)?),
                         },
                     )?
