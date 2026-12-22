@@ -630,8 +630,12 @@ fn reload(
     store: &Store,
     live: &watch::Sender<Arc<Reloadable>>,
     http: Option<&Http>,
+    workers: Option<&workers::Workers>,
 ) -> Result<Arc<Config>> {
     let config = files.read(store, &live.borrow())?;
+    if let Some(workers) = workers {
+        workers.check(&config)?;
+    }
     let next = Arc::new(config.reloadable());
     let routes = http
         .map(|http| {
@@ -1836,7 +1840,7 @@ async fn serve(
         tokio::select! {
             signal = signals.next() => match signal {
                 Ok(Signal::Stop) => break Ok(()),
-                Ok(Signal::Reload) => match reload(&files, &store, &reloaded, http.as_ref()) {
+                Ok(Signal::Reload) => match reload(&files, &store, &reloaded, http.as_ref(), Some(&workers)) {
                     Ok(config) => {
                         workers.reload(config, &mut services);
                         tracing::info!("configuration reloaded");
@@ -1965,7 +1969,10 @@ mod tests {
         let (live, applied) = watch::channel(Arc::new(Config::load(&path)?.reloadable()));
         let (compact, redb) = (files(true)?, files(false)?);
         let rejected = |files: &ConfigFiles| {
-            format!("{:#}", reload(files, &store, &live, None).err().unwrap())
+            format!(
+                "{:#}",
+                reload(files, &store, &live, None, None).err().unwrap()
+            )
         };
 
         // A compact database cannot start with NRTMv3 serving, so the file is
@@ -1976,7 +1983,7 @@ mod tests {
         )?;
         assert!(rejected(&compact).starts_with("compact databases require"));
         assert!(applied.borrow().nrtm3_serve.is_empty());
-        reload(&redb, &store, &live, None)?;
+        reload(&redb, &store, &live, None, None)?;
         assert!(applied.borrow().nrtm3_serve.contains_key("TEST"));
 
         // Only one with prepared pages can load snapshots, and the other
@@ -1995,7 +2002,7 @@ mod tests {
         // The RPKI service does not follow its file; say so instead of
         // reporting a reload.
         fs::write(&path, base)?;
-        reload(&compact, &store, &live, None)?;
+        reload(&compact, &store, &live, None, None)?;
         fs::write(&rpki, format!("{export}max_age_seconds = 3600\n"))?;
         assert_eq!(
             rejected(&redb),

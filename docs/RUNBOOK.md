@@ -250,6 +250,9 @@ compact database, and a new NRTMv4 mirror needs a `public_key`.
   The log shows `worker stopping`, `worker stopped` and `worker started` with
   the source and the table.
 - After several signals the last file applies.
+- To replace `nrtm3_sync` of a source by `nrtm4_sync`, remove the first, reload,
+  and add the second after the log shows `worker stopped`. Until then the old
+  mirror could still commit an NRTMv3 serial, so the reload is refused.
 - Removing a source from the configuration keeps its objects and serials in
   the database. They are served again when it is added back. A source added to
   `sources` without data is empty, and `/readyz` reports it, until it is
@@ -257,7 +260,8 @@ compact database, and a new NRTMv4 mirror needs a `public_key`.
 - Open WHOIS sessions keep the sources and access lists they started with, for
   at most `whois.session_seconds`.
 - While `event_stream_access_list` is set, or once a client has used the event
-  stream, a change of the sources visible over HTTP needs a restart: the stream
+  stream, a change of the sources visible over HTTP or of their order needs a
+  restart: the stream
   numbers the changes of a fixed list.
 - The read-only database format of `import snapshot --compact-read-only` is
   built for one source, so `sources` cannot change, and its other

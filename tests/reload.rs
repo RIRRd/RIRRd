@@ -484,6 +484,37 @@ fn exports_follow_the_file_and_startup_checks_are_repeated() {
 }
 
 #[test]
+fn nrtm4_replaces_an_nrtm3_mirror_only_after_it_ended() {
+    let lab = Lab::new(&["TEST"]);
+    let silent = Peer::new(false);
+    lab.configure(&["TEST"], "", &silent.mirror("TEST"));
+    let server = lab.start();
+    until("the first request", || silent.requests() == 1);
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let public = key.verifying_key().to_public_key_pem(LineEnding::LF);
+    fs::write(lab.path("peer.pem"), public.unwrap()).unwrap();
+    let nrtm4 = format!(
+        "[nrtm4_sync.TEST]\nnotification_url = \"https://127.0.0.1:9/unf.jose\"\ninterval_seconds = 60\npublic_key = {:?}\n",
+        lab.path("peer.pem")
+    );
+    lab.configure(&["TEST"], "", &nrtm4);
+    assert!(server.refused().contains("remove nrtm3_sync.TEST"));
+
+    // Told to stop, but it still waits for its peer and could commit.
+    lab.configure(&["TEST"], "", "");
+    server.signal("HUP");
+    server.log("worker stopping");
+    lab.configure(&["TEST"], "", &nrtm4);
+    assert!(server.refused().contains("remove nrtm3_sync.TEST"));
+
+    server.log("worker stopped");
+    server.reload();
+    until("the NRTMv4 mirror", || {
+        server.status("TEST")["state"] == "error"
+    });
+}
+
+#[test]
 fn a_publication_starts_and_ends_with_its_table() {
     let lab = Lab::new(&["TEST"]);
     let peer = Peer::new(true);

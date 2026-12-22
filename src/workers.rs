@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use tokio::{
     sync::{Semaphore, watch},
     task::{Id, JoinSet},
@@ -134,6 +134,19 @@ impl Workers {
             workers.spawn(key, task, services);
         }
         workers
+    }
+
+    /// An NRTMv3 mirror can commit a serial until it has ended, also after the
+    /// check that NRTMv4 finds none. Only then may NRTMv4 take the source over.
+    pub fn check(&self, config: &Config) -> Result<()> {
+        for source in config.nrtm4_sync.keys() {
+            let running = self.running.get(&(Role::Update, source.clone()));
+            ensure!(
+                !running.is_some_and(|worker| matches!(worker.task, Task::Nrtm3(..))),
+                "nrtm4_sync.{source} cannot replace a running NRTMv3 mirror: remove nrtm3_sync.{source}, reload, and add nrtm4_sync.{source} after the log shows `worker stopped`"
+            );
+        }
+        Ok(())
     }
 
     /// Follow a new configuration without waiting for the workers it stops:
