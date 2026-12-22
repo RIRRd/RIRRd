@@ -2247,6 +2247,7 @@ impl Store {
     }
 
     /// Find up to `limit` objects by their key in the given source priority order.
+    #[cfg(test)]
     pub fn exact(&self, key: &str, sources: &[String], limit: usize) -> Result<Vec<Object>> {
         self.exact_keys(
             std::iter::once(key.to_uppercase()),

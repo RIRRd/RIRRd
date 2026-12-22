@@ -80,6 +80,11 @@ pub struct Config {
     pub http_whois_sources: Option<Vec<String>>,
     #[serde(default)]
     pub authoritative_sources: HashSet<String>,
+    /// WHOIS sources, in order, until a client selects its own (IRRd `sources_default`).
+    #[serde(default)]
+    pub sources_default: Vec<String>,
+    #[serde(default)]
+    pub compatibility: Compatibility,
     /// Opt-in offline detached signatures, independent of all HTTP interfaces.
     #[serde(default)]
     pub signed_cli_delegations: Vec<crate::signed_update::Delegation>,
@@ -190,6 +195,26 @@ impl TryFrom<String> for PeerNet {
             return Err(format!("NRTMv3 export prefix {text} has host bits set"));
         }
         Ok(Self { network, length })
+    }
+}
+
+/// Switches named after IRRd's `compatibility` settings.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Compatibility {
+    /// Leave IPv6 prefixes out of `!i` replies.
+    pub ipv4_only_route_set_members: bool,
+    /// Accept `AS65536.1`-style numbers. IRRd defaults to false; RIRRd has
+    /// always accepted them and keeps doing so unless this is false.
+    pub asdot_queries: bool,
+}
+
+impl Default for Compatibility {
+    fn default() -> Self {
+        Self {
+            ipv4_only_route_set_members: false,
+            asdot_queries: true,
+        }
     }
 }
 
@@ -552,6 +577,17 @@ impl Config {
             ensure!(seen.insert(source), "duplicate configured source {source}");
         }
         crate::query_sources::validate(&config.sources, &config.source_aliases)?;
+        let mut defaults = HashSet::new();
+        for source in &config.sources_default {
+            ensure!(
+                crate::query_sources::known(source, &config.sources, &config.source_aliases),
+                "sources_default names unknown source {source:?}"
+            );
+            ensure!(
+                defaults.insert(source),
+                "duplicate sources_default entry {source}"
+            );
+        }
         if let Some(sources) = &config.http_sources {
             let unique: HashSet<_> = sources.iter().collect();
             ensure!(
@@ -885,6 +921,32 @@ mod tests {
             ))
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sources_default_must_name_each_known_source_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("config.toml");
+        let load = |extra: &str| {
+            std::fs::write(
+                &file,
+                format!(
+                    "database=\"a.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\n\
+                     max_connections=1\nio_timeout_seconds=1\nmax_snapshot_bytes=1\n{extra}"
+                ),
+            )?;
+            Config::load(&file)
+        };
+        let config = load("")?;
+        assert!(config.sources_default.is_empty());
+        assert!(config.compatibility.asdot_queries);
+        assert!(!config.compatibility.ipv4_only_route_set_members);
+        load("sources_default=[\"GROUP\",\"TEST\"]\n[source_aliases]\nGROUP=[\"TEST\"]\n")?;
+        for entries in ["[\"MISSING\"]", "[\"TEST\",\"TEST\"]"] {
+            assert!(load(&format!("sources_default={entries}\n")).is_err());
+        }
+        assert!(load("[compatibility]\nunknown=true\n").is_err());
         Ok(())
     }
 }
