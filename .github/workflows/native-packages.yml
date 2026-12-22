@@ -4,7 +4,7 @@ on:
   workflow_call:
   workflow_dispatch:
   push:
-    branches: [dev, main, 'release/**', 'feature/**', 'fix/**']
+    branches: [dev, main, 'next-**', 'release/**', 'feature/**', 'fix/**']
     paths:
       - '.github/workflows/native-packages.yml'
       - 'deploy/packages/**'
