@@ -128,9 +128,11 @@
     if (mirror) {
       const checked = mirror.checked_at_unix_seconds, interval = mirror.interval_seconds;
       const succeeded = mirror.last_success_unix_seconds ?? checked;
+      if (mirror.state === 'importing') return ['Importing snapshot', false];
       const now = Date.now() / 1000;
       if (!Number.isFinite(checked) || checked <= 0 || !Number.isFinite(succeeded) || succeeded <= 0 || !Number.isFinite(interval) || interval <= 0 || checked > now + 60 || succeeded > now + 60) return ['Check unverified', true];
       const stale = Math.max(now - checked, now - succeeded) > Math.max(180, interval * 3);
+      if (mirror.state === 'snapshot' && !stale) return ['Scheduled snapshot', false];
       return stale ? ['Check overdue', true] : mirror.state === 'following' ? ['Live updates', false] : ['Retrying mirror', true];
     }
     if (!publicMode()) return ['Local dataset', false];

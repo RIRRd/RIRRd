@@ -242,6 +242,8 @@ file to reopen. Closing the terminal of a daemon started in the
 foreground sends `SIGHUP`, which reloads and no longer stops it; use `SIGTERM`
 or `SIGINT`.
 
+The running daemon can also [import snapshots on a timer](operations/SCHEDULED_IMPORTS.md).
+
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 
 To export one source, use a private directory and a new filename:
@@ -322,7 +324,8 @@ exit status is 1; review the list and repeat with `--allow-unsupported`. Status
 overwritten. A configured NRTMv4 client key is written beside the output.
 
 The result is a configuration only. It points at an empty database, so import
-your data before starting. Directories in `[exports.SOURCE]` must already exist,
+your data before starting. If every source is in `[imports.SOURCE]`, the daemon
+creates the database and loads them itself. Directories in `[exports.SOURCE]` must already exist,
 or `config check` and startup fail. Check `--database` and `--rpki-export`, which set the
 two paths the converter cannot take from IRRd.
 
@@ -362,8 +365,8 @@ loopback listener. It is disabled by default.
 ## Rolling back to 0.1.5
 
 0.1.5 refuses to start with a configuration key it does not know. Before adding
-keys of a later release, such as the `[whois]` table, `sources_default`, `[exports.SOURCE]`
-or an access list, keep a copy of the file. To roll back, install the 0.1.5 package
+keys of a later release, such as the `[whois]` table, `sources_default`, `[exports.SOURCE]`,
+`[imports.SOURCE]` or an access list, keep a copy of the file. To roll back, install the 0.1.5 package
 and restore that copy with it. A file without new keys works with both.
 
 ## Index upgrades and source purge
@@ -390,7 +393,7 @@ rust-irrd source sync-nrtm3 --source EXAMPLE --base-serial 41 --endpoint 127.0.0
 
 Subsequent updates use the committed serial automatically. Run `rust-irrd source status --source EXAMPLE` to read it. A full snapshot replacement or purge clears the recorded serial.
 
-This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. An upstream that omits serials, such as an IRRd source with synchronised serials or suppressed journal entries, needs `allow_serial_gaps = true` in its `[nrtm3_sync.SOURCE]` table. That profile accepts increasing serials with omissions, keeps every supported class and retains no downstream journal, so the source cannot also appear in `nrtm3_serve`. Changing the setting on an existing mirror requires a fresh snapshot. Remote sync uses plaintext TCP with an explicitly supplied peer IP and port. Use a trusted network or authenticated tunnel for replication traffic.
+This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. An upstream that omits serials, such as an IRRd source with synchronised serials or suppressed journal entries, needs `allow_serial_gaps = true` in its `[nrtm3_sync.SOURCE]` table. That profile accepts increasing serials with omissions, keeps every supported class and retains no downstream journal, so the source cannot also appear in `nrtm3_serve`. Changing the setting on an existing mirror requires a fresh snapshot. Remote sync uses plaintext TCP with an explicitly supplied peer address or host name and port. Use a trusted network or authenticated tunnel for replication traffic.
 
 The registry retains up to 4,096 recently applied operations per source. To serve those records over WHOIS, list the trusted peer addresses or CIDR prefixes for each source, up to 256 entries:
 
@@ -415,6 +418,10 @@ endpoint = "127.0.0.1:8043"
 interval_seconds = 300
 base_serial = 41
 ```
+
+`endpoint` is an address or a host name with a port. A name is looked up for every request, for at most five seconds, and its addresses are tried in order.
+
+RIRRd can also load the first snapshot, and reload the mirror when the upstream has dropped the changes it needs. See [scheduled imports](operations/SCHEDULED_IMPORTS.md).
 
 The first update uses the snapshot's base serial. Subsequent attempts read the committed serial. The worker stages each response privately before acquiring the write gate, retries on the configured interval, and publishes only complete, valid transcripts. Each scheduled response is capped at 64 MiB. Each request has a deadline of `io_timeout_seconds`, at most 15 seconds, and one poll may spend four of them. A reply that is too large or too slow is narrowed to a finite serial range; the worker remembers the range that fitted, requests it directly on later polls and fetches the next batch at once, up to 256 batches before the interval applies again. A failed poll logs its full reason. `/ui/mirrors.json` reports only a fixed `last_error` category: `deadline`, `oversized`, `server-error`, `serial-gap`, `filter-changed`, `not-started` (no thread for the poll), `transport` or `invalid-response`.
 
