@@ -68,6 +68,8 @@ mod object_times;
 
 #[path = "storage_graphql.rs"]
 pub(crate) mod graphql;
+#[path = "storage_names.rs"]
+mod names;
 
 #[path = "storage_reconcile.rs"]
 mod reconcile;
@@ -431,6 +433,7 @@ pub struct Store {
     pub(crate) query_policy: Option<Arc<policy::Policy>>,
     rpki: std::sync::RwLock<crate::rpki::LiveViews>,
     pub(crate) set_cache: crate::sets::cache::Cache,
+    names: names::Names,
     shared_read: std::sync::RwLock<std::sync::OnceLock<SharedRead>>,
     db: Database,
     query_gate: Arc<RwLock<()>>,
@@ -628,6 +631,7 @@ impl Store {
             shared_read: Default::default(),
             query_gate: Arc::new(RwLock::new(())),
             set_cache: Default::default(),
+            names: Default::default(),
             rpki: Default::default(),
             bgp: Default::default(),
             mail: Default::default(),

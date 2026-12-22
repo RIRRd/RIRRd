@@ -312,7 +312,6 @@ impl Filters {
             classes,
             work,
         };
-        let mut name_bytes = 8 * MAX_QUERY_OBJECT_BYTES;
         for source in sources {
             let done = if !self.ip.is_empty() {
                 // Drive the narrowest address relation. Every relation is
@@ -333,7 +332,7 @@ impl Filters {
             } else if let Some(text) = &self.text {
                 match text {
                     TextSearch::Asn(asn) => index.asns(source, &[*asn], true, visit)?,
-                    TextSearch::Name(value) => index.name(source, value, &mut name_bytes, visit)?,
+                    TextSearch::Name(value) => index.name(source, value, visit)?,
                 }
             } else {
                 let routes_only = self
@@ -461,13 +460,7 @@ impl Index<'_> {
         Ok(false)
     }
 
-    fn name(
-        &self,
-        source: &str,
-        value: &str,
-        bytes: &mut usize,
-        visit: &mut Visitor<'_>,
-    ) -> Result<bool> {
+    fn name(&self, source: &str, value: &str, visit: &mut Visitor<'_>) -> Result<bool> {
         let exact = self.store.exact_table(self.read)?;
         self.charge()?;
         for class in exact.get((source, value))? {
@@ -475,26 +468,21 @@ impl Index<'_> {
                 return Ok(true);
             }
         }
-        let inverse = self.store.inverse_table(self.read)?;
-        for class in ["person", "role"] {
-            if !self.selected(class) {
-                continue;
-            }
-            self.charge()?;
-            let end = format!("{class}\0");
-            for row in
-                inverse.range((source, class, "", "", "")..(source, end.as_str(), "", "", ""))?
-            {
-                self.charge()?;
-                let (identity, _) = row?;
-                let (_, _, name, _, key) = identity.value();
-                *bytes = bytes.checked_sub(name.len()).ok_or(QueryScanLimit)?;
-                if name.contains(value) && key != value && visit(source, class, key)? {
-                    return Ok(true);
-                }
-            }
+        if !self.selected("person") && !self.selected("role") {
+            return Ok(false);
         }
-        Ok(false)
+        let mut done = false;
+        let sources = [source.to_owned()];
+        self.store.search_contact_names(
+            self.read,
+            &sources,
+            value,
+            &mut |source, class, key| {
+                done = self.selected(class) && key != value && visit(source, class, key)?;
+                Ok(done)
+            },
+        )?;
+        Ok(done)
     }
 
     fn ip(

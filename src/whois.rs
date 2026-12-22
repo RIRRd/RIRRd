@@ -46,6 +46,9 @@ pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 pub(crate) const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
 const QUERY_TIMED_OUT: &str = "Query timed out";
+/// A RIPE comment ahead of exact key results whose name search was refused.
+const NAMES_OMITTED: &str =
+    "%  Name search results are omitted: the search exceeds this server's limits.\n\n";
 const NO_ENTRIES: &str = "%  No entries found for the selected source(s).\n\n\n";
 const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -1452,8 +1455,12 @@ fn execute_inner(
                 return frame(objects, false, flags.key_fields);
             }
             let asdot = client.access.settings.compatibility.asdot_queries;
-            let objects = text_search(store, value, sources, &flags.classes, asdot, limit)?;
-            frame(objects, false, flags.key_fields)
+            let found = text_search(store, value, sources, &flags.classes, asdot, max_objects)?;
+            let mut reply = frame(found.objects, false, flags.key_fields)?;
+            if found.names_omitted {
+                reply.insert_str(0, NAMES_OMITTED);
+            }
+            Ok(reply)
         }
     }
 }
@@ -1468,19 +1475,31 @@ fn ipv6_member(member: &str) -> bool {
         && length.is_none_or(|length| length.parse::<u8>().is_ok_and(|bits| bits <= 128))
 }
 
-/// RIPE free text which is not an address, as GraphQL `textSearch` answers it:
-/// an AS number finds its aut-num and every containing as-block, and other
-/// text finds primary keys and person or role names.
+/// What RIPE free text which is not an address found.
+struct TextMatches {
+    objects: Vec<crate::rpsl::Object>,
+    /// Exact keys matched, but their name search went over a limit.
+    names_omitted: bool,
+}
+
+/// An AS number finds its aut-num and every containing as-block, and other
+/// text finds primary keys and person or role names, as GraphQL `textSearch`
+/// does. An exact key answers even when the name search cannot.
 fn text_search(
     store: &Store,
     value: String,
     sources: &[String],
     classes: &[String],
     asdot: bool,
-    limit: usize,
-) -> Result<Vec<crate::rpsl::Object>> {
+    max_objects: usize,
+) -> Result<TextMatches> {
     let selected = |name: &str| classes.is_empty() || classes.iter().any(|class| class == name);
-    let (text, classes) = if let Some(asn) = parse_asn(&value, asdot) {
+    let limit = max_objects + 1;
+    let complete = |objects| TextMatches {
+        objects,
+        names_omitted: false,
+    };
+    if let Some(asn) = parse_asn(&value, asdot) {
         let permitted: Vec<_> = ["as-block", "aut-num"]
             .into_iter()
             .filter(|class| selected(class))
@@ -1488,20 +1507,48 @@ fn text_search(
             .collect();
         // An empty class list would mean every class.
         if permitted.is_empty() {
-            return Ok(Vec::new());
+            return Ok(complete(Vec::new()));
         }
-        (TextSearch::Asn(asn), Cow::Owned(permitted))
-    } else if selected("person") || selected("role") {
-        (TextSearch::Name(value), Cow::Borrowed(classes))
-    } else {
-        // No name can match, so keep the indexed key lookup.
-        return store.exact_objects(&[value], sources, classes, limit);
+        let options = Filters {
+            text: Some(TextSearch::Asn(asn)),
+            ..Default::default()
+        };
+        return store
+            .graphql_objects(None, sources, &permitted, &[], &options, limit)
+            .map(complete);
+    }
+    let mut objects = store.exact_objects(std::slice::from_ref(&value), sources, classes, limit)?;
+    if !selected("person") && !selected("role") {
+        return Ok(complete(objects));
+    }
+    let names = store
+        .contacts_named(&value, sources, classes, limit)
+        .and_then(|names| {
+            ensure!(
+                objects.len() + names.len() <= max_objects,
+                crate::storage::QueryMaterializationLimit
+            );
+            Ok(names)
+        });
+    let names_omitted = match names {
+        Ok(names) => {
+            objects.extend(names);
+            false
+        }
+        Err(error)
+            if !objects.is_empty()
+                && (error.is::<crate::storage::QueryScanLimit>()
+                    || error.is::<crate::storage::QueryMaterializationLimit>()
+                    || error.is::<crate::storage::HeavyQueryBusy>()) =>
+        {
+            true
+        }
+        Err(error) => return Err(error),
     };
-    let options = Filters {
-        text: Some(text),
-        ..Default::default()
-    };
-    store.graphql_objects(None, sources, &classes, &[], &options, limit)
+    Ok(TextMatches {
+        objects,
+        names_omitted,
+    })
 }
 
 /// Legacy `!j`: report the upstream cursor and whether a local journal exists.
@@ -4465,6 +4512,29 @@ TEST = ["127.0.0.0/8"]
         )
         .await?;
         assert_eq!(reply, "%% ERROR: Too many results\n\n\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_exact_key_answers_when_the_name_search_is_over_its_limit() -> Result<()> {
+        let mut objects = vec!["mntner: EXAMPLE\nauth: BCRYPT-PW secret".to_owned()];
+        objects.extend((0..=4096).map(|n| format!("person: Example {n}\nnic-hdl: E{n}-TEST")));
+        let objects: Vec<_> = objects.iter().map(String::as_str).collect();
+        let reply = converse(
+            "sources=[\"TEST\"]\n",
+            &[("TEST", &objects)],
+            "!!\nexample\nexampl\nexample 4096\n!q\n",
+        )
+        .await?;
+        let expected = [
+            format!(
+                "{NAMES_OMITTED}{}",
+                found(&["mntner: EXAMPLE\nsource: TEST"])
+            ),
+            "%% ERROR: Too many results\n\n\n".to_owned(),
+            found(&["person: Example 4096\nnic-hdl: E4096-TEST\nsource: TEST"]),
+        ];
+        assert_eq!(reply, expected.concat());
         Ok(())
     }
 

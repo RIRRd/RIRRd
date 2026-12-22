@@ -8,7 +8,8 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 
 ### WHOIS
 
-- RIPE free text works like IRRd and GraphQL `textSearch`: an AS number also returns every containing `as-block`, and other text also matches `person` and `role` names. A name search that exceeds its budget returns `Too many results`.
+- RIPE free text works like IRRd and GraphQL `textSearch`: an AS number also returns every containing `as-block`, and other text also matches `person` and `role` names, up to 4,096 contacts. Past that, an exact primary key still answers with a comment that name results are omitted. Name search needs a compact database once a registry holds more than 32,768 contacts.
+- GraphQL `textSearch` uses the same per-page name summaries, so a name that matches little no longer fails on large registries.
 - **Configuration** — `sources_default` sets which sources, in which order, answer a WHOIS client that has not used `!s` or `-s`; `-a` returns to it. Unset keeps the previous behaviour.
 - **Configuration** — `[compatibility]` `ipv4_only_route_set_members = true` leaves IPv6 prefixes out of `!i`. `asdot_queries = false` refuses ASDOT numbers; the default stays true, unlike IRRd.
 - `!fno-rpki-filter`, `!fno-scope-filter` and `!fno-route-preference-filter` answer with IRRd's sentence instead of a bare `C`.
