@@ -28,7 +28,13 @@ struct Monitor {
     started: Instant,
 }
 
-pub fn router(store: Arc<Store>, sources: Vec<String>, http: Option<Arc<PublicHttp>>) -> Router {
+pub fn router(
+    store: Arc<Store>,
+    sources: Vec<String>,
+    http: Option<Arc<PublicHttp>>,
+    slots: Arc<Semaphore>,
+    started: Instant,
+) -> Router {
     let bgp = crate::bgp::router(store.clone());
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
@@ -38,8 +44,8 @@ pub fn router(store: Arc<Store>, sources: Vec<String>, http: Option<Arc<PublicHt
             store,
             sources,
             http,
-            slots: Arc::new(Semaphore::new(2)),
-            started: Instant::now(),
+            slots,
+            started,
         }))
         .merge(bgp)
         .layer(middleware::from_fn(local))

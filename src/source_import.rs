@@ -44,7 +44,7 @@ fn default_max_shrink_percent() -> u8 {
 }
 
 /// Snapshots of one source, keyed by its name under `[imports]`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// IRRd `import_source`: `https://` or `file://` URLs, read in this order.
@@ -247,8 +247,6 @@ pub struct Importer {
     directory: PathBuf,
     max_bytes: u64,
     reserve: u64,
-    /// NRTMv4 readers follow this source with our serials.
-    published: bool,
     live: watch::Receiver<Arc<Reloadable>>,
     admission: Arc<Semaphore>,
     attempts: Mutex<Attempts>,
@@ -258,11 +256,11 @@ impl Importer {
     pub fn new(
         config: &crate::config::Config,
         source: &str,
+        import: &Config,
         store: Arc<Store>,
         live: watch::Receiver<Arc<Reloadable>>,
         admission: Arc<Semaphore>,
-    ) -> Result<Arc<Self>> {
-        let import = config.imports.get(source).context("no such import")?;
+    ) -> Arc<Self> {
         let mirror = config.nrtm3_sync.get(source);
         let mut directory = config.database.clone().into_os_string();
         directory.push(".imports");
@@ -282,7 +280,6 @@ impl Importer {
             directory: directory.into(),
             max_bytes: config.max_snapshot_bytes,
             reserve: config.snapshot_control_reserve_bytes,
-            published: config.nrtm4_publish.contains_key(source),
             live,
             admission,
             attempts: Default::default(),
@@ -293,7 +290,7 @@ impl Importer {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default(),
         );
-        Ok(Arc::new(importer))
+        Arc::new(importer)
     }
 
     fn record_path(&self) -> PathBuf {
@@ -410,7 +407,8 @@ impl Importer {
 
     /// Downstream mirrors follow this source with our serials.
     fn served(&self) -> bool {
-        self.published || self.live.borrow().nrtm3_serve.contains_key(&self.source)
+        let live = self.live.borrow();
+        live.nrtm4_published.contains(&self.source) || live.nrtm3_serve.contains_key(&self.source)
     }
 
     fn space(&self) -> bool {

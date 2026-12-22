@@ -411,7 +411,7 @@ mod tests {
     use super::*;
     use crate::{
         graphql::{
-            schema_builder,
+            lookup_slots, schema_builder,
             tests::{http_mode, http_pipelined, http_reply},
         },
         storage::Store,
@@ -524,9 +524,14 @@ mod tests {
             .map(|text| crate::rpsl::parse(text).map_err(anyhow::Error::msg));
         store.replace_source("TEST", rows)?;
         let recorder = Recorder::default();
-        let schema = schema_builder(store.clone(), vec!["TEST".into()], HashSet::new())
-            .extension(recorder.clone())
-            .finish()?;
+        let schema = schema_builder(
+            store.clone(),
+            vec!["TEST".into()],
+            HashSet::new(),
+            lookup_slots(),
+        )
+        .extension(recorder.clone())
+        .finish()?;
         Ok((directory, store, schema, recorder))
     }
 

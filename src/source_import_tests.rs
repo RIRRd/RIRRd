@@ -166,13 +166,14 @@ impl Lab {
 
     fn importer(&self) -> Result<Arc<Importer>> {
         let (_, live) = watch::channel(Arc::new(self.config.reloadable()));
-        Importer::new(
+        Ok(Importer::new(
             &self.config,
             "TEST",
+            self.config.imports.get("TEST").context("no such import")?,
             self.store.clone(),
             live,
             Arc::new(Semaphore::new(1)),
-        )
+        ))
     }
 
     /// As after a start of the daemon, until the condition holds.

@@ -2,7 +2,6 @@
 //! `nrtm4_server_*` settings do. It only reads the registry.
 
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime},
@@ -40,7 +39,7 @@ fn default_snapshot_interval_seconds() -> u64 {
 }
 
 /// Publication of one source, keyed by its name under `[nrtm4_publish]`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Dedicated private directory. Only its `public` subdirectory, IRRd's
@@ -223,19 +222,20 @@ impl Publication {
     }
 }
 
-/// Report what was published before a restart.
-pub fn restore(store: &Store, sources: &BTreeMap<String, Config>) {
-    for (source, config) in sources {
-        let state = files::read_state(&config.directory)
-            .ok()
-            .flatten()
-            .and_then(|bytes| State::decode(&bytes).ok())
-            .filter(|state| state.trust.source == *source);
-        store.update_nrtm4_server(source, |status| {
-            status.state = "starting";
-            status.publication = state.as_ref().and_then(Publication::of);
-        });
-    }
+/// Report what was published before a restart or a change of `config`.
+pub fn restore(store: &Store, source: &str, config: &Config) {
+    let state = files::read_state(&config.directory)
+        .ok()
+        .flatten()
+        .and_then(|bytes| State::decode(&bytes).ok())
+        .filter(|state| state.trust.source == source);
+    store.update_nrtm4_server(source, |status| {
+        *status = Status {
+            state: "starting",
+            publication: state.as_ref().and_then(Publication::of),
+            ..Status::default()
+        };
+    });
 }
 
 /// Kept between two publications of one source.

@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::config::NodeConfig;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Metadata {
     pub mode: &'static str,
     pub version: &'static str,

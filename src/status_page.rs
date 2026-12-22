@@ -18,7 +18,7 @@ use axum::{
     routing::get,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{sync::Semaphore, sync::watch};
+use tokio::sync::Semaphore;
 
 use crate::{
     config::{Config, Reloadable},
@@ -32,48 +32,43 @@ pub(crate) const PATH: &str = "/v1/status/";
 /// What the page needs from the configuration. The default admits nobody.
 #[derive(Clone, Default)]
 pub struct Settings {
-    live: Option<watch::Receiver<Arc<Reloadable>>>,
-    whois: Option<SocketAddr>,
-    authoritative: HashSet<String>,
-    remotes: HashMap<String, String>,
+    pub live: Option<Arc<Reloadable>>,
+    pub whois: Option<SocketAddr>,
+    pub authoritative: HashSet<String>,
+}
+
+/// The upstream of every source which follows one, as the page names it.
+pub fn remotes(config: &Config) -> HashMap<String, String> {
+    let nrtm3 = config.nrtm3_sync.iter().map(|(source, mirror)| {
+        let (host, port) = (mirror.endpoint.host(), mirror.endpoint.port());
+        (source.clone(), format!("NRTM host: {host} port {port}"))
+    });
+    let nrtm4 = config.nrtm4_sync.iter().map(|(source, mirror)| {
+        let url = &mirror.notification_url;
+        (
+            source.clone(),
+            format!("NRTMv4 client Update Notification File URL: {url}"),
+        )
+    });
+    let snapshots = config
+        .imports
+        .iter()
+        .filter(|(source, _)| config.snapshot_only(source))
+        .map(|(source, import)| {
+            let seconds = import.interval(false).as_secs();
+            (
+                source.clone(),
+                format!("Snapshot import every {seconds} seconds"),
+            )
+        });
+    nrtm3.chain(nrtm4).chain(snapshots).collect()
 }
 
 impl Settings {
-    pub fn new(config: &Config, live: watch::Receiver<Arc<Reloadable>>, whois: SocketAddr) -> Self {
-        let nrtm3 = config.nrtm3_sync.iter().map(|(source, mirror)| {
-            let (host, port) = (mirror.endpoint.host(), mirror.endpoint.port());
-            (source.clone(), format!("NRTM host: {host} port {port}"))
-        });
-        let nrtm4 = config.nrtm4_sync.iter().map(|(source, mirror)| {
-            let url = &mirror.notification_url;
-            (
-                source.clone(),
-                format!("NRTMv4 client Update Notification File URL: {url}"),
-            )
-        });
-        let snapshots = config
-            .imports
-            .iter()
-            .filter(|(source, _)| config.snapshot_only(source))
-            .map(|(source, import)| {
-                let seconds = import.interval(false).as_secs();
-                (
-                    source.clone(),
-                    format!("Snapshot import every {seconds} seconds"),
-                )
-            });
-        Self {
-            live: Some(live),
-            whois: Some(whois),
-            authoritative: config.authoritative_sources.clone(),
-            remotes: nrtm3.chain(nrtm4).chain(snapshots).collect(),
-        }
-    }
-
     fn permits(&self, client: IpAddr) -> bool {
         self.live
             .as_ref()
-            .is_some_and(|live| live.borrow().permits_status(client))
+            .is_some_and(|live| live.permits_status(client))
     }
 }
 
@@ -93,6 +88,7 @@ pub(crate) fn router(
     settings: Settings,
     public_queries: bool,
     deadline: Duration,
+    slot: Arc<Semaphore>,
 ) -> Router {
     Router::new()
         .route(PATH, get(status))
@@ -102,7 +98,7 @@ pub(crate) fn router(
             settings,
             public_queries,
             deadline,
-            slot: Arc::new(Semaphore::new(2)),
+            slot,
         }))
 }
 
@@ -367,7 +363,8 @@ fn detail(
         )?;
     }
     out.push_str("\nRemote information:\n");
-    let Some(remote) = page.settings.remotes.get(source) else {
+    let live = page.settings.live.as_ref();
+    let Some(remote) = live.and_then(|live| live.remotes.get(source)) else {
         out.push_str("    No NRTM configured.\n\n");
         return Ok(());
     };

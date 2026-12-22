@@ -204,6 +204,7 @@ pub(crate) fn router(
     visible: &[String],
     config: Config,
     timeout: Duration,
+    slots: Arc<Semaphore>,
 ) -> Router {
     let mut app = Router::new().route(INFO, get(info));
     if config.enabled {
@@ -219,7 +220,7 @@ pub(crate) fn router(
         defaults: config.defaults(visible),
         config,
         visible: visible.to_owned(),
-        slots: Arc::new(Semaphore::new(4)),
+        slots,
         timeout,
     }))
 }

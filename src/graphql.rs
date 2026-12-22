@@ -40,11 +40,14 @@ use axum::{
     http::{StatusCode, header::HOST, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{MethodRouter, any_service, post},
 };
 #[cfg(test)]
 use tokio::net::TcpListener;
-use tokio::{sync::Semaphore, task::spawn_blocking};
+use tokio::{
+    sync::{Semaphore, watch},
+    task::spawn_blocking,
+};
 use zeroize::Zeroize;
 
 use crate::{
@@ -2213,20 +2216,26 @@ async fn database_status(
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn make_schema(
     store: Arc<Store>,
     sources: Vec<String>,
     authoritative_sources: HashSet<String>,
 ) -> Result<Schema> {
-    schema_builder(store, sources, authoritative_sources)
+    schema_builder(store, sources, authoritative_sources, lookup_slots())
         .finish()
         .context("building GraphQL schema")
+}
+
+fn lookup_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(MAX_LOOKUPS))
 }
 
 fn schema_builder(
     store: Arc<Store>,
     sources: Vec<String>,
     authoritative_sources: HashSet<String>,
+    slots: Arc<Semaphore>,
 ) -> SchemaBuilder {
     let list = TypeRef::named_nn_list(TypeRef::STRING);
     let ip_version = TypeRef::named(TypeRef::INT);
@@ -2347,7 +2356,7 @@ fn schema_builder(
             store,
             sources: sources.into(),
             authoritative_sources: Arc::new(authoritative_sources),
-            slots: Arc::new(Semaphore::new(MAX_LOOKUPS)),
+            slots,
         })
         .limit_depth(MAX_DEPTH)
         .limit_complexity(MAX_COMPLEXITY)
@@ -2544,135 +2553,213 @@ fn graphql_response(mut response: async_graphql::Response) -> Response {
     response
 }
 
-pub struct HttpServiceConfig {
+/// What a reload can change for HTTP clients.
+pub struct HttpView {
     pub sources: Vec<String>,
     pub source_aliases: SourceAliases,
+    pub whois_sources: Option<Vec<String>>,
+    pub whois: crate::whois::Settings,
+    pub status: crate::status_page::Settings,
+}
+
+pub struct HttpServiceConfig {
     pub authoritative_sources: HashSet<String>,
     pub update_sources: Option<HashSet<String>>,
     pub timeout: Duration,
+    /// Its `sources` are those of the current `HttpView`.
     pub dashboard: crate::dashboard::Metadata,
-    pub whois_sources: Option<Vec<String>>,
-    pub whois: crate::whois::Settings,
     pub public_queries: bool,
     pub resident_lookups: bool,
     pub journal_sources: Vec<String>,
     pub public_policy: crate::config::PublicHttpPolicy,
     pub prefix_lists: crate::prefix_lists::Config,
-    pub status: crate::status_page::Settings,
     pub event_stream: Option<crate::event_stream::Settings>,
 }
 
-pub async fn serve(
-    listener: impl axum::serve::Listener<Addr = std::net::SocketAddr>,
+/// Budgets of one listener. A reload replaces its routes, not these.
+struct HttpSlots {
+    requests: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
+    whois: Arc<Semaphore>,
+    prefix_lists: Arc<Semaphore>,
+    probes: Arc<Semaphore>,
+    status: Arc<Semaphore>,
+    objects: Arc<Semaphore>,
+}
+
+/// Builds the routes of the HTTP listener for one configuration at a time, so
+/// that every request is answered from a single one.
+pub struct HttpService {
     store: Arc<Store>,
     config: HttpServiceConfig,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<()> {
-    let HttpServiceConfig {
-        sources,
-        source_aliases,
-        authoritative_sources,
-        update_sources,
-        timeout,
-        dashboard,
-        whois_sources,
-        whois,
-        public_queries,
-        resident_lookups,
-        journal_sources,
-        public_policy,
-        prefix_lists,
-        status,
-        event_stream,
-    } = config;
-    journal::validate(
-        &journal_sources,
-        &sources,
-        &authoritative_sources,
-        Some(listener.local_addr()?),
-        public_queries,
-    )?;
-    let visible_aliases = query_sources::visible(&sources, &source_aliases);
-    let schema = schema_builder(store.clone(), sources.clone(), authoritative_sources)
+    address: std::net::SocketAddr,
+    slots: HttpSlots,
+    started: std::time::Instant,
+    public: Option<Arc<crate::public_http::PublicHttp>>,
+    /// Routes which no reload changes.
+    fixed: Router,
+    events: Option<Arc<crate::event_stream::Hub>>,
+}
+
+impl HttpService {
+    pub fn new(
+        store: Arc<Store>,
+        mut config: HttpServiceConfig,
+        address: std::net::SocketAddr,
+    ) -> Self {
+        let mut fixed = crate::rpki::router(store.clone());
+        if let Some(update_sources) = config.update_sources.take() {
+            fixed = fixed.merge(crate::submission_http::router(
+                store.clone(),
+                update_sources,
+                config.timeout,
+            ));
+        }
+        let events = config.event_stream.take().map(|settings| {
+            let (router, hub) =
+                crate::event_stream::router(store.clone(), settings, config.public_queries);
+            fixed = std::mem::take(&mut fixed).merge(router);
+            hub
+        });
+        let slots = |permits| Arc::new(Semaphore::new(permits));
+        Self {
+            address,
+            slots: HttpSlots {
+                requests: slots(MAX_HTTP_REQUESTS),
+                lookups: lookup_slots(),
+                whois: crate::whois::http_slots(),
+                prefix_lists: slots(4),
+                probes: slots(2),
+                status: slots(2),
+                objects: slots(8),
+            },
+            started: std::time::Instant::now(),
+            public: config
+                .public_queries
+                .then(|| crate::public_http::PublicHttp::new(config.timeout, config.public_policy)),
+            fixed,
+            events,
+            store,
+            config,
+        }
+    }
+
+    pub fn routes(&self, view: HttpView) -> Result<MethodRouter> {
+        let HttpView {
+            sources,
+            source_aliases,
+            whois_sources,
+            whois,
+            status,
+        } = view;
+        let (store, config, slots) = (&self.store, &self.config, &self.slots);
+        let timeout = config.timeout;
+        journal::validate(
+            &config.journal_sources,
+            &sources,
+            &config.authoritative_sources,
+            Some(self.address),
+            config.public_queries,
+        )?;
+        let visible_aliases = query_sources::visible(&sources, &source_aliases);
+        let schema = schema_builder(
+            store.clone(),
+            sources.clone(),
+            config.authoritative_sources.clone(),
+            slots.lookups.clone(),
+        )
         .data(whois.query_defaults(&sources, &visible_aliases))
         .data(visible_aliases)
         .finish()
         .context("building GraphQL schema")?;
-    let mut graphql = Router::new()
-        .route("/graphql", post(execute))
-        .route("/graphql/", post(execute));
-    if resident_lookups {
-        graphql = graphql.layer(Extension(ResidentLookups));
-    }
-    let mut app = graphql
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BYTES))
-        .layer(middleware::from_fn_with_state(
-            HttpLimits {
-                journal_sources: Arc::new(journal_sources.into_iter().collect()),
-                slots: Arc::new(Semaphore::new(MAX_HTTP_REQUESTS)),
+        let mut graphql = Router::new()
+            .route("/graphql", post(execute))
+            .route("/graphql/", post(execute));
+        if config.resident_lookups {
+            graphql = graphql.layer(Extension(ResidentLookups));
+        }
+        let mut app = graphql
+            .layer(DefaultBodyLimit::max(MAX_HTTP_BYTES))
+            .layer(middleware::from_fn_with_state(
+                HttpLimits {
+                    journal_sources: Arc::new(config.journal_sources.iter().cloned().collect()),
+                    slots: slots.requests.clone(),
+                    timeout,
+                },
+                bound_http,
+            ))
+            .with_state(schema)
+            .layer(Extension(store.clone()))
+            .merge(crate::whois::http_router_with_aliases(
+                store.clone(),
+                whois_sources.unwrap_or_else(|| sources.clone()),
+                source_aliases,
+                whois,
                 timeout,
-            },
-            bound_http,
-        ))
-        .with_state(schema)
-        .layer(Extension(store.clone()))
-        .merge(crate::whois::http_router_with_aliases(
-            store.clone(),
-            whois_sources.unwrap_or_else(|| sources.clone()),
-            source_aliases,
-            whois,
-            timeout,
+                slots.whois.clone(),
+            ))
+            .merge(self.fixed.clone())
+            .merge(crate::dashboard::router(
+                crate::dashboard::Metadata {
+                    sources: sources.clone(),
+                    ..config.dashboard.clone()
+                },
+                store.clone(),
+                config.prefix_lists.enabled,
+            )?)
+            .merge(crate::prefix_lists::router(
+                store.clone(),
+                &sources,
+                config.prefix_lists.clone(),
+                timeout,
+                slots.prefix_lists.clone(),
+            ))
+            .merge(crate::operations::router(
+                store.clone(),
+                sources.clone(),
+                self.public.clone(),
+                slots.probes.clone(),
+                self.started,
+            ))
+            .merge(crate::status_page::router(
+                store.clone(),
+                sources.clone(),
+                status,
+                config.public_queries,
+                timeout,
+                slots.status.clone(),
+            ))
+            .merge(crate::irr_api::router(
+                store.clone(),
+                sources,
+                timeout,
+                slots.objects.clone(),
+            ));
+        if let Some(public) = &self.public {
+            app = public.clone().wrap(app);
+        }
+        app = app.layer(middleware::from_fn_with_state(
+            self.address.ip(),
+            bound_host,
         ));
-    if let Some(update_sources) = update_sources {
-        app = app.merge(crate::submission_http::router(
-            store.clone(),
-            update_sources,
-            timeout,
-        ));
+        // Outermost: sees every request as soon as its headers are parsed.
+        app = app.layer(middleware::from_fn(crate::runtime::in_flight));
+        // A method router can be called without the traits of a further crate.
+        Ok(any_service(app))
     }
-    app = app.merge(crate::dashboard::router(
-        dashboard,
-        store.clone(),
-        prefix_lists.enabled,
-    )?);
-    app = app.merge(crate::prefix_lists::router(
-        store.clone(),
-        &sources,
-        prefix_lists,
-        timeout,
-    ));
-    app = app.merge(crate::rpki::router(store.clone()));
-    let public =
-        public_queries.then(|| crate::public_http::PublicHttp::new(timeout, public_policy));
-    app = app.merge(crate::operations::router(
-        store.clone(),
-        sources.clone(),
-        public.clone(),
-    ));
-    app = app.merge(crate::status_page::router(
-        store.clone(),
-        sources.clone(),
-        status,
-        public_queries,
-        timeout,
-    ));
-    let events = event_stream.map(|settings| {
-        crate::event_stream::router(store.clone(), sources.clone(), settings, public_queries)
+}
+
+/// Serve every request with the routes which are current when it arrives.
+pub async fn serve_reloadable(
+    listener: impl axum::serve::Listener<Addr = std::net::SocketAddr>,
+    service: Arc<HttpService>,
+    routes: watch::Receiver<MethodRouter>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let app = Router::new().fallback(move |request: HttpRequest| {
+        let current = routes.borrow().clone();
+        axum::handler::Handler::call(current, request, ())
     });
-    let events = events.map(|(router, hub)| {
-        app = std::mem::take(&mut app).merge(router);
-        hub
-    });
-    app = app.merge(crate::irr_api::router(store.clone(), sources, timeout));
-    if let Some(public) = public {
-        app = public.wrap(app);
-    }
-    app = app.layer(middleware::from_fn_with_state(
-        listener.local_addr()?.ip(),
-        bound_host,
-    ));
-    // Outermost: sees every request as soon as its headers are parsed.
-    app = app.layer(middleware::from_fn(crate::runtime::in_flight));
     tracing::info!(address = %listener.local_addr()?, "GraphQL listening");
     // The no-op tap provides peer addresses for any admission listener.
     axum::serve(
@@ -2682,10 +2769,22 @@ pub async fn serve(
     .with_graceful_shutdown(shutdown)
     .await
     .context("serving GraphQL")?;
-    if let Some(events) = events {
+    if let Some(events) = &service.events {
         events.drained().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+async fn serve(
+    listener: TcpListener,
+    store: Arc<Store>,
+    (config, view): (HttpServiceConfig, HttpView),
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let service = Arc::new(HttpService::new(store, config, listener.local_addr()?));
+    let (_fixed, routes) = watch::channel(service.routes(view)?);
+    serve_reloadable(listener, service, routes, shutdown).await
 }
 
 #[cfg(test)]
@@ -3101,19 +3200,14 @@ mod tests {
     ) -> HttpServiceConfig {
         HttpServiceConfig {
             event_stream: None,
-            source_aliases: SourceAliases::new(),
-            sources: vec!["TEST".into()],
             authoritative_sources: HashSet::new(),
             update_sources,
             timeout: Duration::from_secs(2),
-            whois_sources: None,
-            whois: Default::default(),
             public_queries: false,
             resident_lookups: false,
             journal_sources: Vec::new(),
             public_policy: Default::default(),
             prefix_lists: crate::prefix_lists::Config::default(),
-            status: Default::default(),
             dashboard: crate::dashboard::Metadata {
                 mode: "live",
                 version: env!("CARGO_PKG_VERSION"),
@@ -3123,6 +3217,16 @@ mod tests {
                 max_connections: 8,
                 database_cache_mib: 64,
             },
+        }
+    }
+
+    pub(super) fn test_http_view() -> HttpView {
+        HttpView {
+            sources: vec!["TEST".into()],
+            source_aliases: SourceAliases::new(),
+            whois_sources: None,
+            whois: Default::default(),
+            status: Default::default(),
         }
     }
 
@@ -3483,14 +3587,19 @@ mod tests {
             .as_secs();
         store.publish_rpki(Some(validator_snapshot(directory.path(), 64496, now)?));
         let refreshed = validator_snapshot(directory.path(), 64497, now)?;
-        let schema = schema_builder(store.clone(), vec!["TEST".into()], HashSet::new())
-            .extension(RefreshValidatorFactory(Arc::new(
-                RefreshValidatorDuringRequest {
-                    store: store.clone(),
-                    next: Mutex::new(Some(refreshed)),
-                },
-            )))
-            .finish()?;
+        let schema = schema_builder(
+            store.clone(),
+            vec!["TEST".into()],
+            HashSet::new(),
+            lookup_slots(),
+        )
+        .extension(RefreshValidatorFactory(Arc::new(
+            RefreshValidatorDuringRequest {
+                store: store.clone(),
+                next: Mutex::new(Some(refreshed)),
+            },
+        )))
+        .finish()?;
         let query = r#"{rpslObjects(rpslPk:["192.0.2.0/24AS64496"]){... on RPSLRoute{rpkiStatus}} validateOrigin(prefix:"192.0.2.0/24",asn:64496){status}}"#;
         for status in ["valid", "invalid"] {
             let response = schema.execute(query).await;
@@ -3522,7 +3631,8 @@ mod tests {
             .as_secs();
         store.publish_rpki(Some(validator_snapshot(directory.path(), 64497, now)?));
         let sources = vec!["TEST".into(), "LAB".into()];
-        let schema = schema_builder(Arc::new(store), sources, HashSet::new()).finish()?;
+        let schema =
+            schema_builder(Arc::new(store), sources, HashSet::new(), lookup_slots()).finish()?;
         let query = r#"{
             visible: rpslObjects(rpslPk:["192.0.2.0/24AS64496"]){source ... on RPSLRoute{rpkiStatus}}
             invalid: rpslObjects(rpslPk:["192.0.2.0/24AS64496"], rpkiStatus:[invalid]){source}
@@ -3656,9 +3766,14 @@ mod tests {
             [record("aut-num: AS64496\nremarks: hidden\nsource: HIDE\n")],
         )?;
         let cache = ParsedQueries::default();
-        let schema = schema_builder(store.clone(), vec!["TEST".into()], HashSet::new())
-            .data(cache.clone())
-            .finish()?;
+        let schema = schema_builder(
+            store.clone(),
+            vec!["TEST".into()],
+            HashSet::new(),
+            lookup_slots(),
+        )
+        .data(cache.clone())
+        .finish()?;
         let query = "query Lookup($keys:[String!],$sources:[String!]) { rpslObjects(rpslPk:$keys,sources:$sources) { rpslPk source objectText } }";
         let request = |keys: JsonValue, sources: JsonValue| {
             Request::new(query).variables(async_graphql::Variables::from_json(
@@ -3923,7 +4038,7 @@ mod tests {
             pending: std::sync::atomic::AtomicBool::new(true),
             view_lifetime: Mutex::new(None),
         });
-        let schema = schema_builder(store, vec!["TEST".into()], HashSet::new())
+        let schema = schema_builder(store, vec!["TEST".into()], HashSet::new(), lookup_slots())
             .extension(CommitBetweenAliasesFactory(extension.clone()))
             .finish()?;
         let query = r#"{
@@ -4697,10 +4812,13 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             store,
-            HttpServiceConfig {
-                resident_lookups: resident,
-                ..test_http_config(address, Some(HashSet::from(["TEST".into()])))
-            },
+            (
+                HttpServiceConfig {
+                    resident_lookups: resident,
+                    ..test_http_config(address, Some(HashSet::from(["TEST".into()])))
+                },
+                test_http_view(),
+            ),
             async move {
                 let _ = stopped.await;
             },
@@ -4777,10 +4895,13 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             store.clone(),
-            HttpServiceConfig {
-                resident_lookups: resident,
-                ..test_http_config(address, None)
-            },
+            (
+                HttpServiceConfig {
+                    resident_lookups: resident,
+                    ..test_http_config(address, None)
+                },
+                test_http_view(),
+            ),
             async move {
                 let _ = stopped.await;
             },
@@ -4871,12 +4992,15 @@ mod tests {
             let server = tokio::spawn(serve(
                 listener,
                 store,
-                HttpServiceConfig {
-                    sources: config.sources.clone(),
-                    source_aliases: config.source_aliases.clone(),
-                    whois: crate::whois::Settings::new(&config),
-                    ..test_http_config(address, None)
-                },
+                (
+                    test_http_config(address, None),
+                    HttpView {
+                        sources: config.sources.clone(),
+                        source_aliases: config.source_aliases.clone(),
+                        whois: crate::whois::Settings::new(&config),
+                        ..test_http_view()
+                    },
+                ),
                 async move {
                     let _ = stopped.await;
                 },

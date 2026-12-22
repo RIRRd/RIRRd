@@ -114,7 +114,6 @@ mod unix {
         whois::{ACCEPT_BACKOFF, ACCEPT_WARNING_INTERVAL, lost_connection},
     };
     use std::{
-        collections::HashSet,
         fs,
         os::unix::{
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -184,7 +183,7 @@ mod unix {
     fn receive(
         stream: &mut UnixStream,
         store: &Store,
-        sources: &HashSet<String>,
+        eligible: &impl Fn(&str) -> bool,
         database: &Path,
         max_bytes: u64,
         reserve: u64,
@@ -203,7 +202,7 @@ mod unix {
         );
         let request: Request = serde_json::from_slice(&header)?;
         ensure!(
-            sources.contains(&request.source),
+            eligible(&request.source),
             "source is not an eligible snapshot mirror"
         );
         ensure!(
@@ -258,6 +257,7 @@ mod unix {
         let report = store.reconcile_snapshot_if(&request.source, objects, || {
             checks += 1;
             !*stopped.borrow()
+                && eligible(&request.source)
                 && Instant::now() < deadline
                 && (checks != 1 && !checks.is_multiple_of(32)
                     || available(database, stage.path(), reserve))
@@ -271,7 +271,7 @@ mod unix {
     pub async fn serve(
         listener: Listener,
         store: Arc<Store>,
-        sources: HashSet<String>,
+        eligible: impl Fn(&str) -> bool + Clone + Send + 'static,
         database: PathBuf,
         max_bytes: u64,
         reserve: u64,
@@ -305,7 +305,7 @@ mod unix {
             let mut stream = stream.into_std()?;
             stream.set_nonblocking(false)?;
             let store = store.clone();
-            let sources = sources.clone();
+            let eligible = eligible.clone();
             let database = database.clone();
             let shutdown = stopped.clone();
             // Up to the reconcile deadline; never on a query worker.
@@ -313,7 +313,7 @@ mod unix {
                 let result = receive(
                     &mut stream,
                     &store,
-                    &sources,
+                    &eligible,
                     &database,
                     max_bytes,
                     reserve,
@@ -346,6 +346,7 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         #[tokio::test]
         async fn socket_requires_private_directory_and_does_not_replace_files() -> Result<()> {
             let directory = tempfile::tempdir()?;
@@ -387,11 +388,15 @@ mod unix {
             ];
             let socket = directory.path().join("control.sock");
             let listener = bind(&socket)?;
+            let mirrored = Arc::new(AtomicBool::new(false));
             let (stop, stopped) = watch::channel(false);
             let task = tokio::spawn(serve(
                 listener,
                 store.clone(),
-                feeds.iter().map(|s| (*s).into()).collect(),
+                {
+                    let mirrored = mirrored.clone();
+                    move |source: &str| feeds.contains(&source) && !mirrored.load(Relaxed)
+                },
                 database,
                 1024 * 1024,
                 1024 * 1024,
@@ -460,6 +465,19 @@ mod unix {
                     .first("aut-num", "AS64497", &["APNIC".into()])?
                     .is_none()
             );
+            // A reload can give a source to a mirror.
+            mirrored.store(true, Relaxed);
+            let file = directory.path().join("APNIC.rpsl");
+            let refused = tokio::task::spawn_blocking(move || {
+                request(
+                    &socket,
+                    "APNIC",
+                    &file,
+                    1024 * 1024,
+                    Duration::from_secs(30),
+                )
+            });
+            assert!(refused.await?.is_err());
             stop.send(true)?;
             task.await??;
             Ok(())
