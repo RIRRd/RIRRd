@@ -338,10 +338,6 @@ class Converter:
             if any(not isinstance(name, str) or (name not in names and name not in aliases) for name in default):
                 self.note(UNSUPPORTED, ('sources_default',), 'entries which are not sources, such as the RPKI '
                           'pseudo source, were left out')
-            if set(names) - {n for n in default if isinstance(n, str)} or any(n in aliases for n in default
-                                                                             if isinstance(n, str)):
-                self.note(DIFFERS, ('sources_default',), 'RIRRd applies it to WHOIS only; GraphQL searches '
-                          'every source by default')
         if aliases:
             self.tables['source_aliases'] = aliases
 
@@ -713,7 +709,7 @@ class Converter:
         def ipv4_only(path, value):
             if boolean(value):
                 table['ipv4_only_route_set_members'] = True
-                self.note(DIFFERS, path, 'applies to WHOIS !i only; GraphQL returns IPv6 members')
+                self.note(CONVERTED, path, 'compatibility.ipv4_only_route_set_members')
             else:
                 self.note(UNNEEDED, path, 'RIRRd already behaves this way')
         self.setting(('compatibility', 'asdot_queries'), asdot)
