@@ -1885,6 +1885,7 @@ struct DatabaseStatus {
     journal: Option<(u64, u64)>,
     nrtm4: Option<(String, u64)>,
     class_filter: Option<Vec<String>>,
+    last_export: Option<u64>,
 }
 
 fn status_int(serial: Option<u64>) -> Option<Value> {
@@ -1902,7 +1903,7 @@ fn database_status_type() -> GraphqlObject {
     let boolean = TypeRef::named(TypeRef::BOOLEAN);
     let int = TypeRef::named(TypeRef::INT);
     type StatusValue = fn(&DatabaseStatus) -> Option<Value>;
-    let fields: [(&str, TypeRef, StatusValue); 13] = [
+    let fields: [(&str, TypeRef, StatusValue); 14] = [
         ("source_type", string.clone(), |status| {
             Some(Value::from(if status.alias.is_some() {
                 "alias"
@@ -1950,6 +1951,9 @@ fn database_status_type() -> GraphqlObject {
         ("serialNewestJournal", int.clone(), |status| {
             status_int(status.journal.map(|(_, newest)| newest))
         }),
+        ("serialLastExport", int.clone(), |status| {
+            status_int(status.last_export)
+        }),
         ("serialNewestMirror", int.clone(), |status| {
             status_int(status.serial)
         }),
@@ -1976,10 +1980,9 @@ fn database_status_type() -> GraphqlObject {
             })
         }));
     }
-    // No local equivalent: exports, the NRTMv4 server and per-source commit
-    // times are not part of the stored source state.
+    // No local equivalent: the NRTMv4 server and per-source commit times are
+    // not part of the stored source state.
     for (name, ty) in [
-        ("serialLastExport", int.clone()),
         ("nrtm4ServerSessionId", TypeRef::named(TypeRef::STRING)),
         ("nrtm4ServerVersion", int.clone()),
         (
@@ -2051,6 +2054,7 @@ async fn database_status(
                                 journal: None,
                                 nrtm4: None,
                                 class_filter: None,
+                                last_export: None,
                             });
                         }
                         let authoritative = authoritative_sources.contains(&source);
@@ -2062,6 +2066,7 @@ async fn database_status(
                             .map(|state| (state.session_id, state.version));
                         let class_filter = store.mirror_class_filter(&source)?;
                         Ok(DatabaseStatus {
+                            last_export: store.export_serial(&source),
                             scope: store
                                 .query_policy
                                 .as_ref()

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -125,6 +125,9 @@ pub struct Config {
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
     #[serde(default)]
     pub nrtm4_sync: HashMap<String, Mirror4Config>,
+    /// Scheduled RPSL exports per source, off unless a source is listed.
+    #[serde(default)]
+    pub exports: BTreeMap<String, crate::rpsl_export::Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
 }
@@ -638,6 +641,7 @@ impl Config {
                 "NRTMv3 export requires 1–256 peers per source"
             );
         }
+        crate::rpsl_export::validate(&config.exports, &config.sources)?;
         ensure!(
             config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
             "at most 16 scheduled mirrors are supported"
