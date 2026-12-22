@@ -2,7 +2,9 @@
 
 [Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.5](https://github.com/RIRRd/RIRRd/compare/v0.1.5...dev)
 
-## Unreleased
+## Unreleased · for the release after 0.1.5
+
+These changes are on the development branch only. The crate version stays 0.1.5 until that release is cut.
 
 ### WHOIS
 
