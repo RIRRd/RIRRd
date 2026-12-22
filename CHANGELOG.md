@@ -8,8 +8,7 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 
 ### WHOIS
 
-- A failed `accept` on the WHOIS port no longer stops the daemon. The listener retries, and the packaged systemd unit raises the open-file limit to 65,536.
-- `!a`, `!g` and other commands without a parameter return IRRd's error text. bgpq4 uses the bare `!a` reply to choose server-side set expansion.
+- The packaged systemd unit raises the open-file limit to 65,536, so the WHOIS listener does not run out of descriptors at the largest `max_connections`.
 - Bare WHOIS key lookups and RIPE-style errors use the same LF frame and blank-line terminator as other RIPE replies, so `-k` clients can find the end.
 - Selecting an unknown source with `!s` returns IRRd's error text.
 - WHOIS object queries such as `!o`, `!r…,M` and `-i origin` return up to 262,144 objects and 96 MiB instead of failing above 16 objects or 2 MiB. Set `whois.max_objects` and `whois.max_object_bytes` to change the budgets.
@@ -24,14 +23,13 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 
 ### Runtime, signals and reload
 
-- `SIGHUP` no longer stops the daemon. It validates the configuration file and applies `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`, the `http_public_policy` rates and the new `log_level` key, which refuses a mistyped level; an invalid file, a file the daemon could not start with, or a change to any other key, including the `[whois]` table, or to the `--rpki-config` file keeps the running settings. A `SIGHUP` during startup is applied once the daemon serves. `SIGUSR1` is ignored, and the packaged unit gains `ExecReload`. [Signals and reload](docs/RUNBOOK.md#signals-and-reload)
+- `SIGHUP` reloads the configuration instead of being ignored. It validates the configuration file and applies `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`, the `http_public_policy` rates and the new `log_level` key, which refuses a mistyped level; an invalid file, a file the daemon could not start with, or a change to any other key, including the `[whois]` table, or to the `--rpki-config` file keeps the running settings. A `SIGHUP` during startup is applied once the daemon serves. `SIGUSR1` is still logged and ignored, and the packaged unit gains `ExecReload`. [Signals and reload](docs/RUNBOOK.md#signals-and-reload)
 - Shutdown drains for at most 20 seconds, within which a started mirror apply or snapshot reconciliation may still commit, and a second signal ends it at once. The HTTP listener closes requests that stall while being received or answered, without timing a running handler, and limits connections with the new `http_max_connections` key (default 256).
 - A full public HTTP rate-limit table no longer rejects every new client. Refilled entries are dropped and the remaining new clients share one bounded budget.
 - Online repack, snapshot reconciliation, NRTMv3 mirror polls, RPKI reloads and health probes run on their own threads, so they no longer take query workers. `max_blocking_threads` now sizes query concurrency only and must be at least 2.
 
 ### NRTM mirroring and export
 
-- The NRTMv3 server answers `-g SOURCE:3:N-LAST` with the first 1,024 operations or 4 MiB when the backlog is larger, naming the last serial served in the header. A mirror that fell far behind now resumes in batches instead of receiving the same range error on every poll. Explicit ranges over the limit are still refused.
 - The scheduled NRTMv4 client stages a signed plan in one private file and applies up to `max_files` snapshot and delta files (default 4,096, previously a fixed 512). A delta chain longer than the limit restarts from a newer signed snapshot.
 - Scheduled NRTMv3 catch-up remembers the serial range that fitted, fetches the next batch at once and gives each request its own deadline. A reply that is too slow is narrowed like one that is too large.
 - A failed NRTMv3 poll logs its reason, including the upstream's error line. `/ui/mirrors.json` adds a fixed `last_error` category.
@@ -66,6 +64,10 @@ These changes are on the development branch only. The crate version stays 0.1.5 
 - Multi-source lookups can retain individual hits and misses to reduce memory use. New queries see a fresh view after a registry commit.
 - Compact readers share decoded pages across workers. Origin-only prefix queries can reuse validated keys and lengths while checking visibility and response limits for each request.
 - Writable compact imports group inverse attributes before sorting, limit buffer growth and adjust block sizes to fit the storage allocator. Existing databases remain readable and writable without conversion. [Storage and memory](docs/operations/COMPACT_SNAPSHOTS.md#space-and-performance)
+- A failed `accept` on the WHOIS port no longer stops the daemon. The listener logs the error and retries.
+- `SIGHUP` and `SIGUSR1` no longer stop the daemon. Each is logged and ignored; configuration changes still need a restart. [Signals](docs/RUNBOOK.md#signals)
+- `!a`, `!g` and other commands without a required parameter return IRRd's error text. bgpq4 uses the bare `!a` reply to choose server-side set expansion.
+- The NRTMv3 server answers `-g SOURCE:3:N-LAST` with the first 1,024 operations or 4 MiB when the backlog is larger, naming the last serial served in the header. A mirror that fell behind within the retained journal can catch up in batches. Explicit ranges over the limit are still refused.
 
 ## [0.1.4](docs/releases/v0.1.4.md) · 21 December 2026
 

@@ -406,8 +406,15 @@ impl<'a> LeafSink<'a> {
         Ok(())
     }
 }
+#[cfg(test)]
+thread_local! {
+    // Counts this thread's page expansions, independently of machine speed.
+    pub(super) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
     ensure!(!LENGTHS || kind == TEXT, "lengths require the object table");
+    #[cfg(test)]
+    DECODES.with(|n| n.set(n.get() + 1));
     let source = source_of(upper)?;
     let layout: &[usize] = match kind {
         TEXT | ORIGIN => &[0; 3],
@@ -702,6 +709,16 @@ fn cursor<'a, 'b, K: Key + 'static>(
     kind: u8,
     bounds: impl RangeBounds<K::SelfType<'b>> + 'b,
 ) -> Result<Box<Cursor<'a>>> {
+    cursor_after::<K>(table, kind, bounds, None)
+}
+// As `cursor`, but skip every leaf up to and including the fence `after`.
+// The caller has already read the rows of that leaf.
+fn cursor_after<'a, 'b, K: Key + 'static>(
+    table: &'a impl ReadableTable<Bytes, Bytes>,
+    kind: u8,
+    bounds: impl RangeBounds<K::SelfType<'b>> + 'b,
+    after: Option<&[u8]>,
+) -> Result<Box<Cursor<'a>>> {
     let start = bound::<K>(bounds.start_bound(), false);
     let end = bound::<K>(bounds.end_bound(), true);
     let first = start.as_ref().map(|(k, _)| fence(kind, k, &[]));
@@ -721,10 +738,11 @@ fn cursor<'a, 'b, K: Key + 'static>(
     } else {
         Bound::Unbounded
     };
-    let pages = table.range::<&[u8]>((
-        first.as_deref().map_or(Bound::Unbounded, Bound::Included),
-        last.as_ref().map(Vec::as_slice),
-    ))?;
+    let first = match after {
+        Some(fence) => Bound::Excluded(fence),
+        None => first.as_deref().map_or(Bound::Unbounded, Bound::Included),
+    };
+    let pages = table.range::<&[u8]>((first, last.as_ref().map(Vec::as_slice)))?;
     Ok(Box::new(Cursor {
         stream: false,
         pages,
@@ -846,6 +864,7 @@ pub(crate) struct Read {
     lengths: OnceLock<Box<Mutex<LengthPages>>>,
     hints: OnceLock<Box<PageHints>>,
     points: OnceLock<Box<Mutex<sparse::Points>>>,
+    absent: OnceLock<Box<sparse::Digests>>,
 }
 impl Read {
     pub(super) fn open(read: &ReadTransaction, name: &str) -> Result<Self> {
@@ -856,6 +875,7 @@ impl Read {
             lengths: OnceLock::new(),
             hints: OnceLock::new(),
             points: OnceLock::new(),
+            absent: OnceLock::new(),
         })
     }
     pub(super) fn get<'a, K: Key + 'static, V: Value + 'static>(

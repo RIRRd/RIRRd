@@ -184,6 +184,8 @@ used to limit the idle wait as well:
 - If it is above 30, the idle wait drops to 30 seconds. Set
   `whois.idle_timeout_seconds` to the old value to keep it.
 
+<a id="signals"></a>
+
 ### Signals and reload
 
 `SIGTERM` and `SIGINT` stop accepting and drain open requests for at most twice
@@ -212,7 +214,9 @@ the database is opened, and a `SIGHUP` received during startup is applied once
 the daemon serves.
 
 `SIGUSR1` is logged and ignored. Logs are JSON on standard error, so there is no
-file to reopen.
+file to reopen. Closing the terminal of a daemon started in the
+foreground sends `SIGHUP`, which reloads and no longer stops it; use `SIGTERM`
+or `SIGINT`.
 
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 
