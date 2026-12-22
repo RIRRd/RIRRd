@@ -513,7 +513,9 @@ impl Request {
                         {
                             return Ok(());
                         }
-                        if let Some(snapshot) = validator {
+                        if let Some(snapshot) = validator
+                            && !store.rpki_excluded.contains(source)
+                        {
                             match snapshot.status(text, origin) {
                                 Some("invalid") => return Ok(()),
                                 Some("valid" | "not_found") => {}

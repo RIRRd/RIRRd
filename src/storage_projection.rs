@@ -11,7 +11,8 @@ pub(crate) fn project(config: &Config, file: &Path, include_rpki: bool) -> Resul
     let cache = config.database_cache_bytes();
     let input = Store::open_existing_with_cache(&config.database, cache)?
         .with_query_policy(policy::Policy::load(config)?)
-        .with_rpki_filter(config.rpki_rov_filter);
+        .with_rpki_filter(config.rpki_rov_filter)
+        .with_rpki_excluded(config.rpki_excluded_sources.clone());
     ensure!(
         !include_rpki || !config.sources.iter().any(|s| s == SYNTHETIC),
         "RPKI already in source catalog"
@@ -173,7 +174,7 @@ fn refresh(
                 // fit in the 2,000,000-probe query allowance.
                 if scanned.is_multiple_of(48) {
                     visibility = if input.rpki_rov_filter && pseudo.is_none() {
-                        Visibility::filtered(view.rpki.clone())
+                        Visibility::filtered(view.rpki.clone(), input.rpki_excluded.clone())
                     } else {
                         Visibility::default()
                     };

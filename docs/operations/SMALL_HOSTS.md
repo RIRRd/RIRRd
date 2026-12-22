@@ -10,7 +10,7 @@ The [evaluation profile](../../examples/small-host/irrd.toml) configures:
 | --- | ---: | --- |
 | `database_cache_mib` | 16 | redb cache budget, not total RAM |
 | `worker_threads` | 1 | Tokio runtime workers |
-| `max_blocking_threads` | 4 | Blocking query/import worker cap in the running daemon |
+| `max_blocking_threads` | 4 | Query worker cap in the running daemon (minimum 2); maintenance jobs use their own threads |
 | `max_connections` | 8 | Concurrent WHOIS clients |
 | `max_connections_per_ip` | 8 | Per-IP WHOIS cap, within the global cap |
 | `max_snapshot_bytes` | 16 MiB | Per-input uncompressed size bound |
@@ -22,6 +22,15 @@ the earlier cache budget. The setting applies to daemon startup, imports,
 verification, compaction, backup/restore and mirror commands. It changes cache
 capacity, not on-disk schema or durability. Worker settings are optional; omitted
 values preserve runtime CPU detection/default blocking-pool behavior.
+
+`worker_threads = 1` suits a host with one CPU. If `graphql_resident_lookups`
+is set, a small GraphQL lookup on compact storage whose objects are already in
+memory is answered on a runtime worker instead of a query worker. It is off by
+default. With one runtime worker and spare cores,
+these lookups share one thread: the
+[concurrency measurement](../benchmarks/GRAPHQL_CONCURRENCY_2026_12_22.md#other-profiles)
+recorded 14% lower throughput with lower tail latency in that case, and a gain
+on one CPU. Raise `worker_threads` if the host has more cores to use.
 
 A cache budget is not a process-memory ceiling. Runtime stacks, connection and
 response buffers, indexes, policy feeds and temporary update/import work also

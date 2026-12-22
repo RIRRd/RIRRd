@@ -2,9 +2,12 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt::Write as _,
-    net::{IpAddr, Ipv4Addr},
-    sync::{Arc, Weak},
-    time::{Duration, Instant},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -15,41 +18,148 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 use crate::{
-    config::Config,
+    config::{Compatibility, Config, WhoisConfig},
+    graphql::QueryDefaults,
     query_sources::{self, SourceAliases},
-    storage::{PrefixMatch, Store},
+    storage::{
+        PrefixMatch, Store,
+        graphql::{Filters, TextSearch},
+    },
 };
 
 const MAX_QUERY_BYTES: u64 = 512;
 const MAX_ENCODED_HTTP_QUERY_BYTES: usize = MAX_QUERY_BYTES as usize * 3 + 32;
 const MAX_HTTP_LOOKUPS: usize = 8;
-const MAX_RESULTS: usize = 16;
-const MAX_SESSION_QUERIES: usize = 1024;
+/// Let a worker that notices its own deadline answer before the waiter gives up.
+const DEADLINE_GRACE: Duration = Duration::from_millis(250);
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
 pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 pub(crate) const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
+const INTERNAL_ERROR: &str = "An internal error occurred while processing this query.";
+const QUERY_TIMED_OUT: &str = "Query timed out";
+const CAPACITY_BUSY: &str = "Large query capacity busy; retry later";
+/// A RIPE comment ahead of exact key results whose name search was refused.
+const NAMES_OMITTED: &str =
+    "%  Name search results are omitted: the search exceeds this server's limits.\n\n";
+const NO_ENTRIES: &str = "%  No entries found for the selected source(s).\n\n\n";
 const MAX_NRTM_OPERATIONS: usize = 1024;
 const MAX_NRTM_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Characters of a client name (`!n`, `-V`) written to the debug log.
+const MAX_LOGGED_AGENT: usize = 128;
+/// A reply which grows past the first size moves to a buffer of at least the
+/// second. The C library takes blocks above 32 MiB straight from the system and
+/// returns them there at once, while it keeps smaller ones for later. Only the
+/// pages in use count as memory.
+const LARGE_REPLY_BYTES: usize = 1024 * 1024;
+const LARGE_BUFFER_BYTES: usize = 33 * 1024 * 1024;
+/// Longest pause of a client reading a reply once the session lifetime has passed.
+const SESSION_WRITE_GRACE: Duration = Duration::from_secs(5);
+/// Kernel send buffer of a session. A full buffer accepts more only after a
+/// large part of it has drained, so an unbounded one, which grows to several
+/// megabytes, makes a slow but steady reader look stalled for many seconds.
+const SEND_BUFFER_BYTES: u32 = 256 * 1024;
+const LISTEN_BACKLOG: u32 = 1024;
 
 struct ConnectionPermit {
     _global: OwnedSemaphorePermit,
-    _peer: Option<OwnedSemaphorePermit>,
+    _peer: Option<PeerSlot>,
+}
+
+/// One open session of a client. The count outlives a reload, so a changed
+/// limit is compared with the sessions the client already holds.
+struct PeerSlot(Arc<AtomicUsize>);
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Access {
     sources: Arc<[String]>,
     aliases: SourceAliases,
     defaults: Arc<[String]>,
-    nrtm3: HashMap<String, HashSet<IpAddr>>,
+    nrtm3: HashMap<String, HashSet<crate::config::PeerNet>>,
+    settings: Settings,
+}
+
+/// Configuration shared by the TCP and HTTP query paths.
+#[derive(Clone, Default)]
+pub struct Settings {
+    limits: WhoisConfig,
+    authoritative: Arc<HashSet<String>>,
+    class_filters: Arc<HashMap<String, Vec<String>>>,
+    compatibility: Compatibility,
+    sources_default: Arc<[String]>,
+}
+
+impl Settings {
+    pub fn new(config: &Config) -> Self {
+        let class_filters = config
+            .nrtm3_sync
+            .iter()
+            // A gap-tolerant mirror without a filter of its own is recorded
+            // with every class, which filters nothing and is not reported.
+            .filter(|(_, mirror)| {
+                !mirror.object_class_filter.is_empty()
+                    && mirror.object_class_filter.len() < crate::rpsl::SUPPORTED_CLASSES.len()
+            })
+            .map(|(source, mirror)| {
+                let mut classes: Vec<_> = mirror.object_class_filter.iter().cloned().collect();
+                classes.sort_unstable();
+                (source.clone(), classes)
+            })
+            .collect::<HashMap<_, _>>();
+        Self {
+            limits: config.whois,
+            authoritative: Arc::new(config.authoritative_sources.clone()),
+            class_filters: Arc::new(class_filters),
+            compatibility: config.compatibility,
+            sources_default: config.sources_default.clone().into(),
+        }
+    }
+
+    /// The selection of a client which has not used `!s` or `-s`. A listener
+    /// limited to some sources keeps only the defaults it serves, and falls
+    /// back to everything it serves when it serves none of them.
+    fn default_selection(&self, sources: &[String], aliases: &SourceAliases) -> Arc<[String]> {
+        let preferred: Vec<_> = self
+            .sources_default
+            .iter()
+            .filter(|name| query_sources::known(name, sources, aliases))
+            .cloned()
+            .collect();
+        if preferred.is_empty() {
+            query_sources::available(sources, aliases).into()
+        } else {
+            preferred.into()
+        }
+    }
+
+    /// What GraphQL shares with WHOIS. `aliases` are those `sources` can show.
+    pub(crate) fn query_defaults(
+        &self,
+        sources: &[String],
+        aliases: &SourceAliases,
+    ) -> QueryDefaults {
+        let selected = (!self.sources_default.is_empty())
+            .then(|| self.default_selection(sources, aliases))
+            .and_then(|names| query_sources::expand(&names, sources, aliases));
+        QueryDefaults {
+            sources: selected.map(Into::into),
+            ipv4_only_route_set_members: self.compatibility.ipv4_only_route_set_members,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -66,30 +176,53 @@ impl Client {
         self.access
             .nrtm3
             .get(source)
-            .is_some_and(|peers| peers.contains(&self.peer))
+            .is_some_and(|peers| peers.iter().any(|net| net.contains(self.peer)))
+    }
+}
+
+/// Connections refused at accept, by reason; exported on `/metrics`.
+pub(crate) static REJECTED_GLOBAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static REJECTED_PER_IP: AtomicU64 = AtomicU64::new(0);
+pub(crate) static REJECTED_ACCESS: AtomicU64 = AtomicU64::new(0);
+
+// One IPv6 /64 is one client, as for the HTTP limiter. Only limits use
+// this key; NRTMv3 access lists are matched against the peer's own address.
+pub(crate) fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
+        ip => ip,
     }
 }
 
 fn admit(
     slots: &Arc<Semaphore>,
-    peers: &mut HashMap<IpAddr, Weak<Semaphore>>,
+    peers: &mut HashMap<IpAddr, Weak<AtomicUsize>>,
     ip: IpAddr,
     per_ip: Option<usize>,
     capacity: usize,
 ) -> Option<ConnectionPermit> {
-    let global = slots.clone().try_acquire_owned().ok()?;
+    let Ok(global) = slots.clone().try_acquire_owned() else {
+        REJECTED_GLOBAL.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let mut peer = None;
     if let Some(limit) = per_ip {
-        let ip = ip.to_canonical();
-        let slots = peers.get(&ip).and_then(Weak::upgrade).unwrap_or_else(|| {
+        let ip = limit_key(ip);
+        let open = peers.get(&ip).and_then(Weak::upgrade).unwrap_or_else(|| {
             if peers.len() >= capacity {
-                peers.retain(|_, slots| slots.strong_count() > 0);
+                peers.retain(|_, open| open.strong_count() > 0);
             }
-            let slots = Arc::new(Semaphore::new(limit));
-            peers.insert(ip, Arc::downgrade(&slots));
-            slots
+            let open = Arc::new(AtomicUsize::new(0));
+            peers.insert(ip, Arc::downgrade(&open));
+            open
         });
-        peer = Some(slots.try_acquire_owned().ok()?);
+        // Only the accept loop adds, so the check cannot race another admit.
+        if open.load(Ordering::Relaxed) >= limit {
+            REJECTED_PER_IP.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        open.fetch_add(1, Ordering::Relaxed);
+        peer = Some(PeerSlot(open));
     }
     Some(ConnectionPermit {
         _global: global,
@@ -97,11 +230,18 @@ fn admit(
     })
 }
 
+/// RIPE flags that shape one reply. A new line starts without any.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LineFlags {
+    classes: Vec<String>,
+    key_fields: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Query {
     Text {
         value: String,
-        classes: Vec<String>,
+        flags: LineFlags,
     },
     Object {
         class: String,
@@ -116,13 +256,13 @@ enum Query {
         prefix: String,
         origins_only: bool,
         mode: PrefixMatch,
-        classes: Vec<String>,
+        flags: LineFlags,
         irrd: bool,
     },
     Inverse {
         field: &'static str,
         value: String,
-        classes: Vec<String>,
+        flags: LineFlags,
         irrd: bool,
     },
     Set {
@@ -135,20 +275,34 @@ enum Query {
     },
     Nrtm3 {
         source: String,
+        version: u32,
         start: u64,
         end: Option<u64>,
     },
     Nrtm3Sources,
     SerialRange(Option<Vec<String>>),
+    Status(Option<Vec<String>>),
+    Template(String),
     Version,
 }
 
 impl Query {
     fn uses_irrd_framing(&self) -> bool {
         match self {
-            Self::Text { .. } | Self::Nrtm3 { .. } | Self::Nrtm3Sources => false,
+            Self::Text { .. } | Self::Nrtm3 { .. } | Self::Nrtm3Sources | Self::Template(_) => {
+                false
+            }
             Self::Route { irrd, .. } | Self::Inverse { irrd, .. } => *irrd,
             _ => true,
+        }
+    }
+
+    /// Replies with whole objects, or their key fields.
+    fn returns_objects(&self) -> bool {
+        match self {
+            Self::Route { origins_only, .. } => !origins_only,
+            Self::Text { .. } | Self::Object { .. } | Self::Inverse { .. } => true,
+            _ => false,
         }
     }
 }
@@ -171,17 +325,24 @@ struct HttpParameters {
 /// privileges belong only to the separate TCP listener and its peer ACL.
 #[cfg(test)]
 pub fn http_router(store: Arc<Store>, sources: Vec<String>, deadline: Duration) -> Router {
-    http_router_with_aliases(store, sources, SourceAliases::new(), deadline)
+    http_router_with_aliases(
+        store,
+        sources,
+        SourceAliases::new(),
+        Default::default(),
+        deadline,
+    )
 }
 
 pub fn http_router_with_aliases(
     store: Arc<Store>,
     sources: Vec<String>,
     aliases: SourceAliases,
+    settings: Settings,
     deadline: Duration,
 ) -> Router {
     let aliases = query_sources::visible(&sources, &aliases);
-    let defaults = query_sources::available(&sources, &aliases).into();
+    let defaults = settings.default_selection(&sources, &aliases);
     let state = HttpWhois {
         client: Client {
             access: Arc::new(Access {
@@ -189,6 +350,7 @@ pub fn http_router_with_aliases(
                 aliases,
                 defaults,
                 nrtm3: HashMap::new(),
+                settings,
             }),
             include_invalid: false,
             include_scope: false,
@@ -259,6 +421,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
                 aliases,
                 defaults: selected.into(),
                 nrtm3: HashMap::new(),
+                settings: state.client.access.settings.clone(),
             }),
             include_invalid: false,
             include_scope: false,
@@ -271,7 +434,12 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
     let Ok(permit) = state.slots.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let control = crate::storage::QueryControl::new(state.deadline);
+    let control = crate::storage::QueryControl::with_objects(
+        state.deadline,
+        client.access.settings.limits.max_object_bytes,
+        &state.store.replies,
+        client.peer,
+    );
     let _cancel = control.cancel_on_drop();
     let response_control = control.clone();
     let worker = with_query_view(state.store, false, move |store| {
@@ -290,11 +458,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
         }
         Ok(Ok(Err(error))) => {
             tracing::error!(%error, "HTTP WHOIS lookup failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "An internal error occurred while processing this query.",
-            )
-                .into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR).into_response()
         }
         Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
@@ -303,9 +467,10 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
 
 fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCode, String)> {
     let configured = &client.access.sources;
+    let asdot = client.access.settings.compatibility.asdot_queries;
     let mut sources = client.access.defaults.clone();
     let mut persistent = false;
-    let mut classes = Vec::new();
+    let mut flags = LineFlags::default();
     let invalid = || {
         (
             StatusCode::BAD_REQUEST,
@@ -313,23 +478,20 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
         )
     };
     let no_content = || (StatusCode::NO_CONTENT, String::new());
-    let Some(prepared) = ripe_modifiers(
-        query,
-        configured,
-        &client.access.aliases,
-        &mut sources,
-        &mut persistent,
-        &mut classes,
-    ) else {
+    let Some(prepared) = ripe_modifiers(query, client, &mut sources, &mut persistent, &mut flags)
+    else {
         return Ok(invalid());
     };
     if let Some(command) = session_command(prepared) {
+        if let SessionCommand::Identify(agent) = command {
+            log_agent(client.peer, agent);
+        }
         return Ok(match command {
             SessionCommand::MissingParameter(message) => (StatusCode::BAD_REQUEST, message),
             SessionCommand::ListSources => (StatusCode::OK, sources.join(",")),
             SessionCommand::Persistent
             | SessionCommand::ListExclusions
-            | SessionCommand::Identify
+            | SessionCommand::Identify(_)
             | SessionCommand::Noop => no_content(),
             SessionCommand::SelectSources(names)
                 if select_sources(names, configured, &client.access.aliases).is_some() =>
@@ -344,7 +506,7 @@ fn execute_http(query: &str, store: &Store, client: &Client) -> Result<(StatusCo
     if prepared.is_empty() && query.starts_with('-') {
         return Ok(no_content());
     }
-    let Some(query) = parse_query_text(prepared, classes) else {
+    let Some(query) = parse_query_text(prepared, flags, asdot) else {
         return Ok(invalid());
     };
     if matches!(&query, Query::Nrtm3 { .. }) {
@@ -411,29 +573,15 @@ fn unframe_http(mut response: String, irrd: bool) -> Result<(StatusCode, String)
             error.trim_end_matches('\n').to_owned(),
         ));
     }
-    if response.ends_with("\n\n\n")
-        && response != "%  No entries found for the selected source(s).\n\n\n"
-    {
-        response.truncate(response.len() - 3);
-        return Ok((StatusCode::OK, response));
+    if response == NO_ENTRIES {
+        return Ok((StatusCode::NO_CONTENT, String::new()));
     }
-    match response.as_str() {
-        "% No entries found\r\n" | "%  No entries found for the selected source(s).\n\n\n" => {
-            Ok((StatusCode::NO_CONTENT, String::new()))
-        }
-        "% Too many results\r\n" => Ok((StatusCode::BAD_REQUEST, "Too many results".into())),
-        response => {
-            let body = if let Some(body) = response.strip_suffix("\n\n\n") {
-                body.to_owned()
-            } else {
-                response
-                    .strip_suffix("\r\n\r\n")
-                    .context("invalid internal WHOIS response terminator")?
-                    .replace("\r\n", "\n")
-            };
-            Ok((StatusCode::OK, body))
-        }
-    }
+    ensure!(
+        response.ends_with("\n\n\n"),
+        "invalid internal WHOIS response terminator"
+    );
+    response.truncate(response.len() - 3);
+    Ok((StatusCode::OK, response))
 }
 
 /// These errors end one incoming connection and leave the listener healthy.
@@ -445,24 +593,63 @@ pub(crate) fn lost_connection(error: &std::io::Error) -> bool {
     )
 }
 
+/// Bind the WHOIS listener. Accepted sessions inherit its bounded send
+/// buffer, which `write_response` relies on to tell a slow reader from a
+/// stopped one.
+pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(SEND_BUFFER_BYTES)?;
+    socket.bind(address)?;
+    socket.listen(LISTEN_BACKLOG)
+}
+
+#[cfg(test)]
 pub async fn serve(
     listener: TcpListener,
     config: &Config,
     store: Arc<Store>,
+    stopped: watch::Receiver<bool>,
+) -> Result<()> {
+    // No reload source: the limits of `config` hold for the listener's life.
+    let (_fixed, live) = watch::channel(Arc::new(config.reloadable()));
+    serve_reloadable(listener, config, store, stopped, live).await
+}
+
+/// As `serve`, following per-IP limits and access lists published by a
+/// configuration reload. Open sessions keep the settings they started with.
+pub async fn serve_reloadable(
+    listener: TcpListener,
+    config: &Config,
+    store: Arc<Store>,
     mut stopped: watch::Receiver<bool>,
+    mut live: watch::Receiver<Arc<crate::config::Reloadable>>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(config.max_connections));
     let mut peers = HashMap::new();
     let deadline = Duration::from_secs(config.io_timeout_seconds);
+    let session = Duration::from_secs(config.whois.session_seconds);
     let mut clients = JoinSet::new();
-    let access = Arc::new(Access {
-        sources: config.sources.clone().into(),
-        aliases: config.source_aliases.clone(),
-        defaults: query_sources::available(&config.sources, &config.source_aliases).into(),
-        nrtm3: config.nrtm3_serve.clone(),
-    });
-
+    let mut limits = live.borrow_and_update().clone();
+    let settings = Settings::new(config);
+    let access = |limits: &crate::config::Reloadable| {
+        Arc::new(Access {
+            sources: config.sources.clone().into(),
+            aliases: config.source_aliases.clone(),
+            defaults: settings.default_selection(&config.sources, &config.source_aliases),
+            nrtm3: limits.nrtm3_serve.clone(),
+            settings: settings.clone(),
+        })
+    };
+    let mut current = access(&limits);
+    let mut reported = None::<Instant>;
     let mut warned: Option<Instant> = None;
+
     tracing::info!(address = %listener.local_addr()?, "WHOIS listening");
     loop {
         tokio::select! {
@@ -490,14 +677,39 @@ pub async fn serve(
                         }
                     }
                 };
+                if live.has_changed().unwrap_or(false) {
+                    limits = live.borrow_and_update().clone();
+                    current = access(&limits);
+                }
                 let ip = address.ip().to_canonical();
-                let peer_limit = config.max_connections_per_ip
-                    .filter(|_| !config.connection_limit_exempt_ips.contains(&ip));
+                // Before the connection limits, so a refused client holds no slot.
+                if !limits.permits_whois(ip) {
+                    REJECTED_ACCESS.fetch_add(1, Ordering::Relaxed);
+                    // IRRd's reply, sent before any query is read.
+                    let _ = socket.try_write(b"%% Access denied");
+                    tracing::debug!("WHOIS client refused by whois_access_list");
+                    continue;
+                }
+                // The derived default must not throttle a local proxy or monitor.
+                let peer_limit = (!limits.connection_limit_exempt_ips.contains(&ip)
+                    && (limits.per_ip_explicit || !ip.is_loopback()))
+                    .then_some(limits.connections_per_ip);
                 if let Some(permit) = admit(
                     &slots, &mut peers, ip, peer_limit, config.max_connections,
                 ) {
-                    let client = Client { access: access.clone(), peer: ip, include_invalid:false,include_scope:false,include_suppressed:false };
-                    clients.spawn(handle(socket, store.clone(), client, deadline, permit, stopped.clone()));
+                    let client = Client { access: current.clone(), peer: ip, include_invalid:false,include_scope:false,include_suppressed:false };
+                    clients.spawn(handle(socket, store.clone(), client, deadline, session, permit, stopped.clone()));
+                } else {
+                    // Tell the client why, without waiting on it or a task.
+                    let _ = socket.try_write(b"%% ERROR: Too many connections\n\n\n");
+                    if reported.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+                        reported = Some(Instant::now());
+                        tracing::warn!(
+                            global = REJECTED_GLOBAL.load(Ordering::Relaxed),
+                            per_ip = REJECTED_PER_IP.load(Ordering::Relaxed),
+                            "WHOIS connection limit reached; rejecting connections"
+                        );
+                    }
                 }
             }
         }
@@ -512,6 +724,7 @@ async fn handle(
     store: Arc<Store>,
     mut client: Client,
     deadline: Duration,
+    session: Duration,
     mut permit: ConnectionPermit,
     mut stopped: watch::Receiver<bool>,
 ) {
@@ -521,53 +734,96 @@ async fn handle(
         return;
     }
     let access = &client.access;
+    let limits = access.settings.limits;
+    let asdot = access.settings.compatibility.asdot_queries;
     let (read, mut write) = socket.into_split();
     let mut input = BufReader::new(read);
     let mut selected = access.defaults.clone();
     let mut expanded_selection = selected.clone();
-    let mut physical_sources = access.sources.clone();
+    let mut physical_sources = if access.settings.sources_default.is_empty() {
+        access.sources.clone()
+    } else {
+        match query_sources::expand(&selected, &access.sources, &access.aliases) {
+            Some(sources) => sources.into(),
+            None => return,
+        }
+    };
     let mut excluded: Arc<[String]> = Arc::new([]);
     let mut persistent = false;
-    let mut classes = Vec::new();
-    let mut idle = deadline;
+    let mut idle = Duration::from_secs(limits.idle_timeout_seconds);
+    let max_idle = Duration::from_secs(limits.max_idle_timeout_seconds);
+    let min_rate = limits.min_write_bytes_per_second;
+    let mut remaining = limits.max_session_queries;
     let mut line = Vec::new();
-    for _ in 0..MAX_SESSION_QUERIES {
+    // Absolute: no query is read after it. A reply already under way may
+    // finish while the client keeps reading; see `write_response`.
+    let session_end = Instant::now() + session;
+    // Restarted by a written reply. Reply-less commands such as `!!` cannot
+    // hold the slot by resetting the idle clock.
+    let mut read_by = Instant::now() + idle;
+    loop {
+        // The timeout below polls the read first, so a pipelined line which
+        // is already buffered would otherwise be served after the lifetime.
+        if Instant::now() >= session_end {
+            return;
+        }
         line.clear();
+        let mut flags = LineFlags::default();
         let mut bounded = (&mut input).take(MAX_QUERY_BYTES + 1);
         let read = tokio::select! {
             biased;
             _ = stopped.changed() => return,
-            read = timeout(idle, bounded.read_until(b'\n', &mut line)) => read,
+            read = timeout_at(read_by.min(session_end), bounded.read_until(b'\n', &mut line)) => read,
         };
         if !matches!(read, Ok(Ok(n)) if n > 0) {
             return;
         }
+        if remaining == 0 {
+            let error = error_frame(
+                line.trim_ascii_start().starts_with(b"!"),
+                "Session query limit reached; reconnect to continue",
+            );
+            write_response(
+                &mut write,
+                error.as_bytes(),
+                deadline,
+                min_rate,
+                session_end,
+                &mut stopped,
+            )
+            .await;
+            return;
+        }
+        remaining -= 1;
         let text = query_line(&line);
         let prepared = text.and_then(|query| {
-            ripe_modifiers(
-                query,
-                &access.sources,
-                &access.aliases,
-                &mut selected,
-                &mut persistent,
-                &mut classes,
-            )
+            ripe_modifiers(query, &client, &mut selected, &mut persistent, &mut flags)
         });
         let mut response_control = None;
         let response = match prepared.and_then(session_command) {
             Some(SessionCommand::Quit) => return,
-            Some(SessionCommand::MissingParameter(message)) => format!("F {message}\n"),
+            Some(SessionCommand::MissingParameter(message)) => error_frame(true, &message),
             Some(SessionCommand::IncludeScope) => {
                 client.include_scope = true;
-                "C\n".to_owned()
+                frame_irrd(
+                    "Filtering out out-of-scope objects is disabled for !r and \
+                     RIPE style queries for the rest of this connection.",
+                )
             }
             Some(SessionCommand::IncludeSuppressed) => {
                 client.include_suppressed = true;
-                "C\n".to_owned()
+                frame_irrd(
+                    "Filtering out objects suppressed due to route preference is \
+                     disabled for !r and RIPE style queries for the rest of this \
+                     connection.",
+                )
             }
             Some(SessionCommand::IncludeInvalid) => {
                 client.include_invalid = true;
-                "C\n".to_owned()
+                frame_irrd(
+                    "Filtering out RPKI invalids is disabled for !r and RIPE \
+                     style queries for the rest of this connection.",
+                )
             }
             Some(SessionCommand::Persistent) => {
                 persistent = true;
@@ -582,10 +838,14 @@ async fn handle(
                 }
                 None => "F Invalid set exclusion\n".to_owned(),
             },
-            Some(SessionCommand::Identify | SessionCommand::Noop) => "C\n".to_owned(),
+            Some(SessionCommand::Identify(agent)) => {
+                log_agent(client.peer, agent);
+                "C\n".to_owned()
+            }
+            Some(SessionCommand::Noop) => "C\n".to_owned(),
             Some(SessionCommand::Timeout(value)) => match parse_timeout(value) {
                 Some(requested) => {
-                    idle = requested.min(deadline);
+                    idle = requested.min(max_idle);
                     "C\n".to_owned()
                 }
                 None => format!("F Invalid value for timeout: {value}\n"),
@@ -596,14 +856,14 @@ async fn handle(
                         selected = requested.into();
                         "C\n".to_owned()
                     }
-                    None => "F Invalid source selection\n".to_owned(),
+                    None => error_frame(true, "One or more selected sources are unavailable."),
                 }
             }
             None => {
                 if prepared == Some("") && text.is_some_and(|query| query.starts_with('-')) {
-                    "%  No entries found for the selected source(s).\n\n\n".to_owned()
+                    NO_ENTRIES.to_owned()
                 } else if let Some(query) =
-                    prepared.and_then(|line| parse_query_text(line, std::mem::take(&mut classes)))
+                    prepared.and_then(|line| parse_query_text(line, flags, asdot))
                 {
                     if matches!(&query, Query::Nrtm3 { source, .. }
                         if !client.permits_nrtm3(source))
@@ -619,7 +879,7 @@ async fn handle(
                             physical_sources = sources.into();
                             expanded_selection = selected.clone();
                         }
-                        let Some((response, returned_permit, control)) = lookup(
+                        match lookup(
                             query,
                             store.clone(),
                             physical_sources.clone(),
@@ -629,33 +889,113 @@ async fn handle(
                             permit,
                         )
                         .await
-                        else {
-                            return;
-                        };
-                        permit = returned_permit;
-                        response_control = Some(control);
-                        response
+                        {
+                            Ok((response, returned_permit, control)) => {
+                                permit = returned_permit;
+                                response_control = Some(control);
+                                response
+                            }
+                            // The worker kept the permit, so the session ends.
+                            Err(error) => {
+                                write_response(
+                                    &mut write,
+                                    error.as_bytes(),
+                                    deadline,
+                                    min_rate,
+                                    session_end,
+                                    &mut stopped,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
                     }
                 } else {
-                    if prepared.is_some_and(|query| query.starts_with('!'))
-                        || line.trim_ascii_start().starts_with(b"!")
-                    {
-                        "F Invalid or unsupported query\n".to_owned()
-                    } else {
-                        "% Invalid or unsupported query\r\n".to_owned()
-                    }
+                    let irrd = prepared.is_some_and(|query| query.starts_with('!'))
+                        || line.trim_ascii_start().starts_with(b"!");
+                    error_frame(irrd, "Invalid or unsupported query")
                 }
             }
         };
-        if !matches!(
-            timeout(deadline, write.write_all(response.as_bytes())).await,
-            Ok(Ok(()))
-        ) || !persistent
-            || line.len() as u64 > MAX_QUERY_BYTES
+        let mut rate = min_rate;
+        let mut delivery = None;
+        if let Some(control) = &response_control
+            && control.holds_capacity()
         {
+            rate = rate.max(crate::runtime::scarce_reply_rate(response.len()));
+            delivery = Some(control.delivery(Instant::now().into(), response.len(), rate));
+        }
+        let missed = async {
+            match &delivery {
+                Some(delivery) => delivery.missed(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        let complete = tokio::select! {
+            biased;
+            complete = write_response(
+                &mut write,
+                response.as_bytes(),
+                deadline,
+                rate,
+                session_end,
+                &mut stopped,
+            ) => complete,
+            () = missed => false,
+        };
+        if !complete || !persistent || line.len() as u64 > MAX_QUERY_BYTES {
             return;
         }
         drop(response_control);
+        read_by = Instant::now() + idle;
+    }
+}
+
+/// Bound each pause by the stall timeout and the whole reply by a minimum rate.
+/// The rate matters because a slow reply can hold shared reply memory; such a
+/// reply comes with the higher of the configured and the scarce rate.
+/// A pause is the time in which the socket accepts nothing. The kernel takes
+/// more only once part of its send buffer has drained, so the allowance adds
+/// the time a reader at the minimum rate needs to drain that buffer; without
+/// it a steady reader would be taken for a stopped one.
+/// Once the session lifetime has passed, the short grace replaces the stall
+/// timeout: a client that stopped reading gives up its slot, while a reply
+/// that is still being read completes.
+/// Returns false when the session must end.
+async fn write_response(
+    output: &mut (impl AsyncWrite + Unpin),
+    response: &[u8],
+    stall: Duration,
+    min_rate: u32,
+    session_end: Instant,
+    stopped: &mut watch::Receiver<bool>,
+) -> bool {
+    let drain = Duration::from_secs_f64(f64::from(SEND_BUFFER_BYTES) / f64::from(min_rate));
+    let write = async {
+        let mut rest = response;
+        while !rest.is_empty() {
+            // Restarted by every byte accepted, not by a completed chunk.
+            let now = Instant::now();
+            let by = (now + stall).min(session_end.max(now) + SESSION_WRITE_GRACE) + drain;
+            let chunk = &rest[..rest.len().min(WRITE_CHUNK_BYTES)];
+            match timeout_at(by, output.write(chunk)).await {
+                Ok(Ok(sent)) if sent > 0 => rest = &rest[sent..],
+                _ => return false,
+            }
+        }
+        true
+    };
+    let ceiling = stall + Duration::from_secs_f64(response.len() as f64 / f64::from(min_rate));
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        complete = &mut write => complete,
+        _ = sleep(ceiling) => false,
+        _ = stopped.changed() => {
+            // Shutdown waits one stall interval, not for the whole ceiling.
+            let _ = timeout(stall, write).await;
+            false
+        }
     }
 }
 
@@ -670,7 +1010,7 @@ enum SessionCommand<'a> {
     ListExclusions,
     Exclude(&'a str),
     Timeout(&'a str),
-    Identify,
+    Identify(&'a str),
     Noop,
     MissingParameter(String),
 }
@@ -695,15 +1035,32 @@ fn session_command(command: &str) -> Option<SessionCommand<'_>> {
         "!fno-route-preference-filter" => Some(SessionCommand::IncludeSuppressed),
         "!q" | "!Q" => Some(SessionCommand::Quit),
         "!s-lc" => Some(SessionCommand::ListSources),
+        // IRRd accepts this for old IRRToolSet clients and keeps the selection.
         "!s-*" => Some(SessionCommand::Noop),
         "!e-lc" => Some(SessionCommand::ListExclusions),
         _ if command.starts_with("!e") => command.strip_prefix("!e").map(SessionCommand::Exclude),
         _ if command.starts_with("!t") => command.strip_prefix("!t").map(SessionCommand::Timeout),
-        _ if command.starts_with("!n") && command.len() > 2 => Some(SessionCommand::Identify),
+        _ if command.starts_with("!n") && command.len() > 2 => {
+            command.strip_prefix("!n").map(SessionCommand::Identify)
+        }
         _ => command
             .strip_prefix("!s")
             .map(SessionCommand::SelectSources),
     }
+}
+
+/// A client name is untrusted text: bound it and escape anything which could
+/// forge or restyle a log line.
+fn logged_agent(agent: &str) -> String {
+    agent
+        .chars()
+        .take(MAX_LOGGED_AGENT)
+        .flat_map(char::escape_default)
+        .collect()
+}
+
+fn log_agent(peer: IpAddr, agent: &str) {
+    tracing::debug!(%peer, agent = %logged_agent(agent), "WHOIS client name");
 }
 
 fn parse_timeout(value: &str) -> Option<Duration> {
@@ -715,17 +1072,21 @@ fn parse_timeout(value: &str) -> Option<Duration> {
 
 fn ripe_modifiers<'a>(
     mut query: &'a str,
-    allowed: &Arc<[String]>,
-    aliases: &SourceAliases,
+    client: &Client,
     selected: &mut Arc<[String]>,
     persistent: &mut bool,
-    classes: &mut Vec<String>,
+    flags: &mut LineFlags,
 ) -> Option<&'a str> {
     if !query.starts_with('-') {
         return Some(query);
     }
+    let Access {
+        sources: allowed,
+        aliases,
+        defaults,
+        ..
+    } = client.access.as_ref();
     let mut next_sources = None;
-    let mut next_classes = None;
     let mut keep_alive = false;
     let mut ripe_only = false;
     loop {
@@ -750,15 +1111,19 @@ fn ripe_modifiers<'a>(
                         filter.push(name);
                     }
                 }
-                next_classes = Some(filter);
+                flags.classes = filter;
                 query = rest;
             }
             "-a" => {
-                next_sources = Some(query_sources::available(allowed, aliases).into());
+                next_sources = Some(defaults.clone());
                 query = argument;
             }
             "-k" => {
                 keep_alive = true;
+                query = argument;
+            }
+            "-K" => {
+                flags.key_fields = true;
                 query = argument;
             }
             "-F" | "-r" => query = argument,
@@ -767,6 +1132,7 @@ fn ripe_modifiers<'a>(
                 if agent.is_empty() {
                     return None;
                 }
+                log_agent(client.peer, agent);
                 query = rest;
                 continue;
             }
@@ -779,9 +1145,6 @@ fn ripe_modifiers<'a>(
     }
     if let Some(next_sources) = next_sources {
         *selected = next_sources;
-    }
-    if let Some(next_classes) = next_classes {
-        *classes = next_classes;
     }
     *persistent |= keep_alive;
     Some(query)
@@ -847,6 +1210,8 @@ async fn with_selected_view<T: Send + 'static>(
     .await?
 }
 
+/// An error carries the final reply for a session whose worker still owns the
+/// connection permit; the caller closes the connection after sending it.
 async fn lookup(
     query: Query,
     store: Arc<Store>,
@@ -855,27 +1220,47 @@ async fn lookup(
     client: Client,
     deadline: Duration,
     permit: ConnectionPermit,
-) -> Option<(String, ConnectionPermit, crate::storage::QueryControl)> {
+) -> Result<(String, ConnectionPermit, crate::storage::QueryControl), String> {
     let nrtm = matches!(&query, Query::Nrtm3 { .. });
-    let discovery = matches!(&query, Query::Nrtm3Sources);
     let irrd = query.uses_irrd_framing();
-    let control = crate::storage::QueryControl::new(deadline);
+    let control = crate::storage::QueryControl::with_objects(
+        deadline,
+        client.access.settings.limits.max_object_bytes,
+        &store.replies,
+        client.peer,
+    );
     let _cancel = control.cancel_on_drop();
+    let in_time = |response: String| {
+        let kept = control.run(|| crate::storage::settle_reply(response.len()));
+        match kept {
+            Ok(()) => response,
+            Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => {
+                error_frame(irrd, QUERY_TIMED_OUT)
+            }
+            Err(_) => error_frame(irrd, CAPACITY_BUSY),
+        }
+    };
     if let Query::Object { class, key } = &query
         && let Some(object) = store.try_cached_first(class, key, &sources)
     {
-        let response = frame_exact_object(&object, &store);
-        control.run(crate::storage::check_query_deadline).ok()?;
-        return Some((response, permit, control));
+        let response = in_time(frame_exact_object(&object, &store));
+        return Ok((response, permit, control));
     }
     if let Query::Origin { class, origin } = &query
         && let Some(prefixes) = store.try_cached_origin_prefixes(class, origin, &sources)
     {
-        let response = frame_origin_prefixes(prefixes);
-        control.run(crate::storage::check_query_deadline).ok()?;
-        return Some((response, permit, control));
+        let response = in_time(frame_bounded_values(prefixes));
+        return Ok((response, permit, control));
     }
-    if let Query::Set { name, recursive } = &query {
+    // The packed reply cannot be filtered in place, so it is skipped when
+    // `!i` leaves IPv6 members out.
+    if let Query::Set { name, recursive } = &query
+        && !client
+            .access
+            .settings
+            .compatibility
+            .ipv4_only_route_set_members
+    {
         let response = control.run(|| {
             let packed = crate::sets::cache::try_public_members(
                 &store, &sources, name, *recursive, &excluded,
@@ -886,8 +1271,8 @@ async fn lookup(
             Ok(framed)
         });
         match response {
-            Ok(Some(response)) => return Some((response, permit, control)),
-            Err(_) => return Some(("F Query timed out\n".into(), permit, control)),
+            Ok(Some(response)) => return Ok((response, permit, control)),
+            Err(_) => return Ok((error_frame(irrd, QUERY_TIMED_OUT), permit, control)),
             Ok(None) => {}
         }
     }
@@ -908,24 +1293,30 @@ async fn lookup(
             worker_control.run(|| execute_resolved(query, store, &sources, &excluded, &client));
         (result, permit)
     });
-    let response = match timeout(deadline, lookup).await {
+    let (response, permit) = match timeout(deadline + DEADLINE_GRACE, lookup).await {
         Ok(Ok((Ok(response), permit))) => (response, permit),
         Ok(Ok((Err(error), permit))) => {
-            tracing::error!(%error, "WHOIS lookup failed");
-            let response = if nrtm {
-                "%% ERROR: Requested NRTMv3 range is unavailable\n\n\n"
-            } else if discovery {
-                "%% ERROR: An internal error occurred while processing this query.\n\n\n"
-            } else if irrd {
-                "F Lookup failed\n"
+            // A queued worker can start after its deadline has already passed.
+            let message = if error.is::<crate::storage::QueryDeadlineExceeded>() {
+                tracing::debug!("WHOIS query timed out");
+                QUERY_TIMED_OUT
             } else {
-                "% Lookup failed\r\n"
+                tracing::error!(%error, "WHOIS lookup failed");
+                if nrtm {
+                    "Requested NRTMv3 range is unavailable"
+                } else {
+                    INTERNAL_ERROR
+                }
             };
-            (response.to_owned(), permit)
+            (error_frame(irrd, message), permit)
         }
-        _ => return None,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "WHOIS worker failed");
+            return Err(error_frame(irrd, INTERNAL_ERROR));
+        }
+        Err(_) => return Err(error_frame(irrd, QUERY_TIMED_OUT)),
     };
-    Some((response.0, response.1, control))
+    Ok((response, permit, control))
 }
 
 fn execute(
@@ -950,36 +1341,34 @@ fn execute_resolved(
     client: &Client,
 ) -> Result<String> {
     let irrd = query.uses_irrd_framing();
-    match execute_inner(query, store, sources, excluded, client) {
-        Err(error) if error.is::<crate::rov_filter::Unavailable>() => Ok(if irrd {
-            "F RPKI validation unavailable\n"
-        } else {
-            "%% ERROR: RPKI validation unavailable\n\n\n"
+    // Mirrors are admitted by an access list, and their batches are small.
+    let mirror = matches!(&query, Query::Nrtm3 { .. });
+    if query.returns_objects() {
+        crate::storage::reply_with_objects();
+    }
+    let result = execute_inner(query, store, sources, excluded, client).and_then(|response| {
+        crate::storage::settle_reply(if mirror { 0 } else { response.len() })?;
+        Ok(response)
+    });
+    if result.is_err() {
+        crate::storage::settle_reply(0)?;
+    }
+    match result {
+        Err(error) if error.is::<crate::rov_filter::Unavailable>() => {
+            Ok(error_frame(irrd, "RPKI validation unavailable"))
         }
-        .to_owned()),
-        Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => Ok(if irrd {
-            "F Large query capacity busy; retry later\n"
-        } else {
-            "%% ERROR: Large query capacity busy; retry later\n\n\n"
+        Err(error) if error.is::<crate::storage::HeavyQueryBusy>() => {
+            Ok(error_frame(irrd, CAPACITY_BUSY))
         }
-        .to_owned()),
-        Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => Ok(if irrd {
-            "F Query timed out\n"
-        } else {
-            "%% ERROR: Query timed out\n\n\n"
+        Err(error) if error.is::<crate::storage::QueryDeadlineExceeded>() => {
+            Ok(error_frame(irrd, QUERY_TIMED_OUT))
         }
-        .to_owned()),
         Err(error)
             if error.is::<crate::sets::LimitExceeded>()
                 || error.is::<crate::storage::QueryMaterializationLimit>()
                 || error.is::<crate::storage::QueryScanLimit>() =>
         {
-            Ok(if irrd {
-                "F Too many results\n"
-            } else {
-                "%% ERROR: Too many results\n\n\n"
-            }
-            .to_owned())
+            Ok(error_frame(irrd, "Too many results"))
         }
         result => result,
     }
@@ -992,6 +1381,21 @@ fn execute_inner(
     excluded: &[String],
     client: &Client,
 ) -> Result<String> {
+    // Ask for one more than the budget, so an oversized reply fails whole.
+    let max_objects = client.access.settings.limits.max_objects;
+    let limit = max_objects + 1;
+    // Route searches, inverse lookups and free text.
+    let reply = |key_fields: bool| {
+        let max_bytes = client.access.settings.limits.max_object_bytes;
+        Reply::new(Some(store), max_objects, key_fields.then_some(max_bytes))
+    };
+    let frame = |objects: Vec<crate::rpsl::Object>, key_fields| {
+        let mut reply = reply(key_fields);
+        objects
+            .into_iter()
+            .try_for_each(|object| reply.push(object))?;
+        reply.finish(false)
+    };
     match query {
         Query::Version => Ok(frame_irrd(&format!(
             "rust-irrd {}",
@@ -1006,57 +1410,77 @@ fn execute_inner(
         Query::Origin { class, origin } => {
             let prefixes =
                 store.origin_prefixes(class, &origin, sources, crate::sets::MAX_RESULTS + 1)?;
-            Ok(frame_origin_prefixes(prefixes))
+            Ok(frame_bounded_values(prefixes))
         }
         Query::Route {
             class,
             prefix,
             origins_only,
             mode,
-            classes,
+            flags,
             irrd,
         } => {
-            if !classes.is_empty() && !classes.iter().any(|c| c == class) {
-                return Ok(frame_objects(&[], irrd, Some(store)));
+            if !flags.classes.is_empty() && !flags.classes.iter().any(|c| c == class) {
+                return reply(false).finish(irrd);
             }
             if origins_only {
                 debug_assert!(irrd && mode == PrefixMatch::Exact);
-                let origins = store.origins_at_prefix(class, &prefix, sources, MAX_RESULTS + 1)?;
-                if origins.len() > MAX_RESULTS {
-                    return Ok("F Too many results\n".to_owned());
-                }
-                return Ok(frame_values(origins));
+                return Ok(frame_bounded_values(store.origins_at_prefix(
+                    class,
+                    &prefix,
+                    sources,
+                    crate::sets::MAX_RESULTS + 1,
+                )?));
             }
-            let routes =
-                store.routes_matching_prefix(class, &prefix, mode, sources, MAX_RESULTS + 1)?;
-            Ok(frame_objects(&routes, irrd, Some(store)))
+            let mut reply = reply(flags.key_fields);
+            let mut push = |route| reply.push(route);
+            store.visit_routes_matching_prefix(class, &prefix, mode, sources, limit, &mut push)?;
+            reply.finish(irrd)
         }
         Query::Inverse {
             field,
             value,
-            classes,
+            flags,
             irrd,
         } => {
-            let matches = if classes.is_empty() {
-                store.inverse(field, &value, sources, MAX_RESULTS + 1)?
-            } else {
-                let filter = crate::storage::InverseFilter {
-                    field,
-                    values: vec![value],
-                };
-                store.filtered_objects(None, sources, &classes, &[filter], MAX_RESULTS + 1)?
-            };
-            Ok(frame_objects(&matches, irrd, Some(store)))
+            let mut reply = reply(flags.key_fields);
+            let mut push = |object| reply.push(object);
+            store.visit_inverse(field, &value, sources, &flags.classes, limit, &mut push)?;
+            reply.finish(irrd)
         }
-        Query::Set { name, recursive } => Ok(frame_values(crate::sets::members(
-            store, sources, &name, recursive, excluded,
-        )?)),
+        Query::Set { name, recursive } => {
+            let mut members = crate::sets::members(store, sources, &name, recursive, excluded)?;
+            if client
+                .access
+                .settings
+                .compatibility
+                .ipv4_only_route_set_members
+            {
+                members.retain(|member| !ipv6_member(member));
+            }
+            Ok(frame_values(members))
+        }
         Query::SetRoutes { name, family } => Ok(frame_values(crate::sets::routes_for_as_set(
             store, sources, &name, family, excluded,
         )?)),
         Query::Nrtm3Sources => nrtm3_sources(store, client),
         Query::SerialRange(requested) => source_serial_ranges(store, client, requested.as_deref()),
-        Query::Nrtm3 { source, start, end } => {
+        Query::Status(requested) => source_status(store, client, requested.as_deref()),
+        Query::Template(class) => Ok(crate::rpsl::template(&class).map_or_else(
+            || error_frame(false, &format!("Unknown object class: {class}")),
+            // IRRd ends the last template line before adding the RIPE terminator.
+            |template| format!("{template}\n\n\n\n"),
+        )),
+        Query::Nrtm3 {
+            source,
+            version,
+            start,
+            end,
+        } => {
+            // IRRd serves versions 1 and 3 and names any other in its error.
+            if !matches!(version, 1 | 3) {
+                return Ok(format!("%% ERROR: Invalid NRTM version: {version}\n\n\n"));
+            }
             // `N-LAST` is clamped to these caps; the header names the last
             // serial served and the mirror resumes after it on its next poll.
             let Some((end, operations)) = store.nrtm3_journal(
@@ -1069,13 +1493,18 @@ fn execute_inner(
             else {
                 return Ok("% Warning: there are no newer updates available\n\n\n".to_owned());
             };
-            let mut reply = format!("%START Version: 3 {source} {start}-{end}\n\n");
+            let mut reply = format!("%START Version: {version} {source} {start}-{end}\n\n");
             for operation in operations {
                 let command = match operation.kind {
                     crate::nrtm3::Kind::Add => "ADD",
                     crate::nrtm3::Kind::Delete => "DEL",
                 };
-                writeln!(reply, "{command} {}\n", operation.serial)?;
+                if version == 1 {
+                    // Version 1 operations are implicitly numbered from the header.
+                    writeln!(reply, "{command}\n")?;
+                } else {
+                    writeln!(reply, "{command} {}\n", operation.serial)?;
+                }
                 for line in operation.object.public_text().lines() {
                     writeln!(reply, "{line}")?;
                 }
@@ -1084,41 +1513,114 @@ fn execute_inner(
             writeln!(reply, "%END {source}\n\n")?;
             Ok(reply)
         }
-        Query::Text { value, classes } => {
+        Query::Text { value, flags } => {
             if value.contains(['.', ':'])
                 && let Some((class, prefix)) = address_prefix(&value)
             {
                 let objects =
-                    store.covering_resources(class, &prefix, sources, &classes, MAX_RESULTS + 1)?;
-                return Ok(frame_objects(&objects, false, Some(store)));
+                    store.covering_resources(class, &prefix, sources, &flags.classes, limit)?;
+                return frame(objects, flags.key_fields);
             }
-            if !classes.is_empty() {
-                let objects = store.exact_objects(&[value], sources, &classes, MAX_RESULTS + 1)?;
-                return Ok(frame_objects(&objects, false, Some(store)));
+            let asdot = client.access.settings.compatibility.asdot_queries;
+            let found = text_search(store, value, sources, &flags.classes, asdot, max_objects)?;
+            let mut reply = frame(found.objects, flags.key_fields)?;
+            if found.names_omitted {
+                reply.insert_str(0, NAMES_OMITTED);
             }
-            let objects = store.exact(&value, sources, MAX_RESULTS + 1)?;
-            if objects.len() > MAX_RESULTS {
-                return Ok("% Too many results\r\n".to_owned());
-            }
-            if objects.is_empty() {
-                return Ok("% No entries found\r\n".to_owned());
-            }
-            let mut response = String::new();
-            for object in objects {
-                for line in query_public_text(&object, store).lines() {
-                    response.push_str(line);
-                    response.push_str("\r\n");
-                }
-                response.push_str("\r\n");
-            }
-            Ok(response)
+            Ok(reply)
         }
     }
 }
 
+/// An IPv6 address or prefix without a range operator, which is what IRRd's
+/// `ipv4_only_route_set_members` removes.
+pub(crate) fn ipv6_member(member: &str) -> bool {
+    let (address, length) = member
+        .split_once('/')
+        .map_or((member, None), |(address, length)| (address, Some(length)));
+    address.parse::<Ipv6Addr>().is_ok()
+        && length.is_none_or(|length| length.parse::<u8>().is_ok_and(|bits| bits <= 128))
+}
+
+/// What RIPE free text which is not an address found.
+struct TextMatches {
+    objects: Vec<crate::rpsl::Object>,
+    /// Exact keys matched, but their name search went over a limit.
+    names_omitted: bool,
+}
+
+/// An AS number finds its aut-num and every containing as-block, and other
+/// text finds primary keys and person or role names, as GraphQL `textSearch`
+/// does. An exact key answers even when the name search cannot.
+fn text_search(
+    store: &Store,
+    value: String,
+    sources: &[String],
+    classes: &[String],
+    asdot: bool,
+    max_objects: usize,
+) -> Result<TextMatches> {
+    let selected = |name: &str| classes.is_empty() || classes.iter().any(|class| class == name);
+    let limit = max_objects + 1;
+    let complete = |objects| TextMatches {
+        objects,
+        names_omitted: false,
+    };
+    if let Some(asn) = parse_asn(&value, asdot) {
+        let permitted: Vec<_> = ["as-block", "aut-num"]
+            .into_iter()
+            .filter(|class| selected(class))
+            .map(str::to_owned)
+            .collect();
+        // An empty class list would mean every class.
+        if permitted.is_empty() {
+            return Ok(complete(Vec::new()));
+        }
+        let options = Filters {
+            text: Some(TextSearch::Asn(asn)),
+            ..Default::default()
+        };
+        return store
+            .graphql_objects(None, sources, &permitted, &[], &options, limit)
+            .map(complete);
+    }
+    let mut objects = store.exact_objects(std::slice::from_ref(&value), sources, classes, limit)?;
+    if !selected("person") && !selected("role") {
+        return Ok(complete(objects));
+    }
+    let names = store
+        .contacts_named(&value, sources, classes, limit)
+        .and_then(|names| {
+            ensure!(
+                objects.len() + names.len() <= max_objects,
+                crate::storage::QueryMaterializationLimit
+            );
+            Ok(names)
+        });
+    let names_omitted = match names {
+        Ok(names) => {
+            objects.extend(names);
+            false
+        }
+        Err(error)
+            if !objects.is_empty()
+                && (error.is::<crate::storage::QueryScanLimit>()
+                    || error.is::<crate::storage::QueryMaterializationLimit>()
+                    || error.is::<crate::storage::HeavyQueryBusy>()) =>
+        {
+            true
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(TextMatches {
+        objects,
+        names_omitted,
+    })
+}
+
 /// Legacy `!j`: report the upstream cursor and whether a local journal exists.
 /// Journal existence does not grant replication permission; `-g` still checks
-/// the peer ACL. We have no persistent export serial, so omit that optional field.
+/// the peer ACL. The last field is present only after a scheduled export.
 fn source_serial_ranges(
     store: &Store,
     client: &Client,
@@ -1138,10 +1640,14 @@ fn source_serial_ranges(
             "N"
         };
         if let Some(serial) = store.source_serial(source)? {
-            writeln!(body, "{source}:{kept}:0-{serial}")?;
+            write!(body, "{source}:{kept}:0-{serial}")?;
         } else {
-            writeln!(body, "{source}:{kept}:-")?;
+            write!(body, "{source}:{kept}:-")?;
         }
+        if let Some(serial) = store.export_serial(source) {
+            write!(body, ":{serial}")?;
+        }
+        body.push('\n');
     }
     for source in requested {
         if !client.access.sources.contains(source) {
@@ -1149,6 +1655,115 @@ fn source_serial_ranges(
         }
     }
     Ok(frame_irrd(body.trim_end_matches('\n')))
+}
+
+/// Field names and order follow IRRd's `!J`. Values the registry does not
+/// record, such as update times, are null.
+#[derive(Serialize)]
+#[serde(untagged)]
+// At most a few hundred exist, only while one reply is rendered.
+#[allow(clippy::large_enum_variant)]
+enum SourceStatus<'a> {
+    Regular {
+        source_type: &'static str,
+        authoritative: bool,
+        object_class_filter: Option<Vec<&'a str>>,
+        rpki_rov_filter: bool,
+        scopefilter_enabled: bool,
+        route_preference: Option<i32>,
+        local_journal_kept: bool,
+        serial_oldest_journal: Option<u64>,
+        serial_newest_journal: Option<u64>,
+        serial_last_export: Option<u64>,
+        serial_newest_mirror: Option<u64>,
+        nrtm4_client_session_id: Option<String>,
+        nrtm4_client_version: Option<u64>,
+        nrtm4_server_session_id: Option<String>,
+        nrtm4_server_version: Option<u64>,
+        nrtm4_server_last_update_notification_file_update: Option<String>,
+        nrtm4_server_last_snapshot_version: Option<u64>,
+        rpsl_data_updated: Option<String>,
+        last_update: Option<String>,
+        synchronised_serials: bool,
+    },
+    Alias {
+        source_type: &'static str,
+        aliased_sources: &'a [String],
+    },
+    Unknown {
+        error: &'static str,
+    },
+}
+
+/// IRRd's `!J`: one indented JSON object keyed by source. Registries come
+/// first, then aliases, then unknown names.
+fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -> Result<String> {
+    let Access {
+        sources,
+        aliases,
+        settings,
+        ..
+    } = client.access.as_ref();
+    let available = query_sources::available(sources, aliases);
+    let mut seen = HashSet::new();
+    let (mut statuses, mut groups, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+    for source in requested.unwrap_or(&available) {
+        if !seen.insert(source) {
+            continue;
+        }
+        if sources.contains(source) {
+            let journal = store.nrtm3_journal_bounds(source)?;
+            let mirror = store.source_serial(source)?;
+            let nrtm4 = store.nrtm4_state(source)?;
+            let policy = store.query_policy.as_ref();
+            let status = SourceStatus::Regular {
+                source_type: "regular",
+                authoritative: settings.authoritative.contains(source),
+                object_class_filter: settings
+                    .class_filters
+                    .get(source)
+                    .map(|classes| classes.iter().map(String::as_str).collect()),
+                rpki_rov_filter: store.rpki_rov_filter && !store.rpki_excluded.contains(source),
+                scopefilter_enabled: policy.is_some_and(|policy| policy.scope_enabled(source)),
+                route_preference: policy.and_then(|policy| policy.priority(source)),
+                local_journal_kept: journal.is_some()
+                    || store.source_local_serial(source)?.is_some(),
+                serial_oldest_journal: journal.map(|(oldest, _)| oldest),
+                serial_newest_journal: journal.map(|(_, newest)| newest),
+                serial_last_export: store.export_serial(source),
+                serial_newest_mirror: mirror,
+                nrtm4_client_session_id: nrtm4.as_ref().map(|state| state.session_id.clone()),
+                nrtm4_client_version: nrtm4.as_ref().map(|state| state.version),
+                nrtm4_server_session_id: None,
+                nrtm4_server_version: None,
+                nrtm4_server_last_update_notification_file_update: None,
+                nrtm4_server_last_snapshot_version: None,
+                rpsl_data_updated: None,
+                last_update: None,
+                synchronised_serials: journal.is_some_and(|(_, newest)| Some(newest) == mirror),
+            };
+            statuses.push((source, status));
+        } else if let Some(members) = aliases.get(source) {
+            let status = SourceStatus::Alias {
+                source_type: "alias",
+                aliased_sources: members,
+            };
+            groups.push((source, status));
+        } else {
+            let status = SourceStatus::Unknown {
+                error: "Unknown source",
+            };
+            unknown.push((source, status));
+        }
+    }
+    statuses.append(&mut groups);
+    statuses.append(&mut unknown);
+    let mut body = Vec::new();
+    let format = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    let mut output = serde_json::Serializer::with_formatter(&mut body, format);
+    // Stream the pairs; a JSON map would sort the sources by name.
+    serde::Serializer::collect_map(&mut output, statuses)?;
+    Ok(frame_irrd(std::str::from_utf8(&body)?))
 }
 
 fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
@@ -1169,6 +1784,249 @@ fn nrtm3_sources(store: &Store, client: &Client) -> Result<String> {
     Ok(response)
 }
 
+/// Where a rendered object belongs in a reply. IRRd 4.5 lists what a search
+/// finds by address, then AS number, then primary key, whatever the source
+/// order. Absent values sort last. Equal keys keep the selected source order,
+/// which IRRd leaves unspecified.
+struct Place {
+    /// IPv4, IPv6 and then no address.
+    address: (u8, u128),
+    asn: u64,
+    /// In `Reply::keys`.
+    key: std::ops::Range<usize>,
+    /// In `Reply::text`, and so in the order of arrival.
+    text: std::ops::Range<usize>,
+}
+
+impl Place {
+    fn sort_key(class: &str, key: &str) -> ((u8, u128), u64) {
+        let number = |text: &str| Some(text.strip_prefix("AS")?.parse::<u32>().ok()?.into());
+        let first = key.split(['/', ' ', '-']).next().unwrap_or(key);
+        let (address, asn) = match class {
+            "route" | "route6" => (
+                first.parse().ok(),
+                key.rfind("AS").and_then(|at| number(&key[at..])),
+            ),
+            "inetnum" | "inet6num" => (first.parse().ok(), None),
+            "aut-num" | "as-block" => (None, number(first)),
+            _ => (None, None),
+        };
+        let address = match address {
+            Some(IpAddr::V4(address)) => (0, u32::from(address).into()),
+            Some(IpAddr::V6(address)) => (1, address.into()),
+            None => (2, 0),
+        };
+        (address, asn.unwrap_or(u64::MAX))
+    }
+
+    fn order(&self, other: &Self, keys: &str) -> std::cmp::Ordering {
+        (self.address, self.asn)
+            .cmp(&(other.address, other.asn))
+            .then_with(|| keys[self.key.clone()].cmp(&keys[other.key.clone()]))
+            .then(self.text.start.cmp(&other.text.start))
+    }
+}
+
+/// An object reply, rendered while the lookup runs, so that it never holds
+/// all objects besides their text. The text is put in order at the end.
+struct Reply<'a> {
+    store: Option<&'a Store>,
+    text: String,
+    places: Vec<Place>,
+    keys: String,
+    charged: usize,
+    objects: usize,
+    max_objects: usize,
+    /// `-K`: primary key attributes plus set members, without repeated
+    /// results. Text annotations never apply, and members count towards the
+    /// byte budget.
+    key_fields: Option<(HashSet<String>, usize)>,
+}
+
+impl<'a> Reply<'a> {
+    fn new(store: Option<&'a Store>, max_objects: usize, key_field_bytes: Option<usize>) -> Self {
+        Self {
+            store,
+            text: String::new(),
+            places: Vec::new(),
+            keys: String::new(),
+            charged: 0,
+            objects: 0,
+            max_objects,
+            key_fields: key_field_bytes.map(|bytes| (HashSet::new(), bytes)),
+        }
+    }
+
+    fn push(&mut self, object: crate::rpsl::Object) -> Result<()> {
+        crate::storage::check_query_deadline()?;
+        ensure!(
+            self.objects < self.max_objects,
+            crate::storage::QueryMaterializationLimit
+        );
+        self.objects += 1;
+        if let Some((seen, max_bytes)) = &mut self.key_fields {
+            let fields = key_fields(&object, *max_bytes - self.text.len())?;
+            if !seen.contains(&fields) {
+                let separator = if self.text.is_empty() { "" } else { "\n" };
+                ensure!(
+                    self.text.len() + separator.len() + fields.len() <= *max_bytes,
+                    crate::storage::QueryMaterializationLimit
+                );
+                crate::storage::charge_reply(0, fields.len() + 64)?;
+                append(&mut self.text, separator, &fields);
+                let len = fields.len();
+                seen.insert(fields);
+                // Repeated fields belong to one key, so any of them will do.
+                self.place(&object, len)?;
+            }
+        } else {
+            let separator = if self.objects == 1 { "" } else { "\n\n" };
+            let text = normalized_text(self.store.map_or_else(
+                || object.public_text(),
+                |store| query_public_text(&object, store),
+            ));
+            append(&mut self.text, separator, &text);
+            let len = text.len();
+            self.place(&object, len)?;
+        }
+        crate::storage::refund_query_object(&object);
+        crate::storage::charge_reply(0, self.text.len() - self.charged)?;
+        self.charged = self.text.len();
+        Ok(())
+    }
+
+    /// Remember where the `len` bytes just appended belong.
+    fn place(&mut self, object: &crate::rpsl::Object, len: usize) -> Result<()> {
+        let bytes = size_of::<Place>() + object.key.len();
+        crate::storage::charge_reply(0, bytes)?;
+        let (address, asn) = Place::sort_key(&object.class, &object.key);
+        let start = self.keys.len();
+        self.keys.push_str(&object.key);
+        self.places.push(Place {
+            address,
+            asn,
+            key: start..self.keys.len(),
+            text: self.text.len() - len..self.text.len(),
+        });
+        Ok(())
+    }
+
+    fn sorted(&mut self) -> Result<String> {
+        let keys = &self.keys;
+        if self
+            .places
+            .is_sorted_by(|a, b| a.order(b, keys) != std::cmp::Ordering::Greater)
+        {
+            return Ok(std::mem::take(&mut self.text));
+        }
+        // Until the other copy is dropped, the reply takes twice its size.
+        crate::storage::charge_reply(0, self.text.len())?;
+        self.places.sort_unstable_by(|a, b| a.order(b, keys));
+        let separator = if self.key_fields.is_some() {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let mut text = String::new();
+        if self.text.len() + 32 > LARGE_REPLY_BYTES {
+            text.reserve_exact((self.text.len() + 32).max(LARGE_BUFFER_BYTES));
+        } else {
+            text.reserve_exact(self.text.len() + 32);
+        }
+        for (index, place) in self.places.iter().enumerate() {
+            crate::storage::check_query_deadline()?;
+            let separator = if index == 0 { "" } else { separator };
+            text.push_str(separator);
+            text.push_str(&self.text[place.text.clone()]);
+        }
+        Ok(text)
+    }
+
+    fn finish(mut self, irrd: bool) -> Result<String> {
+        crate::storage::check_query_deadline()?;
+        let mut response = self.sorted()?;
+        if self.key_fields.is_some() {
+            if response.is_empty() {
+                return Ok(NO_ENTRIES.to_owned());
+            }
+            response.push_str("\n\n");
+        } else if self.objects == 0 {
+            return Ok(if irrd { "D\n" } else { NO_ENTRIES }.to_owned());
+        } else if irrd {
+            // Redaction and annotations settle the length only after framing.
+            response.insert_str(0, &format!("A{}\n", response.len() + 1));
+            response.push_str("\nC\n");
+        } else {
+            response.push_str("\n\n\n");
+        }
+        Ok(response)
+    }
+}
+
+fn append(response: &mut String, separator: &str, text: &str) {
+    // The frame around the reply needs no further growth.
+    let needed = response.len() + separator.len() + text.len() + 32;
+    if needed > response.capacity() && needed > LARGE_REPLY_BYTES {
+        let size = needed.max(LARGE_BUFFER_BYTES).max(response.len() / 2 * 3);
+        response.reserve_exact(size - response.len());
+    }
+    response.push_str(separator);
+    response.push_str(text);
+}
+
+fn key_fields(object: &crate::rpsl::Object, max_bytes: usize) -> Result<String> {
+    let class = object.class.as_str();
+    let key = object.key.as_str();
+    let mut fields = match class {
+        "route" | "route6" => {
+            let (prefix, asn) = key.rsplit_once("AS").context("invalid stored route key")?;
+            format!(
+                "{class}: {}\norigin: AS{asn}\n",
+                prefix.to_ascii_lowercase()
+            )
+        }
+        "inet6num" => format!("{class}: {}\n", key.to_ascii_lowercase()),
+        "person" | "role" => format!("nic-hdl: {key}\n"),
+        // Domain names keep their registered case; the stored key does not.
+        "domain" => {
+            let text = object.public_text();
+            let name = text
+                .lines()
+                .find_map(|line| line.split_once(':'))
+                .map(|(_, value)| value.split('#').next().unwrap_or_default().trim())
+                .filter(|name| name.to_uppercase() == key);
+            format!("domain: {}\n", name.unwrap_or(key))
+        }
+        _ => format!("{class}: {key}\n"),
+    };
+    if matches!(class, "as-set" | "route-set" | "rtr-set") {
+        let text = object.public_text();
+        crate::storage::bound_set_lookup_values(&text)?;
+        let lookup = crate::rpsl::lookup_attributes(class, &text).map_err(anyhow::Error::msg)?;
+        for (name, members) in [
+            ("members", &lookup.members),
+            ("mp-members", &lookup.mp_members),
+        ] {
+            for member in members {
+                writeln!(fields, "{name}: {member}")?;
+            }
+        }
+    }
+    ensure!(
+        fields.len() <= max_bytes,
+        crate::storage::QueryMaterializationLimit
+    );
+    Ok(fields)
+}
+
+fn error_frame(irrd: bool, message: &str) -> String {
+    if irrd {
+        format!("F {message}\n")
+    } else {
+        format!("%% ERROR: {message}\n\n\n")
+    }
+}
+
 fn frame_irrd(body: &str) -> String {
     if body.is_empty() {
         return "C\n".to_owned();
@@ -1182,7 +2040,7 @@ fn frame_irrd(body: &str) -> String {
     frame
 }
 
-fn frame_origin_prefixes(prefixes: Vec<String>) -> String {
+fn frame_bounded_values(prefixes: Vec<String>) -> String {
     if prefixes.len() > crate::sets::MAX_RESULTS
         || prefixes
             .iter()
@@ -1234,7 +2092,7 @@ fn frame_exact_object(object: &crate::rpsl::Object, store: &Store) -> String {
 
 fn query_public_text<'a>(object: &'a crate::rpsl::Object, store: &Store) -> Cow<'a, str> {
     let text = object.public_text();
-    let Some(status) = store.rpki_status(&object.class, &object.key) else {
+    let Some(status) = store.rpki_status(&object.source, &object.class, &object.key) else {
         return text;
     };
     let mut text = text.into_owned();
@@ -1272,85 +2130,71 @@ fn normalized_text(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(normalized)
 }
 
-fn frame_objects(objects: &[crate::rpsl::Object], irrd: bool, store: Option<&Store>) -> String {
-    match (objects.len(), irrd) {
-        (0, true) => return "D\n".to_owned(),
-        (0, false) => return "%  No entries found for the selected source(s).\n\n\n".to_owned(),
-        (count, true) if count > MAX_RESULTS => return "F Too many results\n".to_owned(),
-        (count, false) if count > MAX_RESULTS => {
-            return "%% ERROR: Too many results\n\n\n".to_owned();
-        }
-        _ => {}
+#[cfg(test)]
+fn frame_objects(
+    objects: Vec<crate::rpsl::Object>,
+    irrd: bool,
+    store: Option<&Store>,
+) -> Result<String> {
+    let mut reply = Reply::new(store, usize::MAX, None);
+    for object in objects {
+        // As the lookup which read it.
+        crate::storage::charge_reply(1, object.text.len() + 200)?;
+        reply.push(object)?;
     }
-    if let [object] = objects {
-        let body = normalized_text(store.map_or_else(
-            || object.public_text(),
-            |store| query_public_text(object, store),
-        ));
-        return if irrd {
-            frame_irrd(&body)
-        } else {
-            format!("{body}\n\n\n")
-        };
+    reply.finish(irrd)
+}
+
+#[cfg(test)]
+fn frame_key_fields(objects: &[crate::rpsl::Object], max_bytes: usize) -> Result<String> {
+    let mut reply = Reply::new(None, usize::MAX, Some(max_bytes));
+    for object in objects {
+        crate::storage::charge_reply(1, object.text.len() + 200)?;
+        reply.push(object.clone())?;
     }
-    let texts: Vec<_> = objects
-        .iter()
-        .map(|object| {
-            normalized_text(store.map_or_else(
-                || object.public_text(),
-                |store| query_public_text(object, store),
-            ))
-        })
-        .collect();
-    let bytes = texts.iter().map(|text| text.len()).sum::<usize>() + (texts.len() - 1) * 2;
-    let mut response = String::with_capacity(bytes + 32);
-    if irrd {
-        writeln!(response, "A{}", bytes + 1).expect("writing to a String");
-    }
-    for (index, text) in texts.iter().enumerate() {
-        if index != 0 {
-            response.push_str("\n\n");
-        }
-        response.push_str(text);
-    }
-    response.push_str(if irrd { "\nC\n" } else { "\n\n\n" });
-    response
+    reply.finish(false)
 }
 
 #[cfg(test)]
 fn parse_query(line: &[u8]) -> Option<Query> {
-    parse_query_text(query_line(line)?, Vec::new())
+    parse_query_text(query_line(line)?, LineFlags::default(), true)
 }
 
-fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
+fn parse_query_text(line: &str, flags: LineFlags, asdot: bool) -> Option<Query> {
     if line == "!v" {
         return Some(Query::Version);
     }
-    if let Some(requested) = line.strip_prefix("!j") {
+    if let Some(requested) = line.strip_prefix("!j").or_else(|| line.strip_prefix("!J")) {
         let sources = if requested == "-*" {
             None
         } else {
             let sources = requested
                 .split(',')
                 .map(|source| {
-                    (source.len() <= 32 && crate::rpsl::generic_name(source))
+                    // IRRd reports the empty name in a bare !J as unknown.
+                    let empty = source.is_empty() && line.starts_with("!J");
+                    (empty || source.len() <= 32 && crate::rpsl::generic_name(source))
                         .then(|| source.to_ascii_uppercase())
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some(sources)
         };
-        return Some(Query::SerialRange(sources));
+        return Some(if line.starts_with("!J") {
+            Query::Status(sources)
+        } else {
+            Query::SerialRange(sources)
+        });
     }
     if let Some(origin) = line.strip_prefix("!g") {
         return Some(Query::Origin {
             class: "route",
-            origin: parse_origin(origin)?,
+            origin: parse_origin(origin, asdot)?,
         });
     }
     if let Some(origin) = line.strip_prefix("!6") {
         return Some(Query::Origin {
             class: "route6",
-            origin: parse_origin(origin)?,
+            origin: parse_origin(origin, asdot)?,
         });
     }
     if let Some(argument) = line.strip_prefix("!r") {
@@ -1363,10 +2207,10 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             "M" => (PrefixMatch::MoreSpecific, false),
             _ => return None,
         };
-        return route_query(prefix, mode, origins_only, true, Vec::new());
+        return route_query(prefix, mode, origins_only, true, flags);
     }
     if let Some(value) = line.strip_prefix("!o") {
-        return inverse_query("mnt-by", value, true, Vec::new());
+        return inverse_query("mnt-by", value, true, asdot, flags);
     }
     if let Some(argument) = line.strip_prefix("!i") {
         let (name, recursive) = argument
@@ -1388,8 +2232,8 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             family,
         });
     }
-    if let Some(flags) = line.strip_prefix('-') {
-        let (flag, argument) = flags.split_once(' ')?;
+    if let Some(search) = line.strip_prefix('-') {
+        let (flag, argument) = search.split_once(' ')?;
         let argument = argument.trim();
         if flag == "g" {
             return parse_journal_query(argument);
@@ -1397,9 +2241,12 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
         if flag == "q" && argument == "sources" {
             return Some(Query::Nrtm3Sources);
         }
+        if flag == "t" {
+            return (!argument.is_empty()).then(|| Query::Template(argument.to_owned()));
+        }
         if flag == "i" {
             let (field, value) = argument.split_once(' ')?;
-            return inverse_query(field, value, false, classes);
+            return inverse_query(field, value, false, asdot, flags);
         }
         let mode = match flag {
             "x" => PrefixMatch::Exact,
@@ -1408,7 +2255,7 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
             "M" => PrefixMatch::MoreSpecific,
             _ => return None,
         };
-        return route_query(argument, mode, false, false, classes);
+        return route_query(argument, mode, false, false, flags);
     }
     if let Some(argument) = line.strip_prefix("!m") {
         let (class, key) = argument.split_once(',')?;
@@ -1433,15 +2280,21 @@ fn parse_query_text(line: &str, classes: Vec<String>) -> Option<Query> {
     }
     (!line.is_empty() && !line.starts_with(['!', '-'])).then(|| Query::Text {
         value: line.to_uppercase(),
-        classes,
+        flags,
     })
 }
 
 fn parse_journal_query(argument: &str) -> Option<Query> {
-    let (source, range) = argument.split_once(":3:")?;
+    let (source, rest) = argument.split_once(':')?;
+    let (version, range) = rest.split_once(':')?;
     if source.len() > 32 || !crate::rpsl::generic_name(source) {
         return None;
     }
+    // Any numeric version parses, so an unsupported one gets IRRd's NRTM error.
+    if version.is_empty() || version.len() > 4 || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let version = version.parse().ok()?;
     let (start, end) = range.split_once('-')?;
     let serial = |value: &str| {
         value
@@ -1462,6 +2315,7 @@ fn parse_journal_query(argument: &str) -> Option<Query> {
     }
     Some(Query::Nrtm3 {
         source: source.to_ascii_uppercase(),
+        version,
         start,
         end,
     })
@@ -1488,26 +2342,39 @@ fn route_query(
     mode: PrefixMatch,
     origins_only: bool,
     irrd: bool,
-    classes: Vec<String>,
+    flags: LineFlags,
 ) -> Option<Query> {
     let (class, prefix) = address_prefix(prefix)?;
     Some(Query::Route {
         class,
         prefix,
-        classes,
+        flags,
         origins_only,
         mode,
         irrd,
     })
 }
 
-fn inverse_query(field: &str, value: &str, irrd: bool, classes: Vec<String>) -> Option<Query> {
+fn inverse_query(
+    field: &str,
+    value: &str,
+    irrd: bool,
+    asdot: bool,
+    flags: LineFlags,
+) -> Option<Query> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
     let (field, value) = if field == "origin" {
-        ("origin", parse_origin(value)?)
+        match parse_origin(value, asdot) {
+            Some(origin) => ("origin", origin),
+            // With ASDOT off, IRRd compares the text as written and finds nothing.
+            None => {
+                parse_origin(value, true)?;
+                ("origin", value.to_uppercase())
+            }
+        }
     } else {
         (
             crate::rpsl::inverse_field_name(field)?,
@@ -1516,7 +2383,7 @@ fn inverse_query(field: &str, value: &str, irrd: bool, classes: Vec<String>) -> 
     };
     Some(Query::Inverse {
         field,
-        classes,
+        flags,
         value,
         irrd,
     })
@@ -1534,23 +2401,26 @@ fn query_line(line: &[u8]) -> Option<&str> {
     Some(line.trim())
 }
 
-fn parse_origin(value: &str) -> Option<String> {
-    let value = value.to_ascii_uppercase();
+fn parse_origin(value: &str, asdot: bool) -> Option<String> {
+    parse_asn(&value.to_ascii_uppercase(), asdot).map(|number| format!("AS{number}"))
+}
+
+/// An uppercase `AS` number, in ASDOT form only when permitted.
+fn parse_asn(value: &str, asdot: bool) -> Option<u32> {
     let digits = value.strip_prefix("AS")?;
     if !digits
         .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        .all(|byte| byte.is_ascii_digit() || (asdot && byte == b'.'))
     {
         return None;
     }
-    let number = if let Some((high, low)) = digits.split_once('.') {
+    if let Some((high, low)) = digits.split_once('.') {
         let high: u16 = high.parse().ok()?;
         let low: u16 = low.parse().ok()?;
-        (u32::from(high) << 16) | u32::from(low)
+        Some((u32::from(high) << 16) | u32::from(low))
     } else {
-        digits.parse::<u32>().ok()?
-    };
-    Some(format!("AS{number}"))
+        digits.parse::<u32>().ok()
+    }
 }
 
 #[cfg(test)]
@@ -1575,6 +2445,7 @@ mod tests {
                 aliases: Default::default(),
                 defaults: sources.clone(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             peer: "127.0.0.1".parse()?,
             include_invalid: false,
@@ -1603,7 +2474,7 @@ mod tests {
         ));
         // There is no Tokio runtime here. Dispatch to a worker would fail.
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Some((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
+        let Poll::Ready(Ok((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
             panic!("warm exact lookup suspended")
         };
         assert_eq!(response, expected);
@@ -1630,6 +2501,7 @@ mod tests {
                 aliases: Default::default(),
                 defaults: sources.clone(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             peer: "127.0.0.1".parse()?,
             include_invalid: true,
@@ -1654,7 +2526,7 @@ mod tests {
         ));
         // No runtime is installed. A blocking-pool dispatch would fail here.
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Some((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
+        let Poll::Ready(Ok((response, permit, _control))) = future.as_mut().poll(&mut cx) else {
             panic!("warm lookup suspended")
         };
         assert_eq!(response, expected);
@@ -2035,6 +2907,7 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let store = Store::open(&directory.path().join("addresses.redb"))?;
+        const MAX_RESULTS: usize = 16;
         let record = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
         let mut records = vec![
             record("inetnum: 192.0.1.254 - 192.0.3.1\nsource: TEST")?,
@@ -2075,6 +2948,13 @@ mod tests {
                 )]),
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
+                settings: Settings {
+                    limits: WhoisConfig {
+                        max_objects: MAX_RESULTS,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
             }),
             include_invalid: false,
             include_scope: false,
@@ -2096,7 +2976,8 @@ mod tests {
         assert_eq!(host.matches("route:").count(), 3);
         let (_, group) = query("-s GROUP,TEST -T ROUTE,route6,route 192.0.2.0/24")?;
         assert_eq!(group.matches("route:").count(), 3);
-        assert!(group.find("OTHER").unwrap() < group.find("TEST").unwrap());
+        // Address, then AS number, before the source order.
+        assert!(group.find("0.0.0.0/0").unwrap() < group.find("OTHER").unwrap());
         assert!(!group.contains("inetnum:"));
 
         let (_, v6) = query("2001:0DB8:0::1")?;
@@ -2139,6 +3020,11 @@ mod tests {
                 (StatusCode::BAD_REQUEST, "Too many results".into())
             );
         }
+        // Origin lists carry only ASNs and keep the larger set-member bound.
+        assert_eq!(
+            query("!r198.51.100.0/24,o")?.1.split(' ').count(),
+            MAX_RESULTS + 1
+        );
         assert_eq!(
             query("-T inetnum 198.51.100.1")?.1,
             "inetnum: 198.51.100.0/24\nsource: TEST"
@@ -2156,6 +3042,334 @@ mod tests {
     }
 
     #[test]
+    fn default_limits_return_thousands_of_objects_for_every_search_form() -> Result<()> {
+        const ROUTES: usize = 5000; // Above the fixed GraphQL candidate limit.
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("many.redb"))?;
+        store.replace_source(
+            "TEST",
+            (0..ROUTES).map(|index| {
+                crate::rpsl::parse(&format!(
+                    "route: 10.{}.{}.0/24\norigin: AS64496\nmnt-by: MANY-MNT\nremarks: {}\nsource: TEST\n",
+                    index / 256,
+                    index % 256,
+                    "x".repeat(500)
+                ))
+                .map_err(anyhow::Error::msg)
+            }),
+        )?;
+        let access = |max_objects| Client {
+            access: Arc::new(Access {
+                sources: vec!["TEST".into()].into(),
+                aliases: SourceAliases::new(),
+                defaults: vec!["TEST".into()].into(),
+                nrtm3: HashMap::new(),
+                settings: Settings {
+                    limits: WhoisConfig {
+                        max_objects,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let run = |query, client: &Client| {
+            crate::storage::QueryControl::with_objects(
+                Duration::from_secs(60),
+                client.access.settings.limits.max_object_bytes,
+                &store.replies,
+                client.peer,
+            )
+            .run(|| execute_http(query, &store, client))
+        };
+        let default = access(WhoisConfig::default().max_objects);
+        let exact = access(ROUTES);
+        let short = access(ROUTES - 1);
+        for query in [
+            "!oMANY-MNT",
+            "!r10.0.0.0/8,M",
+            "-M 10.0.0.0/8",
+            "-i origin AS64496",
+            "-T route -i mnt-by MANY-MNT",
+            "-T route,route6 -i origin AS64496",
+        ] {
+            for client in [&default, &exact] {
+                let (status, body) = run(query, client)?;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                assert_eq!(body.matches("route: ").count(), ROUTES, "{query}");
+            }
+            // One object over the budget fails whole, never truncated.
+            assert_eq!(
+                run(query, &short)?,
+                (StatusCode::BAD_REQUEST, "Too many results".into()),
+                "{query}"
+            );
+        }
+        Ok(())
+    }
+
+    /// 2,000 routes in a reply of about 2 MiB, and room for one such lookup.
+    fn crowded_store(directory: &std::path::Path) -> Result<Arc<Store>> {
+        let store = Store::open(&directory.join("registry.redb"))?
+            .with_replies(crate::storage::Replies::new(4 * 1024 * 1024, None));
+        store.replace_source(
+            "TEST",
+            (0..2000).map(|index| {
+                crate::rpsl::parse(&format!(
+                    "route: 10.{}.{}.0/24\norigin: AS64496\nremarks: {}\nsource: TEST\n",
+                    index / 256,
+                    index % 256,
+                    "x".repeat(1000)
+                ))
+                .map_err(anyhow::Error::msg)
+            }),
+        )?;
+        Ok(Arc::new(store))
+    }
+
+    #[tokio::test]
+    async fn only_replies_with_objects_count_against_their_share() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open_compact(
+            &directory.path().join("registry.redb"),
+        )?);
+        let members: Vec<_> = (0..30_000).map(|n| format!("AS{}", 100_000 + n)).collect();
+        let set = format!(
+            "as-set: AS-LONG\nmembers: {}\nsource: TEST\n",
+            members.join(",")
+        );
+        store.replace_source(
+            "TEST",
+            [crate::rpsl::parse_snapshot(&set).map_err(anyhow::Error::msg)],
+        )?;
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let client = Client {
+            access: Arc::new(Access {
+                sources: sources.clone(),
+                aliases: Default::default(),
+                defaults: sources.clone(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+        };
+        let slots = Arc::new(Semaphore::new(1));
+        for (line, objects) in [
+            ("!iAS-LONG", false),
+            ("AS-LONG", true),
+            ("!mas-set,AS-LONG", true),
+        ] {
+            let query = parse_query(format!("{line}\n").as_bytes()).unwrap();
+            let permit = admit(&slots, &mut HashMap::new(), client.peer, None, 1).unwrap();
+            let time = Duration::from_secs(60);
+            let (reply, _permit, _control) = lookup(
+                query,
+                store.clone(),
+                sources.clone(),
+                Arc::from([]),
+                client.clone(),
+                time,
+                permit,
+            )
+            .await
+            .unwrap();
+            let held = if objects { reply.len() } else { 0 };
+            assert!(reply.len() > 256 * 1024, "{line}: {}", reply.len());
+            assert_eq!(store.replies.used(), reply.len(), "{line}");
+            assert_eq!(store.replies.objects(), held, "{line}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unread_reply_holds_its_memory_and_small_queries_still_run() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = crowded_store(directory.path())?;
+        let file = directory.path().join("irrd.toml");
+        std::fs::write(
+            &file,
+            "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=8\nio_timeout_seconds=20\nmax_snapshot_bytes=4096\n",
+        )?;
+        let config = Config::load(&file)?;
+        let listener = listen(config.listen)?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let served = store.clone();
+        let server = tokio::spawn(async move { serve(listener, &config, served, stopped).await });
+        let ask = |query: &'static [u8]| async move {
+            let mut socket = TcpStream::connect(address).await?;
+            socket.write_all(query).await?;
+            Ok::<_, anyhow::Error>(socket)
+        };
+        let read = |mut socket: TcpStream| async move {
+            let mut reply = String::new();
+            timeout(Duration::from_secs(10), socket.read_to_string(&mut reply)).await??;
+            Ok::<_, anyhow::Error>(reply)
+        };
+        let unread = ask(b"!r10.0.0.0/8,M\n").await?;
+        // Its first byte shows that collecting is over.
+        unread.readable().await?;
+        let held = store.replies.used();
+        assert!((2_000_000..2_200_000).contains(&held), "{held}");
+        assert_eq!(
+            read(ask(b"!r10.0.0.0/8,M\n").await?).await?,
+            "F Large query capacity busy; retry later\n"
+        );
+        assert_eq!(
+            read(ask(b"-M 10.0.0.0/8\n").await?).await?,
+            "%% ERROR: Large query capacity busy; retry later\n\n\n"
+        );
+        assert!(
+            read(ask(b"!r10.0.0.0/24,o\n").await?)
+                .await?
+                .contains("AS64496")
+        );
+        let complete = read(unread).await?;
+        assert_eq!(complete.matches("route: ").count(), 2000);
+        assert_eq!(complete.len(), held);
+        timeout(Duration::from_secs(5), async {
+            while store.replies.used() != 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(read(ask(b"!r10.0.0.0/8,M\n").await?).await?, complete);
+        stop.send(true)?;
+        timeout(Duration::from_secs(5), server).await??
+    }
+
+    #[tokio::test]
+    async fn an_http_reply_is_reserved_until_its_body_is_gone() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = crowded_store(directory.path())?;
+        let state = HttpWhois {
+            client: Client {
+                access: Arc::new(Access {
+                    sources: vec!["TEST".into()].into(),
+                    aliases: SourceAliases::new(),
+                    defaults: vec!["TEST".into()].into(),
+                    nrtm3: HashMap::new(),
+                    settings: Settings::default(),
+                }),
+                include_invalid: false,
+                include_scope: false,
+                include_suppressed: false,
+                peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            },
+            store: store.clone(),
+            slots: Arc::new(Semaphore::new(MAX_HTTP_LOOKUPS)),
+            deadline: Duration::from_secs(20),
+        };
+        let get = || {
+            let request = Request::builder()
+                .uri("/v1/whois/?q=-M%2010.0.0.0/8")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            http_query(State(state.clone()), request)
+        };
+        let response = get().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(store.replies.used() > 2_000_000);
+        assert_eq!(get().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(store.replies.used() > 2_000_000);
+        drop(body);
+        assert_eq!(store.replies.used(), 0);
+        assert_eq!(get().await.status(), StatusCode::OK);
+        Ok(())
+    }
+
+    #[test]
+    fn sorting_reserves_a_second_copy_and_minds_the_deadline() {
+        let route = |index: usize| {
+            crate::rpsl::parse(&format!(
+                "route: 10.0.{index}.0/24\norigin: AS1\nremarks: {}\nsource: TEST\n",
+                "x".repeat(6000)
+            ))
+            .unwrap()
+        };
+        let objects: Vec<_> = (0..250).map(route).collect();
+        let reversed: Vec<_> = objects.iter().rev().cloned().collect();
+        // Room for one copy of these 1.5 MB with their keys, but not for two.
+        let pool = Arc::new(crate::storage::Replies::new(2 * 1024 * 1024, None));
+        let control = || {
+            crate::storage::QueryControl::with_objects(
+                Duration::from_secs(60),
+                WhoisConfig::default().max_object_bytes,
+                &pool,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+        };
+        let sorted = frame_objects(objects.clone(), false, None).unwrap();
+        let frame = |objects: Vec<_>| control().run(|| frame_objects(objects, false, None));
+        assert!(frame(objects).unwrap() == sorted);
+        assert!(
+            frame(reversed.clone())
+                .map(|reply| reply.len())
+                .unwrap_err()
+                .is::<crate::storage::QueryMaterializationLimit>()
+        );
+        assert!(frame_objects(reversed.clone(), false, None).unwrap() == sorted);
+        let mut reply = Reply::new(None, usize::MAX, None);
+        reversed
+            .into_iter()
+            .try_for_each(|object| reply.push(object))
+            .unwrap();
+        // The deadline passes between the last object and the sorting.
+        let late = control();
+        let cancel = late.cancel_on_drop();
+        let result = late.run(|| {
+            drop(cancel);
+            reply.finish(false).map(|reply| reply.len())
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .is::<crate::storage::QueryDeadlineExceeded>()
+        );
+    }
+
+    #[test]
+    fn rendered_bytes_are_reserved_besides_the_objects() {
+        let objects: Vec<_> = (0..3000)
+            .map(|index| {
+                crate::rpsl::parse(&format!(
+                    "aut-num: AS{index}\nremarks: {}\nsource: TEST\n",
+                    "x".repeat(400)
+                ))
+                .unwrap()
+            })
+            .collect();
+        let sets = [crate::rpsl::parse_snapshot(&format!(
+            "as-set: AS-LONG\nmembers: {}AS1\nsource: TEST\n",
+            "AS4200000000,".repeat(30_000)
+        ))
+        .unwrap()];
+        let pool = Arc::new(crate::storage::Replies::new(1024 * 1024, None));
+        let refused = |work: &dyn Fn() -> Result<String>| {
+            crate::storage::QueryControl::with_objects(
+                Duration::from_secs(60),
+                WhoisConfig::default().max_object_bytes,
+                &pool,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+            .run(work)
+            .map(|reply| reply.len())
+            .unwrap_err()
+            .is::<crate::storage::QueryMaterializationLimit>()
+        };
+        assert!(refused(&|| frame_objects(objects.clone(), true, None)));
+        assert!(refused(&|| frame_key_fields(&sets, usize::MAX)));
+    }
+
+    #[test]
     fn ripe_allocations_and_routes_share_a_materialization_budget() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::open(&directory.path().join("bounds.redb"))?;
@@ -2170,13 +3384,7 @@ mod tests {
         });
         store.replace_source("TEST", records)?;
         let search = |classes: &[String]| {
-            store.covering_resources(
-                "route",
-                "192.0.2.1/32",
-                &["TEST".into()],
-                classes,
-                MAX_RESULTS + 1,
-            )
+            store.covering_resources("route", "192.0.2.1/32", &["TEST".into()], classes, 17)
         };
         assert!(
             search(&[])
@@ -2219,7 +3427,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                "{route}\n\n\n{route}\n\n{allocation}\n\n\n%  No entries found for the selected source(s).\n\n\n{allocation}\n\n\nmntner: TEST-MNT\nsource: TEST\n\n\n%% ERROR: Access denied\n\n\n"
+                "{route}\n\n\n{route}\n\n{allocation}\n\n\n{NO_ENTRIES}{route}\n\n{allocation}\n\n\nmntner: TEST-MNT\nsource: TEST\n\n\n%% ERROR: Access denied\n\n\n"
             )
         );
         stop.send(true)?;
@@ -2263,6 +3471,7 @@ mod tests {
                 aliases: SourceAliases::new(),
                 defaults: vec!["TEST".into()].into(),
                 nrtm3: HashMap::new(),
+                settings: Default::default(),
             }),
             include_invalid: false,
             include_scope: false,
@@ -2287,6 +3496,10 @@ mod tests {
         assert!(body.contains("rpki-ov-state:  valid"));
         let (_, prefixes) = execute_http("!gAS64497", &store, &client)?;
         assert_eq!(prefixes, "192.0.2.0/25"); // Report-only: invalid routes still participate.
+        let store = store.with_rpki_excluded(["TEST".into()].into());
+        let (_, body) = execute_http("!r192.0.2.0/25", &store, &client)?;
+        assert!(body.contains("rpki-ov-state:  not_found # No ROAs found"));
+        let store = store.with_rpki_excluded(HashSet::new());
         store.apply_nrtm3(
             "TEST",
             (1, 1),
@@ -2300,6 +3513,7 @@ mod tests {
         let replication = execute(
             Query::Nrtm3 {
                 source: "TEST".into(),
+                version: 3,
                 start: 1,
                 end: Some(1),
             },
@@ -2313,6 +3527,10 @@ mod tests {
         let (_, body) = execute_http("!mroute,192.0.2.0/25AS64497", &store, &client)?;
         assert!(!body.contains("rpki-ov-state"));
         assert!(body.contains("192.0.2.0/25"));
+        // An exemption needs no validator snapshot.
+        let store = store.with_rpki_excluded(["TEST".into()].into());
+        let (_, body) = execute_http("!r192.0.2.0/25", &store, &client)?;
+        assert!(body.contains("rpki-ov-state:  not_found"));
         Ok(())
     }
 
@@ -2379,106 +3597,213 @@ mod tests {
             for objects in [vec![object.clone()], vec![object.clone(), object]] {
                 let expected = vec![expected.as_str(); objects.len()].join("\n\n");
                 assert_eq!(
-                    frame_objects(&objects, true, None),
+                    frame_objects(objects.clone(), true, None).unwrap(),
                     format!("A{}\n{expected}\nC\n", expected.len() + 1)
                 );
                 assert_eq!(
-                    frame_objects(&objects, false, None),
+                    frame_objects(objects, false, None).unwrap(),
                     format!("{expected}\n\n\n")
                 );
             }
         }
         let object = crate::rpsl::parse("aut-num: AS64496\nsource: TEST\n").unwrap();
         assert_eq!(
-            frame_objects(&[object], true, None),
+            frame_objects(vec![object], true, None).unwrap(),
             "A30\naut-num: AS64496\nsource: TEST\nC\n"
         );
     }
 
     #[test]
-    fn nrtm3_last_is_clamped_so_a_mirror_far_behind_resumes_in_batches() -> Result<()> {
-        use crate::nrtm3::{Kind, Operation};
-
+    fn key_fields_templates_and_json_status_follow_the_reference_layout() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let store = Store::open(&directory.path().join("registry.redb"))?;
-        let object = |serial: u64, padding: usize| {
-            crate::rpsl::parse(&format!(
-                "aut-num: AS{serial}\nremarks: {}\nsource: TEST\n",
-                "x".repeat(padding)
-            ))
-            .map_err(anyhow::Error::msg)
-        };
-        store.replace_source("TEST", [object(1, 1)])?;
-        // 80 operations of about 60 KiB exceed the 4 MiB reply cap, and the
-        // 1030 small ones after them exceed the 1024-operation cap.
-        let last = 1111;
-        store.apply_nrtm3(
+        let store = Store::open(&directory.path().join("fields.redb"))?;
+        let record = |text: &str| crate::rpsl::parse(text).map_err(anyhow::Error::msg);
+        let route = "route: 192.0.2.0/24\ndescr: Long\norigin: AS64496\nmnt-by: DEMO-MNT\n";
+        store.replace_source(
             "TEST",
-            (2, last),
-            Some(1),
-            (2..=last).map(|serial| {
-                Ok(Operation {
-                    kind: Kind::Add,
-                    serial,
-                    object: object(serial, if serial < 82 { 60_000 } else { 1 })
-                        .map_err(|error| error.to_string())?,
-                })
-            }),
+            [
+                record(&format!("{route}source: TEST"))?,
+                record("route6: 2001:DB8::/32\norigin: as64496\nmnt-by: DEMO-MNT\nsource: TEST")?,
+                record("route-set: RS-DEMO\nmembers: 192.0.2.0/24, # comment\n+ rs-other\nmp-members: 2001:db8::/32\ndescr: members: hidden\nsource: TEST")?,
+                record("person: Demo Name\nnic-hdl: DEMO-TEST\nsource: TEST")?,
+                record("domain: 2.0.192.in-addr.arpa\nsource: TEST")?,
+                record("mntner: DEMO-MNT\nauth: BCRYPT-PW private\nsource: TEST")?,
+                record("mntner: Example-MNT\nauth: BCRYPT-PW private\nsource: TEST")?,
+                record("role: Demo Role\nnic-hdl: Role-Test\nsource: TEST")?,
+                record("inet-rtr: rtr1.example.net\nsource: TEST")?,
+                record("as-set: AS64496:as-Demo\nsource: TEST")?,
+            ]
+            .map(Ok),
         )?;
+        store.replace_source("OTHER", [record(&format!("{route}source: OTHER"))])?;
+        store.apply_nrtm3(
+            "OTHER",
+            (7, 7),
+            Some(6),
+            [Ok(crate::nrtm3::Operation {
+                kind: crate::nrtm3::Kind::Add,
+                serial: 7,
+                object: record(&format!("{route}source: OTHER"))?,
+            })],
+        )?;
+        let sources = vec!["TEST".to_owned(), "OTHER".to_owned()];
+        let aliases = SourceAliases::from([("GROUP".into(), vec!["OTHER".into()])]);
         let client = Client {
             access: Arc::new(Access {
-                sources: vec!["TEST".into()].into(),
-                aliases: SourceAliases::new(),
-                defaults: vec!["TEST".into()].into(),
+                defaults: sources.clone().into(),
+                sources: sources.into(),
+                aliases,
                 nrtm3: HashMap::new(),
+                settings: Settings {
+                    authoritative: Arc::new(["TEST".to_owned()].into()),
+                    class_filters: Arc::new([("OTHER".to_owned(), vec!["route".into()])].into()),
+                    ..Default::default()
+                },
             }),
             include_invalid: false,
             include_scope: false,
             include_suppressed: false,
             peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
         };
-        let poll = |start, end| {
+        let query = |q| execute_http(q, &store, &client);
+        let v4 = "route: 192.0.2.0/24\norigin: AS64496";
+        let v6 = "route6: 2001:db8::/32\norigin: AS64496";
+        for (line, expected) in [
+            // The same route in a second source adds nothing.
+            ("-K -x 192.0.2.0/24", v4.to_owned()),
+            ("-K 192.0.2.1", v4.to_owned()),
+            ("-K -i origin AS64496", format!("{v4}\n\n{v6}")),
+            ("-K -T route6 -i mnt-by DEMO-MNT", v6.to_owned()),
+            (
+                "-K RS-DEMO",
+                "route-set: RS-DEMO\nmembers: 192.0.2.0/24\nmembers: RS-OTHER\nmp-members: 2001:db8::/32".to_owned(),
+            ),
+            ("-s TEST -K DEMO-TEST", "nic-hdl: DEMO-TEST".to_owned()),
+            ("-K -T mntner DEMO-MNT", "mntner: DEMO-MNT".to_owned()),
+            // IRRd uppercases these names in parsed_data, which -K prints.
+            ("-K -T mntner example-mnt", "mntner: EXAMPLE-MNT".to_owned()),
+            ("-K role-test", "nic-hdl: ROLE-TEST".to_owned()),
+            (
+                "-K -T inet-rtr rtr1.example.net",
+                "inet-rtr: RTR1.EXAMPLE.NET".to_owned(),
+            ),
+            ("-K as64496:as-demo", "as-set: AS64496:AS-DEMO".to_owned()),
+            (
+                "-K -T domain 2.0.192.in-addr.arpa",
+                "domain: 2.0.192.in-addr.arpa".to_owned(),
+            ),
+        ] {
+            assert_eq!(query(line)?, (StatusCode::OK, expected), "{line}");
+        }
+        assert_eq!(query("-K AS-MISSING")?.0, StatusCode::NO_CONTENT);
+        assert_eq!(query("-K !gAS64496")?.0, StatusCode::BAD_REQUEST);
+        assert!(
+            frame_key_fields(&store.exact("RS-DEMO", &["TEST".into()], 2)?, 60)
+                .unwrap_err()
+                .is::<crate::storage::QueryMaterializationLimit>()
+        );
+
+        let template = [
+            "route:          [mandatory]  [single]    [primary/look-up key]",
+            "descr:          [optional]   [multiple]  []",
+            "origin:         [mandatory]  [single]    [primary key]",
+            "holes:          [optional]   [multiple]  []",
+            "member-of:      [optional]   [multiple]  [look-up key, weak references route-set]",
+            "inject:         [optional]   [multiple]  []",
+            "aggr-bndry:     [optional]   [single]    []",
+            "aggr-mtd:       [optional]   [single]    []",
+            "export-comps:   [optional]   [single]    []",
+            "components:     [optional]   [single]    []",
+            "admin-c:        [optional]   [multiple]  [look-up key, strong references role/person]",
+            "tech-c:         [optional]   [multiple]  [look-up key, strong references role/person]",
+            "geoidx:         [optional]   [multiple]  []",
+            "roa-uri:        [optional]   [single]    []",
+            "remarks:        [optional]   [multiple]  []",
+            "notify:         [optional]   [multiple]  []",
+            "mnt-by:         [mandatory]  [multiple]  [look-up key, strong references mntner]",
+            "changed:        [optional]   [multiple]  []",
+            "source:         [mandatory]  [single]    []",
+        ]
+        .join("\n");
+        assert_eq!(
+            query("-t route")?,
+            (StatusCode::OK, format!("{template}\n"))
+        );
+        assert_eq!(
             execute(
-                Query::Nrtm3 {
-                    source: "TEST".into(),
-                    start,
-                    end,
-                },
+                Query::Template("route".into()),
                 &store,
                 &["TEST".into()],
                 &[],
-                &client,
-            )
+                &client
+            )?,
+            format!("{template}\n\n\n\n")
+        );
+        assert_eq!(
+            query("-t poem")?,
+            (StatusCode::BAD_REQUEST, "Unknown object class: poem".into())
+        );
+
+        let (_, status) = query("!Jgroup,other,TEST,missing,other")?;
+        assert!(
+            status.starts_with("{\n    \"OTHER\": {\n        \"source_type\": \"regular\",\n"),
+            "{status}"
+        );
+        let positions = ["OTHER", "TEST", "GROUP", "MISSING"]
+            .map(|name| status.find(&format!("\n    \"{name}\": {{")).unwrap());
+        assert!(positions.is_sorted());
+        let status: serde_json::Value = serde_json::from_str(&status)?;
+        assert_eq!(
+            status["GROUP"]["aliased_sources"],
+            serde_json::json!(["OTHER"])
+        );
+        assert_eq!(
+            status["MISSING"],
+            serde_json::json!({"error": "Unknown source"})
+        );
+        assert_eq!(status["TEST"]["authoritative"], true);
+        assert_eq!(
+            status["TEST"]["object_class_filter"],
+            serde_json::Value::Null
+        );
+        let other = &status["OTHER"];
+        assert_eq!(other["object_class_filter"], serde_json::json!(["route"]));
+        assert_eq!(other["serial_newest_mirror"], 7);
+        assert_eq!(other["serial_oldest_journal"], 7);
+        assert_eq!(other["synchronised_serials"], true);
+        assert!(other["last_update"].is_null());
+        let all: serde_json::Value = serde_json::from_str(&query("!J-*")?.1)?;
+        assert_eq!(all.as_object().unwrap().len(), 3);
+        let unnamed = "{\n    \"\": {\n        \"error\": \"Unknown source\"\n    }\n}";
+        assert_eq!(query("!J")?, (StatusCode::OK, unnamed.into()));
+        assert_eq!(query("!jTEST,")?.0, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[test]
+    fn json_status_reports_no_rov_filter_for_an_excluded_source() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("excluded.redb"))?
+            .with_rpki_filter(true)
+            .with_rpki_excluded(["LAB".into()].into());
+        let sources = vec!["TEST".to_owned(), "LAB".to_owned()];
+        let client = Client {
+            access: Arc::new(Access {
+                defaults: sources.clone().into(),
+                sources: sources.into(),
+                aliases: SourceAliases::new(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
         };
-        let mut next = 2;
-        let mut batches = Vec::new();
-        loop {
-            let reply = poll(next, None)?;
-            if reply.starts_with("% Warning: there are no newer updates") {
-                break;
-            }
-            // The header range is exactly what the body holds, as RIRRd's own
-            // strict client and IRRd's cursor both require.
-            let transcript =
-                crate::nrtm3::Reader::new(reply.trim_end().as_bytes(), "TEST", u64::MAX)
-                    .map_err(anyhow::Error::msg)?;
-            let (first, end) = transcript.range();
-            assert_eq!(first, next);
-            let operations = transcript
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(anyhow::Error::msg)?;
-            assert_eq!(operations.len() as u64, end - first + 1);
-            assert!(reply.len() <= MAX_NRTM_TEXT_BYTES + 64 * 1024);
-            batches.push(operations.len());
-            next = end + 1;
-        }
-        assert_eq!(next, last + 1);
-        assert!(batches.len() > 2 && batches[0] < 80, "{batches:?}");
-        assert!(batches.contains(&MAX_NRTM_OPERATIONS), "{batches:?}");
-        assert_eq!(batches.iter().sum::<usize>() as u64, last - 1);
-        // An explicit range over a cap is still refused rather than truncated.
-        assert!(poll(2, Some(last)).is_err());
-        assert!(poll(2, Some(81)).is_err());
+        let (_, status) = execute_http("!JTEST,LAB", &store, &client)?;
+        let status: serde_json::Value = serde_json::from_str(&status)?;
+        assert_eq!(status["TEST"]["rpki_rov_filter"], true);
+        assert_eq!(status["LAB"]["rpki_rov_filter"], false);
         Ok(())
     }
 
@@ -2522,6 +3847,21 @@ mod tests {
     }
 
     #[test]
+    fn peer_limit_groups_an_ipv6_subnet_and_counts_rejections() {
+        let slots = Arc::new(Semaphore::new(4));
+        let mut peers = HashMap::new();
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert_eq!(limit_key(ip("2001:db8:1:2:3::4")), ip("2001:db8:1:2::"));
+        assert_eq!(limit_key(ip("::ffff:192.0.2.1")), ip("192.0.2.1"));
+        let per_ip = REJECTED_PER_IP.load(Ordering::Relaxed);
+        let _held = admit(&slots, &mut peers, ip("2001:db8:1:2::1"), Some(1), 4).unwrap();
+        // Rotating within the /64 does not obtain another slot.
+        assert!(admit(&slots, &mut peers, ip("2001:db8:1:2:ffff::9"), Some(1), 4).is_none());
+        assert!(REJECTED_PER_IP.load(Ordering::Relaxed) > per_ip);
+        assert!(admit(&slots, &mut peers, ip("2001:db8:1:3::1"), Some(1), 4).is_some());
+    }
+
+    #[test]
     fn peer_limit_counts_mapped_addresses_and_releases_after_lookup() {
         let slots = Arc::new(Semaphore::new(2));
         let mut peers = HashMap::new();
@@ -2540,12 +3880,29 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_peer_limit_counts_the_sessions_already_open() {
+        let slots = Arc::new(Semaphore::new(8));
+        let mut peers = HashMap::new();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut admit = |limit| admit(&slots, &mut peers, ip, Some(limit), 8);
+        let held = [admit(2).unwrap(), admit(2).unwrap()];
+        // As after a reload: the same, a raised and a lowered limit.
+        assert!(admit(2).is_none());
+        let third = admit(3).unwrap();
+        assert!(admit(3).is_none());
+        drop(third);
+        assert!(admit(1).is_none());
+        drop(held);
+        assert!(admit(1).is_some());
+    }
+
+    #[test]
     fn parses_one_bounded_line_and_normalises_legacy_route_keys() {
         assert_eq!(
             parse_query(b"as64496\r\n"),
             Some(Query::Text {
                 value: "AS64496".into(),
-                classes: Vec::new()
+                flags: LineFlags::default()
             })
         );
         assert_eq!(
@@ -2647,12 +4004,15 @@ mod tests {
         assert!(response(&mut client).await?.contains("after commit"));
         client
             .get_mut()
-            .write_all(b"!sEMPTY\n!maut-num,AS64496\n!sHIDDEN\n!maut-num,AS64496\n!s-lc\n!q\n")
+            .write_all(
+                b"!sEMPTY\n!maut-num,AS64496\n!sHIDDEN\n!s-*\n!maut-num,AS64496\n!s-lc\n!q\n",
+            )
             .await?;
         for expected in [
             "C\n",
             "D\n",
-            "F Invalid source selection\n",
+            "F One or more selected sources are unavailable.\n",
+            "C\n",
             "D\n",
             "EMPTY\n",
         ] {
@@ -2665,7 +4025,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_timeout_command_changes_only_the_sessions_idle_read_ceiling() -> Result<()> {
+    async fn tcp_timeout_command_is_separate_from_the_query_deadline_and_other_sessions()
+    -> Result<()> {
         let directory = tempfile::tempdir()?;
         let config_file = directory.path().join("irrd.toml");
         std::fs::write(
@@ -2675,8 +4036,12 @@ database = "registry.redb"
 sources = ["TEST"]
 listen = "127.0.0.1:0"
 max_connections = 4
-io_timeout_seconds = 3
+io_timeout_seconds = 1
 max_snapshot_bytes = 4096
+
+[whois]
+idle_timeout_seconds = 3
+max_idle_timeout_seconds = 4
 "#,
         )?;
         let config = Config::load(&config_file)?;
@@ -2720,6 +4085,8 @@ max_snapshot_bytes = 4096
             timeout(Duration::from_millis(2500), short.read_line(&mut line)).await??,
             0
         );
+        // Idle for longer than io_timeout_seconds, but within the !t request.
+        sleep(Duration::from_millis(1500)).await;
         capped.get_mut().write_all(b"!s-lc\n").await?;
         let mut frame = [0; 10];
         timeout(Duration::from_secs(2), capped.read_exact(&mut frame)).await??;
@@ -2731,6 +4098,503 @@ max_snapshot_bytes = 4096
 
         let _ = stop.send(true);
         timeout(Duration::from_secs(3), server).await???;
+        Ok(())
+    }
+
+    #[test]
+    fn nrtm3_last_is_clamped_so_a_mirror_far_behind_resumes_in_batches() -> Result<()> {
+        use crate::nrtm3::{Kind, Operation};
+
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("registry.redb"))?;
+        let object = |serial: u64, padding: usize| {
+            crate::rpsl::parse(&format!(
+                "aut-num: AS{serial}\nremarks: {}\nsource: TEST\n",
+                "x".repeat(padding)
+            ))
+            .map_err(anyhow::Error::msg)
+        };
+        store.replace_source("TEST", [object(1, 1)])?;
+        // 80 operations of about 60 KiB exceed the 4 MiB reply cap, and the
+        // 1030 small ones after them exceed the 1024-operation cap.
+        let last = 1111;
+        store.apply_nrtm3(
+            "TEST",
+            (2, last),
+            Some(1),
+            (2..=last).map(|serial| {
+                Ok(Operation {
+                    kind: Kind::Add,
+                    serial,
+                    object: object(serial, if serial < 82 { 60_000 } else { 1 })
+                        .map_err(|error| error.to_string())?,
+                })
+            }),
+        )?;
+        let client = Client {
+            access: Arc::new(Access {
+                sources: vec!["TEST".into()].into(),
+                aliases: SourceAliases::new(),
+                defaults: vec!["TEST".into()].into(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let poll = |start, end| {
+            execute(
+                Query::Nrtm3 {
+                    source: "TEST".into(),
+                    version: 3,
+                    start,
+                    end,
+                },
+                &store,
+                &["TEST".into()],
+                &[],
+                &client,
+            )
+        };
+        let mut next = 2;
+        let mut batches = Vec::new();
+        loop {
+            let reply = poll(next, None)?;
+            if reply.starts_with("% Warning: there are no newer updates") {
+                break;
+            }
+            // The header range is exactly what the body holds, as RIRRd's own
+            // strict client and IRRd's cursor both require.
+            let transcript =
+                crate::nrtm3::Reader::new(reply.trim_end().as_bytes(), "TEST", u64::MAX)
+                    .map_err(anyhow::Error::msg)?;
+            let (first, end) = transcript.range();
+            assert_eq!(first, next);
+            let operations = transcript
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(operations.len() as u64, end - first + 1);
+            assert!(reply.len() <= MAX_NRTM_TEXT_BYTES + 64 * 1024);
+            batches.push(operations.len());
+            next = end + 1;
+        }
+        assert_eq!(next, last + 1);
+        assert!(batches.len() > 2 && batches[0] < 80, "{batches:?}");
+        assert!(batches.contains(&MAX_NRTM_OPERATIONS), "{batches:?}");
+        assert_eq!(batches.iter().sum::<usize>() as u64, last - 1);
+        // An explicit range over a cap is still refused rather than truncated.
+        assert!(poll(2, Some(last)).is_err());
+        assert!(poll(2, Some(81)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn source_status_reports_only_class_filters_that_remove_a_class() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        let mirror = |source: &str, extra: &str| {
+            format!(
+                "[nrtm3_sync.{source}]\nendpoint=\"192.0.2.1:43\"\ninterval_seconds=60\n{extra}"
+            )
+        };
+        std::fs::write(
+            &file,
+            format!(
+                "database=\"registry.redb\"\nsources=[\"GAPS\",\"ROUTES\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n{}{}",
+                mirror("GAPS", "allow_serial_gaps=true\n"),
+                mirror(
+                    "ROUTES",
+                    "allow_serial_gaps=true\nobject_class_filter=[\"route\"]\n"
+                ),
+            ),
+        )?;
+        let settings = Settings::new(&Config::load(&file)?);
+        assert_eq!(
+            *settings.class_filters,
+            HashMap::from([("ROUTES".to_owned(), vec!["route".to_owned()])])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn journal_queries_carry_their_nrtm_version() {
+        for (argument, expected) in [
+            ("TEST:3:1-LAST", Some((3, 1, None))),
+            ("test:1:2-5", Some((1, 2, Some(5)))),
+            ("TEST:2:1-LAST", Some((2, 1, None))),
+            ("TEST:x:1-LAST", None),
+            ("TEST::1-LAST", None),
+            ("TEST:3:5-2", None),
+            ("TEST:3:0-LAST", None),
+            ("TEST:3", None),
+        ] {
+            let parsed = parse_journal_query(argument).map(|query| match query {
+                Query::Nrtm3 {
+                    source,
+                    version,
+                    start,
+                    end,
+                } => {
+                    assert_eq!(source, "TEST");
+                    (version, start, end)
+                }
+                _ => unreachable!(),
+            });
+            assert_eq!(parsed, expected, "{argument}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_query_limit_ends_with_an_explicit_error() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        std::fs::write(
+            &file,
+            "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n[whois]\nmax_session_queries=1500\n",
+        )?;
+        let config = Config::load(&file)?;
+        let store = Arc::new(Store::open(&config.database)?);
+        let listener = TcpListener::bind(config.listen).await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let server = tokio::spawn(async move { serve(listener, &config, store, stopped).await });
+        let mut socket = TcpStream::connect(address).await?;
+        let mut queries = "!!\n".to_owned();
+        queries.push_str(&"!nclient\n".repeat(1500));
+        socket.write_all(queries.as_bytes()).await?;
+        let mut body = String::new();
+        timeout(Duration::from_secs(10), socket.read_to_string(&mut body)).await??;
+        assert_eq!(
+            body,
+            format!(
+                "{}F Session query limit reached; reconnect to continue\n",
+                "C\n".repeat(1499)
+            )
+        );
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replies_outlast_the_stall_timeout_only_while_the_reader_makes_progress() {
+        let stall = Duration::from_millis(400);
+        let later = Instant::now() + Duration::from_secs(3600);
+        let (_stop, stopped) = watch::channel(false);
+        let body = vec![b'x'; 40 * WRITE_CHUNK_BYTES];
+        let (mut writer, mut reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+        let slow = tokio::spawn(async move {
+            let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+            for _ in 0..40 {
+                sleep(Duration::from_millis(20)).await;
+                reader.read_exact(&mut chunk).await.unwrap();
+            }
+        });
+        // Forty chunks take at least 800 ms, longer than one stall interval.
+        assert!(
+            write_response(
+                &mut writer,
+                &body,
+                stall,
+                64 * 1024,
+                later,
+                &mut stopped.clone()
+            )
+            .await
+        );
+        slow.await.unwrap();
+        let (mut writer, _reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+        let started = Instant::now();
+        assert!(
+            !write_response(
+                &mut writer,
+                &body,
+                stall,
+                64 * 1024,
+                later,
+                &mut stopped.clone()
+            )
+            .await
+        );
+        // The stall plus the time to drain the send buffer, not the ceiling.
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_reply_past_the_session_lifetime_ends_at_the_first_long_pause() {
+        let stall = Duration::from_secs(60);
+        let (_stop, stopped) = watch::channel(false);
+        let body = vec![b'x'; 8 * WRITE_CHUNK_BYTES];
+        // A client that keeps reading receives the reply it was promised.
+        let (mut writer, mut reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+        let reading = tokio::spawn(async move {
+            let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+            for _ in 0..8 {
+                sleep(Duration::from_millis(50)).await;
+                reader.read_exact(&mut chunk).await.unwrap();
+            }
+        });
+        let ended = Instant::now();
+        let mut stop = stopped.clone();
+        assert!(write_response(&mut writer, &body, stall, 64 * 1024, ended, &mut stop).await);
+        reading.await.unwrap();
+        // One that reads nothing is dropped after the grace and the time to
+        // drain the send buffer, not after the stall.
+        let (mut writer, _reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+        let started = Instant::now();
+        let ended = started - Duration::from_secs(1);
+        assert!(!write_response(&mut writer, &body, stall, 64 * 1024, ended, &mut stop).await);
+        let waited = started.elapsed();
+        assert!(
+            (SESSION_WRITE_GRACE..SESSION_WRITE_GRACE * 3).contains(&waited),
+            "{waited:?}"
+        );
+    }
+
+    /// Send `len` bytes over loopback to a client reading at a steady `rate`.
+    async fn send_to_steady_reader(
+        len: usize,
+        rate: usize,
+        min_rate: u32,
+        stall: Duration,
+        session_end: Instant,
+    ) -> Result<(bool, usize)> {
+        let listener = listen("127.0.0.1:0".parse()?)?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (mut server, _) = listener.accept().await?;
+        let reader = tokio::spawn(async move {
+            let started = Instant::now();
+            let mut buffer = vec![0; rate / 100];
+            let mut total = 0;
+            loop {
+                // Paced by the clock, so a late wake-up does not lower the rate.
+                let due = started.elapsed().as_secs_f64() * rate as f64;
+                if total as f64 >= due {
+                    sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                match client.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return total,
+                    Ok(read) => total += read,
+                }
+            }
+        });
+        let (_stop, mut stopped) = watch::channel(false);
+        let body = vec![b'x'; len];
+        let sent = write_response(
+            &mut server,
+            &body,
+            stall,
+            min_rate,
+            session_end,
+            &mut stopped,
+        )
+        .await;
+        drop(server);
+        Ok((sent, reader.await?))
+    }
+
+    #[tokio::test]
+    async fn a_steady_tcp_reader_above_the_minimum_rate_receives_the_whole_reply() -> Result<()> {
+        // The reply is larger than an unbounded kernel buffer and takes many
+        // stall intervals. The reader never pauses, at 1.5 times the minimum
+        // rate.
+        let len = 6 * 1024 * 1024;
+        let later = Instant::now() + Duration::from_secs(3600);
+        let (sent, received) =
+            send_to_steady_reader(len, 384 * 1024, 256 * 1024, Duration::from_secs(1), later)
+                .await?;
+        assert!(sent, "cut after {received} bytes");
+        assert_eq!(received, len);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "takes a minute: the default rate limit against a 100 KiB/s reader"]
+    async fn a_steady_reader_at_the_default_rate_outlasts_the_session_lifetime() -> Result<()> {
+        let len = 6 * 1024 * 1024;
+        for session in [Duration::from_secs(2), Duration::from_secs(3600)] {
+            let (sent, received) = send_to_steady_reader(
+                len,
+                100 * 1024,
+                64 * 1024,
+                Duration::from_secs(5),
+                Instant::now() + session,
+            )
+            .await?;
+            assert!(sent, "cut after {received} bytes");
+            assert_eq!(received, len);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readers_below_the_minimum_rate_are_cut_without_ever_stalling() -> Result<()> {
+        let stall = Duration::from_millis(400);
+        let later = Instant::now() + Duration::from_secs(3600);
+        let (_stop, stopped) = watch::channel(false);
+        let body = vec![b'x'; 40 * WRITE_CHUNK_BYTES];
+        // Reading takes at least two seconds, in steps far below the stall.
+        for (min_rate, complete) in [(4 * 1024 * 1024, false), (64 * 1024, true)] {
+            let (mut writer, mut reader) = tokio::io::duplex(WRITE_CHUNK_BYTES);
+            let slow = tokio::spawn(async move {
+                let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+                loop {
+                    sleep(Duration::from_millis(50)).await;
+                    if reader.read_exact(&mut chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let started = Instant::now();
+            let sent = write_response(
+                &mut writer,
+                &body,
+                stall,
+                min_rate,
+                later,
+                &mut stopped.clone(),
+            )
+            .await;
+            assert_eq!(sent, complete);
+            // The ceiling is the stall plus 625 ms at 4 MiB/s, past one stall.
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            drop(writer);
+            slow.await?;
+        }
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        for (rate, valid) in [(1023, false), (1024, true)] {
+            std::fs::write(
+                &file,
+                format!(
+                    "database=\"registry.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\nmax_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n[whois]\nmin_write_bytes_per_second={rate}\n"
+                ),
+            )?;
+            assert_eq!(Config::load(&file).is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn abandoned_workers_still_send_the_timeout_error_without_a_permit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("timeout.redb"))?);
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let slots = Arc::new(Semaphore::new(1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            for (line, expected) in [
+                (
+                    b"!iAS-DEMO
+"
+                    .as_slice(),
+                    "F Query timed out
+",
+                ),
+                (
+                    b"AS-DEMO
+",
+                    "%% ERROR: Query timed out
+
+
+",
+                ),
+            ] {
+                // Occupy the only worker, so the lookup cannot see its deadline.
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let busy = tokio::task::spawn_blocking(move || released.recv());
+                let client = Client {
+                    access: Arc::new(Access {
+                        sources: sources.clone(),
+                        aliases: Default::default(),
+                        defaults: sources.clone(),
+                        nrtm3: HashMap::new(),
+                        settings: Default::default(),
+                    }),
+                    peer: "127.0.0.1".parse()?,
+                    include_invalid: false,
+                    include_scope: false,
+                    include_suppressed: false,
+                };
+                let permit = admit(&slots, &mut HashMap::new(), client.peer, None, 1).unwrap();
+                let reply = lookup(
+                    parse_query(line).unwrap(),
+                    store.clone(),
+                    sources.clone(),
+                    Arc::from([]),
+                    client,
+                    Duration::from_millis(50),
+                    permit,
+                )
+                .await;
+                assert_eq!(reply.err().as_deref(), Some(expected));
+                assert_eq!(slots.available_permits(), 0);
+                release.send(())?;
+                busy.await??;
+                // The queued worker still runs, then returns the slot.
+                timeout(Duration::from_secs(3), async {
+                    while slots.available_permits() == 0 {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+    }
+
+    // The paused timer cannot fire while the worker runs, so however late a
+    // loaded machine starts it, it is the worker which reports the expiry.
+    #[tokio::test(start_paused = true)]
+    async fn expired_queued_queries_are_not_logged_as_failures() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&directory.path().join("late.redb"))?);
+        let log = directory.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(Arc::new(std::fs::File::create(&log)?))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let sources: Arc<[String]> = vec!["TEST".into()].into();
+        let client = Client {
+            access: Arc::new(Access {
+                sources: sources.clone(),
+                aliases: Default::default(),
+                defaults: sources.clone(),
+                nrtm3: HashMap::new(),
+                settings: Default::default(),
+            }),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            include_invalid: false,
+            include_scope: false,
+            include_suppressed: false,
+        };
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = admit(&slots, &mut HashMap::new(), client.peer, None, 1).unwrap();
+        // The deadline has passed before the worker starts.
+        let reply = lookup(
+            parse_query(b"AS-DEMO\n").unwrap(),
+            store,
+            sources,
+            Arc::from([]),
+            client,
+            Duration::ZERO,
+            permit,
+        )
+        .await;
+        assert_eq!(
+            reply.ok().map(|(reply, ..)| reply).as_deref(),
+            Some("%% ERROR: Query timed out\n\n\n")
+        );
+        let log = std::fs::read_to_string(log)?;
+        assert!(log.contains("WHOIS query timed out"), "{log}");
+        assert!(!log.contains("ERROR"), "{log}");
         Ok(())
     }
 
@@ -2751,8 +4615,8 @@ io_timeout_seconds = 2
 max_snapshot_bytes = 4096
 
 [nrtm3_serve]
-OTHER = ["192.0.2.1"]
-TEST = ["127.0.0.1"]
+OTHER = ["192.0.2.1", "2001:db8::/32"]
+TEST = ["127.0.0.0/8"]
 "#,
         )?;
         let config = Config::load(&config_file)?;
@@ -2794,6 +4658,23 @@ TEST = ["127.0.0.1"]
                 "OTHER:3:N:31-31\nEMPTY:3:N:Unknown\nTEST:3:X:41-42\n\n\n",
             ),
             ("-g OTHER:3:31-LAST\r\n", "%% ERROR: Access denied\n\n\n"),
+            ("-g OTHER:1:31-LAST\r\n", "%% ERROR: Access denied\n\n\n"),
+            (
+                "-g TEST:3:42-LAST\r\n",
+                "%START Version: 3 TEST 42-42\n\nADD 42\n\naut-num: AS64496\nsource: TEST\n\n%END TEST\n\n\n",
+            ),
+            (
+                "-g TEST:1:41-42\r\n",
+                "%START Version: 1 TEST 41-42\n\nADD\n\naut-num: AS64496\nsource: TEST\n\nADD\n\naut-num: AS64496\nsource: TEST\n\n%END TEST\n\n\n",
+            ),
+            (
+                "-g TEST:2:41-LAST\r\n",
+                "%% ERROR: Invalid NRTM version: 2\n\n\n",
+            ),
+            (
+                "-g TEST:x:41-LAST\r\n",
+                "%% ERROR: Invalid or unsupported query\n\n\n",
+            ),
             (
                 "!jtest,other,missing\n",
                 "A52\nTEST:Y:0-42\nOTHER:Y:0-31\nMISSING:X:Database unknown\nC\n",
@@ -2936,5 +4817,357 @@ TEST = ["127.0.0.1"]
         let _ = stop.send(());
         timeout(Duration::from_secs(3), server).await???;
         Ok(())
+    }
+
+    /// Serve `objects` under `settings` and return everything one connection
+    /// receives for `input`, which must end the session.
+    async fn converse(settings: &str, objects: &[(&str, &[&str])], input: &str) -> Result<String> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("session.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "database=\"registry.redb\"\nlisten=\"127.0.0.1:0\"\nmax_connections=8\n\
+                 io_timeout_seconds=2\nmax_snapshot_bytes=4096\n{settings}"
+            ),
+        )?;
+        let config = Config::load(&file)?;
+        let store = Arc::new(
+            Store::open(&config.database)?
+                .with_query_policy(crate::storage::policy::Policy::load(&config)?),
+        );
+        for (source, texts) in objects {
+            store.replace_source(
+                source,
+                texts.iter().map(|text| {
+                    crate::rpsl::parse(&format!("{text}\nsource: {source}\n"))
+                        .map_err(anyhow::Error::msg)
+                }),
+            )?;
+        }
+        let listener = TcpListener::bind(config.listen).await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = watch::channel(false);
+        let server = tokio::spawn(async move { serve(listener, &config, store, stopped).await });
+        let mut socket = TcpStream::connect(address).await?;
+        socket.write_all(input.as_bytes()).await?;
+        let mut body = String::new();
+        timeout(Duration::from_secs(3), socket.read_to_string(&mut body)).await??;
+        stop.send(true)?;
+        timeout(Duration::from_secs(3), server).await???;
+        Ok(body)
+    }
+
+    fn found(objects: &[&str]) -> String {
+        format!("{}\n\n\n", objects.join("\n\n"))
+    }
+
+    fn answer(body: &str) -> String {
+        frame_irrd(body)
+    }
+
+    #[tokio::test]
+    async fn searches_list_by_address_then_as_number_then_key_across_sources() -> Result<()> {
+        let objects: &[(&str, &[&str])] = &[
+            (
+                "FIRST",
+                &[
+                    "as-set: AS-DEMO\nmnt-by: DEMO-MNT",
+                    "aut-num: AS64500\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                    "route6: 2001:db8::/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                ],
+            ),
+            (
+                "SECOND",
+                &[
+                    "aut-num: AS9999\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.2/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS9999\nmnt-by: DEMO-MNT",
+                    "route: 10.0.0.10/32\norigin: AS64496\nmnt-by: DEMO-MNT",
+                ],
+            ),
+        ];
+        let reply = converse(
+            "sources=[\"FIRST\",\"SECOND\"]\n",
+            objects,
+            "!!\n-i mnt-by DEMO-MNT\n!q\n",
+        )
+        .await?;
+        let found: Vec<_> = reply
+            .trim()
+            .split("\n\n")
+            .map(|object| {
+                let value = |line: &str| line.split_once(": ").map(|pair| pair.1.to_owned());
+                let lines: Vec<_> = object.lines().filter_map(value).collect();
+                (lines[0].clone(), lines.last().cloned().unwrap_or_default())
+            })
+            .collect();
+        let found: Vec<_> = found
+            .iter()
+            .map(|(key, source)| (key.as_str(), source.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("10.0.0.2/32", "SECOND"),
+                ("10.0.0.10/32", "SECOND"),
+                // The same key in both sources keeps the source order.
+                ("10.0.0.10/32", "FIRST"),
+                ("10.0.0.10/32", "SECOND"),
+                ("2001:db8::/32", "FIRST"),
+                ("AS9999", "SECOND"),
+                ("AS64500", "FIRST"),
+                ("AS-DEMO", "FIRST"),
+            ],
+            "{reply}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exclusions_and_ripe_route_flags_over_tcp() -> Result<()> {
+        let outer = "route: 192.0.0.0/16\norigin: AS64496";
+        let exact = "route: 192.0.2.0/24\norigin: AS64496";
+        let inner = "route: 192.0.2.128/25\norigin: AS64496";
+        let reply = converse(
+            "sources=[\"TEST\"]\n",
+            &[("TEST", &[outer, exact, inner])],
+            "!!\n!e-lc\n!eas-b,AS-A\n!e-lc\n!e\n!e-lc\n\
+             -l 192.0.2.0/24\n-M 192.0.2.0/24\n-r -x 192.0.2.0/24\n-F -x 192.0.2.0/24\n\
+             -r -F 192.0.2.128/25\n-F !v\n!q\n",
+        )
+        .await?;
+        let expected = [
+            "C\n".to_owned(),
+            "C\n".to_owned(),
+            answer("AS-B,AS-A"),
+            "C\n".to_owned(),
+            "C\n".to_owned(),
+            found(&[&format!("{outer}\nsource: TEST")]),
+            found(&[&format!("{inner}\nsource: TEST")]),
+            found(&[&format!("{exact}\nsource: TEST")]),
+            found(&[&format!("{exact}\nsource: TEST")]),
+            // Free text for a prefix returns every covering route.
+            found(&[
+                &format!("{outer}\nsource: TEST"),
+                &format!("{exact}\nsource: TEST"),
+                &format!("{inner}\nsource: TEST"),
+            ]),
+            "%% ERROR: Invalid or unsupported query\n\n\n".to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scope_and_route_preference_filters_can_be_disabled_per_session() -> Result<()> {
+        let settings = "sources=[\"HIGH\",\"LOW\"]\n\
+            [query_scope]\nprefixes=[\"203.0.113.0/24\"]\n\
+            [route_object_preference]\nHIGH=100\nLOW=10\n";
+        let high = "route: 192.0.2.0/24\norigin: AS64497";
+        let suppressed = "route: 192.0.2.0/24\norigin: AS64496";
+        let outside = "route: 203.0.113.0/24\norigin: AS64496";
+        let objects: &[(&str, &[&str])] = &[("HIGH", &[high]), ("LOW", &[suppressed, outside])];
+        let input = "!!\n!sLOW\n!r192.0.2.0/24,o\n!r203.0.113.0/24,o\n\
+            !fno-scope-filter\n!r192.0.2.0/24,o\n!r203.0.113.0/24,o\n\
+            !fno-route-preference-filter\n!r192.0.2.0/24,o\n\
+            -x 192.0.2.0/24\n!gAS64496\n!q\n";
+        let reply = converse(settings, objects, input).await?;
+        let expected = [
+            "C\n".to_owned(),
+            "D\n".to_owned(),
+            "D\n".to_owned(),
+            answer(
+                "Filtering out out-of-scope objects is disabled for !r and RIPE style \
+                 queries for the rest of this connection.",
+            ),
+            "D\n".to_owned(),
+            answer("AS64496"),
+            answer(
+                "Filtering out objects suppressed due to route preference is disabled for \
+                 !r and RIPE style queries for the rest of this connection.",
+            ),
+            answer("AS64496"),
+            found(&[&format!("{suppressed}\nsource: LOW")]),
+            // Origin expansion always keeps suppression.
+            "D\n".to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ripe_free_text_finds_containing_as_blocks_and_contact_names() -> Result<()> {
+        let block = "as-block: AS64496 - AS64511";
+        let autnum = "aut-num: AS64500\nas-name: TEST";
+        let person = "person: Example Operator\nnic-hdl: EO1-TEST";
+        let role = "role: Example NOC\nnic-hdl: NOC1-TEST";
+        let maintainer = "mntner: EXAMPLE\nauth: BCRYPT-PW secret";
+        let objects: &[(&str, &[&str])] = &[
+            ("FIRST", &[block, autnum, person, role, maintainer]),
+            ("SECOND", &[person]),
+        ];
+        let input = "-k AS64500\nas64505\n-T aut-num AS64500\n-T as-set AS64500\nAS65000\n\
+            example\nExample Operator\n-T role example\n-T mntner example\n\
+            -s SECOND,FIRST operator\n-K noc\n!q\n";
+        let reply = converse("sources=[\"FIRST\",\"SECOND\"]\n", objects, input).await?;
+        let first = |text: &str| format!("{text}\nsource: FIRST");
+        let second = |text: &str| format!("{text}\nsource: SECOND");
+        let maintainer = first("mntner: EXAMPLE");
+        let expected = [
+            found(&[&first(block), &first(autnum)]),
+            found(&[&first(block)]),
+            found(&[&first(autnum)]),
+            NO_ENTRIES.to_owned(),
+            NO_ENTRIES.to_owned(),
+            // By primary key, then in source order.
+            found(&[&first(person), &second(person), &maintainer, &first(role)]),
+            found(&[&first(person), &second(person)]),
+            found(&[&first(role)]),
+            found(&[&maintainer]),
+            // The explicit selection sets the source order.
+            found(&[&second(person), &first(person)]),
+            "nic-hdl: NOC1-TEST\n\n\n".to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ripe_text_search_keeps_the_object_budget() -> Result<()> {
+        let objects: &[(&str, &[&str])] = &[(
+            "TEST",
+            &[
+                "person: Example One\nnic-hdl: E1-TEST",
+                "person: Example Two\nnic-hdl: E2-TEST",
+            ],
+        )];
+        let reply = converse(
+            "sources=[\"TEST\"]\n[whois]\nmax_objects=1\n",
+            objects,
+            "example\n",
+        )
+        .await?;
+        assert_eq!(reply, "%% ERROR: Too many results\n\n\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_exact_key_answers_when_the_name_search_is_over_its_limit() -> Result<()> {
+        let mut objects = vec!["mntner: EXAMPLE\nauth: BCRYPT-PW secret".to_owned()];
+        objects.extend((0..=4096).map(|n| format!("person: Example {n}\nnic-hdl: E{n}-TEST")));
+        let objects: Vec<_> = objects.iter().map(String::as_str).collect();
+        let reply = converse(
+            "sources=[\"TEST\"]\n",
+            &[("TEST", &objects)],
+            "!!\nexample\nexampl\nexample 4096\n!q\n",
+        )
+        .await?;
+        let expected = [
+            format!(
+                "{NAMES_OMITTED}{}",
+                found(&["mntner: EXAMPLE\nsource: TEST"])
+            ),
+            "%% ERROR: Too many results\n\n\n".to_owned(),
+            found(&["person: Example 4096\nnic-hdl: E4096-TEST\nsource: TEST"]),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sources_default_orders_unselected_sessions_and_survives_dash_a() -> Result<()> {
+        let autnum = "aut-num: AS64496";
+        let objects: &[(&str, &[&str])] = &[
+            ("FIRST", &[autnum]),
+            ("SECOND", &[autnum]),
+            ("OTHER", &[autnum]),
+        ];
+        let settings = "sources=[\"FIRST\",\"SECOND\",\"OTHER\"]\n\
+            sources_default=[\"SECOND\",\"FIRST\"]\n";
+        let input = "!!\n!s-lc\n!maut-num,AS64496\n-s OTHER AS64496\n!s-lc\n\
+            -a AS64496\n!s-lc\n!sOTHER\n!s-lc\n!q\n";
+        let reply = converse(settings, objects, input).await?;
+        let from = |source: &str| format!("{autnum}\nsource: {source}");
+        let expected = [
+            answer("SECOND,FIRST"),
+            answer(&from("SECOND")),
+            found(&[&from("OTHER")]),
+            answer("OTHER"),
+            found(&[&from("SECOND"), &from("FIRST")]),
+            answer("SECOND,FIRST"),
+            "C\n".to_owned(),
+            answer("OTHER"),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[test]
+    fn sources_default_is_limited_to_what_a_listener_serves() {
+        let settings = Settings {
+            sources_default: vec!["SECOND".into()].into(),
+            ..Settings::default()
+        };
+        let aliases = SourceAliases::new();
+        let both = ["FIRST".to_owned(), "SECOND".to_owned()];
+        assert_eq!(*settings.default_selection(&both, &aliases), ["SECOND"]);
+        assert_eq!(*settings.default_selection(&both[..1], &aliases), ["FIRST"]);
+    }
+
+    #[tokio::test]
+    async fn compatibility_settings_change_set_members_and_asdot_numbers() -> Result<()> {
+        let objects: &[(&str, &[&str])] = &[(
+            "TEST",
+            &[
+                "route-set: RS-TEST\nmembers: 192.0.2.0/24, RS-CHILD\nmp-members: 2001:db8::/32",
+                "route-set: RS-CHILD\nmp-members: 2001:db8:1::/48, 2001:db8:2::/48^+",
+                "route: 198.51.100.0/24\norigin: AS65546",
+            ],
+        )];
+        let input = "!!\n!iRS-TEST\n!iRS-TEST,1\n!iRS-TEST,1\n!gAS1.10\n-i origin AS1.10\n\
+            AS1.10\n!q\n";
+        let origin = "route: 198.51.100.0/24\norigin: AS65546\nsource: TEST";
+        let reply = converse("sources=[\"TEST\"]\n", objects, input).await?;
+        let all = "192.0.2.0/24 2001:db8:1::/48 2001:db8:2::/48^+ 2001:db8::/32";
+        let expected = [
+            answer("192.0.2.0/24 2001:db8::/32 RS-CHILD"),
+            answer(all),
+            answer(all),
+            answer("198.51.100.0/24"),
+            found(&[origin]),
+            NO_ENTRIES.to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+
+        let reply = converse(
+            "sources=[\"TEST\"]\n[compatibility]\n\
+             ipv4_only_route_set_members=true\nasdot_queries=false\n",
+            objects,
+            input,
+        )
+        .await?;
+        let ipv4 = "192.0.2.0/24 2001:db8:2::/48^+";
+        let expected = [
+            answer("192.0.2.0/24 RS-CHILD"),
+            answer(ipv4),
+            answer(ipv4),
+            "F Invalid or unsupported query\n".to_owned(),
+            NO_ENTRIES.to_owned(),
+            NO_ENTRIES.to_owned(),
+        ];
+        assert_eq!(reply, expected.concat());
+        Ok(())
+    }
+
+    #[test]
+    fn logged_client_names_are_bounded_and_cannot_forge_lines() {
+        assert_eq!(logged_agent("bgpq4 1.11"), "bgpq4 1.11");
+        assert_eq!(
+            logged_agent("a\r\nFAKE\u{1b}[31m\u{202e}"),
+            "a\\r\\nFAKE\\u{1b}[31m\\u{202e}"
+        );
+        assert_eq!(logged_agent(&"x".repeat(500)).len(), MAX_LOGGED_AGENT);
     }
 }

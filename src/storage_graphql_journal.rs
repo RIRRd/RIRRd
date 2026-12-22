@@ -35,7 +35,20 @@ pub(crate) struct Entry {
     pub object: Object,
     pub serial: i32,
     pub operation: &'static str,
+    pub origin: &'static str,
     pub timestamp: String,
+}
+
+/// Every label the authoritative and suspension writers pair with a journal
+/// row, as (is an ADD, public origin). Override provenance stays private.
+pub(super) fn audit_origin(action: &str) -> Option<(bool, &'static str)> {
+    Some(match action {
+        "create" | "update" | "override-create" | "override-update" => (true, "auth_change"),
+        "delete" | "override-delete" => (false, "auth_change"),
+        "reactivate" => (true, "suspension"),
+        "suspend" => (false, "suspension"),
+        _ => return None,
+    })
 }
 
 fn timestamp(seconds: u64) -> Result<String> {
@@ -106,16 +119,17 @@ impl Store {
                     bytes + audit_class.len() + audit_key.len() + action.len(),
                     SCAN_BYTES,
                 )?;
+                let origin = audit_origin(action)
+                    .filter(|&(audit_add, _)| audit_add == add)
+                    .map(|(_, origin)| origin);
                 ensure!(
                     sequence > 0
                         && expected_sequence.is_none_or(|expected| expected == sequence)
                         && (class, key) == (audit_class, audit_key)
-                        && matches!(
-                            (add, action),
-                            (true, "create" | "update") | (false, "delete")
-                        ),
+                        && origin.is_some(),
                     "inconsistent journal metadata"
                 );
+                let origin = origin.unwrap_or_default();
                 expected_sequence = sequence.checked_sub(1);
                 for (record, history) in records.iter().zip(&mut result) {
                     if record.source != source || record.class != class || record.key != key {
@@ -146,6 +160,7 @@ impl Store {
                         object,
                         serial: serial.try_into()?,
                         operation: if add { "add_or_update" } else { "delete" },
+                        origin,
                         timestamp: timestamp(seconds)?,
                     });
                 }
@@ -240,6 +255,40 @@ mod tests {
     }
 
     #[test]
+    fn journal_reads_override_and_suspension_rows_with_their_origin() -> Result<()> {
+        let (_dir, store, parent) = fixture()?;
+        let write = store.db.begin_write()?;
+        {
+            let mut audit = write.open_table(AUTH_AUDIT)?;
+            for (sequence, class, action) in [
+                (2, "mntner", "override-create"),
+                (3, "role", "override-update"),
+                (4, "mntner", "suspend"),
+                (5, "mntner", "reactivate"),
+            ] {
+                audit.insert(
+                    ("TEST", sequence),
+                    (sequence + 10, class, "EXAMPLE-MNT", action),
+                )?;
+            }
+        }
+        write.commit()?;
+        let rows = store.graphql_journal(std::slice::from_ref(&parent), &Budget::default(), 1)?;
+        assert_eq!(
+            rows[0]
+                .iter()
+                .map(|entry| (entry.serial, entry.operation, entry.origin))
+                .collect::<Vec<_>>(),
+            [
+                (19, "add_or_update", "auth_change"),
+                (21, "delete", "suspension"),
+                (22, "add_or_update", "suspension"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn journal_fails_closed_on_missing_misaligned_or_malformed_metadata() -> Result<()> {
         let (_dir, store, parent) = fixture()?;
         let read = || store.graphql_journal(std::slice::from_ref(&parent), &Budget::default(), 1);
@@ -247,6 +296,9 @@ mod tests {
             None,
             Some((10, "role", "EXAMPLE-MNT", "create")),
             Some((10, "mntner", "EXAMPLE-MNT", "delete")),
+            Some((10, "mntner", "EXAMPLE-MNT", "suspend")),
+            Some((10, "mntner", "EXAMPLE-MNT", "override-delete")),
+            Some((10, "mntner", "EXAMPLE-MNT", "override")),
             Some((10, "mntner", "OTHER", "create")),
             Some((u64::MAX, "mntner", "EXAMPLE-MNT", "create")),
         ] {

@@ -1,6 +1,83 @@
 # Changelog
 
-[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.5](https://github.com/RIRRd/RIRRd/compare/v0.1.5...dev)
+[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.6](https://github.com/RIRRd/RIRRd/compare/v0.1.6...dev)
+
+## [0.1.6](docs/releases/v0.1.6.md) · 22 December 2026
+
+Several defaults change. Read the [upgrade notes](docs/releases/v0.1.6.md#upgrading) first.
+
+### WHOIS
+
+- RIPE free text works like IRRd and GraphQL `textSearch`: an AS number also returns every containing `as-block`, and other text also matches `person` and `role` names, up to 4,096 contacts. Past that, an exact primary key still answers with a comment that name results are omitted. Name search needs a compact database once a registry holds more than 32,768 contacts.
+- GraphQL `textSearch` uses the same per-page name summaries, so a name that matches little no longer fails on large registries.
+- **Configuration** — `sources_default` sets which sources, in which order, answer a WHOIS client that has not used `!s` or `-s`; `-a` returns to it. Unset keeps the previous behaviour.
+- **Configuration** — GraphQL now follows `sources_default` for queries without `sources` (not `databaseStatus`) and `ipv4_only_route_set_members` in `recursiveSetMembers`, as IRRd does. Unset, nothing changes.
+- Route searches, `-i`, `!o` and free text list objects by address, then AS number, then primary key across all selected sources, as IRRd does. Before, they were grouped by source and in places ordered by class or as text. Clients that depend on the old order need a change.
+- **Configuration** — `[compatibility]` `ipv4_only_route_set_members = true` leaves IPv6 prefixes out of `!i`. `asdot_queries = false` refuses ASDOT numbers; the default stays true, unlike IRRd.
+- `!fno-rpki-filter`, `!fno-scope-filter` and `!fno-route-preference-filter` answer with IRRd's sentence instead of a bare `C`.
+- Client names from `!n` and `-V` are logged at debug level, bounded and escaped.
+- Bare WHOIS key lookups and RIPE-style errors use the same LF frame and blank-line terminator as other RIPE replies, so `-k` clients can find the end.
+- Selecting an unknown source with `!s` returns IRRd's error text.
+- WHOIS object queries such as `!o`, `!r…,M` and `-i origin` return up to 262,144 objects and 96 MiB instead of failing above 16 objects or 2 MiB. Set `whois.max_objects` and `whois.max_object_bytes` to change the budgets.
+- WHOIS replies above 256 KiB, over TCP and HTTP, share `whois.reply_memory_bytes` (default 256 MiB) until they are delivered, and at most four lookups of more than 4,096 objects collect at once; while four do, others stop at 1,024 objects. A lookup that does not fit answers `Large query capacity busy; retry later`; other small replies are not affected. Replies with whole objects leave a quarter of that memory to set and origin replies. A large reply must be read within five minutes plus `io_timeout_seconds`, and a very large one faster while others need the memory. A slow WHOIS reader no longer blocks large set expansions for others.
+- **Rolling back to 0.1.5 needs the 0.1.5 configuration file.** 0.1.5 refuses to start with a key it does not know, such as the `[whois]` table. Keep a copy of the file before adding new keys. [Rolling back](docs/RUNBOOK.md#rolling-back-to-015)
+- WHOIS supports `-K` for key fields and set members, `-t <class>` for object templates and `!J` for JSON source status. `-t` replies and a bare `!J` match IRRd's exact output.
+- WHOIS sessions wait 30 seconds for the next line by default and honour `!t` up to 1,000 seconds. `io_timeout_seconds` no longer limits idle time. The new `[whois]` table sets both values.
+- When upgrading, check the WHOIS idle limits. With `io_timeout_seconds` below 30, idle clients now hold connection slots longer, within the per-client limit and session lifetime below: set `max_connections_per_ip` or lower `whois.max_idle_timeout_seconds`. With it above 30, the idle wait drops to 30 seconds: set `whois.idle_timeout_seconds` to keep the old wait. The packaged and example configurations set `max_connections_per_ip = 32`.
+- Large WHOIS replies are no longer cut off after `io_timeout_seconds` while the client keeps reading at 64 KiB per second or more on average. Set `whois.min_write_bytes_per_second` to change this rate. WHOIS sessions use a 256 KiB send buffer, and a client that stops reading is dropped after `io_timeout_seconds` plus the time to read 256 KiB at that rate (4 seconds by default).
+- Persistent WHOIS sessions serve 1,000,000 lines by default instead of 1,024 and end with an explicit error. Set `whois.max_session_queries` to change this.
+- A WHOIS query that exceeds its deadline always receives `Query timed out` before the connection closes. These timeouts are no longer logged as errors.
+- A `-T` class filter applies only to its own line, as in IRRd 4.5.6. This deliberately differs from IRRd 4.5.4, where a line with only `-T` filters the next query.
+- WHOIS connections are limited per client by default: a quarter of `max_connections` for each IPv4 address or IPv6 /64, with loopback exempt unless `max_connections_per_ip` is set. A session reads no further query after `whois.session_seconds` (default 600), pipelined or not; a reply already under way is completed while the client keeps reading; one that stops reading is dropped after 5 seconds plus the time to read 256 KiB at `whois.min_write_bytes_per_second` (4 seconds by default). `!!` no longer restarts the idle timeout, and a refused connection receives `%% ERROR: Too many connections` and is counted in `rirrd_whois_rejected_total`.
+
+### Access control, status page and migration
+
+- **Configuration** — `whois_access_list` restricts TCP WHOIS to listed addresses and prefixes, like IRRd's `server.whois.access_list`. Unset, the listener stays open.
+- `GET /v1/status/` returns IRRd's text status page. It is closed to everyone until `status_access_list` admits the client. [Access lists and the status page](docs/RUNBOOK.md#access-lists-and-the-status-page)
+- **Configuration** — `event_stream_access_list` opens IRRd's event stream: `GET /v1/event-stream/initial/` downloads all objects, and the WebSocket `/v1/event-stream/` sends later changes. It is closed to everyone by default. Clients must download again after a daemon restart. [Event stream](docs/operations/EVENT_STREAM.md)
+- The status page uses IRRd's table layout and blank lines, lists sources by name and adds IRRd's `NRTMv4 server` and `Last internal status update` lines. Scripts that match the earlier layout need a change.
+- All three lists reload on `SIGHUP`.
+- `tools/convert_irrd_config.py` converts `irrd.yaml` to RIRRd TOML and reports every setting, including the unsupported ones. IRRd export settings become `[exports.SOURCE]`; create the directories first. [Converting](docs/RUNBOOK.md#converting-an-irrd-configuration)
+
+### Runtime, signals and reload
+
+- `SIGHUP` reloads the configuration instead of being ignored. It validates the configuration file and applies `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`, the `http_public_policy` rates and the new `log_level` key, which refuses a mistyped level; an invalid file, a file the daemon could not start with, or a change to any other key, including the `[whois]` table, or to the `--rpki-config` file keeps the running settings. A `SIGHUP` during startup is applied once the daemon serves. `SIGUSR1` is still logged and ignored, and the packaged unit gains `ExecReload`. [Signals](docs/RUNBOOK.md#signals)
+- Shutdown drains for at most 20 seconds, within which a started mirror apply or snapshot reconciliation may still commit, and a second signal ends it at once. The HTTP listener closes requests that stall while being received or answered, without timing a running handler, and limits connections with the new `http_max_connections` key (default 256).
+- A full public HTTP rate-limit table no longer rejects every new client. Refilled entries are dropped and the remaining new clients share one bounded budget.
+- Online repack, snapshot reconciliation, NRTMv3 mirror polls, RPKI reloads and health probes run on their own threads, so they no longer take query workers. `max_blocking_threads` now sizes query concurrency only and must be at least 2.
+- A maintenance thread that cannot start no longer ends the daemon. The mirror poll, RPKI reload or snapshot request fails and is retried.
+
+### NRTM mirroring and export
+
+- The scheduled NRTMv4 client stages a signed plan in one private file and applies up to `max_files` snapshot and delta files (default 4,096, previously a fixed 512). A delta chain longer than the limit restarts from a newer signed snapshot.
+- Scheduled NRTMv3 catch-up remembers the serial range that fitted, fetches the next batch at once and gives each request its own deadline. A reply that is too slow is narrowed like one that is too large.
+- A failed NRTMv3 poll logs its reason, including the upstream's error line. `/ui/mirrors.json` adds a fixed `last_error` category.
+- **Configuration** — `allow_serial_gaps = true` on an NRTMv3 mirror accepts upstreams that omit serials. Such a source keeps no downstream journal. The default stays strict.
+- **Configuration** — `nrtm3_serve` entries can be CIDR prefixes as well as single addresses.
+- **Configuration** — `[exports.SOURCE]` writes `source.db.gz` and `SOURCE.CURRENTSERIAL` from the running daemon on a timer, like IRRd's `export_destination` and `export_timer`. It is off by default. Credentials are removed unless `destination_unfiltered` is set. Objects hidden by the configured origin validation filter, scope or route preference are left out, and an export waits while that validation has no current data. `min_free_bytes` (default 2 GiB) stops an export before it uses the space reserve. `!j`, `!J`, GraphQL `serialLastExport` and the status page report the last exported serial. [Scheduled exports](docs/operations/SCHEDULED_EXPORTS.md)
+- `-g SOURCE:1:…` returns NRTM version 1 framing, and other versions return `%% ERROR: Invalid NRTM version`.
+
+### RPKI
+
+- `rpki_excluded_sources` exempts sources from origin validation, like IRRd's `rpki_excluded`. Their routes stay visible and report `not_found`. [Query status](docs/compatibility/RPKI_QUERY_STATUS.md)
+- Native validation keeps the longest permitted lifetime when several ROAs authorize the same payload, and each ASPA provider keeps the lifetime of its own object.
+- A record expiry no longer interrupts RTR transfers. Transfer time scales with the table size, waiting routers get a longer queue and an error report instead of a disconnect, and the End of Data timers follow the publication age limit.
+- Nearby RPKI record expiries share one rebuild and one RTR serial. Set `expiry_coalesce_seconds = 0` to remove each record at its exact deadline.
+- RPKI status and metrics report rejected publication points and payloads outside trust anchor constraints, separately from repository synchronization.
+- A running server accepts SLURM changes that hide many VRPs. Use `rpki refresh --accept-coverage-loss` to publish an intentional loss, such as after removing a trust anchor.
+- The server decodes an RPKI export once per load and no longer repeats a rejected file on every reload interval, unless only the clock was the reason. New metrics count reload failures and give the reason.
+- Authoritative updates are checked again, rather than rejected, when an unrelated RPKI change arrives during the submission.
+
+### Authoritative updates and GraphQL
+
+- GraphQL journal queries keep working after an operator override or a suspension on the same source. Suspension and reactivation entries report the origin `suspension`. [Journal access](docs/operations/GRAPHQL_JOURNAL.md)
+- Authoritative submissions drop a supplied `last-modified` line, and `rpki-ov-state` on routes, instead of rejecting the object. An object fetched from WHOIS can be edited and sent back, or deleted as fetched with the operator override.
+- HTTP submissions accept folded free text that begins with `delete:`, `api-key:` or `suspension:`. Continuations that begin with `password:` or `override:` are still refused.
+- `/v1/submit/` reports name every object with its primary key, a fixed error category and a create, modify or delete type, and return the public text of accepted objects. Unparsable objects and mixed sources get a report instead of HTTP 400. Batches stay atomic. A rejected POST is typed only while the write slot is free. [Report format](docs/operations/AUTHORITY.md#http-submission-reports)
+- Routes accept `inject`, `aggr-bndry`, `aggr-mtd`, `export-comps`, `components`, `geoidx` and `roa-uri` as opaque text. A test compares every class schema with the pinned IRRd attribute table.
+- Maintainer updates accept `MD5-PW DummyValue` and `CRYPT-PW DummyValue` placeholders and replace them with one bcrypt hash.
+- **Configuration** — `graphql_resident_lookups = true` answers small exact GraphQL lookups on compact storage without a query worker when their objects are already in memory. It is off by default, needs a restart and raises the median latency of other connections under load. [Conditions and measured cost](docs/operations/COMPACT_SNAPSHOTS.md#resident-graphql-lookups)
+- GraphQL `databaseStatus` returns `objectClassFilter` for filtered mirrors and reports every configured source when `sources` is omitted.
 
 ## [0.1.5](docs/releases/v0.1.5.md) · 22 December 2026
 

@@ -82,6 +82,8 @@ The existing inverse/origin indexes serve these queries without a database
 migration. Cardinality probes choose a selective index before intersection,
 within a shared 131,072-operation work ceiling. At most 4,096 candidate
 identities may be examined; raw object materialization remains capped at 2 MiB.
+WHOIS `-T` with `-i` instead follows the configured `whois.max_objects` and
+`whois.max_object_bytes`.
 Deadline and cancellation checks apply during probes, seeks and predicate reads.
 An exhausted budget fails the query rather than returning a partial intersection.
 Object search applies the offset and limit to visible matches. Requests

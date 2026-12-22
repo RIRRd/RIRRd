@@ -23,8 +23,15 @@ Both require validator settings from `[rpki]` or `--rpki-config`. Public queries
 then exclude RPKI-invalid registrations before deduplication, result counts,
 pagination, record-byte limits and closest-cover selection. Registrations with
 no covering ROA remain eligible. `databaseStatus.rpkiRovFilter` reports the
-policy for each physical source. This switch applies across permitted
-physical sources. There is no per-source exemption for this query policy.
+policy for each physical source.
+
+Set the top-level `rpki_excluded_sources = ["LOCAL"]` to exempt sources from
+origin validation, like IRRd's `sources.{name}.rpki_excluded`. Their routes
+always report `not_found`, match only an `rpkiStatus` filter containing it and
+are never suppressed, even without a validator snapshot. `rpkiRovFilter` is
+false for them, and native prefix lists keep their routes. Entries must be
+configured sources outside `authoritative_rpki_sources`. The exemption belongs
+to a registration's source, so `validateOrigin` is unaffected.
 
 The policy covers TCP and HTTP WHOIS, keyset browsing, GraphQL object lookups,
 origin lists, AS-set prefix expansion, indirect route-set members and route

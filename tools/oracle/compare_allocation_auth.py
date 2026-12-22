@@ -47,8 +47,9 @@ def change(name, texts, passwords, expected, delete=False, reference_http_status
             assert expected == 'failed' and status == reference_http_status, (name,label,status,body)
             replies[label] = f'HTTP {status} pinned malformed-URL exception'
             continue
-        # RIRRd rejects malformed RPSL before creating an object report; IRRd
-        # includes parser errors in its HTTP 200 report. Both must fail closed.
+        # Unparsable RPSL gets an HTTP 200 report from both. RIRRd keeps 400
+        # for malformed JSON, credential shape, inline metadata and size
+        # limits. Both must fail closed.
         if status == 400:
             assert expected == 'failed', (name,label,status,body)
             replies[label] = 'HTTP 400 malformed submission'

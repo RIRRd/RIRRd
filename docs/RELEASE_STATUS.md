@@ -1,6 +1,6 @@
-# RIRRd 0.1.5
+# RIRRd 0.1.6
 
-[Install and verify the release](releases/v0.1.5.md#download-and-verify) or
+[Install and verify the release](releases/v0.1.6.md#download-and-verify) or
 [run a local registry](operations/GETTING_STARTED.md). The MIT licence applies
 to the RIRRd source. Linux packages include the dependency notices.
 
@@ -39,7 +39,7 @@ your own data before moving a source.
 
 ## Upgrades
 
-The [upgrade from 0.1.4](releases/v0.1.5.md#upgrading) keeps the same database
+The [upgrade from 0.1.5](releases/v0.1.6.md#upgrading) keeps the same database
 format. Versions before 0.1.4 cannot open [writable compact storage](operations/COMPACT_SNAPSHOTS.md).
 Keep the original database and matching package for rollback.
 The native validator accepts the 0.1.0 cache format. When migrating from a

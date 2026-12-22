@@ -76,7 +76,8 @@ documentation and AS_TRANS targets follow bgpq4's special-AS behavior.
 For each route, the generator applies the configured authoritative scope
 exclusions with their per-source exceptions. It excludes lengths beyond /24
 for IPv4 and /48 for IPv6. When RPKI is configured, invalid origins are excluded
-and unknown origins remain eligible. If the pinned validator is absent or
+and unknown origins remain eligible. Routes from `rpki_excluded_sources` are
+not validated. If the pinned validator is absent or
 expires during generation, the request fails with HTTP 503. Filtering happens
 before deduplication so that an eligible registration for the same prefix
 survives rejection of another source or origin.

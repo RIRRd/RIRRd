@@ -178,7 +178,7 @@ impl Store {
             None
         };
         let mut winners = Vec::new();
-        let mut remaining_keys = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_keys = query_object_bytes();
         let mut remaining_text = 2 * MAX_QUERY_OBJECT_BYTES;
         let nearest = options.nearest();
         let mut best_size = None;
@@ -278,7 +278,7 @@ impl Store {
         } else {
             options.candidates(self, &read, sources, classes, &work, &mut consider)?;
         }
-        let mut remaining_bytes = MAX_QUERY_OBJECT_BYTES;
+        let mut remaining_bytes = query_object_bytes();
         winners
             .into_iter()
             .map(|(source, class, key)| {

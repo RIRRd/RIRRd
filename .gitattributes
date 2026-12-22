@@ -3,3 +3,4 @@
 
 # These are embedded by include_str! and split at RPSL paragraph boundaries.
 tools/oracle/*.rpsl text eol=lf
+src/rpsl/templates.txt text eol=lf

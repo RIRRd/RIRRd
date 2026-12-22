@@ -1,6 +1,6 @@
 # Development status
 
-[0.1.5](releases/v0.1.5.md) supports read-only public
+[0.1.6](releases/v0.1.6.md) supports read-only public
 evaluation and private authority staging. The compatibility suite checks
 official IRRd 4.5.4 (baseline `8e8080dab744a348b7d0e6efcb53f403301dd075`)
 and [4.5.6](compatibility/GRAPHQL_456.md). Full parity and production
@@ -15,7 +15,7 @@ See the feature matrix for class, authentication, query and mirroring gaps.
 The [compatibility checklist](compatibility/COMPATIBILITY_CHECKLIST.md) lists each IRRd command and interface with its code, tests and remaining gap.
 The multi-source [unseen-key lookup comparison](benchmarks/NEGATIVE_CHURN_2026_12_21.md)
 covers a synthetic registry only. Real-data measurements are pending.
-Configuration changes need a restart; [`SIGHUP` does not reload](RUNBOOK.md#signals).
+[`SIGHUP` reloads a few settings](RUNBOOK.md#signals); other configuration changes need a restart.
 
 Active changes go to `dev`. Main and release tags are kept stable. No packages
 or releases are published from development. The self-hosted console remains
@@ -33,7 +33,7 @@ trusted account proofs and a matched recovery set.
 
 ## Optional RPKI
 
-0.1.5 supports repository validation or trusted JSON export ingestion, optional
+0.1.6 supports repository validation or trusted JSON export ingestion, optional
 SLURM, route status and optional invalid-route suppression, origin/ASPA lookup APIs and an explicitly bound
 RTR listener. Without configuration these features are disabled. A request pins
 one validator generation with its registry view. Invalid routes remain visible
@@ -90,9 +90,12 @@ limit. Bounded index probes select the smallest candidate set rather than the
 filter with the fewest input values, and scans check cancellation/deadlines. There is a 4,096-candidate work ceiling; exceeding it fails the field rather
 than returning an incomplete intersection. See [API commands](operations/API_COMMANDS.md).
 
-Public object lookups check a 2 MiB raw-text/identity budget before allocating
-owned records. This is per storage lookup, not a whole-process or GraphQL-request
-memory ceiling. Snapshot import can still retain 8 MiB records, and operator
+Public object lookups check a raw-text/identity budget before allocating owned
+records: 2 MiB for GraphQL and `whois.max_object_bytes` for WHOIS. This is per storage lookup, not a whole-process or GraphQL-request
+memory ceiling. WHOIS replies above 256 KiB additionally share
+`whois.reply_memory_bytes` (default 256 MiB) from collection until delivery, and
+at most four lookups of more than 4,096 objects collect at once; others are told
+to retry. Snapshot import can still retain 8 MiB records, and operator
 exports preserve them. Authoritative submissions retain their 64 KiB record limit.
 Set and object limits return explicit client errors without partial routing lists.
 
@@ -102,8 +105,8 @@ GraphQL aliases see the same version. Mirroring and HTTP submissions acquire
 their write-ordering guards asynchronously before scheduling mutations. Started
 workers retain their snapshot or write guard after request cancellation; output
 bodies retain only their memory/admission permits, not the database snapshot.
-Deterministic regressions cover commit visibility, alias coherence and cancellation. Synchronous mirror network fetching can still occupy a blocking
-worker until its timeout; a one-worker pool is not a low-latency mirror profile.
+Deterministic regressions cover commit visibility, alias coherence and cancellation. Mirror fetching and applying,
+repack, snapshot reconciliation and RPKI reloads run on dedicated threads, outside the query worker pool.
 
 Authoritative contact creation now rejects handles already referenced by existing
 objects, even without a deletion tombstone. Atomic deletion can remove an object

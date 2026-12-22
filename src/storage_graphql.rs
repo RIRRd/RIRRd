@@ -82,11 +82,16 @@ pub(crate) fn asn_range(class: &str, key: &str) -> Option<(u32, u32)> {
 impl Store {
     /// An unconfigured validator reports the ordinary IRRd default for an
     /// IRR route. A configured but expired validator has no usable verdict.
-    pub(crate) fn graphql_rpki_status(&self, class: &str, key: &str) -> Option<&'static str> {
+    pub(crate) fn graphql_rpki_status(
+        &self,
+        source: &str,
+        class: &str,
+        key: &str,
+    ) -> Option<&'static str> {
         if !matches!(class, "route" | "route6") || !self.rpki_configured {
             return Some("not_found");
         }
-        self.rpki_status(class, key)
+        self.rpki_status(source, class, key)
     }
 
     pub(crate) fn route_preference_status(
@@ -272,7 +277,7 @@ impl Filters {
         }
         if let Some(allowed) = &self.rpki
             && !store
-                .graphql_rpki_status(class, key)
+                .graphql_rpki_status(source, class, key)
                 .is_some_and(|status| allowed.iter().any(|s| s == status))
         {
             return Ok(false);
@@ -306,8 +311,8 @@ impl Filters {
             read,
             classes,
             work,
+            names: store.name_search(),
         };
-        let mut name_bytes = 8 * MAX_QUERY_OBJECT_BYTES;
         for source in sources {
             let done = if !self.ip.is_empty() {
                 // Drive the narrowest address relation. Every relation is
@@ -328,7 +333,7 @@ impl Filters {
             } else if let Some(text) = &self.text {
                 match text {
                     TextSearch::Asn(asn) => index.asns(source, &[*asn], true, visit)?,
-                    TextSearch::Name(value) => index.name(source, value, &mut name_bytes, visit)?,
+                    TextSearch::Name(value) => index.name(source, value, visit)?,
                 }
             } else {
                 let routes_only = self
@@ -354,6 +359,7 @@ struct Index<'a> {
     read: &'a ReadTransaction,
     classes: &'a [String],
     work: &'a std::cell::Cell<usize>,
+    names: names::Search<'a>,
 }
 
 impl Index<'_> {
@@ -456,13 +462,7 @@ impl Index<'_> {
         Ok(false)
     }
 
-    fn name(
-        &self,
-        source: &str,
-        value: &str,
-        bytes: &mut usize,
-        visit: &mut Visitor<'_>,
-    ) -> Result<bool> {
+    fn name(&self, source: &str, value: &str, visit: &mut Visitor<'_>) -> Result<bool> {
         let exact = self.store.exact_table(self.read)?;
         self.charge()?;
         for class in exact.get((source, value))? {
@@ -470,26 +470,22 @@ impl Index<'_> {
                 return Ok(true);
             }
         }
-        let inverse = self.store.inverse_table(self.read)?;
-        for class in ["person", "role"] {
-            if !self.selected(class) {
-                continue;
-            }
-            self.charge()?;
-            let end = format!("{class}\0");
-            for row in
-                inverse.range((source, class, "", "", "")..(source, end.as_str(), "", "", ""))?
-            {
-                self.charge()?;
-                let (identity, _) = row?;
-                let (_, _, name, _, key) = identity.value();
-                *bytes = bytes.checked_sub(name.len()).ok_or(QueryScanLimit)?;
-                if name.contains(value) && key != value && visit(source, class, key)? {
-                    return Ok(true);
-                }
-            }
+        if !self.selected("person") && !self.selected("role") {
+            return Ok(false);
         }
-        Ok(false)
+        let mut done = false;
+        let sources = [source.to_owned()];
+        self.store.search_contact_names(
+            self.read,
+            &self.names,
+            &sources,
+            value,
+            &mut |source, class, key| {
+                done = self.selected(class) && key != value && visit(source, class, key)?;
+                Ok(done)
+            },
+        )?;
+        Ok(done)
     }
 
     fn ip(

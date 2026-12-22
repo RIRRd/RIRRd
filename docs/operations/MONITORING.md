@@ -54,6 +54,8 @@ query, object key, publisher URL or failure message appears as a label.
 | `rirrd_mirror_last_success_timestamp_seconds` | Last successful poll if known, including idle polls |
 | `rirrd_rpki_configured`, `rirrd_rpki_available` | Reader configured and an unexpired publication loaded |
 | `rirrd_rpki_unsynced_repositories` | Publishers that did not sync, omitted for an export without this evidence |
+| `rirrd_rpki_rejected_points`, `rirrd_rpki_outside_constraints` | Publication points that failed validation and payloads outside trust anchor constraints. Alert on an increase |
+| `rirrd_rpki_reload_failures_total`, `rirrd_rpki_reload_rejected` | Failed attempts to load the export, and the reason while the current file is refused |
 | `rirrd_set_cache_hits_total`, `rirrd_set_cache_misses_total` | Cumulative lookups of eligible expansions since process start |
 | `rirrd_http_requests_total`, `rirrd_http_rate_limited_total`, `rirrd_http_admission_busy_total` | Forwarded client traffic and admission pressure when public queries are enabled |
 

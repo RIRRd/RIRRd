@@ -96,7 +96,10 @@ impl Worker {
             compact,
             self.config.bootstrap.as_deref(),
             self.max_bytes,
-            Mode::Scheduled(shutdown.clone()),
+            Mode::Scheduled {
+                shutdown: shutdown.clone(),
+                max_files: self.config.max_files,
+            },
             fetch,
         )
     }
@@ -132,7 +135,7 @@ impl Worker {
                 expected.as_ref(),
                 &next,
                 replace,
-                staged.into_iter().flatten(),
+                staged,
                 &guard,
                 || !stopped(&shutdown),
             )?;
@@ -165,6 +168,7 @@ impl Worker {
             transport_authenticated: true,
             consecutive_failures: 0,
             next_retry_unix_seconds: None,
+            last_error: None,
         };
         store.set_mirror_status(source.clone(), status.clone());
         let worker = Arc::new(self);
@@ -294,6 +298,7 @@ mod tests {
                 bootstrap: bootstrap.map(|seed| public(seed).into_bytes()),
                 interval_seconds: 1,
                 timeout_seconds: 60,
+                max_files: crate::nrtm4_apply::DEFAULT_REMOTE_FILES,
             },
         }
     }
@@ -311,16 +316,38 @@ mod tests {
         }
 
         fn signed_with_encoding(version: u64, signer: u8, gzip: bool) -> Self {
+            Self::build(1, version, signer, gzip)
+        }
+
+        /// Deltas always start at version 2. A later `snapshot` version takes
+        /// the first file slot, as a publisher that refreshed its snapshot.
+        fn build(snapshot: u64, version: u64, signer: u8, gzip: bool) -> Self {
+            Self::build_with(snapshot, version, signer, gzip, None)
+        }
+
+        /// As `build`. The delta at `malformed` carries a record that is not
+        /// RPSL, under a hash and signature that are both valid.
+        fn build_with(
+            snapshot: u64,
+            version: u64,
+            signer: u8,
+            gzip: bool,
+            malformed: Option<u64>,
+        ) -> Self {
             let mut files = Vec::new();
             let mut refs = Vec::new();
             for serial in 1..=version {
                 let kind = if serial == 1 { "snapshot" } else { "delta" };
+                let serial = if serial == 1 { snapshot } else { serial };
                 let header = json!({"nrtm_version":4,"source":SOURCE,"type":kind,
                     "session_id":SESSION,"version":serial});
                 let mut record =
                     json!({"object":format!("aut-num: AS{}\nsource: TEST\n", 64495+serial)});
-                if serial != 1 {
+                if kind != "snapshot" {
                     record["action"] = json!("add_modify");
+                }
+                if malformed == Some(serial) {
+                    record["object"] = json!("not an RPSL object\n");
                 }
                 let bytes = format!("\x1e{header}\n\x1e{record}\n").into_bytes();
                 let mut url = format!("{kind}-{serial}.json");
@@ -375,15 +402,32 @@ mod tests {
             expected: &[u64],
             corrupt: bool,
         ) -> Result<Prepared> {
+            self.fetch_damaged(worker, store, stop, expected, |_| corrupt)
+        }
+
+        /// As `fetch`, appending bytes to the files whose version `damaged` selects.
+        fn fetch_damaged(
+            &self,
+            worker: &Worker,
+            store: &Store,
+            stop: &watch::Receiver<bool>,
+            expected: &[u64],
+            damaged: impl Fn(u64) -> bool,
+        ) -> Result<Prepared> {
             let mut received = Vec::new();
             let result = worker.prepare(store, stop, &self.compact, |reference, remaining| {
                 received.push(reference.version);
-                let mut bytes = self.files[reference.version as usize - 1].clone();
+                let slot = if reference.url.starts_with("snapshot") {
+                    0
+                } else {
+                    reference.version as usize - 1
+                };
+                let mut bytes = self.files[slot].clone();
                 ensure!(
                     bytes.len() as u64 <= remaining,
                     "file exceeds remaining budget"
                 );
-                if corrupt {
+                if damaged(reference.version) {
                     bytes.extend_from_slice(b"corrupt");
                 }
                 Ok(Box::new(std::io::Cursor::new(bytes)))
@@ -391,6 +435,150 @@ mod tests {
             assert_eq!(received, expected);
             result
         }
+    }
+
+    fn apply(worker: &Worker, store: &Store, fixture: &Fixture, expected: &[u64]) -> Result<u64> {
+        let (_stop, shutdown) = watch::channel(false);
+        let prepared = fixture.fetch(worker, store, &shutdown, expected, false)?;
+        let replaced = prepared.replace;
+        let records = store.apply_nrtm4(
+            SOURCE,
+            prepared.expected.as_ref(),
+            &prepared.next,
+            replaced,
+            prepared.staged,
+        )?;
+        assert_eq!(
+            store.nrtm4_state(SOURCE)?.unwrap().version,
+            prepared.next.version
+        );
+        Ok(records)
+    }
+
+    #[test]
+    fn long_delta_chains_bootstrap_and_catch_up_through_one_spool() -> Result<()> {
+        let sources = [SOURCE.to_owned()];
+        let mut worker = worker(Some(1));
+        worker.max_bytes = 1024 * 1024;
+        // Signed first: a later plan may not carry an older timestamp.
+        let first = Fixture::signed(1, 1);
+        let long = Fixture::signed(601, 1);
+        let all: Vec<u64> = (1..=601).collect();
+
+        // Bootstrap from a snapshot that is 600 deltas old.
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        assert_eq!(apply(&worker, &store, &long, &all)?, 601);
+        assert_eq!(store.exact("AS65096", &sources, 1)?.len(), 1);
+        assert_eq!(store.verify()?, 601);
+
+        // Catch up 600 deltas after a long outage, without a new snapshot.
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        apply(&worker, &store, &first, &[1])?;
+        assert_eq!(apply(&worker, &store, &long, &all[1..])?, 600);
+        assert_eq!(store.verify()?, 601);
+
+        // The signed chain is still refused beyond the configured count.
+        worker.config.max_files = 600;
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let (_stop, shutdown) = watch::channel(false);
+        let refused = long.fetch(&worker, &store, &shutdown, &[], false);
+        assert!(
+            refused
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("too many NRTMv4 files")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_file_late_in_a_long_chain_commits_nothing() -> Result<()> {
+        let sources = [SOURCE.to_owned()];
+        let mut worker = worker(Some(1));
+        worker.max_bytes = 1024 * 1024;
+        let first = Fixture::signed(1, 1);
+        let long = Fixture::signed(601, 1);
+        let all: Vec<u64> = (1..=601).collect();
+        let (_stop, shutdown) = watch::channel(false);
+
+        // Delta 400 fails its hash after 399 files are already in the spool:
+        // the fetch stops there and nothing of the plan is committed.
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        let damaged =
+            long.fetch_damaged(&worker, &store, &shutdown, &all[..400], |file| file == 400);
+        assert!(
+            damaged
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("hash does not match")
+        );
+        assert!(store.nrtm4_state(SOURCE)?.is_none());
+        assert!(store.exact("AS64496", &sources, 1)?.is_empty());
+
+        // The same during catch-up leaves the committed version in place.
+        apply(&worker, &store, &first, &[1])?;
+        let damaged =
+            long.fetch_damaged(&worker, &store, &shutdown, &all[1..400], |file| file == 400);
+        assert!(damaged.is_err());
+        assert_eq!(store.nrtm4_state(SOURCE)?.unwrap().version, 1);
+        assert!(store.exact("AS64497", &sources, 1)?.is_empty());
+
+        // A record that cannot be parsed, in a late delta whose hash and
+        // signature are valid, is met only while the spool is applied. The
+        // transaction rolls back the 398 deltas applied before it.
+        let malformed = Fixture::build_with(1, 601, 1, false, Some(400));
+        let prepared = malformed.fetch(&worker, &store, &shutdown, &all[1..], false)?;
+        let replace = prepared.replace;
+        let applied = store.apply_nrtm4(
+            SOURCE,
+            prepared.expected.as_ref(),
+            &prepared.next,
+            replace,
+            prepared.staged,
+        );
+        let error = format!("{:#}", applied.unwrap_err());
+        assert!(error.contains("expected an attribute"), "{error}");
+        assert_eq!(store.nrtm4_state(SOURCE)?.unwrap().version, 1);
+        assert!(store.exact("AS64497", &sources, 1)?.is_empty());
+        assert_eq!(store.exact("AS64496", &sources, 1)?.len(), 1);
+        assert_eq!(store.verify()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn overlong_delta_plan_restarts_from_the_newer_signed_snapshot() -> Result<()> {
+        let sources = [SOURCE.to_owned()];
+        let mut worker = worker(Some(1));
+        worker.config.max_files = 3;
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        apply(&worker, &store, &Fixture::signed(1, 1), &[1])?;
+        // Deltas 2..=8 are seven files; snapshot 6 plus deltas 7 and 8 are three.
+        let refreshed = Fixture::build(6, 8, 1, false);
+        assert_eq!(apply(&worker, &store, &refreshed, &[6, 7, 8])?, 3);
+        assert!(store.exact("AS64496", &sources, 1)?.is_empty());
+        assert_eq!(store.exact("AS64503", &sources, 1)?.len(), 1);
+        assert_eq!(store.verify()?, 3);
+        // An older snapshot cannot shorten the plan, so the cap still holds.
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("registry.redb"))?;
+        apply(&worker, &store, &Fixture::signed(1, 1), &[1])?;
+        let (_stop, shutdown) = watch::channel(false);
+        let stale = Fixture::build(3, 8, 1, false).fetch(&worker, &store, &shutdown, &[], false);
+        assert!(
+            stale
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("too many NRTMv4 files")
+        );
+        Ok(())
     }
 
     async fn wait_status(store: &Store, state: &str, version: Option<u64>) -> Result<Status> {
@@ -423,6 +611,11 @@ mod tests {
         let config = load("", valid)?;
         let mirror = &config.nrtm4_sync[SOURCE];
         assert_eq!(mirror.timeout_seconds, 600);
+        assert_eq!(mirror.max_files, 4096);
+        assert_eq!(
+            load("", &format!("{valid}max_files=1500"))?.nrtm4_sync[SOURCE].max_files,
+            1500
+        );
         assert_eq!(mirror.bootstrap.as_deref(), Some(public(1).as_bytes()));
         assert!(!config.snapshot_only(SOURCE));
         assert!(config.snapshot_only("SNAPSHOT"));
@@ -445,6 +638,8 @@ mod tests {
             valid.replace("=60", "=86401"),
             format!("{valid}timeout_seconds=0"),
             format!("{valid}timeout_seconds=3601"),
+            format!("{valid}max_files=0"),
+            format!("{valid}max_files=65537"),
             format!("{valid}ignore_signature=true"),
             format!("{valid}loopback_tls_fixture=true"),
         ] {
@@ -591,7 +786,7 @@ mod tests {
         let (stop, shutdown) = watch::channel(false);
         let prepared = fixture.fetch(&worker(Some(1)), &store, &shutdown, &[1, 2], false)?;
         let mut received = 0;
-        let records = prepared.staged.into_iter().flatten().inspect(|row| {
+        let records = prepared.staged.inspect(|row| {
             assert!(row.is_ok());
             received += 1;
             if received == 2 {
@@ -625,7 +820,7 @@ mod tests {
             None,
             &prepared.next,
             true,
-            prepared.staged.into_iter().flatten(),
+            prepared.staged,
             &guard,
             || true,
         )?;

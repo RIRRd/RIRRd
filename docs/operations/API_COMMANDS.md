@@ -48,7 +48,7 @@ multiple sources. Use an explicit source or source list for repeatable results.
 An operator can configure [ordered source aliases](SOURCE_ALIASES.md).
 Check which aliases the node supports before using them.
 
-RIRRd 0.1.5 limits traversal to depth 64, 65,536 set lookups and 131,072 origin
+RIRRd 0.1.6 limits traversal to depth 64, 65,536 set lookups and 131,072 origin
 lookups. Single-origin prefix and member lists allow 262,144 items and
 16 MiB. AS-set prefix lists allow 4 million distinct prefixes and 96 MiB.
 Route expansion scans up to 16 million indexed values and 256 MiB. Member
@@ -73,8 +73,7 @@ from this local RIRRd database.
 A bare IPv4 or IPv6 address or network returns exact and covering routes
 and allocations. An IPv4 range must contain the entire requested network.
 Use `-T` before a RIPE query to select one or more comma-separated classes.
-The filter applies to the next search only, including on a persistent TCP
-connection. Explicit `-x`, `-l`, `-L` and `-M` searches return routes only.
+The filter applies to the search on the same line only. Explicit `-x`, `-l`, `-L` and `-M` searches return routes only.
 
 ```sh
 whois -h irrd.tools 193.0.0.1
@@ -83,8 +82,9 @@ whois -h irrd.tools -- '-T inetnum 193.0.0.0/21'
 curl --fail --get --data-urlencode 'q=-s RIPE -T route6 -i origin AS3333' https://irrd.tools/v1/whois/
 ```
 
-Source and class filters apply before the 16-object and 2 MiB limits.
-If a query exceeds either limit, narrow it by source or class. For lists
+Source and class filters apply before the object and byte limits, 262,144
+objects and 96 MiB by default. If a query exceeds either limit, narrow it by
+source or class. For lists
 of prefixes by origin, use `!g` or `!6`.
 
 ## Structured GraphQL
@@ -111,7 +111,7 @@ curl --fail https://irrd.tools/graphql/ -H 'Content-Type: application/json' \
   --data '{"query":"{ rpslObjects(mntBy:[\"EXAMPLE-MNT\"],sources:[\"RIPE\"],objectClass:[\"as-set\"],recordLimit:8) { rpslPk source objectText } }"}'
 ```
 
-RIRRd 0.1.5 accepts `mntBy`, `memberOf`, `mbrsByRef`, `adminC`,
+RIRRd 0.1.6 accepts `mntBy`, `memberOf`, `mbrsByRef`, `adminC`,
 `techC`, `zoneC`, `members`, `mpMembers`, `person`, `role` and `origin`.
 Values within a filter are alternatives. Different filters must all match.
 Combine them with `rpslPk`, source, class, ASN, IP, text and status filters.
@@ -124,7 +124,7 @@ a whole. Narrow the keys, sources or classes on a limit error. Empty filter
 lists select nothing. A null value omits that filter. See the
 [GraphQL query examples and compatibility report](../compatibility/GRAPHQL_456.md).
 
-Object queries check a 2 MiB raw text/identity budget before copying
+GraphQL object queries check a 2 MiB raw text/identity budget before copying
 records. An oversized query returns a limit error, never a partial routing list.
 Larger mirrored objects remain in storage and can be exported by the operator.
 The key browsing endpoint below can list their identities without loading text.

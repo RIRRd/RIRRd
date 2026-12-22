@@ -20,8 +20,16 @@ const ROUTE_OPTIONAL: &[&str] = &[
     "descr",
     "holes",
     "member-of",
+    // Opaque text in the pinned IRRd schema; no aggregation semantics apply.
+    "inject",
+    "aggr-bndry",
+    "aggr-mtd",
+    "export-comps",
+    "components",
     "admin-c",
     "tech-c",
+    "geoidx",
+    "roa-uri",
     "remarks",
     "notify",
     "changed",
@@ -69,147 +77,42 @@ struct Attribute<'a> {
     raw: Cow<'a, str>,
 }
 
+/// IRRd regenerates `last-modified` and discards a route's `rpki-ov-state` on
+/// submission; both exist only in rendered output. Drop the submitted copies
+/// with their continuations before validation, so a fetched object can be
+/// edited and sent back and no client-supplied value is ever stored.
+pub(crate) fn strip_generated(object: &mut Object) {
+    let route = matches!(object.class.as_str(), "route" | "route6");
+    let generated = |line: &str| {
+        line.split_once(':').is_some_and(|(name, _)| {
+            name.eq_ignore_ascii_case("last-modified")
+                || (route && name.eq_ignore_ascii_case("rpki-ov-state"))
+        })
+    };
+    // The first line is the class attribute and fixes the identity.
+    if !object.text.lines().skip(1).any(generated) {
+        return;
+    }
+    let mut text = String::with_capacity(object.text.len());
+    let mut dropping = false;
+    for (index, segment) in object.text.split_inclusive('\n').enumerate() {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        // Comments never end an attribute: they and any continuation after
+        // them go with the dropped line.
+        if !line.starts_with([' ', '\t', '+', '#', '%']) {
+            dropping = index > 0 && generated(line);
+        }
+        if !dropping {
+            text.push_str(segment);
+        }
+    }
+    object.text = text;
+}
+
 /// Validate a new or replacement authoritative object.
 pub fn validate(object: &Object) -> Result<()> {
-    let (required, optional): (&[&str], &[&str]) = match object.class.as_str() {
-        "key-cert" => (
-            &["key-cert", "certif", "mnt-by", "source"],
-            &[
-                "method", "owner", "fingerpr", "remarks", "admin-c", "tech-c", "notify", "changed",
-            ],
-        ),
-        "person" => (
-            &[
-                "person", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
-            ],
-            &["fax-no", "remarks", "notify", "changed"],
-        ),
-        "role" => (
-            &[
-                "role", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
-            ],
-            &[
-                "trouble", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
-            ],
-        ),
-        "mntner" => (
-            &["mntner", "admin-c", "upd-to", "auth", "mnt-by", "source"],
-            &["descr", "tech-c", "mnt-nfy", "remarks", "notify", "changed"],
-        ),
-        "organisation" => (
-            &[
-                "organisation",
-                "org-name",
-                "country",
-                "address",
-                "e-mail",
-                "mnt-by",
-                "source",
-            ],
-            &[
-                "phone", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
-            ],
-        ),
-        "as-block" => (
-            &["as-block", "admin-c", "tech-c", "mnt-by", "source"],
-            &["descr", "remarks", "notify", "changed"],
-        ),
-        "domain" => (
-            &["domain", "admin-c", "tech-c", "zone-c", "mnt-by", "source"],
-            &[
-                "descr", "nserver", "sub-dom", "dom-net", "refer", "remarks", "notify", "changed",
-            ],
-        ),
-        "inetnum" | "inet6num" => (
-            if object.class == "inetnum" {
-                &[
-                    "inetnum", "netname", "country", "admin-c", "tech-c", "status", "mnt-by",
-                    "source",
-                ]
-            } else {
-                &[
-                    "inet6num", "netname", "country", "admin-c", "tech-c", "status", "mnt-by",
-                    "source",
-                ]
-            },
-            &[
-                "descr", "rev-srv", "geofeed", "remarks", "notify", "changed",
-            ],
-        ),
-        "irt" => (
-            &[
-                "irt",
-                "address",
-                "e-mail",
-                "abuse-mailbox",
-                "mnt-by",
-                "source",
-            ],
-            &[
-                "phone", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
-            ],
-        ),
-        "route" => (&["route", "origin", "mnt-by", "source"], ROUTE_OPTIONAL),
-        "route6" => (&["route6", "origin", "mnt-by", "source"], ROUTE_OPTIONAL),
-        "as-set" => (&["as-set", "mnt-by", "source"], AS_SET_OPTIONAL),
-        "route-set" => (&["route-set", "mnt-by", "source"], ROUTE_SET_OPTIONAL),
-        "filter-set" => (
-            &["filter-set", "filter", "mnt-by", "source"],
-            &[
-                "descr",
-                "mp-filter",
-                "admin-c",
-                "tech-c",
-                "remarks",
-                "notify",
-                "changed",
-            ],
-        ),
-        "peering-set" => (
-            &["peering-set", "mnt-by", "source"],
-            &[
-                "descr",
-                "peering",
-                "mp-peering",
-                "admin-c",
-                "tech-c",
-                "remarks",
-                "notify",
-                "changed",
-            ],
-        ),
-        "rtr-set" => (&["rtr-set", "mnt-by", "source"], ROUTE_SET_OPTIONAL),
-        "inet-rtr" => (
-            &["inet-rtr", "local-as", "mnt-by", "source"],
-            &[
-                "descr",
-                "alias",
-                "ifaddr",
-                "interface",
-                "peer",
-                "mp-peer",
-                "member-of",
-                "rs-in",
-                "rs-out",
-                "admin-c",
-                "tech-c",
-                "remarks",
-                "notify",
-                "changed",
-            ],
-        ),
-        "aut-num" => (
-            &[
-                "aut-num", "as-name", "admin-c", "tech-c", "mnt-by", "source",
-            ],
-            AUT_NUM_OPTIONAL,
-        ),
-        _ => {
-            return Err(anyhow!(
-                "object class is outside the authoritative submission profile"
-            ));
-        }
-    };
+    let (required, optional) = schema(&object.class)
+        .ok_or_else(|| anyhow!("object class is outside the authoritative submission profile"))?;
 
     let fields = attributes(object)?;
     ensure!(
@@ -247,6 +150,11 @@ pub fn validate(object: &Object) -> Result<()> {
                     | "route"
                     | "route6"
                     | "origin"
+                    | "aggr-bndry"
+                    | "aggr-mtd"
+                    | "export-comps"
+                    | "components"
+                    | "roa-uri"
                     | "as-set"
                     | "route-set"
                     | "aut-num"
@@ -390,9 +298,12 @@ pub fn validate(object: &Object) -> Result<()> {
                 ensure!(valid_geofeed(&normalized), "invalid geofeed HTTP(S) URL");
             }
             "auth" => {
+                // A legacy scheme passes only as IRRd's placeholder, which is
+                // replaced by a bcrypt hash before anything is stored.
                 ensure!(
                     !attribute.raw.contains('\n')
-                        && scalar(attribute).is_some_and(valid_bcrypt_auth),
+                        && scalar(attribute).is_some_and(|value| valid_bcrypt_auth(value)
+                            || crate::maintainer_auth::dummy_auth(value)),
                     "invalid or unsupported auth credential"
                 );
             }
@@ -420,6 +331,147 @@ pub fn validate(object: &Object) -> Result<()> {
     }
     extract_maintainers(&fields, true)?;
     Ok(())
+}
+
+/// Required and optional attributes per class, following the pinned IRRd
+/// field tables. `mnt-by` is required everywhere: authorization needs it.
+fn schema(class: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    let tables: (&[&str], &[&str]) = match class {
+        "key-cert" => (
+            &["key-cert", "certif", "mnt-by", "source"],
+            &[
+                "method", "owner", "fingerpr", "remarks", "admin-c", "tech-c", "notify", "changed",
+            ],
+        ),
+        "person" => (
+            &[
+                "person", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
+            ],
+            &["fax-no", "remarks", "notify", "changed"],
+        ),
+        "role" => (
+            &[
+                "role", "address", "phone", "e-mail", "nic-hdl", "mnt-by", "source",
+            ],
+            &[
+                "trouble", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
+            ],
+        ),
+        "mntner" => (
+            &["mntner", "admin-c", "upd-to", "auth", "mnt-by", "source"],
+            &["descr", "tech-c", "mnt-nfy", "remarks", "notify", "changed"],
+        ),
+        "organisation" => (
+            &[
+                "organisation",
+                "org-name",
+                "country",
+                "address",
+                "e-mail",
+                "mnt-by",
+                "source",
+            ],
+            &[
+                "phone", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
+            ],
+        ),
+        "as-block" => (
+            &["as-block", "admin-c", "tech-c", "mnt-by", "source"],
+            &["descr", "remarks", "notify", "changed"],
+        ),
+        "domain" => (
+            &["domain", "admin-c", "tech-c", "zone-c", "mnt-by", "source"],
+            &[
+                "descr", "nserver", "sub-dom", "dom-net", "refer", "remarks", "notify", "changed",
+            ],
+        ),
+        "inetnum" | "inet6num" => (
+            if class == "inetnum" {
+                &[
+                    "inetnum", "netname", "country", "admin-c", "tech-c", "status", "mnt-by",
+                    "source",
+                ]
+            } else {
+                &[
+                    "inet6num", "netname", "country", "admin-c", "tech-c", "status", "mnt-by",
+                    "source",
+                ]
+            },
+            &[
+                "descr", "rev-srv", "geofeed", "remarks", "notify", "changed",
+            ],
+        ),
+        "irt" => (
+            &[
+                "irt",
+                "address",
+                "e-mail",
+                "abuse-mailbox",
+                "mnt-by",
+                "source",
+            ],
+            &[
+                "phone", "fax-no", "admin-c", "tech-c", "remarks", "notify", "changed",
+            ],
+        ),
+        "route" => (&["route", "origin", "mnt-by", "source"], ROUTE_OPTIONAL),
+        "route6" => (&["route6", "origin", "mnt-by", "source"], ROUTE_OPTIONAL),
+        "as-set" => (&["as-set", "mnt-by", "source"], AS_SET_OPTIONAL),
+        "route-set" => (&["route-set", "mnt-by", "source"], ROUTE_SET_OPTIONAL),
+        "filter-set" => (
+            &["filter-set", "filter", "mnt-by", "source"],
+            &[
+                "descr",
+                "mp-filter",
+                "admin-c",
+                "tech-c",
+                "remarks",
+                "notify",
+                "changed",
+            ],
+        ),
+        "peering-set" => (
+            &["peering-set", "mnt-by", "source"],
+            &[
+                "descr",
+                "peering",
+                "mp-peering",
+                "admin-c",
+                "tech-c",
+                "remarks",
+                "notify",
+                "changed",
+            ],
+        ),
+        "rtr-set" => (&["rtr-set", "mnt-by", "source"], ROUTE_SET_OPTIONAL),
+        "inet-rtr" => (
+            &["inet-rtr", "local-as", "mnt-by", "source"],
+            &[
+                "descr",
+                "alias",
+                "ifaddr",
+                "interface",
+                "peer",
+                "mp-peer",
+                "member-of",
+                "rs-in",
+                "rs-out",
+                "admin-c",
+                "tech-c",
+                "remarks",
+                "notify",
+                "changed",
+            ],
+        ),
+        "aut-num" => (
+            &[
+                "aut-num", "as-name", "admin-c", "tech-c", "mnt-by", "source",
+            ],
+            AUT_NUM_OPTIONAL,
+        ),
+        _ => return None,
+    };
+    Some(tables)
 }
 
 /// Return the parent ASN required when creating a validated policy or router set.
@@ -987,7 +1039,6 @@ mod tests {
         for malformed in [
             PERSON.replace("phone: +1 555 0100\n", ""),
             PERSON.replace("phone:", "random-attr:"),
-            PERSON.replace("phone:", "last-modified:"),
             PERSON.replace("phone: +1 555 0100", "phone:"),
             PERSON.replace("test.operator+irr", "test..operator"),
             PERSON.replace("20240229", "20230229"),
@@ -1001,6 +1052,48 @@ mod tests {
 
         let unsupported = object("filter-set: FLTR-EXAMPLE\nsource: EXAMPLE\n");
         assert!(validate(&unsupported).is_err());
+    }
+
+    #[test]
+    fn generated_attributes_are_dropped_before_validation_and_never_stored() -> Result<()> {
+        let stamp = "last-modified: 2020-01-01T00:00:00Z\n";
+        // Unstripped, the generated line is still outside every class schema.
+        let mut person = object(&PERSON.replace("source:", &format!("{stamp}source:")));
+        assert!(validate(&person).is_err());
+        strip_generated(&mut person);
+        assert_eq!(person.text, PERSON);
+        validate(&person)?;
+
+        let mut route = object(&format!(
+            "{ROUTE}rpki-ov-state: valid\n# note\n+ folded\nLast-Modified: forged\n\tfolded\nremarks: kept\n"
+        ));
+        strip_generated(&mut route);
+        assert_eq!(route.text, format!("{ROUTE}remarks: kept\n"));
+        validate(&route)?;
+        // Only routes carry a generated ROV state; elsewhere it stays unknown.
+        let mut other = object(&format!("{PERSON}rpki-ov-state: valid\n"));
+        strip_generated(&mut other);
+        assert!(other.text.contains("rpki-ov-state") && validate(&other).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let store = crate::storage::Store::open(&dir.path().join("generated.redb"))?;
+        let hash = bcrypt::hash("generated", 4)?;
+        let mntner = object(&format!(
+            "mntner: EXAMPLE-MNT\nauth: BCRYPT-PW {hash}\nmnt-by: EXAMPLE-MNT\nsource: EXAMPLE\n"
+        ));
+        let sources = ["EXAMPLE".to_owned()];
+        store.replace_authoritative_source("EXAMPLE", [Ok(mntner)], Some(1))?;
+        let submitted = PERSON
+            .replace("SECONDARY-MNT", "EXAMPLE-MNT")
+            .replace("source:", &format!("{stamp}source:"));
+        store.apply_authoritative(
+            "EXAMPLE",
+            vec![crate::authoritative::Change::Upsert(object(&submitted))],
+            &["generated".to_owned()],
+        )?;
+        let stored = store.first("person", "TEST1-EXAMPLE", &sources)?.unwrap();
+        assert_eq!(stored.text, submitted.replace(stamp, ""));
+        Ok(())
     }
 
     #[test]
@@ -1062,13 +1155,73 @@ mod tests {
     }
 
     #[test]
+    fn class_tables_match_the_pinned_irrd_attribute_table() {
+        let pinned: serde_json::Value = serde_json::from_str(include_str!(
+            "../docs/compatibility/IRRD_4_5_4_RPSL_ATTRIBUTES.json"
+        ))
+        .unwrap();
+        // Deliberate tightening: every authoritative object needs a maintainer
+        // to authorize later changes, so `mnt-by` is never optional.
+        let deviations = [("aut-num", "mnt-by"), ("domain", "mnt-by")];
+        let classes = pinned["classes"].as_object().unwrap();
+        assert_eq!(classes.len(), 19);
+        for (class, attributes) in classes {
+            let (required, optional) = schema(class).unwrap_or_else(|| panic!("{class}"));
+            let mut expected = (HashSet::new(), HashSet::new());
+            for attribute in attributes.as_array().unwrap() {
+                let name = attribute["name"].as_str().unwrap();
+                let must = attribute["required"].as_bool().unwrap()
+                    || deviations.contains(&(class.as_str(), name));
+                if must {
+                    expected.0.insert(name);
+                } else {
+                    expected.1.insert(name);
+                }
+            }
+            let set = |names: &'static [&'static str]| names.iter().copied().collect();
+            assert_eq!((set(required), set(optional)), expected, "{class}");
+            assert_eq!(
+                required.len() + optional.len(),
+                attributes.as_array().unwrap().len()
+            );
+        }
+        for (class, name) in deviations {
+            let pinned = classes[class].as_array().unwrap();
+            let attribute = pinned.iter().find(|field| field["name"] == name).unwrap();
+            assert_eq!(
+                attribute["required"], false,
+                "stale deviation {class} {name}"
+            );
+        }
+        assert!(schema("unknown").is_none());
+    }
+
+    #[test]
+    fn accepts_the_pinned_opaque_route_policy_attributes() -> Result<()> {
+        let policy = "inject: upon static\ninject: at AS64496\naggr-bndry: AS64496\n\
+            aggr-mtd: outbound\nexport-comps: {192.0.2.0/24}\ncomponents: {192.0.2.0/24^-}\n\
+            geoidx: 12345\ngeoidx: 67890\nroa-uri: rsync://rpki.example.net/roa";
+        validate(&object(&ROUTE.replace("descr: Example route", policy)))?;
+        validate(&object(&format!(
+            "route6: 2001:db8::/32\norigin: AS64497\n{policy}\nmnt-by: EXAMPLE-MNT\nsource: EXAMPLE\n"
+        )))?;
+        Ok(())
+    }
+
+    #[test]
     fn rejects_incomplete_route_schema_and_unsupported_policy_fields() {
         for malformed in [
             ROUTE.replace("mnt-by: EXAMPLE-MNT\n", ""),
-            ROUTE.replace("descr: Example route", "components: {192.0.2.0/24^-}"),
-            ROUTE.replace("descr: Example route", "inject: upon static"),
-            ROUTE.replace("descr: Example route", "roa-uri: https://example.net/"),
-            ROUTE.replace("descr: Example route", "rpki-ov-state: valid"),
+            ROUTE.replace("descr: Example route", "components:"),
+            ROUTE.replace(
+                "descr: Example route",
+                "roa-uri: rsync://a/\nroa-uri: rsync://b/",
+            ),
+            ROUTE.replace(
+                "descr: Example route",
+                "aggr-mtd: outbound\naggr-mtd: inbound",
+            ),
+            ROUTE.replace("descr: Example route", "unknown-policy: text"),
             ROUTE.replace("AS64496:rs-example", "AS64496:AS-EXAMPLE"),
             ROUTE.replace("AS64496:rs-example", "RS-ANY"),
             ROUTE.replace("AS64496:rs-example", "RS-A:RS-B:RS-C:RS-D:RS-E:RS-F"),

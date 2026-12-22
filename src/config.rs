@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -18,6 +18,60 @@ fn default_database_cache_mib() -> usize {
     DEFAULT_DATABASE_CACHE_MIB
 }
 
+fn default_http_max_connections() -> usize {
+    256
+}
+
+/// Top-level keys applied by SIGHUP; a change to any other needs a restart.
+pub const RELOADABLE_KEYS: [&str; 8] = [
+    "whois_access_list",
+    "status_access_list",
+    "event_stream_access_list",
+    "max_connections_per_ip",
+    "connection_limit_exempt_ips",
+    "nrtm3_serve",
+    "http_public_policy",
+    "log_level",
+];
+
+/// The validated subset of the configuration which a running server follows.
+#[derive(Clone)]
+pub struct Reloadable {
+    pub connections_per_ip: usize,
+    /// The derived default does not apply to loopback peers.
+    pub per_ip_explicit: bool,
+    pub connection_limit_exempt_ips: HashSet<IpAddr>,
+    pub nrtm3_serve: HashMap<String, HashSet<PeerNet>>,
+    pub http_public_policy: PublicHttpPolicy,
+    pub log_level: Option<String>,
+    pub whois_access_list: Option<HashSet<PeerNet>>,
+    pub status_access_list: Option<HashSet<PeerNet>>,
+    pub event_stream_access_list: Option<HashSet<PeerNet>>,
+}
+
+impl Reloadable {
+    /// IRRd `server.whois.access_list`: without a list every client is served.
+    pub fn permits_whois(&self, client: IpAddr) -> bool {
+        self.whois_access_list
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|net| net.contains(client)))
+    }
+
+    /// IRRd `server.http.status_access_list`: without a list nobody is served.
+    pub fn permits_status(&self, client: IpAddr) -> bool {
+        self.status_access_list
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|net| net.contains(client)))
+    }
+
+    /// IRRd `server.http.event_stream_access_list`: as for the status page.
+    pub fn permits_event_stream(&self, client: IpAddr) -> bool {
+        self.event_stream_access_list
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|net| net.contains(client)))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -26,6 +80,9 @@ pub struct Config {
     pub rpki: Option<crate::rpki::Config>,
     #[serde(default)]
     pub rpki_rov_filter: bool,
+    /// Sources whose routes are never origin validated (IRRd `rpki_excluded`).
+    #[serde(default)]
+    pub rpki_excluded_sources: HashSet<String>,
     pub query_scope: Option<ScopeConfig>,
     #[serde(default)]
     pub route_object_preference: HashMap<String, i32>,
@@ -52,6 +109,11 @@ pub struct Config {
     pub http_whois_sources: Option<Vec<String>>,
     #[serde(default)]
     pub authoritative_sources: HashSet<String>,
+    /// WHOIS sources, in order, until a client selects its own (IRRd `sources_default`).
+    #[serde(default)]
+    pub sources_default: Vec<String>,
+    #[serde(default)]
+    pub compatibility: Compatibility,
     /// Opt-in offline detached signatures, independent of all HTTP interfaces.
     #[serde(default)]
     pub signed_cli_delegations: Vec<crate::signed_update::Delegation>,
@@ -66,32 +128,214 @@ pub struct Config {
     pub authoritative_scope: Option<ScopeConfig>,
     pub listen: SocketAddr,
     pub http_listen: Option<SocketAddr>,
+    /// Concurrent connections on the loopback HTTP listener.
+    #[serde(default = "default_http_max_connections")]
+    pub http_max_connections: usize,
     /// Public reverse-proxy admission; the native listener remains loopback-only.
     #[serde(default)]
     pub http_public_queries: bool,
     /// Private GraphQL journal ACL. Only local, HTTP-visible authorities.
     #[serde(default)]
     pub graphql_journal_sources: Vec<String>,
+    /// Answer small GraphQL lookups from memory on runtime threads.
+    #[serde(default)]
+    pub graphql_resident_lookups: bool,
     /// Finite admission budgets for requests forwarded by the trusted proxy.
     #[serde(default)]
     pub http_public_policy: PublicHttpPolicy,
+    /// Session budgets for the TCP WHOIS listener.
+    #[serde(default)]
+    pub whois: WhoisConfig,
     #[serde(default)]
     pub http_authoritative_updates: bool,
     pub max_connections: usize,
+    /// Defaults to a quarter of `max_connections` for non-loopback peers.
     pub max_connections_per_ip: Option<usize>,
+    /// `tracing` filter directives; `RUST_LOG` takes precedence when set.
+    pub log_level: Option<String>,
     #[serde(default)]
     pub connection_limit_exempt_ips: HashSet<IpAddr>,
+    /// Clients admitted to TCP WHOIS: addresses or CIDR prefixes. Unset admits all.
+    pub whois_access_list: Option<HashSet<PeerNet>>,
+    /// Clients admitted to `/v1/status/`. Unset admits nobody.
+    pub status_access_list: Option<HashSet<PeerNet>>,
+    /// Clients admitted to `/v1/event-stream/`. Unset admits nobody.
+    pub event_stream_access_list: Option<HashSet<PeerNet>>,
+    /// Budgets of the event stream.
     #[serde(default)]
-    pub nrtm3_serve: HashMap<String, HashSet<IpAddr>>,
+    pub event_stream: crate::event_stream::Config,
+    /// Per-source NRTMv3 export peers: addresses or CIDR prefixes.
+    #[serde(default)]
+    pub nrtm3_serve: HashMap<String, HashSet<PeerNet>>,
     #[serde(default)]
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
     #[serde(default)]
     pub nrtm4_sync: HashMap<String, Mirror4Config>,
+    /// Scheduled RPSL exports per source, off unless a source is listed.
+    #[serde(default)]
+    pub exports: BTreeMap<String, crate::rpsl_export::Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
 }
 
+/// One access list entry: an address, or a prefix without host bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PeerNet {
+    network: IpAddr,
+    length: u8,
+}
+
+impl PeerNet {
+    fn bits(address: IpAddr) -> (u128, u8) {
+        match address {
+            IpAddr::V4(address) => (u128::from(u32::from(address)), 32),
+            IpAddr::V6(address) => (u128::from(address), 128),
+        }
+    }
+
+    /// `peer` must already be canonical, as every accepted connection is.
+    pub fn contains(&self, peer: IpAddr) -> bool {
+        let ((network, width), (peer, peer_width)) = (Self::bits(self.network), Self::bits(peer));
+        // A zero-length prefix admits its whole family and only that family.
+        width == peer_width && (self.length == 0 || (network ^ peer) >> (width - self.length) == 0)
+    }
+}
+
+impl TryFrom<String> for PeerNet {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let (address, length) = match text.split_once('/') {
+            Some((address, length)) => (address, Some(length)),
+            None => (text.as_str(), None),
+        };
+        let address: IpAddr = address
+            .parse()
+            .map_err(|_| format!("invalid access list entry {text}"))?;
+        let width = Self::bits(address).1;
+        let length = match length {
+            Some(length) => length
+                .parse::<u8>()
+                .ok()
+                .filter(|bits| *bits <= width && !length.starts_with('+'))
+                .ok_or_else(|| format!("invalid access list prefix length in {text}"))?,
+            None => width,
+        };
+        // Peers are compared in canonical form, so an IPv4-mapped entry must be too.
+        let (network, length) = match address.to_canonical() {
+            mapped @ IpAddr::V4(_) if address.is_ipv6() => {
+                if length < 96 {
+                    return Err(format!(
+                        "IPv4-mapped access list prefix {text} is too short"
+                    ));
+                }
+                (mapped, length - 96)
+            }
+            _ => (address, length),
+        };
+        let (bits, width) = Self::bits(network);
+        if length < width && bits << (128 - width + length) != 0 {
+            return Err(format!("access list prefix {text} has host bits set"));
+        }
+        Ok(Self { network, length })
+    }
+}
+
+/// Switches named after IRRd's `compatibility` settings.
 #[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Compatibility {
+    /// Leave IPv6 prefixes out of `!i` replies.
+    pub ipv4_only_route_set_members: bool,
+    /// Accept `AS65536.1`-style numbers. IRRd defaults to false; RIRRd has
+    /// always accepted them and keeps doing so unless this is false.
+    pub asdot_queries: bool,
+}
+
+impl Default for Compatibility {
+    fn default() -> Self {
+        Self {
+            ipv4_only_route_set_members: false,
+            asdot_queries: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WhoisConfig {
+    /// Wait for the next complete line, before any `!t` in the session.
+    pub idle_timeout_seconds: u64,
+    /// Ceiling for `!t`, which IRRd accepts up to 1000 seconds.
+    pub max_idle_timeout_seconds: u64,
+    /// Absolute lifetime of one connection; no query is read after it.
+    pub session_seconds: u64,
+    pub max_session_queries: u32,
+    /// Slowest average reader that still receives a complete reply.
+    pub min_write_bytes_per_second: u32,
+    /// Budgets for each object-returning WHOIS reply over TCP and HTTP.
+    pub max_objects: usize,
+    pub max_object_bytes: usize,
+    /// Memory which the larger WHOIS replies of all clients share.
+    pub reply_memory_bytes: usize,
+}
+
+impl Default for WhoisConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_seconds: 30,
+            max_idle_timeout_seconds: 1000,
+            session_seconds: 600,
+            // One !i reply can name 262,144 members to follow up one by one.
+            max_session_queries: 1_000_000,
+            min_write_bytes_per_second: 64 * 1024,
+            max_objects: 262_144,
+            max_object_bytes: 96 * 1024 * 1024,
+            reply_memory_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+impl WhoisConfig {
+    fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=1000).contains(&self.max_idle_timeout_seconds),
+            "whois.max_idle_timeout_seconds must be between 1 and 1000"
+        );
+        ensure!(
+            (1..=self.max_idle_timeout_seconds).contains(&self.idle_timeout_seconds),
+            "whois.idle_timeout_seconds must be between 1 and max_idle_timeout_seconds"
+        );
+        ensure!(
+            (1..=86_400).contains(&self.session_seconds),
+            "whois.session_seconds must be between 1 and 86400"
+        );
+        ensure!(
+            self.max_session_queries > 0,
+            "whois.max_session_queries must be positive"
+        );
+        ensure!(
+            (1024..=1024 * 1024 * 1024).contains(&self.min_write_bytes_per_second),
+            "whois.min_write_bytes_per_second must be between 1024 and 1073741824"
+        );
+        ensure!(
+            (1..=4_000_000).contains(&self.max_objects),
+            "whois.max_objects must be between 1 and 4000000"
+        );
+        ensure!(
+            (64 * 1024..=512 * 1024 * 1024).contains(&self.max_object_bytes),
+            "whois.max_object_bytes must be between 65536 and 536870912"
+        );
+        ensure!(
+            (16 * 1024 * 1024..=64 * 1024 * 1024 * 1024).contains(&self.reply_memory_bytes),
+            "whois.reply_memory_bytes must be between 16777216 and 68719476736"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PublicHttpPolicy {
     pub rate_per_second: u32,
@@ -99,6 +343,8 @@ pub struct PublicHttpPolicy {
     pub max_active: usize,
     pub max_response_bytes: usize,
     pub max_response_buffer_bytes: usize,
+    /// Forward the event stream too. Its own access list still decides.
+    pub event_stream: bool,
 }
 
 impl Default for PublicHttpPolicy {
@@ -111,6 +357,7 @@ impl Default for PublicHttpPolicy {
             // Their shared heavy-query lease also bounds retained work.
             max_response_bytes: 128 * 1024 * 1024,
             max_response_buffer_bytes: 256 * 1024 * 1024,
+            event_stream: false,
         }
     }
 }
@@ -174,6 +421,10 @@ pub struct MirrorConfig {
     /// Retain these classes while consuming every upstream serial.
     #[serde(default)]
     pub object_class_filter: HashSet<String>,
+    /// Accept increasing serials with omissions, as IRRd does. No downstream
+    /// journal is kept, because an omission cannot be told from a lost update.
+    #[serde(default)]
+    pub allow_serial_gaps: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -183,6 +434,10 @@ pub struct Mirror4Config {
     pub interval_seconds: u64,
     #[serde(default = "default_v4_timeout_seconds")]
     pub timeout_seconds: u64,
+    /// Snapshot and delta files one signed plan may apply. The download byte
+    /// budget and timeout still bound the work.
+    #[serde(default = "default_v4_max_files")]
+    pub max_files: usize,
     /// Path relative to the configuration file. Only used on first trust.
     pub public_key: Option<PathBuf>,
     #[serde(skip)]
@@ -195,6 +450,10 @@ pub struct Mirror4Config {
 
 fn default_v4_timeout_seconds() -> u64 {
     600
+}
+
+fn default_v4_max_files() -> usize {
+    crate::nrtm4_apply::DEFAULT_REMOTE_FILES
 }
 
 #[derive(Deserialize)]
@@ -222,6 +481,35 @@ impl Config {
             .validate(self.http_sources.as_deref().unwrap_or(&self.sources))
     }
 
+    pub fn reloadable(&self) -> Reloadable {
+        Reloadable {
+            connections_per_ip: self
+                .max_connections_per_ip
+                .unwrap_or((self.max_connections / 4).max(1)),
+            per_ip_explicit: self.max_connections_per_ip.is_some(),
+            connection_limit_exempt_ips: self.connection_limit_exempt_ips.clone(),
+            nrtm3_serve: self.nrtm3_serve.clone(),
+            http_public_policy: self.http_public_policy,
+            log_level: self.log_level.clone(),
+            whois_access_list: self.whois_access_list.clone(),
+            status_access_list: self.status_access_list.clone(),
+            event_stream_access_list: self.event_stream_access_list.clone(),
+        }
+    }
+
+    /// The file's top-level keys whose values differ between two parses.
+    pub fn changed_keys(old: &toml::Table, new: &toml::Table) -> Vec<String> {
+        let mut keys: Vec<_> = old
+            .keys()
+            .chain(new.keys())
+            .filter(|key| old.get(*key) != new.get(*key))
+            .cloned()
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
     pub fn snapshot_only(&self, source: &str) -> bool {
         self.sources.iter().any(|name| name == source)
             && !self.authoritative_sources.contains(source)
@@ -229,11 +517,21 @@ impl Config {
             && !self.nrtm4_sync.contains_key(source)
     }
 
+    #[cfg(test)]
     pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::load_with_table(path)?.0)
+    }
+
+    /// As `load`, with the same file contents as a table, for comparing a
+    /// reload with the configuration that is running.
+    pub fn load_with_table(path: &Path) -> Result<(Self, toml::Table)> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
         let mut config: Self = toml::from_str(&contents).context("invalid configuration")?;
+        let table = toml::from_str(&contents).context("invalid configuration")?;
         config.http_public_policy.validate()?;
+        config.whois.validate()?;
+        config.event_stream.validate()?;
         crate::storage::policy::Policy::load(&config)?;
         if let Some(bgp) = &config.bgp {
             bgp.checked()?;
@@ -279,8 +577,30 @@ impl Config {
         }
         if let Some(threads) = config.max_blocking_threads {
             ensure!(
-                (1..=256).contains(&threads),
-                "max_blocking_threads must be between 1 and 256"
+                (2..=256).contains(&threads),
+                "max_blocking_threads must be between 2 and 256"
+            );
+        }
+        ensure!(
+            (1..=4096).contains(&config.http_max_connections),
+            "http_max_connections must be between 1 and 4096"
+        );
+        if let Some(level) = &config.log_level {
+            ensure!(
+                level.len() <= 256 && tracing_subscriber::EnvFilter::try_new(level).is_ok(),
+                "log_level must be valid tracing filter directives of at most 256 bytes"
+            );
+            // A bare word which is not a level is read as a target name, and
+            // naming a target turns every other one off.
+            ensure!(
+                level.split(',').map(str::trim).all(|directive| {
+                    directive.is_empty()
+                        || directive.contains('=')
+                        || ["off", "error", "warn", "info", "debug", "trace"]
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(directive))
+                }),
+                "log_level directives without '=' must be off, error, warn, info, debug or trace"
             );
         }
         if let Some(http) = config.http_listen {
@@ -308,6 +628,17 @@ impl Config {
             ensure!(seen.insert(source), "duplicate configured source {source}");
         }
         crate::query_sources::validate(&config.sources, &config.source_aliases)?;
+        let mut defaults = HashSet::new();
+        for source in &config.sources_default {
+            ensure!(
+                crate::query_sources::known(source, &config.sources, &config.source_aliases),
+                "sources_default names unknown source {source:?}"
+            );
+            ensure!(
+                defaults.insert(source),
+                "duplicate sources_default entry {source}"
+            );
+        }
         if let Some(sources) = &config.http_sources {
             let unique: HashSet<_> = sources.iter().collect();
             ensure!(
@@ -329,6 +660,19 @@ impl Config {
                 .authoritative_rpki_sources
                 .is_subset(&config.authoritative_sources),
             "authoritative_rpki_sources must be authoritative sources"
+        );
+        ensure!(
+            config
+                .rpki_excluded_sources
+                .iter()
+                .all(|source| seen.contains(source)),
+            "rpki_excluded_sources must be configured in sources"
+        );
+        ensure!(
+            config
+                .rpki_excluded_sources
+                .is_disjoint(&config.authoritative_rpki_sources),
+            "rpki_excluded_sources and authoritative_rpki_sources must not overlap"
         );
         crate::graphql::journal::validate(
             &config.graphql_journal_sources,
@@ -371,7 +715,7 @@ impl Config {
                 "scope exemptions must be authoritative sources"
             );
         }
-        for (source, peers) in &mut config.nrtm3_serve {
+        for (source, peers) in &config.nrtm3_serve {
             ensure!(
                 seen.contains(source),
                 "unknown NRTMv3 export source {source}"
@@ -380,16 +724,31 @@ impl Config {
                 (1..=256).contains(&peers.len()),
                 "NRTMv3 export requires 1–256 peers per source"
             );
-            *peers = std::mem::take(peers)
-                .into_iter()
-                .map(|address| address.to_canonical())
-                .collect();
         }
+        for (key, list) in [
+            ("whois_access_list", &config.whois_access_list),
+            ("status_access_list", &config.status_access_list),
+            ("event_stream_access_list", &config.event_stream_access_list),
+        ] {
+            // An empty list is refused: IRRd reads it as open for WHOIS.
+            ensure!(
+                list.as_ref()
+                    .is_none_or(|list| (1..=4096).contains(&list.len())),
+                "{key} requires 1–4096 entries"
+            );
+        }
+        ensure!(
+            config.event_stream_access_list.is_none()
+                || config.event_stream.max_connections + config.event_stream.max_downloads
+                    < config.http_max_connections,
+            "event_stream.max_connections and max_downloads must leave some of http_max_connections"
+        );
+        crate::rpsl_export::validate(&config.exports, &config.sources)?;
         ensure!(
             config.nrtm3_sync.len() + config.nrtm4_sync.len() <= 16,
             "at most 16 scheduled mirrors are supported"
         );
-        for (source, mirror) in &config.nrtm3_sync {
+        for (source, mirror) in &mut config.nrtm3_sync {
             ensure!(
                 seen.contains(source) && !config.authoritative_sources.contains(source),
                 "scheduled NRTMv3 source must be configured and non-authoritative"
@@ -414,6 +773,17 @@ impl Config {
                 mirror.object_class_filter.is_empty() || !config.nrtm3_serve.contains_key(source),
                 "a filtered NRTMv3 mirror cannot serve a complete upstream journal"
             );
+            ensure!(
+                !mirror.allow_serial_gaps || !config.nrtm3_serve.contains_key(source),
+                "an NRTMv3 mirror that allows serial gaps cannot serve its journal"
+            );
+            if mirror.allow_serial_gaps && mirror.object_class_filter.is_empty() {
+                // The gap-tolerant profile is the filtered one, keeping every class.
+                mirror.object_class_filter = crate::rpsl::SUPPORTED_CLASSES
+                    .iter()
+                    .map(|class| (*class).to_owned())
+                    .collect();
+            }
         }
         ensure!(
             (1..=4096).contains(&config.max_connections),
@@ -472,6 +842,10 @@ impl Config {
                 (1..=3600).contains(&mirror.timeout_seconds),
                 "NRTMv4 download timeout must be between 1 and 3600 seconds"
             );
+            ensure!(
+                (1..=65_536).contains(&mirror.max_files),
+                "NRTMv4 max_files must be between 1 and 65536"
+            );
             crate::nrtm4_remote::parse_notification_uri(&mirror.notification_url)?;
             if let Some(path) = &mirror.public_key {
                 let path = directory.join(path);
@@ -498,6 +872,225 @@ impl Config {
         if config.database.is_relative() {
             config.database = directory.join(&config.database);
         }
-        Ok(config)
+        Ok((config, table))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reloadable_subset_derives_the_per_ip_default_and_names_changed_keys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("irrd.toml");
+        let base = "database = \"db.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nio_timeout_seconds = 5\nmax_snapshot_bytes = 4096\n";
+        fs::write(&path, format!("{base}max_connections = 64\n"))?;
+        let (live, old) = Config::load_with_table(&path)?;
+        let live = live.reloadable();
+        assert_eq!((live.connections_per_ip, live.per_ip_explicit), (16, false));
+        fs::write(
+            &path,
+            format!(
+                "{base}max_connections = 2\nmax_connections_per_ip = 2\nlog_level = \"warn\"\n[nrtm3_serve]\nTEST = [\"::ffff:192.0.2.1\"]\n"
+            ),
+        )?;
+        let live = Config::load(&path)?.reloadable();
+        assert_eq!((live.connections_per_ip, live.per_ip_explicit), (2, true));
+        // An IPv4-mapped entry is stored, and matched, as IPv4.
+        let peer = "192.0.2.1".parse()?;
+        assert!(
+            live.nrtm3_serve["TEST"]
+                .iter()
+                .any(|net| net.contains(peer))
+        );
+        assert_eq!(
+            Config::changed_keys(&old, &Config::load_with_table(&path)?.1),
+            [
+                "log_level",
+                "max_connections",
+                "max_connections_per_ip",
+                "nrtm3_serve"
+            ]
+        );
+        fs::write(&path, format!("{base}max_connections = 3\n"))?;
+        assert_eq!(Config::load(&path)?.reloadable().connections_per_ip, 1);
+        Ok(())
+    }
+
+    fn load(extra: &str) -> Result<Config> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("irrd.toml");
+        fs::write(
+            &file,
+            format!(
+                "database='registry.redb'\nsources=['TEST']\nlisten='127.0.0.1:0'\n\
+                 max_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n{extra}"
+            ),
+        )?;
+        Config::load(&file)
+    }
+
+    #[test]
+    fn resident_graphql_lookups_are_off_unless_set_and_need_a_restart() -> Result<()> {
+        assert!(!load("")?.graphql_resident_lookups);
+        assert!(load("graphql_resident_lookups = true")?.graphql_resident_lookups);
+        assert!(load("graphql_resident_lookups = 1").is_err());
+        let table = |text: &str| toml::from_str::<toml::Table>(text);
+        let changed = Config::changed_keys(&table("")?, &table("graphql_resident_lookups=true")?);
+        assert_eq!(changed, ["graphql_resident_lookups"]);
+        assert!(!RELOADABLE_KEYS.contains(&changed[0].as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn nrtm3_export_peers_accept_addresses_and_prefixes_without_host_bits() -> Result<()> {
+        let net = |text: &str| PeerNet::try_from(text.to_owned());
+        let permits = |text: &str, peer: &str| net(text).unwrap().contains(peer.parse().unwrap());
+        assert!(permits("192.0.2.7", "192.0.2.7"));
+        assert!(!permits("192.0.2.7", "192.0.2.8"));
+        assert!(permits("192.0.2.0/24", "192.0.2.255"));
+        assert!(!permits("192.0.2.0/24", "192.0.3.0"));
+        assert!(permits("2001:db8::/32", "2001:db8:ffff::1"));
+        assert!(!permits("2001:db8::/32", "2001:db9::1"));
+        assert!(permits("2001:db8::1", "2001:db8::1"));
+        // Peers are canonical, so an IPv4-mapped entry is stored as IPv4.
+        assert_eq!(net("::ffff:192.0.2.0/120"), net("192.0.2.0/24"));
+        assert_eq!(net("::ffff:192.0.2.7"), net("192.0.2.7"));
+        // Each family must be opened explicitly.
+        assert!(permits("0.0.0.0/0", "203.0.113.9"));
+        assert!(!permits("0.0.0.0/0", "2001:db8::1"));
+        assert!(permits("::/0", "2001:db8::1"));
+        assert!(!permits("::/0", "203.0.113.9"));
+        for invalid in [
+            "192.0.2.1/24",
+            "2001:db8::1/32",
+            "192.0.2.0/33",
+            "2001:db8::/129",
+            "192.0.2.0/",
+            "192.0.2.0/+24",
+            "::ffff:192.0.2.0/64",
+            "example.net",
+            "",
+        ] {
+            assert!(net(invalid).is_err(), "{invalid}");
+        }
+        let config = load("[nrtm3_serve]\nTEST=['192.0.2.0/24','2001:db8::/48','127.0.0.1']\n")?;
+        assert_eq!(config.nrtm3_serve["TEST"].len(), 3);
+        assert!(load("[nrtm3_serve]\nTEST=['192.0.2.9/24']\n").is_err());
+        assert!(load("[nrtm3_serve]\nTEST=[]\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn whois_list_defaults_open_and_status_list_defaults_closed() -> Result<()> {
+        let peer: IpAddr = "192.0.2.7".parse()?;
+        let unset = load("")?.reloadable();
+        assert!(unset.permits_whois(peer) && !unset.permits_status(peer));
+        let set = load(
+            "whois_access_list=['::ffff:192.0.2.0/120','2001:db8::/32']\n\
+             status_access_list=['192.0.2.7']\n",
+        )?
+        .reloadable();
+        for (client, whois, status) in [
+            ("192.0.2.7", true, true),
+            ("192.0.2.8", true, false),
+            ("192.0.3.1", false, false),
+            ("2001:db8::1", true, false),
+            ("::1", false, false),
+        ] {
+            let client: IpAddr = client.parse()?;
+            assert_eq!(
+                (set.permits_whois(client), set.permits_status(client)),
+                (whois, status),
+                "{client}"
+            );
+        }
+        for invalid in [
+            "whois_access_list=[]",
+            "status_access_list=[]",
+            "whois_access_list=['192.0.2.1/24']",
+            "status_access_list=['localhost']",
+        ] {
+            assert!(load(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_stream_defaults_closed_and_keeps_http_connections_free() -> Result<()> {
+        let client = "192.0.2.7".parse()?;
+        assert!(!load("")?.reloadable().permits_event_stream(client));
+        let listed = "event_stream_access_list=['192.0.2.0/24']\n";
+        assert!(load(listed)?.reloadable().permits_event_stream(client));
+        // Existing small listeners stay valid while the stream is closed.
+        let small = "http_max_connections=34\n";
+        assert!(load(small).is_ok());
+        assert!(load(&format!("{listed}{small}")).is_err());
+        assert!(
+            load(&format!(
+                "{listed}{small}[event_stream]\nmax_connections=8\n"
+            ))
+            .is_ok()
+        );
+        for invalid in [
+            "event_stream_access_list=[]",
+            "[event_stream]\nmax_downloads=0",
+            "[event_stream]\nidle_timeout_seconds=3601",
+            "[event_stream]\nunknown=1",
+        ] {
+            assert!(load(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn serial_gaps_are_opt_in_and_never_combined_with_a_served_journal() -> Result<()> {
+        let mirror = "[nrtm3_sync.TEST]\nendpoint='192.0.2.1:43'\ninterval_seconds=60\n";
+        let strict = load(mirror)?;
+        assert!(!strict.nrtm3_sync["TEST"].allow_serial_gaps);
+        assert!(strict.nrtm3_sync["TEST"].object_class_filter.is_empty());
+        // The gap-tolerant profile is the filtered one with every class kept.
+        let gaps = load(&format!("{mirror}allow_serial_gaps=true\n"))?;
+        let classes = &gaps.nrtm3_sync["TEST"].object_class_filter;
+        assert_eq!(classes.len(), crate::rpsl::SUPPORTED_CLASSES.len());
+        assert!(classes.contains("mntner") && classes.contains("route6"));
+        let narrowed = load(&format!(
+            "{mirror}allow_serial_gaps=true\nobject_class_filter=['route']\n"
+        ))?;
+        assert_eq!(narrowed.nrtm3_sync["TEST"].object_class_filter.len(), 1);
+        assert!(
+            load(&format!(
+                "{mirror}allow_serial_gaps=true\n[nrtm3_serve]\nTEST=['127.0.0.1']\n"
+            ))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sources_default_must_name_each_known_source_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("config.toml");
+        let load = |extra: &str| {
+            std::fs::write(
+                &file,
+                format!(
+                    "database=\"a.redb\"\nsources=[\"TEST\"]\nlisten=\"127.0.0.1:0\"\n\
+                     max_connections=1\nio_timeout_seconds=1\nmax_snapshot_bytes=1\n{extra}"
+                ),
+            )?;
+            Config::load(&file)
+        };
+        let config = load("")?;
+        assert!(config.sources_default.is_empty());
+        assert!(config.compatibility.asdot_queries);
+        assert!(!config.compatibility.ipv4_only_route_set_members);
+        load("sources_default=[\"GROUP\",\"TEST\"]\n[source_aliases]\nGROUP=[\"TEST\"]\n")?;
+        for entries in ["[\"MISSING\"]", "[\"TEST\",\"TEST\"]"] {
+            assert!(load(&format!("sources_default={entries}\n")).is_err());
+        }
+        assert!(load("[compatibility]\nunknown=true\n").is_err());
+        Ok(())
     }
 }

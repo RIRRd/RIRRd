@@ -350,7 +350,8 @@ prefixes = ["198.51.100.128/25"]
         serde_json::json!({"objects":[{"object_text":contact}],"passwords":["root test secret"]});
     let accepted = request("POST", "/v1/submit/", payload.clone());
     assert_eq!(accepted["summary"]["successful_create"], 1);
-    assert!(accepted["objects"][0]["new_object_text"].is_null());
+    assert_eq!(accepted["objects"][0]["rpsl_pk"], "HTTP-TEST");
+    assert_eq!(accepted["objects"][0]["new_object_text"], contact);
     let visible = request(
         "POST",
         "/graphql/",
@@ -686,9 +687,12 @@ max_snapshot_bytes = 4096
     let (_server, address) = Server::start(&config);
     assert_eq!(
         whois(address, b"as64496\r\n"),
-        "aut-num: AS64496\r\ndescr: Original object\r\nsource: TEST\r\n\r\n"
+        "aut-num: AS64496\ndescr: Original object\nsource: TEST\n\n\n"
     );
-    assert_eq!(whois(address, b"AS64497\r\n"), "% No entries found\r\n");
+    assert_eq!(
+        whois(address, b"AS64497\r\n"),
+        "%  No entries found for the selected source(s).\n\n\n"
+    );
     assert_eq!(
         whois(address, b"!!\n!a\n!a4\n!a6\n!g\n!s\n!q\n"),
         "F Missing required set name for A query\nF Missing required set name for A query\nF Missing required set name for A query\nF Missing parameter for g query\nF Missing parameter for s query\n"
@@ -720,11 +724,11 @@ max_snapshot_bytes = 4096
     }
     assert_eq!(
         whois(address, b"TEST-MNT\r\n"),
-        "mntner: TEST-MNT\r\nsource: TEST\r\n\r\n"
+        "mntner: TEST-MNT\nsource: TEST\n\n\n"
     );
     assert_eq!(
         whois(address, b"-i auth AS64496\r\n"),
-        "% Invalid or unsupported query\r\n"
+        "%% ERROR: Invalid or unsupported query\n\n\n"
     );
     assert_eq!(
         whois(address, b"-i origin as64496\r\n"),
@@ -788,7 +792,7 @@ max_snapshot_bytes = 4096
             b"!!\n!s-lc\n!sother,test\n!sMISSING\n!s-lc\n!maut-num,AS64496\n!Q\n"
         ),
         format!(
-            "A11\nTEST,OTHER\nC\nC\nF Invalid source selection\nA11\nOTHER,TEST\nC\nA{}\n{other}C\n",
+            "A11\nTEST,OTHER\nC\nC\nF One or more selected sources are unavailable.\nA11\nOTHER,TEST\nC\nA{}\n{other}C\n",
             other.len()
         )
     );
@@ -2529,6 +2533,15 @@ fn small_host_controls_fail_before_open_and_persist_with_a_small_cache() {
         "worker_threads = 0",
         "worker_threads = 65",
         "max_blocking_threads = 0",
+        "max_blocking_threads = 1",
+        "http_max_connections = 0",
+        "[whois]\nsession_seconds = 0",
+        "[whois]\nsession_seconds = 86401",
+        // The lifetime lives in the [whois] table with the other session budgets.
+        "whois_session_seconds = 600",
+        "log_level = \"info=\"",
+        "log_level = \"inof\"",
+        "log_level = \"info,rust_irrd\"",
         "max_blocking_threads = 257",
         "http_sources = []",
         "http_sources = [\"OTHER\"]",
@@ -2543,7 +2556,7 @@ fn small_host_controls_fail_before_open_and_persist_with_a_small_cache() {
     }
     fs::write(
         &config,
-        format!("{base}database_cache_mib = 1\nworker_threads = 1\nmax_blocking_threads = 1\n"),
+        format!("{base}database_cache_mib = 1\nworker_threads = 1\nmax_blocking_threads = 2\n"),
     )
     .unwrap();
     let fixture = workspace.path().join("fixture.rpsl");
@@ -3566,6 +3579,9 @@ max_snapshot_bytes = 65536
     for bad in [
         config.to_owned(),
         complete.replace("rpki_sources = [\"TEST\"]", "rpki_sources = [\"SECOND\"]"),
+        format!("rpki_excluded_sources = [\"TEST\"]\n{complete}"),
+        format!("rpki_excluded_sources = [\"OTHER\"]\n{complete}"),
+        format!("{complete}expiry_coalesce_seconds = 301\n"),
     ] {
         fs::write(&cfg, bad).unwrap();
         assert!(
@@ -3576,6 +3592,7 @@ max_snapshot_bytes = 65536
                 .success()
         );
     }
+    let complete = format!("rpki_excluded_sources = [\"SECOND\"]\n{complete}");
     fs::write(&cfg, complete).unwrap();
     let hash = bcrypt::hash_with_salt("test credential", 4, [4; 16]).unwrap();
     fs::write(&file,format!("mntner: ROOT-MNT\nadmin-c: ADMIN-TEST\nupd-to: noc@example.com\nauth: BCRYPT-PW {hash}\nmnt-by: ROOT-MNT\nsource: TEST\n\ninetnum: 192.0.2.0 - 192.0.2.255\nmnt-by: ROOT-MNT\nsource: TEST\n\ninet6num: 2001:db8::/32\nmnt-by: ROOT-MNT\nsource: TEST\n\naut-num: AS64496\nmnt-by: ROOT-MNT\nsource: TEST\n")).unwrap();
@@ -3770,7 +3787,8 @@ rpki_rov_filter = true
             assert_eq!(whois(tcp, exact), "D\n");
             let command = format!("!!\n{disable}\n!mroute,192.0.2.0/24AS64496\n!q\n");
             let response = whois(tcp, command.as_bytes());
-            assert!(response.starts_with("C\nA"), "{response}");
+            assert!(response.starts_with("A"), "{response}");
+            assert!(response.contains("\nC\nA"), "{response}");
             assert!(response.contains("rpki-ov-state:  invalid"), "{response}");
             assert_eq!(whois(tcp, exact), "D\n");
             for query in ["!gAS64496", "!6AS64496", "!a4AS-ROOT", "!iRS-DEMO,1"] {
@@ -3780,7 +3798,7 @@ rpki_rov_filter = true
                     "{query} {filtered}"
                 );
                 assert!(
-                    filtered.starts_with("C\n") && !filtered.contains("F "),
+                    filtered.starts_with("A") && !filtered.contains("F "),
                     "{query} {filtered}"
                 );
             }
@@ -3879,6 +3897,8 @@ fn whois_listener_survives_file_descriptor_exhaustion() {
     assert!(reply.contains("rust-irrd"), "{reply}");
 }
 
+// SIGHUP reloads the configuration; tests/runtime.rs covers what a reload
+// applies and refuses. This checks that neither signal stops the daemon.
 #[test]
 #[cfg(target_os = "linux")]
 fn snapshot_control_survives_file_descriptor_exhaustion() {
@@ -3944,7 +3964,7 @@ fn snapshot_control_survives_file_descriptor_exhaustion() {
 
 #[test]
 #[cfg(unix)]
-fn hangup_and_user_signals_are_logged_and_leave_the_daemon_serving() {
+fn hangup_reloads_and_user_signal_is_logged_and_both_leave_the_daemon_serving() {
     let workspace = tempfile::tempdir().unwrap();
     let config = workspace.path().join("irrd.toml");
     fs::write(&config, "database = \"test.redb\"\nsources = [\"TEST\"]\nlisten = \"127.0.0.1:0\"\nmax_connections = 4\nio_timeout_seconds = 2\nmax_snapshot_bytes = 4096\n").unwrap();
@@ -3995,16 +4015,13 @@ fn hangup_and_user_signals_are_logged_and_leave_the_daemon_serving() {
         // SAFETY: the process is our own child and has not been reaped.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     };
-    for (signal, name) in [
-        (libc::SIGHUP, "SIGHUP"),
-        (libc::SIGUSR1, "SIGUSR1"),
-        (libc::SIGHUP, "SIGHUP"),
+    for (signal, logged) in [
+        (libc::SIGHUP, "configuration reloaded"),
+        (libc::SIGUSR1, "SIGUSR1 ignored"),
+        (libc::SIGHUP, "configuration reloaded"),
     ] {
         send(signal);
-        assert_eq!(
-            next("Signal ignored: reload is not supported")["signal"],
-            name
-        );
+        next(logged);
         assert!(server.child.try_wait().unwrap().is_none());
         assert!(whois(address, b"!maut-num,AS64496\n").contains("AS64496"));
     }

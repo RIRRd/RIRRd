@@ -226,8 +226,13 @@ impl Store {
             .snapshot_comparisons
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        self.set_cache
-            .commit(changes, || self.publish_write(write))?;
+        let events = self.events.get();
+        let observed = events.and_then(|log| log.observe(&write, source));
+        let committed = self.set_cache.commit(changes, || self.publish_write(write));
+        if let Some(log) = events {
+            log.settle(source, observed, committed.is_ok());
+        }
+        committed?;
         if let Some(changed) = comparisons.get(source).and_then(std::sync::Weak::upgrade) {
             changed.store(true, AtomicOrdering::Release);
         }

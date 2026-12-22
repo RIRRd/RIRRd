@@ -42,6 +42,14 @@ invalid origins. Only publish [filtered journals](../operations/PUBLIC_VIEWS.md)
 from a separate distribution registry. Do not use a credential-redacted
 public export to initialize a writable registry.
 
+Class schemas follow the [pinned IRRd attribute table](IRRD_4_5_4_RPSL_ATTRIBUTES.json),
+and a unit test compares them. One deliberate difference remains: `mnt-by`
+is required on `aut-num` and `domain`, where IRRd lists it as optional,
+because every later change is authorized through a maintainer. Add one
+before migrating such objects if they must stay editable. Restored
+`last-modified` lines stay in stored text until an object is next
+written, when the submitted line is dropped.
+
 ## Transfer access
 
 Start with the [private service runbook](../operations/AUTHORITY.md).

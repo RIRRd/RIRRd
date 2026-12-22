@@ -44,6 +44,22 @@ def tcp(address, sources, query, exclude=None):
     return frame(bytes(raw[len(expected):]))
 
 
+def ripe_session(address, lines):
+    """Return each RIPE reply on one -k connection; two empty lines end a reply."""
+    with socket.create_connection(address, timeout=10) as connection:
+        connection.settimeout(10)
+        connection.sendall(('\n'.join([*lines, '!q'])+'\n').encode())
+        raw = bytearray()
+        while chunk := connection.recv(8192):
+            raw.extend(chunk)
+            if len(raw) > LIMIT:
+                raise ValueError('Oracle reply exceeds fixture response limit')
+    replies = bytes(raw).split(b'\n\n\n')
+    if len(replies) != len(lines)+1 or replies.pop():
+        raise ValueError('Unexpected RIPE framing: '+repr(raw))
+    return replies
+
+
 def http(base, path, document=None):
     data = json.dumps(document if isinstance(document, dict) else {'query': document}).encode() if document else None
     request = Request(base.rstrip('/')+path, data=data,
@@ -57,6 +73,19 @@ def http(base, path, document=None):
         if len(body) > LIMIT:
             raise ValueError('Oracle reply exceeds fixture response limit')
         return response.status, body
+
+
+def whois(address, data):
+    """Send raw lines on one connection and return everything it answers."""
+    with socket.create_connection(address, timeout=10) as connection:
+        connection.settimeout(10)
+        connection.sendall(data.encode())
+        raw = bytearray()
+        while chunk := connection.recv(8192):
+            raw.extend(chunk)
+            if len(raw) > LIMIT:
+                raise ValueError('Oracle reply exceeds fixture response limit')
+    return bytes(raw)
 
 
 def object_text(body):
@@ -127,6 +156,8 @@ def main():
                                 'reference_status': statuses[0], 'candidate_status': statuses[1]})
         return replies[0]
 
+    addresses = [args.reference_tcp, args.candidate_tcp]
+
     queries = [
         '!maut-num,AS64496', '!mas-set,AS-DUPLICATE', '!s-lc',
         '!gAS64496', '!6AS64496', '!gAS64497', '!6AS64497',
@@ -162,12 +193,33 @@ def main():
             '-T inet6num 2001:db8:1::/48', '-T route -x 192.0.2.0/24',
             '-T as-set AS-DUPLICATE', '-T route6 -i origin AS64496',
             '-T route,route6 -i mnt-by QUERY-MNT',
+            '-l 192.0.2.0/24', '-l 192.0.2.128/25', '-l 2001:db8:1::/64',
+            '-M 192.0.0.0/16', '-M 192.0.2.0/24', '-M 2001:db8::/32',
+            '-r -x 192.0.2.0/24', '-F -x 192.0.2.0/24', '-r -F AS-DUPLICATE',
+            'AS64496', 'AS64497', 'AS64500', 'AS64600', '-T as-block AS64496',
+            '-T aut-num AS64500', '-T route AS64496',
+            'Fixture', 'fixt', 'NOC', 'QNOC1-TEST', 'QUERY-MNT', 'NOSUCHNAME',
+            '-T role Fixture', '-T as-set Fixture',
+            '-K -x 192.0.2.0/24', '-K AS-DUPLICATE', '-K RS-QUERY', '-K AS64496',
+            '-K Fixture', '-K -i mnt-by QUERY-MNT',
         ]:
             scoped = '-s '+source_list+' '+query
             replies = [http(base, '/v1/whois/?'+urlencode({'q': scoped}))
                        for base in [args.reference_http, args.candidate_http]]
             equal('http_common_requests', scoped,
                   (replies[0][0], object_text(replies[0][1])), (replies[1][0], object_text(replies[1][1])))
+
+        # The same RIPE forms over TCP, where one connection keeps the selection.
+        lines = ['-k -s '+source_list+' AS64496', '-l 192.0.2.128/25', '-M 192.0.0.0/16',
+                 '-K Fixture', 'Fixture']
+        replies = [[object_text(reply) for reply in ripe_session(address, lines)]
+                   for address in addresses]
+        equal('ripe_tcp_sessions', source_list, *replies)
+
+        query = '-V oracle-check !maut-num,AS64496'
+        replies = [whois(address, '!!\n!s'+source_list+'\n'+query+'\n!q\n')
+                   for address in addresses]
+        equal('tcp_user_agent', source_list, *[object_text(frame(reply[2:])[1]) for reply in replies])
 
         for excluded in [['AS-CHILD'], ['AS-CHILD', 'AS-CYCLE'], ['AS-DUPLICATE']]:
             replies = [tcp(address, sources, '!iAS-DUPLICATE,1', excluded)
@@ -181,6 +233,48 @@ def main():
             graph('{asSetPrefixes(setNames:["AS-DUPLICATE","AS-EMPTY","AS-ABSENT"]'+source_arg+family+'){rpslPk prefixes}}')
         for options in ['', ',depth:1', ',excludeSets:["AS-CHILD"]']:
             graph('{recursiveSetMembers(setNames:["AS-DUPLICATE","AS-ABSENT"]'+source_arg+options+'){rpslPk rootSource members}}')
+
+    # Session commands whose whole reply is fixed text.
+    for commands in ['!e-lc', '!eAS-CHILD,as-cycle\n!e-lc', '!eAS-CHILD\n!e\n!e-lc',
+                     '!fno-scope-filter', '!fno-route-preference-filter',
+                     '!nbgpq4 1.11']:
+        replies = [whois(address, '!!\n'+commands+'\n!q\n') for address in addresses]
+        equal('tcp_session_commands', commands, *replies)
+
+    classes = sorted({record.split(':', 1)[0] for record in records(SOURCES[0])})
+    for name in [*classes, 'unknown-class']:
+        replies = [whois(address, '-t '+name+'\n') for address in addresses]
+        equal('templates', name, *replies)
+
+    # IRRd lists every source it has configured; compare the two shared ones.
+    replies = [[line for line in whois(address, '-q sources\n').decode().splitlines()
+                if line.split(':', 1)[0] in SOURCES] for address in addresses]
+    equal('nrtm_source_list', '-q sources', *replies)
+
+    def status(address, argument):
+        reply = frame(whois(address, '!J'+argument+'\n'))
+        if reply[0] != 'A':
+            raise AssertionError(('!J failed', address, argument, reply))
+        return json.loads(reply[1], object_pairs_hook=list)
+
+    # Update times are the only fields RIRRd leaves null where IRRd does not.
+    times = {'rpsl_data_updated', 'last_update'}
+    for argument in [','.join(SOURCES)+',QUERY-GROUP,QUERY-SINGLE,MISSING', '-*']:
+        replies = [status(address, argument) for address in addresses]
+        shared = [[(name, [(field, None if field in times else value) for field, value in fields])
+                   for name, fields in reply if argument != '-*' or name in SOURCES]
+                  for reply in replies]
+        equal('json_status', argument, *shared)
+    differences.append({'query': '!J', 'scope': 'rpsl_data_updated and last_update are null in RIRRd'})
+
+    # IRRd accepts ASDOT only with compatibility.asdot_queries; RIRRd accepts it
+    # unless compatibility.asdot_queries is false.
+    for query, expected in [('!gAS0.64496', ['F', 'A']), ('-i origin AS0.64496', [b'%', b'r'])]:
+        replies = [whois(address, query+'\n') for address in addresses]
+        if [reply[:1].decode() if query.startswith('!') else reply[:1] for reply in replies] != expected:
+            raise AssertionError(('ASDOT behavior changed', query, replies))
+        checked['documented_asdot_differences'] += 1
+        differences.append({'query': query, 'scope': 'RIRRd accepts ASDOT by default; IRRd does not'})
 
     for source in SOURCES:
         classes = Counter(record.split(':', 1)[0] for record in records(source))
@@ -224,6 +318,20 @@ def main():
         checked['documented_input_bound_differences'] += 1
         differences.append({'query': document, 'scope': 'RIRRd rejects out-of-bounds input accepted by upstream',
                             'reference_data': reference['data']})
+
+    # IRRd 4.5.4 keeps a flags-only -T for the next query; 4.5.6 and RIRRd do not.
+    lines = ['-k -s '+SOURCES[0]+' -T inetnum', '192.0.2.0/24']
+    classes = [sorted(row.split(':', 1)[0] for row in object_text(ripe_session(address, lines)[1]))
+               for address in [args.reference_tcp, args.candidate_tcp]]
+    both = ['inetnum', 'route']
+    if classes != [['inetnum'] if pin.VERSION == '4.5.4' else both, both]:
+        raise AssertionError(('Flags-only -T behavior changed', classes))
+    if pin.VERSION == '4.5.4':
+        checked['documented_class_filter_differences'] += 1
+        differences.append({'query': lines, 'scope': 'A flags-only -T filters the next query only in IRRd 4.5.4',
+                            'reference_classes': classes[0], 'candidate_classes': classes[1]})
+    else:
+        checked['class_filter_scope'] += 1
 
     report = {
         'oracle': pin.LABEL,

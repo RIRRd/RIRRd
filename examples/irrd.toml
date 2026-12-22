@@ -2,5 +2,28 @@ database = "irrd.redb"
 sources = ["EXAMPLE"]
 listen = "127.0.0.1:4343"
 max_connections = 64
+# Per client (IPv4 address or IPv6 /64). Idle sessions keep a slot, so one
+# client may not take them all. Omitted: 16 here, loopback exempt.
+max_connections_per_ip = 32
+# http_max_connections = 256
+# log_level = "info"
+# Answer small GraphQL lookups in place; see docs/operations/COMPACT_SNAPSHOTS.md.
+# graphql_resident_lookups = false
+# TCP WHOIS clients; unset admits everyone.
+# whois_access_list = ["127.0.0.1", "192.0.2.0/24", "2001:db8::/32"]
+# Clients of GET /v1/status/; unset admits nobody.
+# status_access_list = ["127.0.0.1", "::1"]
+# Clients of /v1/event-stream/; unset admits nobody.
+# event_stream_access_list = ["127.0.0.1", "::1"]
 io_timeout_seconds = 5
 max_snapshot_bytes = 1073741824
+
+# Optional WHOIS session limits. The values shown are the defaults.
+# [whois]
+# idle_timeout_seconds = 30
+# max_idle_timeout_seconds = 1000
+# session_seconds = 600
+# max_session_queries = 1000000
+# min_write_bytes_per_second = 65536
+# max_objects = 262144
+# max_object_bytes = 100663296

@@ -175,7 +175,7 @@ pub(super) fn entry_type() -> GraphqlObject {
                 "source" => FieldValue::value(entry.object.source.clone()),
                 "serialNrtm" => FieldValue::value(entry.serial),
                 "operation" => FieldValue::value(entry.operation),
-                "origin" => FieldValue::value("auth_change"),
+                "origin" => FieldValue::value(entry.origin),
                 "objectClass" => FieldValue::value(entry.object.class.clone()),
                 "objectText" => FieldValue::value(entry.object.text.clone()),
                 "timestamp" => FieldValue::value(entry.timestamp.clone()),
@@ -509,6 +509,16 @@ max_snapshot_bytes = 4194304
 
     #[tokio::test]
     async fn journal_requires_direct_loopback_and_rejects_proxy_headers_on_http() -> Result<()> {
+        for resident in [false, true] {
+            journal_requires_direct_loopback_and_rejects_proxy_headers_on_http_with(resident)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn journal_requires_direct_loopback_and_rejects_proxy_headers_on_http_with(
+        resident: bool,
+    ) -> Result<()> {
         let mut req = HttpRequest::new(axum::body::Body::empty());
         let allowed = Arc::new(source());
         assert!(Access::direct(&req, &allowed).is_none());
@@ -520,6 +530,7 @@ max_snapshot_bytes = 4194304
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let mut config = test_http_config(addr, None);
+        config.resident_lookups = resident;
         config.authoritative_sources = source();
         config.journal_sources = vec!["TEST".into()];
         let (stop, stopped) = tokio::sync::oneshot::channel();

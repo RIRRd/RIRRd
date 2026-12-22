@@ -186,9 +186,15 @@ The [source comparison contract](../../docs/compatibility/QUERY_SOURCE_PARITY.md
 records the original 325 assertions, fixture hashes, formatting allowances and
 known differences. The current corpus adds 40 HTTP checks for bare IPv4 and
 IPv6 addresses, CIDRs and `-T` filters across the four source selections. Two
-of the 365 assertions check RIRRd's stricter input bounds. CI uploads the JSON
+of the 365 assertions check RIRRd's stricter input bounds. A later check asserts that
+a line with only `-T` filters the next query in IRRd 4.5.4 but not in RIRRd. CI uploads the JSON
 report. This corpus covers source selection and query results. Large queries
 have separate tests.
+
+The same script compares `-l`, `-M`, `-r`, `-F`, `-K`, free text for AS numbers
+and contact names, `-V`, `-t` for every class, `-q sources`, `!J`, `!e-lc` and the
+`!fno-*` replies, 527 assertions in all with IRRd 4.5.4. It also asserts that
+IRRd refuses ASDOT numbers while `compatibility.asdot_queries` is unset.
 
 `large_query_fixture.py` adds a separate 27,562-object `LARGE` source with 1,300
 child sets, 5,200 origins, 15,600 root prefixes and authorized/unauthorized indirect
@@ -199,6 +205,18 @@ this fixture into the same isolated query candidate and preserves the small JSON
 reports even when a comparison fails. Raw generated fixtures remain outside Git.
 Two additional HTTP checks verify an aggregate GraphQL alias budget rejects the
 whole oversized response and that a subsequent valid origin query recovers.
+
+`compare_large_queries.py` also compares the text and order of large object
+replies (`!o`, `-i`, `-M`, `!r…,M`) with the reference.
+
+## Status page, access lists and GraphQL defaults
+
+`compare_status_access.py` and `compare_query_defaults.py` need reference
+settings which `irrd.yaml` does not have; each header lists them. Mount an edited
+copy of `irrd.yaml` for these runs. The access lists judge the connecting
+address, so run both daemons and the scripts in the reference container's network
+namespace (`docker run --network container:NAME`), with the candidate on ports
+9043 and 9080. Neither script is part of the scheduled oracle workflow.
 
 ## Two upstream releases
 
@@ -241,3 +259,10 @@ uses private loopback and runs independently of the WHOIS stack.
 The same lab runs the [downstream client against a Rust publisher](NRTMV4_INTEROP.md)
 with `--rust-publisher`. A separate [public RIPE exercise](NRTMV4_INTEROP.md#repeat-the-public-ripe-test)
 checks the external publication and persisted trust over time.
+
+## Event stream
+
+`compare_event_stream.py` compares the initial download, its `parsed_data`, the
+filters and the WebSocket messages of a creation, a change and a deletion. Its
+header lists the sources and settings both servers need, beyond those in
+`irrd.yaml`. It is not part of the scheduled oracle workflow.

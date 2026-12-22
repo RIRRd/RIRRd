@@ -63,15 +63,19 @@ before activation: 21 datasets, fifteen incremental feeds and six daily
 snapshots. This is evidence for that prepared image, not a guarantee that every
 upstream will remain available. Consult live telemetry for subsequent status.
 
-Scheduled pulls stage at most 64 MiB per response and share a fifteen-second
-network deadline. If a complete `LAST` transfer exceeds that byte cap, the
-worker validates its staged START header and retries the same first serial with
-a finite range of at most 1,024 serials. Oversized finite responses halve the
-range down to one serial, with at most eleven retries under the original
-network deadline. Each rejected body is discarded before retrying. Only a
+Scheduled pulls stage at most 64 MiB per response. Each request has its own
+deadline of at most fifteen seconds and one poll may spend four of them. If a
+`LAST` transfer exceeds the byte cap or its deadline, the worker validates its
+staged START header and retries the same first serial with a finite range of
+at most 1,024 serials. Oversized finite responses halve the range down to one
+serial, with at most eleven retries. Each rejected body is discarded before
+retrying. The range that fitted is remembered: later polls request it directly,
+widen it only after a reply that used at most half the byte cap and half its
+deadline, never in the poll that narrowed it, and follow each batch at once
+until the backlog is gone. Only a
 complete response with the expected first serial, an ending serial within the
 requested range, valid operations, matching END and EOF can advance the cursor.
-Ordinary polls retain their existing `LAST` request. A single oversized object,
+Ordinary polls retain their existing `LAST` request, as does the first poll after any other failure. A single oversized object,
 an expired serial or a protocol error leaves the last committed data available
 and requires operator review.
 

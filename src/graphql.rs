@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -41,7 +42,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use tokio::{net::TcpListener, sync::Semaphore, task::spawn_blocking};
+#[cfg(test)]
+use tokio::net::TcpListener;
+use tokio::{sync::Semaphore, task::spawn_blocking};
 use zeroize::Zeroize;
 
 use crate::{
@@ -51,37 +54,117 @@ use crate::{
     storage::{ExactFields, InverseFilter, QueryView, Store},
 };
 
-// HTTP operations already execute on a blocking worker. Reuse that worker for
-// their snapshot, indexed reads and scalar materialization instead of making a
-// round trip through the pool for each stage. Direct Schema users retain the
-// ordinary async-to-blocking handoff, so cold reads never block Tokio workers.
+// Where this thread is polling a GraphQL operation. By default one blocking
+// worker runs a whole HTTP operation, from parsing to encoding. With
+// `graphql_resident_lookups` a small operation is first polled in place on its
+// I/O task and may only use resident data there. Any other work suspends it, and one blocking worker then runs the rest:
+// snapshot, indexed reads, scalar materialization and encoding. Direct Schema
+// users retain the ordinary async-to-blocking handoff for each stage, so cold
+// reads never block Tokio workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Detached,
+    Resident,
+    Worker,
+}
 thread_local! {
-    static GRAPHQL_WORKER: Cell<bool> = const { Cell::new(false) };
+    static STAGE: Cell<Stage> = const { Cell::new(Stage::Detached) };
 }
 
-struct GraphqlWorker(bool);
-impl GraphqlWorker {
-    fn enter() -> Self {
-        Self(GRAPHQL_WORKER.replace(true))
+struct StageScope(Stage);
+impl StageScope {
+    fn enter(stage: Stage) -> Self {
+        Self(STAGE.replace(stage))
     }
 }
-impl Drop for GraphqlWorker {
+impl Drop for StageScope {
     fn drop(&mut self) {
-        GRAPHQL_WORKER.set(self.0);
+        STAGE.set(self.0);
     }
+}
+
+/// Suspend an operation until it leaves the I/O task. Take permits only after
+/// this, or sibling aliases would hold one each while waiting for the worker.
+async fn leave_io_task() {
+    std::future::poll_fn(|context| {
+        if STAGE.get() == Stage::Resident {
+            // Joined siblings are polled again only after a wake.
+            context.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await
 }
 
 async fn query_work<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> std::result::Result<T, tokio::task::JoinError> {
-    if GRAPHQL_WORKER.get() {
+    leave_io_task().await;
+    if STAGE.get() == Stage::Worker {
         Ok(work())
     } else {
         spawn_blocking(work).await
     }
 }
 
+/// Present on HTTP requests only if `graphql_resident_lookups` is set.
+#[derive(Clone, Copy)]
+struct ResidentLookups;
+
+/// Whether this is the first request its connection's task would answer in
+/// place since the runtime last polled it. Such an answer never suspends, so a
+/// client that pipelines could otherwise keep the thread for every request it
+/// has already sent. Tokio lets a task take 128 steps per poll. The first
+/// request takes 100 of them, and one that finds too few left uses a worker.
+async fn first_of_poll() -> bool {
+    std::future::poll_fn(|context| {
+        let first = (0..100).all(|_| {
+            let step = std::pin::pin!(tokio::task::consume_budget());
+            step.poll(context).is_ready()
+        });
+        Poll::Ready(first)
+    })
+    .await
+}
+
+/// Bound the parsing and validation done on an I/O task. Named fragments can
+/// repeat a selection many times and introspection can visit the whole schema.
+/// Validation copies a variable's whole value at each use, so the cost of any
+/// variable is not bounded by the length of the query text.
+fn starts_on_io_task(request: &Request) -> bool {
+    let query = request.query.as_str();
+    let name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let bytes = query.as_bytes();
+    request.variables.is_empty()
+        && query.len() <= MAX_IO_TASK_QUERY_BYTES
+        && bytes
+            .split(|byte| !name(byte))
+            .filter(|word| !word.is_empty())
+            .count()
+            <= MAX_IO_TASK_QUERY_WORDS
+        && query.match_indices("...").all(|(at, dots)| {
+            // Inline fragments appear once, where they are written.
+            let next = query[at + dots.len()..].trim_ascii_start();
+            next.starts_with('{') || next.starts_with("on ")
+        })
+        && query
+            .match_indices("__")
+            .all(|(at, _)| query[at..].starts_with("__typename"))
+}
+
 const MAX_HTTP_BYTES: usize = 16 * 1024;
+const MAX_IO_TASK_QUERY_BYTES: usize = 1024;
+// Parsing cost follows the names, not the bytes. Words in strings count too.
+const MAX_IO_TASK_QUERY_WORDS: usize = 96;
+// Row bytes one request may render on an I/O task, counted once for each
+// selected field that reads them. Every alias of a list attribute splits and
+// encodes the row again, so the size of the rows alone bounds nothing.
+const MAX_IO_TASK_RENDER_BYTES: usize = 16 * 1024;
+// Values of selected lists one request may render there. Each one is a separate
+// allocation and future, so short values cost far more than their bytes.
+const MAX_IO_TASK_RENDER_ITEMS: usize = 512;
 const MAX_HTTP_REQUESTS: usize = 8;
 const MAX_LOOKUPS: usize = 8;
 const MAX_RECORDS: usize = 8;
@@ -591,19 +674,35 @@ impl Lookup {
         control: Option<crate::storage::QueryControl>,
         work: impl FnOnce(&Store) -> Result<T> + Send + 'static,
     ) -> async_graphql::Result<T> {
+        leave_io_task().await;
+        self.run_from(false, view, control, work).await
+    }
+
+    /// `resident` promises that `work` neither reads the database nor blocks.
+    async fn run_from<T: Send + 'static>(
+        &self,
+        resident: bool,
+        view: QueryView,
+        control: Option<crate::storage::QueryControl>,
+        work: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> async_graphql::Result<T> {
         let permit = Arc::clone(&self.slots)
             .try_acquire_owned()
             .map_err(|_| query_error(QueryFailure::Capacity, "Too many concurrent lookups."))?;
         let store = Arc::clone(&self.store);
         let control =
             control.unwrap_or_else(|| crate::storage::QueryControl::new(Duration::from_secs(30)));
-        query_work(move || {
+        let work = move || {
             let _permit = permit;
             // Keep the same MVCC snapshot through nested store reads, including
             // when an HTTP deadline drops the future before its worker exits.
             view.run(|| control.run(|| work(&store)))
-        })
-        .await
+        };
+        if resident {
+            Ok(work())
+        } else {
+            query_work(work).await
+        }
         .context("GraphQL lookup worker failed")
         .and_then(|result| result)
         .map_err(|error| {
@@ -961,12 +1060,22 @@ fn list_filter(
     Ok(Some(values))
 }
 
+/// IRRd settings which shape GraphQL answers as well as WHOIS ones. The
+/// default changes nothing.
+#[derive(Clone, Default)]
+pub(crate) struct QueryDefaults {
+    /// `sources_default` as physical sources, for a query without `sources`.
+    pub(crate) sources: Option<Arc<[String]>>,
+    pub(crate) ipv4_only_route_set_members: bool,
+}
+
 fn source_filter(
     ctx: &ResolverContext<'_>,
     configured: &[String],
 ) -> async_graphql::Result<Vec<String>> {
     if ctx.args.get("sources").is_none_or(|value| value.is_null()) {
-        return Ok(configured.to_vec());
+        let default = ctx.data_unchecked::<QueryDefaults>().sources.as_deref();
+        return Ok(default.unwrap_or(configured).to_vec());
     }
     let names = source_names(ctx, configured)?;
     if let [source] = names.as_slice()
@@ -1039,11 +1148,19 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     // field keeps the normal materialization and public text redaction.
     let mut updated = false;
     let mut identity = filters.is_empty() && !extended;
+    // Selected fields, those of them that read the object text, and those
+    // that may render it as a list.
+    let (mut selected, mut rendered, mut lists) = (0_usize, 0_usize, 0_usize);
     for field in ctx.field().selection_set() {
+        selected += 1;
         match field.name() {
             "rpslPk" | "objectClass" | "source" | "__typename" => {}
             "updated" => updated = true,
-            _ => identity = false,
+            _ => {
+                identity = false;
+                rendered += 1;
+                lists += usize::from(field.name() != "objectText");
+            }
         }
     }
     let fields = if identity {
@@ -1065,23 +1182,71 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
 
-    let budget = ctx
-        .data_unchecked::<Arc<PrefixListCache>>()
-        .2
-        .get_or_init(Default::default)
-        .clone();
+    let request = ctx.data_unchecked::<Arc<PrefixListCache>>();
+    let budget = request.2.get_or_init(Default::default).clone();
     let copies = if fields == ExactFields::Identity {
         1
     } else {
         references::copies(&ctx)
     };
+    let view = ctx.data::<QueryView>()?.clone();
+    let classes = classes.unwrap_or_default();
+    // Everything else the closure below does for these rows is in memory:
+    // no timestamps, journal, inverse index or visibility policy.
+    let resident = if STAGE.get() == Stage::Resident
+        && filters.is_empty()
+        && !extended
+        && !updated
+        && journal.is_none()
+    {
+        lookup
+            .store
+            .resident_objects(
+                &view,
+                keys.as_deref().unwrap_or_default(),
+                &sources,
+                &classes,
+                limit,
+                fields,
+            )
+            .filter(|rows| {
+                // The fields of these rows resolve and encode where the rows
+                // were found. All root aliases share one allowance; past it
+                // the worker repeats the lookup and renders there.
+                let bytes: usize = rows
+                    .iter()
+                    .map(|row| {
+                        let name = row.source.len() + row.class.len() + row.key.len();
+                        selected * name + rendered * row.text.len()
+                    })
+                    .sum();
+                // Commas and lines bound the values of any one list.
+                let items: usize = rows
+                    .iter()
+                    .map(|row| {
+                        let values = row.text.bytes().filter(|b| matches!(b, b',' | b'\n'));
+                        lists * (values.count() + 1)
+                    })
+                    .sum();
+                request.3.fetch_add(bytes, Ordering::Relaxed) + bytes <= MAX_IO_TASK_RENDER_BYTES
+                    && request.4.fetch_add(items, Ordering::Relaxed) + items
+                        <= MAX_IO_TASK_RENDER_ITEMS
+            })
+    } else {
+        None
+    };
+    if resident.is_none() {
+        leave_io_task().await;
+    }
     let (records, histories) = lookup
-        .run(
-            ctx.data::<QueryView>()?.clone(),
+        .run_from(
+            resident.is_some(),
+            view,
             ctx.data_opt::<crate::storage::QueryControl>().cloned(),
             move |store| {
-                let classes = classes.unwrap_or_default();
-                let records = if extended {
+                let records = if let Some(records) = resident {
+                    records
+                } else if extended {
                     store.graphql_objects(
                         keys.as_deref(),
                         &sources,
@@ -1113,9 +1278,11 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                     .into_iter()
                     .map(|record| {
                         let status = match fields {
-                            ExactFields::Complete => {
-                                store.graphql_rpki_status(&record.class, &record.key)
-                            }
+                            ExactFields::Complete => store.graphql_rpki_status(
+                                &record.source,
+                                &record.class,
+                                &record.key,
+                            ),
                             ExactFields::Identity => None,
                         };
                         let preference = if fields == ExactFields::Complete
@@ -1176,6 +1343,10 @@ struct PrefixListCache(
     Mutex<HashMap<String, Arc<PrefixListEntry>>>,
     Arc<sets::ResultBudget>,
     OnceLock<Arc<references::Budget>>,
+    // Row bytes and list values already rendered on an I/O task; see
+    // MAX_IO_TASK_RENDER_BYTES and MAX_IO_TASK_RENDER_ITEMS.
+    AtomicUsize,
+    AtomicUsize,
 );
 struct PrefixListExtension(Arc<PrefixListCache>);
 struct PrefixLists;
@@ -1195,8 +1366,9 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
     ) -> async_graphql::ServerResult<QueryDocument> {
         let uses = limits::check_text(query)?;
         let is_type = |name: &str| ctx.schema_env.registry.types.contains_key(name);
-        // A cached template has the shape of a document that passed the other
-        // limits.
+        // Every document passes the limits before validation. One that is not
+        // small also leaves its I/O task first. A cached template has the shape
+        // of a document that passed all limits but those on variables.
         let parse = async || {
             if query.contains("fragment")
                 && let Ok(document) = async_graphql::parser::parse_query(query)
@@ -1204,6 +1376,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
                 limits::check_expansion(&document)?;
             }
             let document = next.run(ctx, query, variables).await?;
+            limits::leave_unless_small(&document).await;
             limits::check_variables(&document, uses, variables, is_type)?;
             limits::check_document(&document)?;
             Ok(document)
@@ -1219,6 +1392,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .ok()
             .and_then(|cache| cache.documents.get(shape.key.as_ref()).cloned());
         if let Some(document) = cached.and_then(|template| template.bind(&shape.literals)) {
+            limits::leave_unless_small(&document).await;
             limits::check_variables(&document, uses, variables, is_type)?;
             return Ok(document);
         }
@@ -1266,15 +1440,25 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
             .get(&std::any::TypeId::of::<Lookup>())
             .and_then(|value| value.downcast_ref::<Lookup>())
             .unwrap_or_else(|| ctx.data_unchecked::<Lookup>());
-        let store = lookup.store.clone();
-        let view = query_work(move || store.public_query_view())
-            .await
-            .context("GraphQL snapshot worker failed")
-            .and_then(|result| result)
-            .map_err(|error| {
-                tracing::error!(%error, "GraphQL snapshot failed");
-                async_graphql::ServerError::new("Lookup failed.", None)
-            })?;
+        let resident = if STAGE.get() == Stage::Resident {
+            lookup.store.resident_query_view()
+        } else {
+            None
+        };
+        let view = match resident {
+            Some(view) => view,
+            None => {
+                let store = lookup.store.clone();
+                query_work(move || store.public_query_view())
+                    .await
+                    .context("GraphQL snapshot worker failed")
+                    .and_then(|result| result)
+                    .map_err(|error| {
+                        tracing::error!(%error, "GraphQL snapshot failed");
+                        async_graphql::ServerError::new("Lookup failed.", None)
+                    })?
+            }
+        };
         next.run(ctx, request.data(self.0.clone()).data(view)).await
     }
 
@@ -1641,6 +1825,9 @@ async fn recursive_set_members(
         })?;
     let depth = (depth != 0).then_some(depth);
     let excluded = list_filter(&ctx, "excludeSets")?.unwrap_or_default();
+    let ipv4_only = ctx
+        .data_unchecked::<QueryDefaults>()
+        .ipv4_only_route_set_members;
     let budget = result_budget(&ctx);
     let rows = lookup
         .run(
@@ -1667,7 +1854,10 @@ async fn recursive_set_members(
                         if members.is_none() && root_source.is_none() {
                             continue;
                         }
-                        let members = members.unwrap_or_default();
+                        let mut members = members.unwrap_or_default();
+                        if ipv4_only {
+                            members.retain(|member| !crate::whois::ipv6_member(member));
+                        }
                         let bytes = members.iter().map(|member| member.len() + 1).sum::<usize>();
                         if rows.len() == MAX_SET_ROOTS
                             || members.len() > members_remaining
@@ -1769,17 +1959,54 @@ async fn validate_origin(
     Ok(Some(FieldValue::owned_any(value)))
 }
 
-struct DatabaseStatus {
-    scope: bool,
-    preference: Option<i32>,
-    source: String,
-    rpki_rov_filter: bool,
+/// One source's state, shared by GraphQL and the `/v1/status/` page.
+pub(crate) struct DatabaseStatus {
+    pub(crate) scope: bool,
+    pub(crate) preference: Option<i32>,
+    pub(crate) source: String,
+    pub(crate) rpki_rov_filter: bool,
     alias: Option<Vec<String>>,
-    authoritative: bool,
-    serial: Option<u64>,
-    local_serial: Option<u64>,
-    journal: Option<(u64, u64)>,
-    nrtm4: Option<(String, u64)>,
+    pub(crate) authoritative: bool,
+    pub(crate) serial: Option<u64>,
+    pub(crate) local_serial: Option<u64>,
+    pub(crate) journal: Option<(u64, u64)>,
+    pub(crate) nrtm4: Option<(String, u64)>,
+    pub(crate) class_filter: Option<Vec<String>>,
+    pub(crate) last_export: Option<u64>,
+}
+
+impl DatabaseStatus {
+    /// Committed state of one physical source.
+    pub(crate) fn read(store: &Store, source: String, authoritative: bool) -> Result<Self> {
+        let serial = store.source_serial(&source)?;
+        let local_serial = store.source_local_serial(&source)?;
+        let journal = store.nrtm3_journal_bounds(&source)?;
+        let nrtm4 = store
+            .nrtm4_state(&source)?
+            .map(|state| (state.session_id, state.version));
+        let class_filter = store.mirror_class_filter(&source)?;
+        let last_export = store.export_serial(&source);
+        Ok(Self {
+            scope: store
+                .query_policy
+                .as_ref()
+                .is_some_and(|p| p.scope_enabled(&source)),
+            preference: store
+                .query_policy
+                .as_ref()
+                .and_then(|p| p.priority(&source)),
+            rpki_rov_filter: store.rpki_rov_filter && !store.rpki_excluded.contains(&source),
+            source,
+            alias: None,
+            authoritative,
+            serial,
+            local_serial,
+            journal,
+            nrtm4,
+            class_filter,
+            last_export,
+        })
+    }
 }
 
 fn status_int(serial: Option<u64>) -> Option<Value> {
@@ -1797,7 +2024,7 @@ fn database_status_type() -> GraphqlObject {
     let boolean = TypeRef::named(TypeRef::BOOLEAN);
     let int = TypeRef::named(TypeRef::INT);
     type StatusValue = fn(&DatabaseStatus) -> Option<Value>;
-    let fields: [(&str, TypeRef, StatusValue); 13] = [
+    let fields: [(&str, TypeRef, StatusValue); 14] = [
         ("source_type", string.clone(), |status| {
             Some(Value::from(if status.alias.is_some() {
                 "alias"
@@ -1845,6 +2072,9 @@ fn database_status_type() -> GraphqlObject {
         ("serialNewestJournal", int.clone(), |status| {
             status_int(status.journal.map(|(_, newest)| newest))
         }),
+        ("serialLastExport", int.clone(), |status| {
+            status_int(status.last_export)
+        }),
         ("serialNewestMirror", int.clone(), |status| {
             status_int(status.serial)
         }),
@@ -1871,9 +2101,9 @@ fn database_status_type() -> GraphqlObject {
             })
         }));
     }
+    // No local equivalent: the NRTMv4 server and per-source commit times are
+    // not part of the stored source state.
     for (name, ty) in [
-        ("objectClassFilter", TypeRef::named_nn_list(TypeRef::STRING)),
-        ("serialLastExport", int.clone()),
         ("nrtm4ServerSessionId", TypeRef::named(TypeRef::STRING)),
         ("nrtm4ServerVersion", int.clone()),
         (
@@ -1888,19 +2118,25 @@ fn database_status_type() -> GraphqlObject {
             FieldFuture::new(async { Ok(None::<FieldValue<'_>>) })
         }));
     }
-    object = object.field(Field::new(
-        "aliased_sources",
-        TypeRef::named_nn_list(TypeRef::STRING),
-        |ctx| {
-            FieldFuture::new(async move {
-                let status = ctx.parent_value.try_downcast_ref::<DatabaseStatus>()?;
-                Ok(status
-                    .alias
-                    .as_ref()
-                    .map(|sources| FieldValue::list(sources.iter().map(FieldValue::value))))
-            })
-        },
-    ));
+    type List = fn(&DatabaseStatus) -> Option<&Vec<String>>;
+    let lists: [(&str, List); 2] = [
+        ("aliased_sources", |status| status.alias.as_ref()),
+        // The filter a mirror committed with its cursor, as IRRd reports its setting.
+        ("objectClassFilter", |status| status.class_filter.as_ref()),
+    ];
+    for (name, values) in lists {
+        object = object.field(Field::new(
+            name,
+            TypeRef::named_nn_list(TypeRef::STRING),
+            move |ctx| {
+                FieldFuture::new(async move {
+                    let status = ctx.parent_value.try_downcast_ref::<DatabaseStatus>()?;
+                    Ok(values(status)
+                        .map(|values| FieldValue::list(values.iter().map(FieldValue::value))))
+                })
+            },
+        ));
+    }
     object
 }
 
@@ -1909,12 +2145,8 @@ async fn database_status(
 ) -> async_graphql::Result<Option<FieldValue<'_>>> {
     let lookup = ctx.data::<Lookup>()?;
     let mut sources = source_names(&ctx, &lookup.sources)?;
-    if sources.len() > MAX_FILTER_VALUES {
-        return Err(query_error(
-            QueryFailure::Limit,
-            format!("Select at most {MAX_FILTER_VALUES} sources for databaseStatus."),
-        ));
-    }
+    // An explicit list is capped by `list_filter`. The default is every
+    // configured source, as in IRRd, and is bounded by the configuration.
     if sources.is_empty() {
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
@@ -1942,33 +2174,12 @@ async fn database_status(
                                 local_serial: None,
                                 journal: None,
                                 nrtm4: None,
+                                class_filter: None,
+                                last_export: None,
                             });
                         }
                         let authoritative = authoritative_sources.contains(&source);
-                        let serial = store.source_serial(&source)?;
-                        let local_serial = store.source_local_serial(&source)?;
-                        let journal = store.nrtm3_journal_bounds(&source)?;
-                        let nrtm4 = store
-                            .nrtm4_state(&source)?
-                            .map(|state| (state.session_id, state.version));
-                        Ok(DatabaseStatus {
-                            scope: store
-                                .query_policy
-                                .as_ref()
-                                .is_some_and(|p| p.scope_enabled(&source)),
-                            preference: store
-                                .query_policy
-                                .as_ref()
-                                .and_then(|p| p.priority(&source)),
-                            source,
-                            rpki_rov_filter: store.rpki_rov_filter,
-                            alias: None,
-                            authoritative,
-                            serial,
-                            local_serial,
-                            journal,
-                            nrtm4,
-                        })
+                        DatabaseStatus::read(store, source, authoritative)
                     })
                     .collect::<Result<Vec<_>>>()
             },
@@ -2109,6 +2320,7 @@ fn schema_builder(
         .extension(PrefixLists)
         .data(ParsedQueries::default())
         .data(SourceAliases::new())
+        .data(QueryDefaults::default())
         .data(Lookup {
             store,
             sources: sources.into(),
@@ -2236,20 +2448,41 @@ async fn execute(
     State(schema): State<Schema>,
     Extension(control): Extension<crate::storage::QueryControl>,
     access: Option<Extension<journal::Access>>,
+    resident: Option<Extension<ResidentLookups>>,
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
+    let resident = resident.is_some() && starts_on_io_task(&request) && first_of_poll().await;
+    // The request extension already owns a fresh result budget.
+    let request = if let Some(Extension(access)) = access {
+        request.data(access)
+    } else {
+        request
+    }
+    .data(control);
+    // Encode in the same place as execution. An operation that is still on
+    // its I/O task rendered at most MAX_IO_TASK_RENDER_BYTES of resident rows;
+    // anything larger suspended at its lookup and is encoded by the worker.
+    let mut operation = Box::pin(async move { graphql_response(schema.execute(request).await) });
+    if resident {
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _stage = StageScope::enter(Stage::Resident);
+            // Suspending is the only signal needed, so drop its wakes.
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            operation.as_mut().poll(&mut context)
+        }));
+        match first {
+            Ok(Poll::Ready(response)) => return response,
+            Ok(Poll::Pending) => {}
+            Err(_) => {
+                tracing::error!("GraphQL operation panicked");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    }
     let runtime = tokio::runtime::Handle::current();
     match spawn_blocking(move || {
-        let _worker = GraphqlWorker::enter();
-        // The request extension already owns a fresh result budget. Encode on
-        // this same worker so a large JSON response never stalls an I/O task.
-        let request = if let Some(Extension(access)) = access {
-            request.data(access)
-        } else {
-            request
-        };
-        let response = runtime.block_on(schema.execute(request.data(control)));
-        graphql_response(response)
+        let _stage = StageScope::enter(Stage::Worker);
+        runtime.block_on(operation)
     })
     .await
     {
@@ -2297,14 +2530,18 @@ pub struct HttpServiceConfig {
     pub timeout: Duration,
     pub dashboard: crate::dashboard::Metadata,
     pub whois_sources: Option<Vec<String>>,
+    pub whois: crate::whois::Settings,
     pub public_queries: bool,
+    pub resident_lookups: bool,
     pub journal_sources: Vec<String>,
     pub public_policy: crate::config::PublicHttpPolicy,
     pub prefix_lists: crate::prefix_lists::Config,
+    pub status: crate::status_page::Settings,
+    pub event_stream: Option<crate::event_stream::Settings>,
 }
 
 pub async fn serve(
-    listener: TcpListener,
+    listener: impl axum::serve::Listener<Addr = std::net::SocketAddr>,
     store: Arc<Store>,
     config: HttpServiceConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -2317,10 +2554,14 @@ pub async fn serve(
         timeout,
         dashboard,
         whois_sources,
+        whois,
         public_queries,
+        resident_lookups,
         journal_sources,
         public_policy,
         prefix_lists,
+        status,
+        event_stream,
     } = config;
     journal::validate(
         &journal_sources,
@@ -2329,13 +2570,19 @@ pub async fn serve(
         Some(listener.local_addr()?),
         public_queries,
     )?;
+    let visible_aliases = query_sources::visible(&sources, &source_aliases);
     let schema = schema_builder(store.clone(), sources.clone(), authoritative_sources)
-        .data(query_sources::visible(&sources, &source_aliases))
+        .data(whois.query_defaults(&sources, &visible_aliases))
+        .data(visible_aliases)
         .finish()
         .context("building GraphQL schema")?;
-    let mut app = Router::new()
+    let mut graphql = Router::new()
         .route("/graphql", post(execute))
-        .route("/graphql/", post(execute))
+        .route("/graphql/", post(execute));
+    if resident_lookups {
+        graphql = graphql.layer(Extension(ResidentLookups));
+    }
+    let mut app = graphql
         .layer(DefaultBodyLimit::max(MAX_HTTP_BYTES))
         .layer(middleware::from_fn_with_state(
             HttpLimits {
@@ -2351,6 +2598,7 @@ pub async fn serve(
             store.clone(),
             whois_sources.unwrap_or_else(|| sources.clone()),
             source_aliases,
+            whois,
             timeout,
         ));
     if let Some(update_sources) = update_sources {
@@ -2379,6 +2627,20 @@ pub async fn serve(
         sources.clone(),
         public.clone(),
     ));
+    app = app.merge(crate::status_page::router(
+        store.clone(),
+        sources.clone(),
+        status,
+        public_queries,
+        timeout,
+    ));
+    let events = event_stream.map(|settings| {
+        crate::event_stream::router(store.clone(), sources.clone(), settings, public_queries)
+    });
+    let events = events.map(|(router, hub)| {
+        app = std::mem::take(&mut app).merge(router);
+        hub
+    });
     app = app.merge(crate::irr_api::router(store.clone(), sources, timeout));
     if let Some(public) = public {
         app = public.wrap(app);
@@ -2387,14 +2649,21 @@ pub async fn serve(
         listener.local_addr()?.ip(),
         bound_host,
     ));
+    // Outermost: sees every request as soon as its headers are parsed.
+    app = app.layer(middleware::from_fn(crate::runtime::in_flight));
     tracing::info!(address = %listener.local_addr()?, "GraphQL listening");
+    // The no-op tap provides peer addresses for any admission listener.
     axum::serve(
-        listener,
+        axum::serve::ListenerExt::tap_io(listener, |_| ()),
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
     .await
-    .context("serving GraphQL")
+    .context("serving GraphQL")?;
+    if let Some(events) = events {
+        events.drained().await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2409,23 +2678,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graphql_worker_scope_restores_nested_and_unwound_state() {
-        assert!(!GRAPHQL_WORKER.get());
+    fn stage_scope_restores_nested_and_unwound_state() {
+        assert_eq!(STAGE.get(), Stage::Detached);
         {
-            let _outer = GraphqlWorker::enter();
-            assert!(GRAPHQL_WORKER.get());
+            let _outer = StageScope::enter(Stage::Resident);
+            assert_eq!(STAGE.get(), Stage::Resident);
             {
-                let _inner = GraphqlWorker::enter();
-                assert!(GRAPHQL_WORKER.get());
+                let _inner = StageScope::enter(Stage::Worker);
+                assert_eq!(STAGE.get(), Stage::Worker);
             }
-            assert!(GRAPHQL_WORKER.get());
+            assert_eq!(STAGE.get(), Stage::Resident);
         }
-        assert!(!GRAPHQL_WORKER.get());
+        assert_eq!(STAGE.get(), Stage::Detached);
         let _ = std::panic::catch_unwind(|| {
-            let _worker = GraphqlWorker::enter();
+            let _stage = StageScope::enter(Stage::Worker);
             panic!("synthetic worker panic");
         });
-        assert!(!GRAPHQL_WORKER.get());
+        assert_eq!(STAGE.get(), Stage::Detached);
     }
 
     /// One request through the HTTP handler.
@@ -2434,6 +2703,7 @@ mod tests {
         let response = execute(
             State(schema),
             Extension(crate::storage::QueryControl::new(Duration::from_secs(20))),
+            None,
             None,
             Json(request),
         )
@@ -2454,30 +2724,352 @@ mod tests {
             "{ unknownField }",
             "{ malformed",
         ] {
-            let request = Request::new(query)
-                .variables(async_graphql::Variables::from_json(json!({"show":true})));
-            let ordinary = schema
-                .execute(
-                    Request::new(query)
-                        .variables(async_graphql::Variables::from_json(json!({"show":true}))),
-                )
-                .await;
-            let response = execute(
-                State(schema.clone()),
-                Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
-                None,
-                Json(request),
-            )
-            .await
-            .into_response();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
-            assert_eq!(
-                serde_json::from_slice::<JsonValue>(&body)?,
-                serde_json::to_value(ordinary)?
-            );
+            let request = || {
+                Request::new(query)
+                    .variables(async_graphql::Variables::from_json(json!({"show":true})))
+            };
+            let ordinary = serde_json::to_value(schema.execute(request()).await)?;
+            for resident in [false, true] {
+                let reply = http_mode(&schema, request(), resident).await?;
+                assert_eq!(reply, (StatusCode::OK, ordinary.clone()));
+            }
         }
-        assert!(!GRAPHQL_WORKER.get());
+        assert_eq!(STAGE.get(), Stage::Detached);
+        Ok(())
+    }
+
+    #[test]
+    fn only_small_plain_queries_start_on_an_io_task() {
+        let starts = |query: &str| starts_on_io_task(&Request::new(query));
+        let exact = r#"{rpslObjects(rpslPk:["AS64496"]){__typename rpslPk}}"#;
+        assert!(starts(exact));
+        assert!(starts(&format!("{exact:1024}")));
+        assert!(starts(
+            "{rpslObjects{__typename ... on RPSLRoute{origin} ...{source}}}"
+        ));
+        assert!(!starts(&format!("{exact:1025}")));
+        assert!(starts(&format!("{{{}}}", "a ".repeat(96))));
+        assert!(!starts(&format!("{{{}}}", "a ".repeat(97))));
+        for query in [
+            "{__schema{queryType{name}}}",
+            "{__type(name:\"Query\"){name}}",
+            "{...a} fragment a on Query{__typename}",
+            "{... once} fragment once on Query{__typename}",
+        ] {
+            assert!(!starts(query), "{query}");
+        }
+        // Validation copies a variable's whole value wherever it is used.
+        let variables = |value| async_graphql::Variables::from_json(value);
+        let with = |value| starts_on_io_task(&Request::new(exact).variables(variables(value)));
+        assert!(with(json!({})));
+        assert!(!with(json!({"unused": null})));
+        assert!(!with(json!({"v": vec!["a"; 3_000]})));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_large_variable_never_runs_on_an_io_task() -> Result<()> {
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let seen = stages.clone();
+        let field = Field::new("stage", TypeRef::named(TypeRef::INT), move |_| {
+            seen.lock().expect("stages").push(STAGE.get());
+            FieldFuture::new(async { Ok(None::<FieldValue<'_>>) })
+        })
+        .argument(InputValue::new("v", TypeRef::named_list(TypeRef::STRING)))
+        .argument(InputValue::new("w", TypeRef::named_list(TypeRef::STRING)));
+        let schema = Schema::build("Query", None, None)
+            .register(GraphqlObject::new("Query").field(field))
+            .finish()?;
+        let repeated = "query($v:[String]){stage(v:$v w:$v) a:stage(v:$v w:$v)}";
+        assert!(repeated.len() <= MAX_IO_TASK_QUERY_BYTES);
+        let large = async_graphql::Variables::from_json(json!({"v": vec!["a"; 3_000]}));
+        let reply = http_request(&schema, Request::new(repeated).variables(large)).await?;
+        assert_eq!(reply.1["errors"], JsonValue::Null, "{reply:?}");
+        assert_eq!(*stages.lock().expect("stages"), [Stage::Worker; 2]);
+        // The same shape without variables is small enough to stay.
+        http(&schema, "{stage(v:[\"a\"] w:[\"a\"])}").await?;
+        assert_eq!(
+            stages.lock().expect("stages").last(),
+            Some(&Stage::Resident)
+        );
+        Ok(())
+    }
+
+    async fn http(schema: &Schema, query: &str) -> Result<(StatusCode, JsonValue)> {
+        http_request(schema, Request::new(query)).await
+    }
+
+    async fn http_request(schema: &Schema, request: Request) -> Result<(StatusCode, JsonValue)> {
+        http_mode(schema, request, true).await
+    }
+
+    /// One HTTP operation with `graphql_resident_lookups` on or off.
+    pub(super) async fn http_mode(
+        schema: &Schema,
+        request: Request,
+        resident: bool,
+    ) -> Result<(StatusCode, JsonValue)> {
+        // A connection waits for its next request, so each has its own poll.
+        tokio::task::yield_now().await;
+        http_pipelined(schema, request, resident).await
+    }
+
+    pub(super) async fn http_pipelined(
+        schema: &Schema,
+        request: Request,
+        resident: bool,
+    ) -> Result<(StatusCode, JsonValue)> {
+        let response = execute(
+            State(schema.clone()),
+            Extension(crate::storage::QueryControl::new(Duration::from_secs(20))),
+            None,
+            resident.then_some(Extension(ResidentLookups)),
+            Json(request),
+        )
+        .await
+        .into_response();
+        assert_eq!(STAGE.get(), Stage::Detached);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        Ok((status, serde_json::from_slice(&body).unwrap_or_default()))
+    }
+
+    fn compact_schema() -> Result<(tempfile::TempDir, Arc<Store>, Schema)> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open_compact(
+            &directory.path().join("registry.redb"),
+        )?);
+        store.replace_source("TEST", numbered("GEN-0"))?;
+        let schema = make_schema(store.clone(), vec!["TEST".into()], HashSet::new())?;
+        Ok((directory, store, schema))
+    }
+
+    fn numbered(name: &str) -> Vec<Result<Object>> {
+        (64496..64512)
+            .map(|asn| {
+                let text = format!("aut-num: AS{asn}\nas-name: {name}\nsource: TEST\n");
+                crate::rpsl::parse(&text).map_err(anyhow::Error::msg)
+            })
+            .collect()
+    }
+
+    const EXACT_TEXT: &str =
+        r#"{rpslObjects(rpslPk:["AS64496"],objectClass:["aut-num"]){rpslPk objectText}}"#;
+
+    #[test]
+    fn resident_lookups_need_no_blocking_worker_and_follow_commits() -> Result<()> {
+        let (_directory, store, schema) = compact_schema()?;
+        // The only blocking thread is under this test's control.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            for name in ["GEN-0", "GEN-1"] {
+                if name == "GEN-1" {
+                    store.replace_source("TEST", numbered(name))?;
+                    // A commit drops the shared snapshot until a worker reads.
+                    assert!(store.resident_query_view().is_none());
+                }
+                let (_, cold) = http(&schema, EXACT_TEXT).await?;
+                let text = cold["data"]["rpslObjects"][0]["objectText"].as_str();
+                assert!(text.context("missing object")?.contains(name));
+                let view = store.public_query_view()?;
+                let _page = view.pin_exact_for_test(("TEST", "aut-num", "AS64496"))?;
+                let (release, hold) = std::sync::mpsc::channel::<()>();
+                let (entered, ready) = oneshot::channel();
+                let busy = spawn_blocking(move || {
+                    let _ = entered.send(());
+                    let _ = hold.recv();
+                });
+                ready.await?;
+                let wait = Duration::from_secs(10);
+                let warm = tokio::time::timeout(wait, http(&schema, EXACT_TEXT)).await??;
+                assert_eq!(warm, (StatusCode::OK, cold));
+                // A miss proves nothing in memory and must wait for the worker.
+                let missing =
+                    r#"{rpslObjects(rpslPk:["AS64999"],objectClass:["aut-num"]){rpslPk}}"#;
+                let mut miss = std::pin::pin!(http(&schema, missing));
+                let wait = Duration::from_millis(100);
+                assert!(tokio::time::timeout(wait, &mut miss).await.is_err());
+                release.send(())?;
+                assert_eq!(miss.await?.1, json!({"data":{"rpslObjects":[]}}));
+                busy.await?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn resident_rows_with_a_large_rendering_wait_for_a_worker() -> Result<()> {
+        let (_directory, store, schema) = compact_schema()?;
+        let members: Vec<_> = (0..290).map(|i| format!("AS{}", 64496 + i)).collect();
+        let sets = ["AS-S0", "AS-S1"].map(|name| {
+            let text = format!(
+                "as-set: {name}\nmembers: {}\nsource: TEST\n",
+                members.join(", ")
+            );
+            crate::rpsl::parse(&text).map_err(anyhow::Error::msg)
+        });
+        store.replace_source("TEST", sets)?;
+        // Each root alias lists one set's members `copies` times.
+        let root = |alias: &str, key: &str, copies: usize| {
+            let fields: String = (0..copies).map(|i| format!("m{i}:members ")).collect();
+            format!(
+                r#"{alias}:rpslObjects(rpslPk:["{key}"],objectClass:["as-set"]){{... on RPSLAsSet{{{fields}}}}}"#
+            )
+        };
+        let cases = [
+            (format!("{{{}}}", root("a", "AS-S0", 1)), true),
+            // Two copies are 5 KiB, but 580 separately allocated values.
+            (format!("{{{}}}", root("a", "AS-S0", 2)), false),
+            (format!("{{{}}}", root("a", "AS-S0", 8)), false),
+            // One allowance covers every root alias of the request.
+            (
+                format!("{{{}{}}}", root("a", "AS-S0", 1), root("b", "AS-S1", 1)),
+                false,
+            ),
+        ];
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let mut cold = Vec::new();
+            for (query, _) in &cases {
+                let (status, reply) = http(&schema, query).await?;
+                assert_eq!(status, StatusCode::OK);
+                assert!(reply["errors"].is_null(), "{reply}");
+                assert_eq!(reply["data"]["a"][0]["m0"], json!(members));
+                cold.push(reply);
+            }
+            let view = store.public_query_view()?;
+            let _pages = [
+                view.pin_exact_for_test(("TEST", "as-set", "AS-S0"))?,
+                view.pin_exact_for_test(("TEST", "as-set", "AS-S1"))?,
+            ];
+            for ((query, resident), cold) in cases.iter().zip(cold) {
+                // The only blocking thread is busy for the whole request.
+                let (release, hold) = std::sync::mpsc::channel::<()>();
+                let (entered, ready) = oneshot::channel();
+                let busy = spawn_blocking(move || {
+                    let _ = entered.send(());
+                    let _ = hold.recv();
+                });
+                ready.await?;
+                let mut reply = std::pin::pin!(http(&schema, query));
+                let wait = Duration::from_millis(if *resident { 10_000 } else { 100 });
+                let early = tokio::time::timeout(wait, &mut reply).await;
+                assert_eq!(early.is_ok(), *resident, "{query}");
+                release.send(())?;
+                let reply = match early {
+                    Ok(reply) => reply?,
+                    Err(_) => reply.await?,
+                };
+                assert_eq!(reply, (StatusCode::OK, cold));
+                busy.await?;
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aliases_that_leave_the_io_task_match_direct_execution() -> Result<()> {
+        let (_directory, store, schema) = compact_schema()?;
+        let warm = r#"rpslObjects(rpslPk:["AS64496","as64497","AS64496"],objectClass:["aut-num"]){rpslPk ... on RPSLAutNum{asName}}"#;
+        // More siblings than lookup permits: none may hold one while suspended.
+        let cold: String = (0..MAX_LOOKUPS + 2)
+            .map(|i| format!("c{i}:databaseStatus{{source}} "))
+            .collect();
+        let queries = [
+            format!("{{{warm}}}"),
+            format!("{{a:{warm} b:rpslObjects(rpslPk:[\"AS64496\"]){{source}} {warm}}}"),
+            format!("{{{cold}}}"),
+            "{rpslObjects(rpslPk:[\"AS64496\"],objectClass:[\"aut-num\"]){nope}}".into(),
+            "{malformed".into(),
+        ];
+        // Direct execution hands every sibling to a worker at once, so the
+        // baseline for more siblings than permits is built from one of them.
+        let one = serde_json::to_value(schema.execute("{databaseStatus{source}}").await)?;
+        let all: serde_json::Map<_, _> = (0..MAX_LOOKUPS + 2)
+            .map(|i| (format!("c{i}"), one["data"]["databaseStatus"].clone()))
+            .collect();
+        assert!(one["errors"].is_null() && one["data"]["databaseStatus"].is_array());
+        for query in &queries {
+            let direct = if query.contains("databaseStatus") {
+                json!({ "data": all })
+            } else {
+                serde_json::to_value(schema.execute(query.as_str()).await)?
+            };
+            let view = store.public_query_view()?;
+            view.run(|| store.first("aut-num", "AS64496", &["TEST".into()]))?;
+            let _page = view.pin_exact_for_test(("TEST", "aut-num", "AS64496"))?;
+            let expected = !query.contains("nope") && !query.contains("malformed");
+            assert_eq!(direct["errors"].is_null(), expected, "{direct}");
+            for resident in [false, true] {
+                let reply = http_mode(&schema, Request::new(query), resident).await?;
+                assert_eq!(reply, (StatusCode::OK, direct.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_never_mix_generations() -> Result<()> {
+        let (_directory, store, schema) = compact_schema()?;
+        let query = r#"{a:rpslObjects(rpslPk:["AS64496"],objectClass:["aut-num"]){... on RPSLAutNum{asName}}
+            b:rpslObjects(rpslPk:["AS64511"],objectClass:["aut-num"]){... on RPSLAutNum{asName}}}"#;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|reader| {
+                let (schema, stop) = (schema.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let mut last = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        let request = Request::new(query);
+                        let (_, reply) = http_mode(&schema, request, reader % 2 == 0).await?;
+                        let [a, b] = ["a", "b"].map(|alias| &reply["data"][alias][0]["asName"]);
+                        assert_eq!(a, b);
+                        let number = a.as_str().context("missing name")?;
+                        let number = number.trim_start_matches("GEN-").parse::<u32>()?;
+                        // A finished commit is visible to every later request.
+                        assert!(number >= last);
+                        last = number;
+                    }
+                    Ok::<_, anyhow::Error>(last)
+                })
+            })
+            .collect();
+        spawn_blocking(move || -> Result<()> {
+            for generation in 1..=20 {
+                store.replace_source("TEST", numbered(&format!("GEN-{generation}")))?;
+            }
+            Ok(())
+        })
+        .await??;
+        let (_, reply) = http(&schema, query).await?;
+        assert_eq!(reply["data"]["a"][0]["asName"], "GEN-20");
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_on_an_io_task_is_an_internal_error() -> Result<()> {
+        let field = Field::new("fail", TypeRef::named(TypeRef::INT), |_| {
+            FieldFuture::new(async {
+                assert_ne!(STAGE.get(), Stage::Resident, "synthetic resolver panic");
+                Ok(None::<FieldValue<'_>>)
+            })
+        });
+        let schema = Schema::build("Query", None, None)
+            .register(GraphqlObject::new("Query").field(field))
+            .finish()?;
+        let (status, _) = http(&schema, "{fail}").await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         Ok(())
     }
 
@@ -2486,16 +3078,20 @@ mod tests {
         update_sources: Option<HashSet<String>>,
     ) -> HttpServiceConfig {
         HttpServiceConfig {
+            event_stream: None,
             source_aliases: SourceAliases::new(),
             sources: vec!["TEST".into()],
             authoritative_sources: HashSet::new(),
             update_sources,
             timeout: Duration::from_secs(2),
             whois_sources: None,
+            whois: Default::default(),
             public_queries: false,
+            resident_lookups: false,
             journal_sources: Vec::new(),
             public_policy: Default::default(),
             prefix_lists: crate::prefix_lists::Config::default(),
+            status: Default::default(),
             dashboard: crate::dashboard::Metadata {
                 mode: "live",
                 version: env!("CARGO_PKG_VERSION"),
@@ -2884,6 +3480,45 @@ mod tests {
                 })
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn excluded_sources_report_not_found_and_no_rov_filter() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("excluded.redb"))?
+            .with_rpki(true)
+            .with_rpki_filter(true)
+            .with_rpki_excluded(["LAB".into()].into());
+        for source in ["TEST", "LAB"] {
+            let text = format!("route: 192.0.2.0/24\norigin: AS64496\nsource: {source}\n");
+            let route = crate::rpsl::parse(&text).map_err(anyhow::Error::msg);
+            store.replace_source(source, [route])?;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        store.publish_rpki(Some(validator_snapshot(directory.path(), 64497, now)?));
+        let sources = vec!["TEST".into(), "LAB".into()];
+        let schema = schema_builder(Arc::new(store), sources, HashSet::new()).finish()?;
+        let query = r#"{
+            visible: rpslObjects(rpslPk:["192.0.2.0/24AS64496"]){source ... on RPSLRoute{rpkiStatus}}
+            invalid: rpslObjects(rpslPk:["192.0.2.0/24AS64496"], rpkiStatus:[invalid]){source}
+            unknown: rpslObjects(rpslPk:["192.0.2.0/24AS64496"], rpkiStatus:[not_found]){source}
+            databaseStatus{source rpkiRovFilter}
+        }"#;
+        let response = schema.execute(query).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json()?,
+            json!({
+                "visible":[{"source":"LAB","rpkiStatus":"not_found"}],
+                "invalid":[{"source":"TEST"}],
+                "unknown":[{"source":"LAB"}],
+                "databaseStatus":[{"source":"TEST","rpkiRovFilter":true},
+                    {"source":"LAB","rpkiRovFilter":false}]
+            })
+        );
         Ok(())
     }
 
@@ -3315,6 +3950,7 @@ mod tests {
             State(schema),
             Extension(crate::storage::QueryControl::new(Duration::from_secs(5))),
             None,
+            None,
             Json(Request::new(query)),
         )
         .await
@@ -3401,6 +4037,14 @@ mod tests {
                     object: record("aut-num: AS64497\nsource: MIRROR")?,
                 })],
             )?;
+            writer.replace_source(
+                "FILTERED",
+                [record(
+                    "route: 192.0.2.0/24\norigin: AS64496\nsource: FILTERED",
+                )],
+            )?;
+            let classes = ["route6", "route"].map(String::from).into();
+            writer.confirm_mirror_base("FILTERED", 5, &classes)?;
             let state = fixture_state("NRTMFOUR", SESSION, 7);
             writer.apply_nrtm4(
                 "NRTMFOUR",
@@ -3416,9 +4060,35 @@ mod tests {
         .await??;
         let schema = make_schema(
             store,
-            vec!["TEST".into(), "MIRROR".into(), "NRTMFOUR".into()],
+            ["TEST", "MIRROR", "NRTMFOUR", "FILTERED"]
+                .map(String::from)
+                .into(),
             HashSet::from(["TEST".into()]),
         )?;
+        let response = schema
+            .execute(
+                r#"{ databaseStatus(sources:["FILTERED","MIRROR"]) {
+                    source objectClassFilter serialNewestMirror serialLastExport
+                    nrtm4ServerSessionId rpslDataUpdated lastUpdate
+                } }"#,
+            )
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json()?,
+            json!({"databaseStatus":[
+                {
+                    "source":"FILTERED","objectClassFilter":["route","route6"],
+                    "serialNewestMirror":5,"serialLastExport":null,
+                    "nrtm4ServerSessionId":null,"rpslDataUpdated":null,"lastUpdate":null
+                },
+                {
+                    "source":"MIRROR","objectClassFilter":null,
+                    "serialNewestMirror":42,"serialLastExport":null,
+                    "nrtm4ServerSessionId":null,"rpslDataUpdated":null,"lastUpdate":null
+                }
+            ]})
+        );
         let response = schema
             .execute(
                 r#"{
@@ -3482,8 +4152,23 @@ mod tests {
             status_int(Some(i32::MAX as u64)),
             Some(Value::from(i32::MAX))
         );
+        // Omitting `sources` reports every configured source, as in IRRd.
+        let response = schema.execute("{ databaseStatus { source } }").await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let all = response.data.into_json()?;
+        assert_eq!(
+            all["databaseStatus"].as_array().unwrap().len(),
+            MAX_FILTER_VALUES + 1
+        );
+        let explicit = format!(
+            "{{ databaseStatus(sources:[{}]) {{ source }} }}",
+            (0..=MAX_FILTER_VALUES)
+                .map(|index| format!("\"SOURCE{index}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         for invalid in [
-            "{ databaseStatus { source } }",
+            explicit.as_str(),
             r#"{ databaseStatus(sources:["UNKNOWN"]) { source } }"#,
         ] {
             assert!(
@@ -3973,6 +4658,15 @@ mod tests {
 
     #[tokio::test]
     async fn all_http_routes_reject_untrusted_hosts_before_handling_requests() -> Result<()> {
+        for resident in [false, true] {
+            all_http_routes_reject_untrusted_hosts_before_handling_requests_with(resident).await?;
+        }
+        Ok(())
+    }
+
+    async fn all_http_routes_reject_untrusted_hosts_before_handling_requests_with(
+        resident: bool,
+    ) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Arc::new(Store::open(&directory.path().join("host.redb"))?);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -3981,7 +4675,10 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             store,
-            test_http_config(address, Some(HashSet::from(["TEST".into()]))),
+            HttpServiceConfig {
+                resident_lookups: resident,
+                ..test_http_config(address, Some(HashSet::from(["TEST".into()])))
+            },
             async move {
                 let _ = stopped.await;
             },
@@ -4043,6 +4740,13 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_json_posts_and_limits_request_bytes() -> Result<()> {
+        for resident in [false, true] {
+            accepts_json_posts_and_limits_request_bytes_with(resident).await?;
+        }
+        Ok(())
+    }
+
+    async fn accepts_json_posts_and_limits_request_bytes_with(resident: bool) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Arc::new(Store::open(&directory.path().join("http.redb"))?);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -4051,7 +4755,10 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             store.clone(),
-            test_http_config(address, None),
+            HttpServiceConfig {
+                resident_lookups: resident,
+                ..test_http_config(address, None)
+            },
             async move {
                 let _ = stopped.await;
             },
@@ -4090,6 +4797,131 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), server).await???;
         Ok(())
     }
+    #[tokio::test]
+    async fn whois_source_and_member_settings_shape_graphql_as_in_irrd() -> Result<()> {
+        const QUERY: &str = r#"{
+            omitted: rpslObjects(rpslPk:"AS64496") { source }
+            explicit: rpslObjects(rpslPk:"AS64496", sources:["FIRST","OTHER"]) { source }
+            prefixes: asnPrefixes(asns:[64496]) { prefixes }
+            expanded: asSetPrefixes(setNames:["AS-TEST"]) { prefixes }
+            members: recursiveSetMembers(setNames:["RS-TEST"]) { rootSource members }
+            chosen: recursiveSetMembers(setNames:["RS-TEST"], sources:["FIRST"]) { rootSource }
+            databaseStatus { source }
+        }"#;
+        // Explicit sources and `databaseStatus` ignore `sources_default`.
+        async fn answer(settings: &str) -> Result<JsonValue> {
+            let directory = tempfile::tempdir()?;
+            let file = directory.path().join("graphql.toml");
+            std::fs::write(
+                &file,
+                format!(
+                    "database=\"graphql.redb\"\nlisten=\"127.0.0.1:0\"\nmax_connections=8\n\
+                     io_timeout_seconds=2\nmax_snapshot_bytes=4096\n\
+                     sources=[\"FIRST\",\"SECOND\",\"OTHER\"]\n{settings}"
+                ),
+            )?;
+            let config = crate::config::Config::load(&file)?;
+            let store = Arc::new(Store::open(&config.database)?);
+            for (source, route) in [
+                ("FIRST", "192.0.2"),
+                ("SECOND", "198.51.100"),
+                ("OTHER", "203.0.113"),
+            ] {
+                let objects = [
+                    "aut-num: AS64496".to_owned(),
+                    "as-set: AS-TEST\nmembers: AS64496".to_owned(),
+                    format!("route: {route}.0/24\norigin: AS64496"),
+                    "route-set: RS-TEST\nmembers: 192.0.2.0/24\n\
+                     mp-members: 2001:db8::/32, 2001:db8:1::/48^+"
+                        .to_owned(),
+                ];
+                store.replace_source(
+                    source,
+                    objects.iter().map(|text| {
+                        crate::rpsl::parse(&format!("{text}\nsource: {source}\n"))
+                            .map_err(anyhow::Error::msg)
+                    }),
+                )?;
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (stop, stopped) = oneshot::channel();
+            let server = tokio::spawn(serve(
+                listener,
+                store,
+                HttpServiceConfig {
+                    sources: config.sources.clone(),
+                    source_aliases: config.source_aliases.clone(),
+                    whois: crate::whois::Settings::new(&config),
+                    ..test_http_config(address, None)
+                },
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let body = json!({ "query": QUERY }).to_string();
+            let mut connection = TcpStream::connect(address).await?;
+            connection
+                .write_all(
+                    format!(
+                        "POST /graphql/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            let mut reply = String::new();
+            connection.read_to_string(&mut reply).await?;
+            let _ = stop.send(());
+            tokio::time::timeout(Duration::from_secs(3), server).await???;
+            let (_, body) = reply.split_once("\r\n\r\n").context("no body")?;
+            Ok(serde_json::from_str(body)?)
+        }
+        let sources = |names: &[&str]| -> JsonValue {
+            names.iter().map(|name| json!({ "source": name })).collect()
+        };
+        let all = ["192.0.2.0/24", "2001:db8:1::/48^+", "2001:db8::/32"];
+        let rooted = |names: &[&str], members: &[&str]| -> JsonValue {
+            names
+                .iter()
+                .map(|name| json!({ "rootSource": name, "members": members }))
+                .collect()
+        };
+
+        let unset = answer("").await?;
+        let data = &unset["data"];
+        assert_eq!(
+            data["omitted"],
+            sources(&["FIRST", "SECOND", "OTHER"]),
+            "{unset}"
+        );
+        assert_eq!(data["members"], rooted(&["FIRST", "SECOND", "OTHER"], &all));
+
+        let set = answer(
+            "sources_default=[\"PAIR\"]\n[source_aliases]\nPAIR=[\"SECOND\",\"FIRST\"]\n\
+             [compatibility]\nipv4_only_route_set_members=true\n",
+        )
+        .await?;
+        let data = &set["data"];
+        assert_eq!(data["omitted"], sources(&["SECOND", "FIRST"]), "{set}");
+        assert_eq!(data["explicit"], sources(&["FIRST", "OTHER"]));
+        for field in ["prefixes", "expanded"] {
+            let found = data[field][0]["prefixes"].as_array().context("prefixes")?;
+            let mut found: Vec<_> = found.iter().filter_map(JsonValue::as_str).collect();
+            found.sort_unstable();
+            assert_eq!(found, ["192.0.2.0/24", "198.51.100.0/24"], "{field}");
+        }
+        // As in IRRd, a prefix with a range operator stays.
+        assert_eq!(data["members"], rooted(&["SECOND", "FIRST"], &all[..2]));
+        assert_eq!(data["chosen"], json!([{ "rootSource": "FIRST" }]));
+        assert_eq!(
+            data["databaseStatus"],
+            sources(&["FIRST", "SECOND", "OTHER", "PAIR"])
+        );
+        Ok(())
+    }
+
     #[test]
     fn converted_owner_identifiers_are_absent_from_structured_remarks() {
         let object = crate::rpsl::parse_snapshot("route: 192.0.2.0/24\norigin: AS64496\nremarks: registro.br ownerid: 000.000.000-00\n+ private continuation\nremarks: Public provenance\nsource: TEST\n").unwrap();

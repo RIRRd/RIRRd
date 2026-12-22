@@ -46,6 +46,10 @@ struct Options {
     warmup: u64,
     #[arg(long, default_value_t = 50000)]
     keys: usize,
+    /// Run every client on its own thread and I/O driver. A shared runtime can
+    /// delay one client's reply behind another client's validation work.
+    #[arg(long)]
+    isolated: bool,
 }
 
 async fn line<R: AsyncBufRead + Unpin>(input: &mut R, cap: usize) -> Result<Vec<u8>> {
@@ -293,7 +297,12 @@ fn main() -> Result<()> {
         let end=warm+Duration::from_secs(options.seconds);
         let options=Arc::new(options);
         let mut jobs=Vec::new();
-        for id in 0..options.clients { jobs.push(tokio::spawn(worker(options.clone(),id,warm,end))); }
+        for id in 0..options.clients {
+            let work=worker(options.clone(),id,warm,end);
+            jobs.push(if options.isolated {
+                tokio::task::spawn_blocking(move || tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(work))
+            } else { tokio::spawn(work) });
+        }
         let mut all=Samples::default();
         for job in jobs {
             let data=job.await??;
@@ -304,7 +313,7 @@ fn main() -> Result<()> {
         ensure!(!all.times.is_empty(),"no completed benchmark samples");
         all.times.sort_unstable();
         let percentile=|p:f64| all.times[((all.times.len() as f64*p).ceil() as usize).saturating_sub(1)] as f64/1_000_000.0;
-        println!("{}",json!({"mode":format!("{:?}",options.mode),"connections":format!("{:?}",options.connections),"clients":options.clients,"keys":options.keys,"warmup_seconds":options.warmup,"requested_seconds":options.seconds,"wall_seconds":seconds,"attempted":all.times.len(),"successful":all.successful,"errors":all.errors,"queries_per_second":all.successful as f64/seconds,"response_body_bytes":all.bytes,"p50_ms":percentile(0.5),"p95_ms":percentile(0.95),"p99_ms":percentile(0.99),"max_ms":percentile(1.0)}));
+        println!("{}",json!({"mode":format!("{:?}",options.mode),"connections":format!("{:?}",options.connections),"clients":options.clients,"isolated":options.isolated,"keys":options.keys,"warmup_seconds":options.warmup,"requested_seconds":options.seconds,"wall_seconds":seconds,"attempted":all.times.len(),"successful":all.successful,"errors":all.errors,"queries_per_second":all.successful as f64/seconds,"response_body_bytes":all.bytes,"p50_ms":percentile(0.5),"p95_ms":percentile(0.95),"p99_ms":percentile(0.99),"p999_ms":percentile(0.999),"max_ms":percentile(1.0)}));
         ensure!(all.errors.is_empty(),"benchmark had errors; this profile is not valid for a success comparison");
         Ok(())
     })

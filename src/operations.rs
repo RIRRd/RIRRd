@@ -68,7 +68,8 @@ impl Monitor {
         let busy = StatusCode::SERVICE_UNAVAILABLE;
         let slot = self.slots.clone().try_acquire_owned().map_err(|_| busy)?;
         let monitor = self.clone();
-        let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        // Off the blocking pool: a probe must not queue behind query workers.
+        let read = crate::runtime::dedicated("rirrd-probe", move || -> anyhow::Result<_> {
             let _slot = slot;
             // One snapshot of the transactionally maintained counters.
             let table = monitor.store.class_counts()?;
@@ -196,9 +197,31 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
         cache.misses
     )
     .unwrap();
+    writeln!(
+        out,
+        "# TYPE rirrd_whois_rejected_total counter\nrirrd_whois_rejected_total{{reason=\"global\"}} {}\nrirrd_whois_rejected_total{{reason=\"per_ip\"}} {}\nrirrd_whois_rejected_total{{reason=\"access_list\"}} {}",
+        crate::whois::REJECTED_GLOBAL.load(std::sync::atomic::Ordering::Relaxed),
+        crate::whois::REJECTED_PER_IP.load(std::sync::atomic::Ordering::Relaxed),
+        crate::whois::REJECTED_ACCESS.load(std::sync::atomic::Ordering::Relaxed)
+    )
+    .unwrap();
     let rpki = counts.rpki;
     gauge!("rpki_configured", u8::from(m.store.rpki_configured));
     gauge!("rpki_available", u8::from(rpki.is_some()));
+    let reloads = &m.store.rpki_reloads;
+    writeln!(
+        out,
+        "# TYPE rirrd_rpki_reload_failures_total counter\nrirrd_rpki_reload_failures_total {}",
+        reloads.failures()
+    )
+    .unwrap();
+    if let Some(reason) = reloads.rejected() {
+        writeln!(
+            out,
+            "# TYPE rirrd_rpki_reload_rejected gauge\nrirrd_rpki_reload_rejected{{reason=\"{reason}\"}} 1"
+        )
+        .unwrap();
+    }
     if let Some(snapshot) = rpki {
         let report = snapshot.report();
         gauge!("rpki_vrps", report["vrps"]);
@@ -215,6 +238,12 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
         }
         if let Some(n) = report["unsynced_repositories"].as_u64() {
             gauge!("rpki_unsynced_repositories", n);
+        }
+        if let Some(n) = report["rejected_points"].as_u64() {
+            gauge!("rpki_rejected_points", n);
+        }
+        if let Some(n) = report["outside_constraints"].as_u64() {
+            gauge!("rpki_outside_constraints", n);
         }
     }
     if let Some(http) = &m.http {

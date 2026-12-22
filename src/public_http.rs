@@ -5,7 +5,7 @@ use std::{
     error::Error as _,
     net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -25,10 +25,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::config::PublicHttpPolicy;
 
 const MAX_CLIENTS: usize = 4096;
+const CLIENT_HEADER: &str = "x-rirrd-client";
 const SAMPLES: usize = 512;
+const OVERFLOW_SHARE: f64 = 8.0;
 
-#[derive(Eq, PartialEq, Hash)]
-enum Client {
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(crate) enum Client {
     V4([u8; 4]),
     V6([u8; 8]),
 }
@@ -42,39 +44,55 @@ impl From<IpAddr> for Client {
 }
 
 #[derive(Default)]
-struct Limiter(HashMap<Client, (f64, Instant)>, Option<Instant>);
+struct Limiter {
+    clients: HashMap<Client, (f64, Instant)>,
+    swept: Option<Instant>,
+    // One shared budget for clients which do not fit in a full table.
+    overflow: Option<(f64, Instant)>,
+}
+fn take(bucket: &mut (f64, Instant), now: Instant, rate: f64, burst: f64) -> bool {
+    let (tokens, previous) = bucket;
+    *tokens = (*tokens + now.saturating_duration_since(*previous).as_secs_f64() * rate).min(burst);
+    *previous = (*previous).max(now);
+    if *tokens < 1.0 {
+        return false;
+    }
+    *tokens -= 1.0;
+    true
+}
 impl Limiter {
     fn allow(&mut self, client: Client, now: Instant, policy: PublicHttpPolicy) -> bool {
-        if !self.0.contains_key(&client) && self.0.len() >= MAX_CLIENTS {
-            if self
-                .1
-                .is_none_or(|swept| now.saturating_duration_since(swept) >= Duration::from_secs(1))
-            {
-                // An expired entry restarts with a full burst. Never expire it
-                // before its previous budget would have naturally refilled.
-                let idle = Duration::from_secs(
-                    u64::from(policy.burst.div_ceil(policy.rate_per_second)).max(60),
+        let (rate, burst) = (f64::from(policy.rate_per_second), f64::from(policy.burst));
+        if !self.clients.contains_key(&client) && self.clients.len() >= MAX_CLIENTS {
+            // Bound the O(table) scan while distinct addresses keep it full.
+            if self.swept.is_none_or(|swept| {
+                now.saturating_duration_since(swept) >= Duration::from_millis(250)
+            }) {
+                // A refilled bucket equals a fresh one, so dropping it grants
+                // nothing early and holding the table costs rate * capacity.
+                self.clients.retain(|_, (tokens, previous)| {
+                    *tokens + now.saturating_duration_since(*previous).as_secs_f64() * rate < burst
+                });
+                self.swept = Some(now);
+            }
+            if self.clients.len() >= MAX_CLIENTS {
+                // Never lock out unseen clients: they share eight budgets and
+                // max_active still bounds the admitted work.
+                let burst = burst * OVERFLOW_SHARE;
+                return take(
+                    self.overflow.get_or_insert((burst, now)),
+                    now,
+                    rate * OVERFLOW_SHARE,
+                    burst,
                 );
-                self.0
-                    .retain(|_, (_, previous)| now.saturating_duration_since(*previous) < idle);
-                self.1 = Some(now);
-            }
-            if self.0.len() >= MAX_CLIENTS {
-                return false;
             }
         }
-        let burst = f64::from(policy.burst);
-        let (tokens, previous) = self.0.entry(client).or_insert((burst, now));
-        *tokens = (*tokens
-            + now.saturating_duration_since(*previous).as_secs_f64()
-                * f64::from(policy.rate_per_second))
-        .min(burst);
-        *previous = (*previous).max(now);
-        if *tokens < 1.0 {
-            return false;
-        }
-        *tokens -= 1.0;
-        true
+        take(
+            self.clients.entry(client).or_insert((burst, now)),
+            now,
+            rate,
+            burst,
+        )
     }
 }
 
@@ -147,18 +165,52 @@ pub struct PublicHttp {
     slots: Arc<Semaphore>,
     response_bytes: Arc<Semaphore>,
     deadline: Duration,
-    policy: PublicHttpPolicy,
+    policy: Mutex<PublicHttpPolicy>,
+}
+// The serving instance, so a configuration reload reaches it without
+// threading a channel through every router constructor.
+static LIVE: Mutex<Weak<PublicHttp>> = Mutex::new(Weak::new());
+
+/// Apply reloaded budgets to the serving instance, if public queries are on.
+pub fn reload(policy: PublicHttpPolicy) {
+    if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).upgrade() {
+        live.set_policy(policy);
+    }
 }
 impl PublicHttp {
     pub fn new(deadline: Duration, policy: PublicHttpPolicy) -> Arc<Self> {
-        Arc::new(Self {
+        let state = Arc::new(Self {
             limiter: Mutex::new(Limiter::default()),
             metrics: Mutex::new(Metrics::default()),
             slots: Arc::new(Semaphore::new(policy.max_active)),
             response_bytes: Arc::new(Semaphore::new(policy.max_response_buffer_bytes)),
             deadline,
-            policy,
-        })
+            policy: Mutex::new(policy),
+        });
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&state);
+        state
+    }
+    fn policy(&self) -> PublicHttpPolicy {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Rates and the response limit follow a reload. The two semaphores were
+    /// sized at start, so their budgets stay until a restart.
+    fn set_policy(&self, new: PublicHttpPolicy) {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        if new.max_active != policy.max_active
+            || new.max_response_buffer_bytes != policy.max_response_buffer_bytes
+        {
+            tracing::warn!(
+                "http_public_policy.max_active and max_response_buffer_bytes change at restart"
+            );
+        }
+        *policy = PublicHttpPolicy {
+            rate_per_second: new.rate_per_second,
+            burst: new.burst,
+            event_stream: new.event_stream,
+            max_response_bytes: new.max_response_bytes.min(policy.max_response_buffer_bytes),
+            ..*policy
+        };
     }
     pub(crate) fn write_metrics(&self, out: &mut String) {
         use std::fmt::Write as _;
@@ -201,7 +253,7 @@ impl PublicHttp {
             .route(
                 "/ui/http-stats.json",
                 get(|State(state): State<Arc<Self>>| async move {
-                    Json(state.metrics.lock().unwrap().snapshot(state.policy))
+                    Json(state.metrics.lock().unwrap().snapshot(state.policy()))
                 }),
             )
             .with_state(self.clone());
@@ -335,10 +387,34 @@ fn prepared_error(status: StatusCode, text: &'static str) -> (axum::http::respon
     (parts, Bytes::from_static(text.as_bytes()))
 }
 
+/// The client a request on the loopback listener is made for. Only a loopback
+/// peer, and only with public queries on, may name one: the proxy contract
+/// makes that proxy overwrite the header. `None` refuses the request.
+pub(crate) fn client_address(
+    peer: IpAddr,
+    headers: &axum::http::HeaderMap,
+    public_queries: bool,
+) -> Option<IpAddr> {
+    let peer = peer.to_canonical();
+    // A header from anywhere else is not evidence of anything.
+    if !peer.is_loopback() {
+        return Some(peer);
+    }
+    let mut clients = headers.get_all(CLIENT_HEADER).iter();
+    let Some(client) = clients.next() else {
+        return Some(peer);
+    };
+    if !public_queries || clients.next().is_some() {
+        return None;
+    }
+    let client = client.to_str().ok()?.parse::<IpAddr>().ok()?;
+    Some(client.to_canonical())
+}
+
 async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Next) -> Response {
     // The listener is validated as loopback-only. The public reverse proxy must
     // overwrite this header from its immediate connection; never expose /ui/*.
-    let mut clients = request.headers().get_all("x-rirrd-client").iter();
+    let mut clients = request.headers().get_all(CLIENT_HEADER).iter();
     let Some(client) = clients.next() else {
         return next.run(request).await;
     };
@@ -349,17 +425,28 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
         metrics.requests
     };
     let path = request.uri().path();
-    let permitted = (request.method() == Method::GET
-        && (crate::prefix_lists::public_path(path)
-            || [
-                "/v1/whois/",
-                "/v1/irr/objects",
-                crate::rpki::STATUS_PATH,
-                crate::rpki::VALIDATE_PATH,
-                crate::rpki::ASPA_PATH,
-                crate::rpki::ORIGIN_PATH,
-            ]
-            .contains(&path)))
+    // Never finishes within a deadline or a response budget. The endpoints
+    // have limits of their own.
+    let event_stream = request.method() == Method::GET
+        && state.policy().event_stream
+        && [
+            crate::event_stream::STREAM_PATH,
+            crate::event_stream::INITIAL_PATH,
+        ]
+        .contains(&path);
+    let permitted = event_stream
+        || (request.method() == Method::GET
+            && (crate::prefix_lists::public_path(path)
+                || [
+                    "/v1/whois/",
+                    "/v1/irr/objects",
+                    crate::status_page::PATH,
+                    crate::rpki::STATUS_PATH,
+                    crate::rpki::VALIDATE_PATH,
+                    crate::rpki::ASPA_PATH,
+                    crate::rpki::ORIGIN_PATH,
+                ]
+                .contains(&path)))
         || (request.method() == Method::POST
             && path == "/graphql/"
             && request.uri().query().is_none());
@@ -406,9 +493,13 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
         .limiter
         .lock()
         .unwrap()
-        .allow(ip.into(), started, state.policy)
+        .allow(ip.into(), started, state.policy())
     {
         return state.response(StatusCode::TOO_MANY_REQUESTS.into_response(), started, id);
+    }
+    if event_stream {
+        let response = next.run(request).await;
+        return state.response(response, started, id);
     }
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
         state.metrics.lock().unwrap().admission_busy += 1;
@@ -429,7 +520,7 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
     let result = tokio::time::timeout(state.deadline, async {
         let response = next.run(request).await;
         let (parts, body) = response.into_parts();
-        match to_bytes(body, state.policy.max_response_bytes).await {
+        match to_bytes(body, state.policy().max_response_bytes).await {
             Ok(bytes) => (parts, bytes),
             Err(error)
                 if error
@@ -530,6 +621,34 @@ mod tests {
         assert!(!limiter.allow(ip.into(), now, PublicHttpPolicy::default()));
     }
     #[test]
+    fn only_a_loopback_proxy_with_public_queries_names_the_client() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        for public in [false, true] {
+            assert_eq!(
+                client_address(ip("::ffff:127.0.0.1"), &headers, public),
+                Some(ip("127.0.0.1"))
+            );
+        }
+        headers.insert(CLIENT_HEADER, "::ffff:192.0.2.9".parse().unwrap());
+        // A remote peer cannot speak for anyone else.
+        for public in [false, true] {
+            assert_eq!(
+                client_address(ip("198.51.100.1"), &headers, public),
+                Some(ip("198.51.100.1"))
+            );
+        }
+        assert_eq!(
+            client_address(ip("::1"), &headers, true),
+            Some(ip("192.0.2.9"))
+        );
+        assert_eq!(client_address(ip("127.0.0.1"), &headers, false), None);
+        headers.append(CLIENT_HEADER, "192.0.2.9".parse().unwrap());
+        assert_eq!(client_address(ip("127.0.0.1"), &headers, true), None);
+        headers.insert(CLIENT_HEADER, "192.0.2.9, 127.0.0.1".parse().unwrap());
+        assert_eq!(client_address(ip("127.0.0.1"), &headers, true), None);
+    }
+    #[test]
     fn mapped_v4_and_ipv6_subnets_share_the_correct_budget() {
         assert!(
             Client::from("::ffff:192.0.2.1".parse::<IpAddr>().unwrap())
@@ -556,28 +675,52 @@ mod tests {
         ));
     }
     #[test]
-    fn client_table_does_not_evict_active_limits_and_expires_idle_entries() {
+    fn full_client_table_shares_an_overflow_budget_and_drops_refilled_entries() {
         let mut limiter = Limiter::default();
+        let policy = PublicHttpPolicy::default();
         let now = Instant::now();
+        let unseen = |n: u32| Client::from(IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + n)));
         for n in 0..MAX_CLIENTS {
             assert!(limiter.allow(
                 IpAddr::V4(std::net::Ipv4Addr::from(n as u32)).into(),
                 now,
-                PublicHttpPolicy::default()
+                policy
             ));
         }
-        assert!(!limiter.allow(
-            "192.0.2.1".parse::<IpAddr>().unwrap().into(),
-            now,
-            PublicHttpPolicy::default()
-        ));
-        assert_eq!(limiter.0.len(), MAX_CLIENTS);
-        assert!(limiter.allow(
-            "192.0.2.1".parse::<IpAddr>().unwrap().into(),
-            now + Duration::from_secs(61),
-            PublicHttpPolicy::default()
-        ));
-        assert_eq!(limiter.0.len(), 1);
+        // Spent buckets are kept; unseen clients are served, within one
+        // bounded shared budget, instead of being locked out.
+        let later = now + Duration::from_millis(450);
+        let shared = (f64::from(policy.burst) * OVERFLOW_SHARE) as u32;
+        assert!(limiter.allow(unseen(0), now, policy));
+        for n in 0..shared {
+            assert!(limiter.allow(unseen(n), later, policy), "{n}");
+        }
+        assert!(!limiter.allow(unseen(0), later, policy));
+        assert_eq!(limiter.clients.len(), MAX_CLIENTS);
+        // Refilled entries leave at the next sweep, at most every 250 ms.
+        limiter.allow(unseen(0), now + Duration::from_millis(550), policy);
+        assert_eq!(limiter.clients.len(), MAX_CLIENTS);
+        assert!(limiter.allow(unseen(0), now + Duration::from_millis(700), policy));
+        assert_eq!(limiter.clients.len(), 1);
+    }
+    #[test]
+    fn reload_applies_rates_and_keeps_startup_sized_budgets() {
+        let state = PublicHttp::new(Duration::from_secs(1), PublicHttpPolicy::default());
+        state.set_policy(PublicHttpPolicy {
+            rate_per_second: 7,
+            burst: 9,
+            max_active: 1,
+            max_response_bytes: 300 * 1024 * 1024,
+            max_response_buffer_bytes: 400 * 1024 * 1024,
+            event_stream: true,
+        });
+        let policy = state.policy();
+        assert!(policy.event_stream);
+        assert_eq!((policy.rate_per_second, policy.burst), (7, 9));
+        assert_eq!(policy.max_active, 16);
+        assert_eq!(policy.max_response_buffer_bytes, 256 * 1024 * 1024);
+        assert_eq!(policy.max_response_bytes, 256 * 1024 * 1024);
+        assert_eq!(state.slots.available_permits(), 16);
     }
     #[test]
     fn configured_bursts_cannot_refill_early_through_idle_expiry() {
@@ -600,7 +743,8 @@ mod tests {
                 policy
             ));
         }
-        assert!(!limiter.allow(
+        // The sweep drops the refilled entries but not the spent one.
+        assert!(limiter.allow(
             "192.0.2.2".parse::<IpAddr>().unwrap().into(),
             now + Duration::from_secs(61),
             policy
@@ -609,7 +753,7 @@ mod tests {
             assert!(limiter.allow(client(), now + Duration::from_secs(61), policy));
         }
         assert!(!limiter.allow(client(), now + Duration::from_secs(61), policy));
-        assert_eq!(limiter.0.len(), MAX_CLIENTS);
+        assert_eq!(limiter.clients.len(), 2);
     }
     #[test]
     fn rejected_requests_never_improve_successful_latency() {
@@ -729,10 +873,10 @@ mod tests {
                     .snapshot(PublicHttpPolicy::default())["active"],
                 0
             );
-            let report = state.metrics.lock().unwrap().snapshot(state.policy);
+            let report = state.metrics.lock().unwrap().snapshot(state.policy());
             assert_eq!(report["response_limited"], u64::from(oversized));
             assert_eq!(report["deadline_exceeded"], u64::from(!oversized));
-            assert_eq!(state.slots.available_permits(), state.policy.max_active);
+            assert_eq!(state.slots.available_permits(), state.policy().max_active);
             server.abort();
         }
     }
@@ -825,7 +969,7 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 502")
         );
-        let report = state.metrics.lock().unwrap().snapshot(state.policy);
+        let report = state.metrics.lock().unwrap().snapshot(state.policy());
         assert_eq!(report["response_errors"], 1);
         assert_eq!(report["response_limited"], 0);
         assert_eq!(report["active"], 0);

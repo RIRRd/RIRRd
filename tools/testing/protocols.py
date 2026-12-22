@@ -195,7 +195,7 @@ remote_as=64497
         stalled = False
         try:
             registry.config.write_text(registry.config.read_text() +
-                '\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed))+'\n')
+                '\n[rpki]\nreload_seconds=1\nexpiry_coalesce_seconds=0\nexport='+json.dumps(str(feed))+'\n')
             start = int(time.time())
             rows = [dict(asn=64496, prefix=f'192.0.{n}.0/24', ta='test', maxLength=24,
                          expires=start+t) for n,t in enumerate((6,7,120))]
@@ -539,7 +539,7 @@ remote_as=64497
     def test_large_mirrored_record_is_retained_but_public_queries_fail_with_limits(self):
         registry = Registry()
         try:
-            registry.config.write_text(registry.config.read_text().replace('max_snapshot_bytes = 262144', 'max_snapshot_bytes = 4194304'))
+            registry.config.write_text(registry.config.read_text().replace('max_snapshot_bytes = 262144', 'max_snapshot_bytes = 4194304') + '\n[whois]\nmax_object_bytes = 2097152\n')
             fixture = registry.root / 'large-policy.rpsl'
             fixture.write_text('filter-set: FLTR-LARGE\nfilter: ' + 'AS64496 OR ' * 220000 + 'AS64497\nsource: EXAMPLE\n')
             registry.cli('import', 'snapshot', '--source', 'EXAMPLE', '--file', str(fixture))

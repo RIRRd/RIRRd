@@ -63,7 +63,10 @@ checks and share the request budget.
 The field follows [IRRd's journal query](https://irrd.readthedocs.io/en/stable/users/queries/graphql/#journal-queries)
 and [4.5.6 schema](https://github.com/irrdnet/irrd/blob/9ed2efcd952c34b60cacd4b24c0df06f60774e32/irrd/server/graphql/schema_generator.py#L84-L93).
 The list is ordered by ascending local serial. Operations are `add_or_update`
-or `delete`, the origin is `auth_change`, and timestamps are UTC strings
+or `delete`. The origin is `auth_change`, or `suspension` for a
+[suspended or reactivated](AUTHORITY.md) object as in
+[IRRd's enum](https://github.com/irrdnet/irrd/blob/9ed2efcd952c34b60cacd4b24c0df06f60774e32/irrd/storage/models.py#L24-L42).
+Operator override writes report `auth_change`. Timestamps are UTC strings
 with one-second precision. The local ACL is narrower than
 [IRRd's source ACL](https://github.com/irrdnet/irrd/blob/9ed2efcd952c34b60cacd4b24c0df06f60774e32/irrd/server/graphql/resolvers.py#L181-L199).
 There is no journal-specific limit argument.

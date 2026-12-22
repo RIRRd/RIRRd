@@ -474,6 +474,11 @@ fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) 
     Ok(run)
 }
 
+/// Decode one inverse page without keeping it in the shared page cache.
+pub(super) fn inverse_rows(upper: &[u8], data: &[u8]) -> Result<Run> {
+    decode::<InverseKey, false>(INVERSE_IDX, upper, data)
+}
+
 // Reuse decoded pages across blocking workers. An eight-entry per-thread
 // cache thrashes even for a repeated lookup across 21 sources. The hash
 // selects a shard only. A hit requires the entire fence and stored bytes,
@@ -519,8 +524,17 @@ impl Shard {
             return hit;
         }
         let bytes = entry.bytes();
+        // Lookups through a weak hint never reorder this queue. Give the pages
+        // they used one more pass, at most once each per insertion.
+        let mut chances = self.entries.len();
         while self.bytes + bytes > SHARD_BYTES || self.entries.len() >= 128 {
-            self.bytes -= self.entries.pop_back().unwrap().bytes();
+            let old = self.entries.pop_back().unwrap();
+            if chances > 0 && old.run.take_touched() {
+                self.entries.push_front(old);
+            } else {
+                self.bytes -= old.bytes();
+            }
+            chances = chances.saturating_sub(1);
         }
         self.bytes += bytes;
         self.entries.push_front(entry);
@@ -816,12 +830,25 @@ impl PageHints {
         if upper.len() > 256 {
             return;
         }
+        // Nearly every call finds its own page here. Do not take the write
+        // lock for it, since that turns concurrent readers away.
+        let known = |pages: &Hints| {
+            pages
+                .get(upper)
+                .is_some_and(|page| std::ptr::eq(page.as_ptr(), Arc::as_ptr(run)))
+        };
+        if self.pages.try_read().is_ok_and(|pages| known(&pages)) {
+            return;
+        }
         let Ok(mut pages) = self.pages.try_write() else {
             return;
         };
         if let Some(entry) = pages.get_mut(upper) {
             *entry = Arc::downgrade(run);
             return;
+        }
+        if pages.len() >= 128 {
+            pages.retain(|_, page| page.strong_count() > 0);
         }
         if pages.len() >= 128 {
             pages.pop_first();
@@ -923,7 +950,11 @@ impl Read {
         (i < run.len()
             && run.value(i).len() <= 4096
             && IdentityKey::compare(run.key(i), raw.as_ref()).is_eq())
-        .then(|| Guard::Leaf(run, i, false))
+        .then(|| {
+            // A sparse hint can name a neighbour. Only keep pages that answer.
+            run.touch();
+            Guard::Leaf(run, i, false)
+        })
     }
     pub(super) fn cached_prefixes(&self, key: Identity<'_>) -> Option<Vec<String>> {
         self.hints.get()?.prefixes(key)
@@ -957,6 +988,32 @@ impl Read {
             self.kind,
             lower..=upper,
         )?))
+    }
+    /// The stored pages, still compressed, which hold the keys of one source
+    /// from `low` up to `high`.
+    pub(super) fn pages<'b>(
+        &self,
+        low: <InverseKey as Value>::SelfType<'b>,
+        high: <InverseKey as Value>::SelfType<'b>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.kind == INVERSE_IDX,
+            "name pages require the inverse index"
+        );
+        let low = fence(self.kind, InverseKey::as_bytes(&low).as_ref(), &[]);
+        let high = fence(self.kind, InverseKey::as_bytes(&high).as_ref(), &[]);
+        for entry in self.table.range(low.as_slice()..)? {
+            let (upper, data) = entry?;
+            if !same_source(upper.value(), &low)? {
+                break;
+            }
+            visit(upper.value(), data.value())?;
+            if upper.value() >= high.as_slice() {
+                break;
+            }
+        }
+        Ok(())
     }
     pub(super) fn len(&self) -> Result<u64> {
         let mut count = 0;
@@ -1302,6 +1359,53 @@ mod tests {
             }
         }
         assert!(next_leaf_target(TARGET, 16 * 1024 + 1) < TARGET);
+    }
+
+    #[test]
+    fn hinted_pages_get_one_more_pass_before_eviction() {
+        let mut shard = Shard::default();
+        let entry = |id: u8| Cached {
+            kind: TEXT,
+            upper: Box::new([id]),
+            data: Box::new([id]),
+            run: Arc::new(Run::with_page_capacity(1, SHARD_BYTES / 4)),
+        };
+        let held = |shard: &Shard| shard.entries.iter().map(|e| e.data[0]).collect::<Vec<_>>();
+        shard.insert(entry(1)).touch();
+        shard.insert(entry(2));
+        shard.insert(entry(3));
+        shard.insert(entry(4));
+        assert_eq!(held(&shard), [4, 1, 3]);
+        shard.insert(entry(5));
+        assert_eq!(held(&shard), [5, 4, 1]);
+        // The byte budget still holds when every page was used.
+        for cached in &shard.entries {
+            cached.run.touch();
+        }
+        shard.insert(entry(6));
+        assert_eq!(shard.entries.len(), 3);
+        assert_eq!(shard.entries[0].data[0], 6);
+        assert!(shard.bytes <= SHARD_BYTES);
+    }
+
+    #[test]
+    fn hints_replace_dead_pages_before_live_ones() {
+        let hints = PageHints::default();
+        let live = Arc::new(Run::default());
+        hints.remember(&[0], &live);
+        for id in 1..128 {
+            hints.remember(&[id], &Arc::new(Run::default()));
+        }
+        assert_eq!(hints.pages.read().unwrap().len(), 128);
+        {
+            // A page that is already listed never needs the write lock.
+            let _reader = hints.pages.read().unwrap();
+            hints.remember(&[0], &live);
+        }
+        hints.remember(&[200], &live);
+        let pages = hints.pages.read().unwrap();
+        let kept: Vec<_> = pages.keys().map(|key| key[0]).collect();
+        assert_eq!(kept, [0, 200]);
     }
 
     #[test]

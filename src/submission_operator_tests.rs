@@ -179,11 +179,10 @@ fn accepts_only_direct_loopback_with_one_proof() -> Result<()> {
     }
     let mut data = body(&[CONTACT], SECRET);
     assert!(decode_http(&serde_json::to_vec(&data)?, false, true, false).is_err());
-    assert!(
-        decode_http(&serde_json::to_vec(&data)?, false, true, true)?
-            .operator
-            .is_some()
-    );
+    assert!(matches!(
+        decode_http(&serde_json::to_vec(&data)?, false, true, true)?,
+        Decoded::Ready(submission) if submission.operator.is_some()
+    ));
     for (name, value) in [
         ("api_keys", json!(["00000000-0000-4000-8000-000000000000"])),
         ("passwords", json!(["other"])),
@@ -287,6 +286,49 @@ async fn protected_identities_scope_constraints_and_suspension_survive_override(
     transaction(&state, &pair, SECRET, false, "failed").await?;
     req.request_type = crate::storage::suspension::Action::Reactivate;
     suspend(&req)?;
+    assert_eq!(state.store.verify()?, 2);
+    // Override and suspension rows share the source's journal suffix. Both the
+    // affected object and its neighbour stay readable, without operator provenance.
+    let history = |text: &str| -> Result<Vec<(&str, &str)>> {
+        let parent = crate::rpsl::parse(text).map_err(anyhow::Error::msg)?;
+        let rows = state
+            .store
+            .graphql_journal(&[parent], &Default::default(), 1)?;
+        Ok(rows[0]
+            .iter()
+            .map(|row| (row.operation, row.origin))
+            .collect())
+    };
+    let cycle = [
+        ("add_or_update", "auth_change"),
+        ("delete", "suspension"),
+        ("add_or_update", "suspension"),
+    ];
+    assert_eq!(history(CONTACT)?, cycle);
+    assert_eq!(history(&owner)?, cycle);
+    Ok(())
+}
+
+#[tokio::test]
+async fn override_delete_accepts_fetched_text_with_generated_attributes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = http(Arc::new(fixture(&dir.path().join("registry"))?))?;
+    let owner = maintainer(&bcrypt::hash("new maintainer password", 4)?);
+    let extra = CONTACT.replace("CT1-TEST", "CT2-TEST");
+    let route = "route: 192.0.2.0/24\norigin: AS64496\nmnt-by: EXAMPLE-MNT\nsource: TEST\n";
+    let created = [owner.as_str(), CONTACT, extra.as_str(), route];
+    transaction(&state, &created, SECRET, false, "successful_create").await?;
+    // WHOIS output carries both generated lines; the delete must not trip on them.
+    let stamp = "last-modified: 2026-01-01T00:00:00Z\n";
+    let fetched = [
+        format!("{extra}{stamp}"),
+        format!("{route}{stamp}rpki-ov-state: not_found\n"),
+    ];
+    // Only a route has the generated RPKI attribute.
+    let unknown = format!("{extra}rpki-ov-state: not_found\n");
+    transaction(&state, &[&unknown], SECRET, true, "failed").await?;
+    let fetched = [fetched[0].as_str(), fetched[1].as_str()];
+    transaction(&state, &fetched, SECRET, true, "successful_delete").await?;
     assert_eq!(state.store.verify()?, 2);
     Ok(())
 }
