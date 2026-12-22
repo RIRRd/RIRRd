@@ -920,13 +920,16 @@ impl Read {
         let raw = IdentityKey::as_bytes(&key);
         let run = self.hints.get()?.candidate(TEXT, raw.as_ref())?;
         let i = seek::<IdentityKey>(&run, raw.as_ref(), false);
-        run.touch();
         // The hint directory is sparse. Only an exact identity match proves
         // anything about this key, including at the edges of a page.
         (i < run.len()
             && run.value(i).len() <= 4096
             && IdentityKey::compare(run.key(i), raw.as_ref()).is_eq())
-        .then(|| Guard::Leaf(run, i, false))
+        .then(|| {
+            // A sparse hint can name a neighbour. Only keep pages that answer.
+            run.touch();
+            Guard::Leaf(run, i, false)
+        })
     }
     pub(super) fn cached_prefixes(&self, key: Identity<'_>) -> Option<Vec<String>> {
         self.hints.get()?.prefixes(key)
