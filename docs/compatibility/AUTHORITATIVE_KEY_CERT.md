@@ -104,7 +104,7 @@ binary for lifecycle and GnuPG interoperability checks.
 A valid self-signature binds a user ID to the submitted key. It does not
 establish the human owner's identity or prove the submitter holds the private
 key. [Detached CLI signatures](SIGNED_CLI_UPDATES.md) require a separate operator
-delegation. RIRRd does not authenticate unsigned requests by ID, fetch
+delegation or [`pgpkey_auth`](SIGNED_CLI_UPDATES.md#use-the-pgpkey-lines-of-a-maintainer). RIRRd does not authenticate unsigned requests by ID, fetch
 revocations, maintain a keyring or accept private keys. The
 service never invokes GnuPG. Do not submit private material or private contact
 details. Registered fields can be publicly visible.

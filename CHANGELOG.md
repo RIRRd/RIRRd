@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+### Maintainer authentication
+
+- **Configuration** — `[password_hashers]` accepts IRRd's `CRYPT-PW` and `MD5-PW` hashes with the modes of `auth.password_hashers`: `disabled`, `legacy` or `enabled`. Both are disabled unless set, and `legacy_md5_sources` still works. The configuration converter carries the modes over; a mode `irrd.yaml` leaves unset becomes `legacy`. [Password schemes](docs/RUNBOOK.md#authoritative-submissions)
+- **Configuration** — `[pgpkey_auth.SOURCE]` lets the `auth: PGPKEY-` lines of a maintainer authorize `signed-update` requests without a delegation, when that maintainer alone maintains the key-cert. Off by default. [PGPKEY lines](docs/compatibility/SIGNED_CLI_UPDATES.md#use-the-pgpkey-lines-of-a-maintainer)
+
 ### NRTM mirroring and export
 
 - **Configuration** — `[nrtm4_publish.SOURCE]` publishes a source over NRTMv4 from the running daemon every minute, like IRRd's `nrtm4_server_*` settings. It is off by default. Hidden objects are left out, and deleted or added when their visibility changes. A session survives restarts and crashes; when the history cannot be continued, a new session with a fresh snapshot starts. Renaming the next key file over the active one rotates the key without a restart. `!J`, GraphQL, the status page and metrics report the publication. The `source publish-nrtm4` command still works, with existing directories too. [Scheduled publication](docs/operations/NRTMV4_PUBLISHER.md#scheduled-publication)

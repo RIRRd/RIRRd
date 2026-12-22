@@ -63,7 +63,7 @@ The inventory itself cannot authorize an update.
    and key fingerprints. Store account and signing state separately.
 2. Restore a private authority using the documented snapshot restore
    acknowledgement. Compare source counts, primary keys, references and
-   serial floors before accepting a change. Audit legacy MD5 grants and
+   serial floors before accepting a change. Audit legacy MD5 and DES grants and
    replace them. Keep replacement passwords out of shell arguments.
 3. Establish [local accounts](LOCAL_ACCOUNTS.md) using an existing
    maintainer proof. Enroll a separate signing factor. Restrict delegated

@@ -489,7 +489,7 @@ preference and a separate distribution journal including RPKI-derived routes.
 
 Set `authoritative_sources = ["EXAMPLE"]` alongside `sources` in TOML. Bootstrap operator-managed records and maintainers through a trusted snapshot using `import snapshot --authoritative-restore`. This flag explicitly permits full source replacement. The NRTMv3 client rejects authoritative sources.
 
-Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`. Pipe one password per line to standard input. Use `--delete` when every record in the file is a deletion. The supported write profile covers person, role, organisation, inetnum, inet6num, irt, key-cert, route, route6, AS-set, route-set, filter-set, peering-set, rtr-set, inet-rtr, aut-num, AS-block and domain creation, modification and deletion, and existing-maintainer changes. Operators bootstrap the first maintainer. AS-blocks can then be managed through authenticated updates. Domain objects require strong admin-c, tech-c and zone-c references and store delegation descriptions without changing DNS. New autonomous system records require authentication against the narrowest covering AS-block in the same source. Missing or equally specific overlapping AS-blocks cause creation to fail. Validation of aut-num identities and route origins rejects AS0, AS23456, AS65535 and AS4294967295 and accepts private-use ASNs. Authentication requires bounded `BCRYPT-PW` verification. An update requires a valid maintainer for both the existing and proposed record. A maintainer update also verifies the proposed credentials. Strong references are checked and can prevent deletion. New AS-, route-, filter-, peering- and router-sets require a leading ASN in their names. Creation also requires authentication against the same-source parent `aut-num` when it exists.
+Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`. Pipe one password per line to standard input. Use `--delete` when every record in the file is a deletion. The supported write profile covers person, role, organisation, inetnum, inet6num, irt, key-cert, route, route6, AS-set, route-set, filter-set, peering-set, rtr-set, inet-rtr, aut-num, AS-block and domain creation, modification and deletion, and existing-maintainer changes. Operators bootstrap the first maintainer. AS-blocks can then be managed through authenticated updates. Domain objects require strong admin-c, tech-c and zone-c references and store delegation descriptions without changing DNS. New autonomous system records require authentication against the narrowest covering AS-block in the same source. Missing or equally specific overlapping AS-blocks cause creation to fail. Validation of aut-num identities and route origins rejects AS0, AS23456, AS65535 and AS4294967295 and accepts private-use ASNs. Authentication requires bounded `BCRYPT-PW` verification, or an older scheme enabled in `[password_hashers]`. An update requires a valid maintainer for both the existing and proposed record. A maintainer update also verifies the proposed credentials. Strong references are checked and can prevent deletion. New AS-, route-, filter-, peering- and router-sets require a leading ASN in their names. Creation also requires authentication against the same-source parent `aut-num` when it exists.
 
 For a private installation, follow the [Linux authority runbook](operations/AUTHORITY.md).
 It covers the [signed account editor](compatibility/ACCOUNT_PORTAL.md),
@@ -518,12 +518,28 @@ sources to exempt from origin validation in `rpki_excluded_sources`.
 
 The submission applies atomically. Run `source history --source EXAMPLE` offline to read recent committed identities and actions. The history omits passwords, hashes and object bodies.
 
-To migrate stored `MD5-PW` credentials, temporarily list the authoritative source in `legacy_md5_sources`. Existing MD5-Crypt hashes can then authenticate, but proposed maintainer records must use bcrypt. To rotate a self-maintained record, supply the current password and the password matching the proposed bcrypt hash. Remove the source from this list once migration is complete.
+Maintainers moved from IRRd can hold `MD5-PW` or `CRYPT-PW` hashes. Both schemes are weak and off by default. `[password_hashers]` is IRRd's `auth.password_hashers` and applies to every authoritative source:
+
+```toml
+[password_hashers]
+crypt-pw = "legacy"
+md5-pw = "legacy"
+```
+
+- `disabled`, the default, never verifies a stored hash and refuses new ones.
+- `legacy` verifies stored hashes. A submitted maintainer that contains one is refused, even if the hash is unchanged.
+- `enabled` also accepts them in submitted maintainers.
+
+IRRd's own defaults are `legacy` for `crypt-pw` and `enabled` for `md5-pw`. `BCRYPT-PW` is always enabled. As in IRRd, only the first eight bytes of a `CRYPT-PW` password count, so anyone who learns or guesses those can authenticate. Passwords longer than 72 bytes are refused for every scheme. `legacy_md5_sources` still lists single sources whose stored `MD5-PW` hashes verify.
+
+To rotate a self-maintained record to bcrypt, supply the current password and the password matching the proposed bcrypt hash, or submit a placeholder as described below. Set the scheme back to `disabled` once migration is complete.
+
+`auth: PGPKEY-` lines are refused in submitted maintainers and authorize nothing unless `[pgpkey_auth.SOURCE]` is set. See [signed updates](compatibility/SIGNED_CLI_UPDATES.md#use-the-pgpkey-lines-of-a-maintainer).
 
 An existing maintainer can submit only `DummyValue` auth placeholders with one
 distinct password. `BCRYPT-PW`, `MD5-PW` and `CRYPT-PW` placeholders are
 accepted, as IRRd renders them. Public text from this server has no `auth`
-line, so add the placeholder before resubmitting a fetched maintainer. After authenticating the stored maintainers, the
+line, so add the placeholder, and any `PGPKEY-` lines to keep, before resubmitting a fetched maintainer. After authenticating the stored maintainers, the
 server replaces all placeholders with a fresh bcrypt hash at the library's
 default cost (currently 12). Duplicate identical passwords count once. Multiple
 distinct passwords, mixed real/dummy hashes and new-maintainer creation fail.
