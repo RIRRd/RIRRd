@@ -7,7 +7,6 @@ use std::{
     collections::{HashMap, HashSet},
     io::Write,
     net::{Ipv4Addr, Ipv6Addr},
-    ops::RangeInclusive,
     path::Path,
     sync::{
         Arc,
@@ -41,6 +40,9 @@ pub(crate) mod suspension;
 #[path = "storage_compact.rs"]
 pub(crate) mod compact;
 use compact::tables::{ObjectLookup, ReadMulti, ReadTable};
+#[cfg(test)]
+#[path = "storage_enclosing_tests.rs"]
+mod enclosing_tests;
 #[cfg(test)]
 #[path = "storage_exact_tests.rs"]
 mod exact_tests;
@@ -3072,29 +3074,39 @@ impl Store {
         let ranges = (allocations && allocation == "inetnum")
             .then(|| self.inetnum_table(&read))
             .transpose()?;
-        // IPv6 allocations are canonical CIDRs and need no separate range
-        // index. Format each possible primary key once across all sources.
-        let v6_keys = (allocations && allocation == "inet6num").then(|| {
-            (0..=prefix.length)
-                .map(|length| {
-                    let network = Ipv6Addr::from(prefix.network_at(length));
-                    format!("{network}/{length}").to_ascii_uppercase()
-                })
-                .collect::<Vec<_>>()
-        });
         let mut objects = Vec::new();
         let mut remaining_bytes = query_object_bytes();
         for source in sources {
             let source = source.as_str();
-            for length in (0..=prefix.length).rev() {
+            let (mut routes, mut blocks) = (Enclosing::new(prefix), Enclosing::new(prefix));
+            let mut next_route = || match &prefixes {
+                Some(table) => routes.find(|net, len| table.last_route(source, class, net, len)),
+                None => Ok(None),
+            };
+            let mut next_block = || match &ranges {
+                Some(table) => blocks.find(|net, len| table.last_block(source, net, len)),
+                None => Ok(None),
+            };
+            let mut allocations = if allocations && allocation == "inet6num" {
+                inet6num_lengths(&records, source, prefix)?
+            } else {
+                Vec::new()
+            };
+            let (mut route, mut block) = (next_route()?, next_block()?);
+            loop {
+                let length_of = |found: Option<(u128, u8)>| found.map(|(_, length)| length);
+                let allocated = allocations.last().copied();
+                let Some(length) = length_of(route).max(length_of(block)).max(allocated) else {
+                    break;
+                };
                 check_query_deadline()?;
                 let network = prefix.network_at(length);
-                if let Some(prefixes) = &prefixes {
-                    let first = (source, class, network, length, 0);
-                    let last = (source, class, network, length, u32::MAX);
-                    for entry in prefixes.range(first..=last)? {
-                        let (identity, _) = entry?;
-                        let origin = identity.value().4;
+                if let Some(prefixes) = &prefixes
+                    && length_of(route) == Some(length)
+                {
+                    let block = (network, length);
+                    for entry in prefixes.routes(source, class, block, block)? {
+                        let (_, _, origin) = entry?;
                         let key = route_key(class, network, length, origin)?;
                         if !visibility.object_at(source, class, &key)? {
                             continue;
@@ -3107,8 +3119,11 @@ impl Store {
                             return Ok(objects);
                         }
                     }
+                    route = next_route()?;
                 }
-                if let Some(ranges) = &ranges {
+                if let Some(ranges) = &ranges
+                    && length_of(block) == Some(length)
+                {
                     // Each matching IPv4 range has exactly one maximal
                     // aligned block containing the entire requested CIDR.
                     let network = u32::try_from(network)?;
@@ -3131,18 +3146,18 @@ impl Store {
                             return Ok(objects);
                         }
                     }
-                } else if let Some(keys) = &v6_keys
-                    && let Some(object) = read_query_object(
-                        &records,
-                        source,
-                        allocation,
-                        &keys[usize::from(length)],
-                        &mut remaining_bytes,
-                    )?
-                {
-                    objects.push(object);
-                    if objects.len() == limit {
-                        return Ok(objects);
+                    block = next_block()?;
+                }
+                if allocated == Some(length) {
+                    allocations.pop();
+                    let key = inet6num_key(network, length);
+                    if let Some(object) =
+                        read_query_object(&records, source, allocation, &key, &mut remaining_bytes)?
+                    {
+                        objects.push(object);
+                        if objects.len() == limit {
+                            return Ok(objects);
+                        }
                     }
                 }
             }
@@ -3199,11 +3214,10 @@ impl Store {
         let prefixes = self.prefixes_table(&read)?;
         let mut found = 0;
         let mut remaining_bytes = query_object_bytes();
-        let mut collect = |range: RangeInclusive<PrefixKey<'_>>| -> Result<usize> {
-            for entry in prefixes.range(range)? {
+        let mut collect = |source: &str, first: (u128, u8), last: (u128, u8)| -> Result<usize> {
+            for entry in prefixes.routes(source, class, first, last)? {
                 check_query_deadline()?;
-                let (index_key, _) = entry?;
-                let (source, class, network, length, origin) = index_key.value();
+                let (network, length, origin) = entry?;
                 let key = route_key(class, network, length, origin)?;
                 if !visibility.object_at(source, class, &key)? {
                     continue;
@@ -3219,20 +3233,39 @@ impl Store {
             }
             Ok(found)
         };
-        let covering = |source, length| {
-            let network = prefix.network_at(length);
-            (source, class, network, length, 0)..=(source, class, network, length, u32::MAX)
-        };
         match mode {
             PrefixMatch::Exact | PrefixMatch::AllCovering => unreachable!(),
             PrefixMatch::ClosestCovering => {
-                for length in (0..prefix.length).rev() {
+                let Some(shorter) = prefix.length.checked_sub(1) else {
+                    return Ok(());
+                };
+                let mut blocks = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let mut above = Enclosing {
+                        block: prefix,
+                        next: Some(shorter),
+                    };
+                    let next = above.find(|network, length| {
+                        prefixes.last_route(source, class, network, length)
+                    })?;
+                    blocks.push((source.as_str(), above, next));
+                }
+                // The nearest block of all sources can hold only hidden routes.
+                while let Some(length) = blocks.iter().filter_map(|b| Some(b.2?.1)).max() {
                     let mut count = 0;
-                    for source in sources {
-                        count = collect(covering(source.as_str(), length))?;
+                    for (source, above, next) in &mut blocks {
+                        if next.is_none_or(|(_, found)| found != length) {
+                            continue;
+                        }
+                        let source = *source;
+                        let block = (prefix.network_at(length), length);
+                        count = collect(source, block, block)?;
                         if count == limit {
                             break;
                         }
+                        *next = above.find(|network, length| {
+                            prefixes.last_route(source, class, network, length)
+                        })?;
                     }
                     if count > 0 {
                         break;
@@ -3248,11 +3281,69 @@ impl Store {
                     let source = source.as_str();
                     // A longer prefix starting inside a CIDR block is contained in it.
                     // A shorter prefix can only share the block's first address.
-                    let lower = (source, class, prefix.network, prefix.length + 1, 0);
-                    let upper = (source, class, last, prefix.width, u32::MAX);
-                    if collect(lower..=upper)? == limit {
+                    let first = (prefix.network, prefix.length + 1);
+                    if collect(source, first, (last, prefix.width))? == limit {
                         break;
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The routes registered at or above `prefix`, or strictly below it, from
+    /// the prefix index alone. The visitor receives the position of the source
+    /// and ends that source by returning false.
+    pub(crate) fn visit_route_origins(
+        &self,
+        prefix: crate::network_prefix::Prefix,
+        below: bool,
+        sources: &[String],
+        mut visit: impl FnMut(usize, crate::network_prefix::Prefix, u32) -> Result<bool>,
+    ) -> Result<()> {
+        let class = if prefix.v6 { "route6" } else { "route" };
+        let width = if prefix.v6 { 128 } else { 32 };
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
+        let read = self.read_transaction()?;
+        let prefixes = self.prefixes_table(&read)?;
+        let mut scan = |index: usize, first: (u128, u8), last: (u128, u8)| -> Result<bool> {
+            let source = sources[index].as_str();
+            for entry in prefixes.routes(source, class, first, last)? {
+                check_query_deadline()?;
+                let (net, len, origin) = entry?;
+                if visibility.object_at(source, class, &route_key(class, net, len, origin)?)? {
+                    let found = crate::network_prefix::Prefix { net, len, ..prefix };
+                    if !visit(index, found, origin)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        };
+        for (index, source) in sources.iter().enumerate() {
+            check_query_deadline()?;
+            let source = source.as_str();
+            if below {
+                if prefix.len < width {
+                    // A longer prefix that starts inside a block is contained
+                    // in it, and a shorter one can only share its first address.
+                    let hosts = u128::MAX >> (128 - u32::from(width - prefix.len));
+                    let last = (prefix.net | hosts, width);
+                    scan(index, (prefix.net, prefix.len + 1), last)?;
+                }
+                continue;
+            }
+            let mut above = Enclosing::new(RoutePrefix {
+                network: prefix.net,
+                length: prefix.len,
+                width,
+            });
+            while let Some((net, len)) =
+                above.find(|net, len| prefixes.last_route(source, class, net, len))?
+            {
+                if !scan(index, (net, len), (net, len))? {
+                    break;
                 }
             }
         }
@@ -3347,6 +3438,29 @@ impl Store {
         let read = self.read_transaction()?;
         let origins = self.origin_reader(&read)?;
         visit_prefixes(&origins, class, origin, sources, &self.visibility(), visit)
+    }
+
+    /// The registered prefixes of one origin in one source. Most sources do not
+    /// know most origins, which the reader can often prove from its digests.
+    pub(crate) fn visit_source_origin(
+        &self,
+        class: &str,
+        origin: &str,
+        source: &str,
+        mut visit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let visibility = self.visibility();
+        visibility.require_snapshot()?;
+        let read = self.read_transaction()?;
+        let origins = self.origin_reader(&read)?;
+        leaf::sparse::visit_origin(&origins, (source, class, origin), |prefix| {
+            check_query_deadline()?;
+            if visibility.route_at(source, class, prefix, origin)? {
+                visit(prefix)?;
+            }
+            Ok(false)
+        })?;
+        Ok(())
     }
 
     /// Write raw RPSL from one committed source snapshot, including any sensitive attributes.
@@ -4605,6 +4719,7 @@ fn warn_skipped_lookup_values(source: &str, skipped_lookup_values: usize) {
     }
 }
 
+#[derive(Clone, Copy)]
 struct RoutePrefix {
     network: u128,
     length: u8,
@@ -4642,6 +4757,97 @@ impl RoutePrefix {
     fn network_at(&self, length: u8) -> u128 {
         self.network & !self.host_mask(length)
     }
+
+    /// The longest containing length at which the address is still `network`.
+    fn last_length_at(&self, network: u128) -> u8 {
+        let rest = (self.network ^ network) << (128 - self.width);
+        self.length.min(rest.leading_zeros() as u8)
+    }
+}
+
+/// The indexed blocks which contain `block`, the most specific first.
+///
+/// An index ordered by network and length answers "what is the last block at or
+/// before this one" with a single seek. If that block does not contain ours,
+/// every containing block is at most as long as the part both have in common,
+/// so the lengths in between need no seek of their own.
+struct Enclosing {
+    block: RoutePrefix,
+    next: Option<u8>,
+}
+
+impl Enclosing {
+    fn new(block: RoutePrefix) -> Self {
+        let next = Some(block.length);
+        Self { block, next }
+    }
+
+    fn find(
+        &mut self,
+        last: impl Fn(u128, u8) -> Result<Option<(u128, u8)>>,
+    ) -> Result<Option<(u128, u8)>> {
+        while let Some(length) = self.next {
+            check_query_deadline()?;
+            let network = self.block.network_at(length);
+            let Some((found, bits)) = last(network, length)? else {
+                self.next = None;
+                break;
+            };
+            if bits <= length && found == self.block.network_at(bits) {
+                self.next = bits.checked_sub(1);
+                return Ok(Some((found, bits)));
+            }
+            let common = ((found ^ network) << (128 - self.block.width)).leading_zeros() as u8;
+            self.next = length.checked_sub(1).map(|shorter| shorter.min(common));
+        }
+        Ok(None)
+    }
+}
+
+fn inet6num_key(network: u128, length: u8) -> String {
+    format!("{}/{length}", Ipv6Addr::from(network)).to_ascii_uppercase()
+}
+
+/// The lengths of the IPv6 allocations which contain `block`, shortest first.
+///
+/// These keys have text order, which no numeric seek can use. Yet cutting an
+/// address at successive lengths gives few different addresses, and all keys
+/// with one address are neighbours.
+fn inet6num_lengths(
+    records: &ReadTable<IdentityKey, &'static str>,
+    source: &str,
+    block: RoutePrefix,
+) -> Result<Vec<u8>> {
+    const CLASS: &str = "inet6num";
+    let mut lengths = Vec::new();
+    let any = records
+        .range((source, CLASS, "")..(source, "inet6num\0", ""))?
+        .next();
+    if any.transpose()?.is_none() {
+        // Most sources hold no allocations at all.
+        return Ok(lengths);
+    }
+    let mut previous = None;
+    for length in 0..=block.length {
+        let network = block.network_at(length);
+        if previous.replace(network) == Some(network) {
+            continue;
+        }
+        check_query_deadline()?;
+        let address = Ipv6Addr::from(network).to_string().to_ascii_uppercase();
+        // The character after a slash is a zero.
+        let (first, end) = (format!("{address}/"), format!("{address}0"));
+        let last = block.last_length_at(network);
+        for row in records.range((source, CLASS, first.as_str())..(source, CLASS, end.as_str()))? {
+            let (identity, _) = row?;
+            let found = identity.value().2[first.len()..].parse::<u8>()?;
+            if (length..=last).contains(&found) {
+                lengths.push(found);
+            }
+        }
+    }
+    lengths.sort_unstable();
+    Ok(lengths)
 }
 
 fn prefix_index_key<'a>(

@@ -3,7 +3,7 @@
 //! share one redb write transaction. There is no delta file to replay.
 use super::*;
 use compact::{
-    Run, checked_key, common, get_size, put_size,
+    Run, checked_key, checked_successor, common, get_size, put_size,
     tables::{Guard, Rows, Values, equal_range, seek},
     take,
 };
@@ -15,6 +15,8 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 #[path = "storage_leaf_builder.rs"]
 pub(super) mod builder;
+#[path = "storage_leaf_routes.rs"]
+pub(super) mod routes;
 #[path = "storage_sparse.rs"]
 pub(super) mod sparse;
 
@@ -411,8 +413,25 @@ thread_local! {
     // Counts this thread's page expansions, independently of machine speed.
     pub(super) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) -> Result<Run> {
-    ensure!(!LENGTHS || kind == TEXT, "lengths require the object table");
+/// The numbers of rows and of raw bytes, from the start of a stored page.
+fn page_size(data: &mut &[u8]) -> Result<(usize, usize)> {
+    let n = get_size(data)?;
+    let len = get_size(data)?;
+    ensure!(
+        n > 0 && n <= MAX / 16 && len <= MAX,
+        "invalid compact page header"
+    );
+    Ok((n, len))
+}
+
+/// Read the rows of a stored page in order. Every key and value is validated
+/// before it is visited, and the order and the fence of the page as well.
+fn page_rows(
+    kind: u8,
+    upper: &[u8],
+    mut data: &[u8],
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+) -> Result<()> {
     #[cfg(test)]
     DECODES.with(|n| n.set(n.get() + 1));
     let source = source_of(upper)?;
@@ -424,22 +443,13 @@ fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) 
         INET | BLOCK => &[0, 4, 1, 4, 0],
         _ => unreachable!(),
     };
-    let n = get_size(&mut data)?;
-    let len = get_size(&mut data)?;
-    ensure!(
-        n > 0 && n <= MAX / 16 && len <= MAX,
-        "invalid compact page header"
-    );
+    let (n, len) = page_size(&mut data)?;
     let buf = zstd::bulk::decompress(data, len)?;
     ensure!(buf.len() == len, "short compact page");
     let mut raw = buf.as_slice();
-    // Most rows share the source and class, which are not repeated in the
-    // raw stream. Cap allocation hints separately from the expansion limit.
-    let hint = if LENGTHS { n * 56 } else { len + n * 48 };
-    let mut run = Run::with_page_capacity(n.min(16_384), hint.min(TARGET + TARGET / 4));
-    let mut key = Vec::new();
     let mut bytes = 0usize;
-    let mut val = Vec::new();
+    let (mut key, mut val) = (Vec::new(), Vec::new());
+    let (mut last_key, mut last_val) = (Vec::new(), Vec::new());
     for i in 0..n {
         decode_field(&mut raw, &mut key)?;
         if kind == TEXT || multi(kind) {
@@ -447,36 +457,56 @@ fn decode<K: Key, const LENGTHS: bool>(kind: u8, upper: &[u8], mut data: &[u8]) 
         }
         bytes += key.len() + val.len();
         ensure!(bytes <= MAX, "compact page expansion exceeded");
-        checked_key(&key, layout, source)?;
+        let order = if i == 0 {
+            checked_key(&key, layout, source)?;
+            Ordering::Less
+        } else {
+            checked_successor(&last_key, &key, layout)?
+        };
         if kind == TEXT || multi(kind) {
             std::str::from_utf8(&val)?;
         } else {
             ensure!(val.is_empty(), "invalid compact unit");
         }
-        if LENGTHS {
-            // Validate all text above, retaining just the aggregate budget
-            // charge. TEXT page ordering and fences use only the identity.
-            run.push(&key, &u32::as_bytes(&(val.len() as u32)))?;
-        } else {
-            run.push(&key, &val)?;
-        }
-        if i > 0 {
-            ensure!(
-                run.compare::<K>(i, multi(kind)).is_lt(),
-                "unordered compact page"
-            );
+        let ordered = order.is_lt() || (order.is_eq() && multi(kind) && last_val < val);
+        ensure!(ordered, "unordered compact page");
+        visit(&key, &val)?;
+        last_key.clear();
+        last_key.extend_from_slice(&key);
+        if multi(kind) {
+            last_val.clear();
+            last_val.extend_from_slice(&val);
         }
     }
     ensure!(
-        raw.is_empty() && fence(kind, run.key(n - 1), run.value(n - 1)) == upper,
+        raw.is_empty() && fence(kind, &key, &val) == upper,
         "incorrect compact page fence"
     );
+    Ok(())
+}
+
+fn decode<const LENGTHS: bool>(kind: u8, upper: &[u8], data: &[u8]) -> Result<Run> {
+    ensure!(!LENGTHS || kind == TEXT, "lengths require the object table");
+    let (n, len) = page_size(&mut &*data)?;
+    // Most rows share the source and class, which are not repeated in the
+    // raw stream. Cap allocation hints separately from the expansion limit.
+    let hint = if LENGTHS { n * 56 } else { len + n * 48 };
+    let mut run = Run::with_page_capacity(n.min(16_384), hint.min(TARGET + TARGET / 4));
+    page_rows(kind, upper, data, |key, val| {
+        if LENGTHS {
+            // All text was validated. Retain just the aggregate budget
+            // charge. TEXT page ordering and fences use only the identity.
+            run.push(key, &u32::as_bytes(&(val.len() as u32)))
+        } else {
+            run.push(key, val)
+        }
+    })?;
     Ok(run)
 }
 
 /// Decode one inverse page without keeping it in the shared page cache.
 pub(super) fn inverse_rows(upper: &[u8], data: &[u8]) -> Result<Run> {
-    decode::<InverseKey, false>(INVERSE_IDX, upper, data)
+    decode::<false>(INVERSE_IDX, upper, data)
 }
 
 // Reuse decoded pages across blocking workers. An eight-entry per-thread
@@ -527,7 +557,7 @@ impl Shard {
         // Lookups through a weak hint never reorder this queue. Give the pages
         // they used one more pass, at most once each per insertion.
         let mut chances = self.entries.len();
-        while self.bytes + bytes > SHARD_BYTES || self.entries.len() >= 128 {
+        while self.bytes + bytes > SHARD_BYTES || self.entries.len() >= 256 {
             let old = self.entries.pop_back().unwrap();
             if chances > 0 && old.run.take_touched() {
                 self.entries.push_front(old);
@@ -541,7 +571,15 @@ impl Shard {
         self.entries[0].run.clone()
     }
 }
-fn page<K: Key>(kind: u8, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
+fn page(kind: u8, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
+    page_with(kind, upper, data, decode::<false>)
+}
+fn page_with(
+    kind: u8,
+    upper: &[u8],
+    data: &[u8],
+    decode: fn(u8, &[u8], &[u8]) -> Result<Run>,
+) -> Result<Arc<Run>> {
     static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
     static CACHE: LazyLock<[Mutex<Shard>; SHARDS]> = LazyLock::new(Default::default);
     let i = HASH.hash_one((kind, upper)) as usize % SHARDS;
@@ -551,7 +589,7 @@ fn page<K: Key>(kind: u8, upper: &[u8], data: &[u8]) -> Result<Arc<Run>> {
     }
     // Do not serialize zstd decompression or row validation behind a lock.
     check_query_deadline()?;
-    let run = Arc::new(decode::<K, false>(kind, upper, data)?);
+    let run = Arc::new(decode(kind, upper, data)?);
     if run.memory() + upper.len() + data.len() > PAGE_BYTES {
         return Ok(run);
     }
@@ -600,7 +638,7 @@ impl LengthPages {
             return Ok(hit.clone());
         }
         check_query_deadline()?;
-        let run = Arc::new(decode::<IdentityKey, true>(TEXT, upper, data)?);
+        let run = Arc::new(decode::<true>(TEXT, upper, data)?);
         let bytes = run.memory() + upper.len();
         if bytes > PAGE_BYTES {
             return Ok(run);
@@ -690,10 +728,10 @@ impl Cursor<'_> {
                 LengthPages::get(cache, upper.value(), data.value())
             } else if self.stream {
                 check_query_deadline().and_then(|()| {
-                    decode::<K, false>(self.kind, upper.value(), data.value()).map(Arc::new)
+                    decode::<false>(self.kind, upper.value(), data.value()).map(Arc::new)
                 })
             } else {
-                page::<K>(self.kind, upper.value(), data.value())
+                page(self.kind, upper.value(), data.value())
             };
             let run = match decoded {
                 Ok(v) => v,
@@ -802,7 +840,7 @@ fn get<'a, K: Key + 'static, V: Value + 'static>(
     if !same_source(upper.value(), &lower)? {
         return Ok(None);
     }
-    let run = page::<K>(kind, upper.value(), data.value())?;
+    let run = page(kind, upper.value(), data.value())?;
     if kind == TEXT
         && let Some(hints) = hints
     {
@@ -972,7 +1010,7 @@ impl Read {
         // value. Only a leaf ending in this very key can have more matches
         // in the next leaf. Keep the double-ended cursor for that case.
         if !upper.value().starts_with(&first) {
-            let run = page::<K>(self.kind, upper.value(), data.value())?;
+            let run = page(self.kind, upper.value(), data.value())?;
             if self.kind == ORIGIN {
                 self.hints
                     .get_or_init(Default::default)
@@ -1078,7 +1116,7 @@ impl<'a> Writer<'a> {
             item.map(|(upper, data)| -> Result<_> {
                 Ok((
                     upper.value().to_vec(),
-                    page::<K>(kind, upper.value(), data.value())?,
+                    page(kind, upper.value(), data.value())?,
                 ))
             })
             .transpose()?
