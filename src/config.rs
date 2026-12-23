@@ -65,6 +65,7 @@ pub struct Reloadable {
     pub http_whois_sources: Option<Vec<String>>,
     pub whois: crate::whois::Settings,
     /// Sources which the snapshot control socket may replace.
+    #[cfg_attr(not(unix), allow(dead_code))] // Read by the control socket.
     pub snapshot_sources: HashSet<String>,
     /// Sources with a scheduled NRTMv4 publication.
     pub nrtm4_published: HashSet<String>,
