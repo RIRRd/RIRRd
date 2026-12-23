@@ -2565,6 +2565,7 @@ pub struct HttpView {
 pub struct HttpServiceConfig {
     pub authoritative_sources: HashSet<String>,
     pub update_sources: Option<HashSet<String>>,
+    pub partial_submissions: bool,
     pub timeout: Duration,
     /// Its `sources` are those of the current `HttpView`.
     pub dashboard: crate::dashboard::Metadata,
@@ -2612,6 +2613,7 @@ impl HttpService {
             fixed = fixed.merge(crate::submission_http::router(
                 store.clone(),
                 update_sources,
+                config.partial_submissions,
                 config.timeout,
             ));
         }
@@ -3211,6 +3213,7 @@ mod tests {
             event_stream: None,
             authoritative_sources: HashSet::new(),
             update_sources,
+            partial_submissions: false,
             timeout: Duration::from_secs(2),
             public_queries: false,
             resident_lookups: false,

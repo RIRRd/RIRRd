@@ -103,10 +103,16 @@ impl Store {
                 changes: vec![change],
                 access: &access,
             },
+            &mut Default::default(),
         )?
         .into_iter()
         .next()
         .context("no registry result")
+    }
+
+    pub(super) fn token_access(&self, token: &str) -> Result<Access> {
+        let (config, database) = self.accounts.as_ref().context("account tokens disabled")?;
+        Access::open(config, database, token)
     }
 
     pub(crate) fn apply_token_report_with_guard(
@@ -117,14 +123,14 @@ impl Store {
         guard: &OwnedRwLockWriteGuard<()>,
     ) -> Result<Vec<&'static str>> {
         self.require_write_guard(guard)?;
-        let (config, database) = self.accounts.as_ref().context("account tokens disabled")?;
-        let access = Access::open(config, database, token)?;
+        let access = self.token_access(token)?;
         self.apply_http_submission(
             source,
             Submission::Token {
                 changes,
                 access: &access,
             },
+            &mut Default::default(),
         )
     }
 }
@@ -135,6 +141,7 @@ pub(super) fn verify(
     source: &str,
     changes: &[Change],
     access: &Access,
+    attempt: &mut crate::authoritative::Attempt,
 ) -> Result<()> {
     let serial = write
         .open_table(AUTH_NRTM3_SERIALS)?
@@ -151,7 +158,8 @@ pub(super) fn verify(
             &write.open_table(AUTH_AUDIT)?,
         )?;
     }
-    for change in changes {
+    for (index, change) in changes.iter().enumerate() {
+        attempt.at = Some(index);
         let object = change.object();
         let operation = match change {
             Change::Delete(_) => "delete",
@@ -166,6 +174,7 @@ pub(super) fn verify(
         };
         access.check(&object.class, operation)?;
     }
+    attempt.at = None;
     Ok(())
 }
 

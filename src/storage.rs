@@ -25,7 +25,7 @@ use redb::{
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::{
-    authoritative::{Change, Credentials, authorize},
+    authoritative::{Attempt, Change, Credentials, authorize},
     nrtm3::{Kind, Operation},
     nrtm4_records::Record as Nrtm4Record,
     nrtm4_state::CommittedState,
@@ -86,6 +86,21 @@ mod mail;
 
 #[path = "storage_signed_update.rs"]
 mod signed_update;
+
+/// The credentials of an HTTP submission which may be applied in part.
+pub(crate) enum Proof<'a> {
+    Operator(crate::submission_http::Approval),
+    Token(&'a str),
+    Passwords(&'a [String]),
+}
+
+fn storage_failure(error: &anyhow::Error) -> bool {
+    error.is::<redb::StorageError>()
+        || error.is::<redb::TableError>()
+        || error.is::<redb::CommitError>()
+        || error.is::<redb::TransactionError>()
+        || error.is::<std::io::Error>()
+}
 
 enum Submission<'a> {
     Operator {
@@ -1913,7 +1928,75 @@ impl Store {
         guard: &OwnedRwLockWriteGuard<()>,
     ) -> Result<Vec<&'static str>> {
         self.require_write_guard(guard)?;
-        self.apply_http_submission(source, Submission::Passwords { changes, passwords })
+        self.apply_http_submission(
+            source,
+            Submission::Passwords { changes, passwords },
+            &mut Attempt::default(),
+        )
+    }
+
+    /// As IRRd does, leave out the objects which are refused and commit the
+    /// others together. An object whose maintainer or contact is refused is
+    /// refused as well, so each try leaves out the first refused one.
+    /// The outcomes are actions or reasons, in input order.
+    pub(crate) fn apply_partial_with_guard(
+        &self,
+        source: &str,
+        changes: Vec<Change>,
+        proof: Proof<'_>,
+        guard: &OwnedRwLockWriteGuard<()>,
+    ) -> Result<Vec<Result<&'static str, Option<&'static str>>>> {
+        // Held to the end: no other write can come between two tries.
+        self.require_write_guard(guard)?;
+        let access = match &proof {
+            Proof::Token(token) => Some(self.token_access(token)?),
+            _ => None,
+        };
+        let mut attempt = Attempt::default();
+        let mut outcomes = vec![Err(None); changes.len()];
+        let mut left: Vec<_> = changes.into_iter().enumerate().collect();
+        while !left.is_empty() {
+            let changes = left.iter().map(|(_, change)| change.clone()).collect();
+            attempt.at = None;
+            let result = match (&proof, &access) {
+                (Proof::Operator(approval), _) => self.apply_authoritative_bundle(
+                    source,
+                    Submission::Operator { changes, approval },
+                    None,
+                    &mut attempt,
+                ),
+                (Proof::Passwords(passwords), _) => self.apply_http_submission(
+                    source,
+                    Submission::Passwords { changes, passwords },
+                    &mut attempt,
+                ),
+                (Proof::Token(_), Some(access)) => self.apply_http_submission(
+                    source,
+                    Submission::Token { changes, access },
+                    &mut attempt,
+                ),
+                (Proof::Token(_), None) => anyhow::bail!("account tokens disabled"),
+            };
+            match (result, attempt.at) {
+                (Ok(actions), _) => {
+                    for ((index, _), action) in left.drain(..).zip(actions) {
+                        outcomes[index] = Ok(action);
+                    }
+                }
+                (Err(error), Some(at)) if at < left.len() && !storage_failure(&error) => {
+                    let (index, _) = left.remove(at);
+                    outcomes[index] = Err(crate::authoritative::reason(&error));
+                }
+                // Not about one object, so it would refuse the others too.
+                (Err(error), _) => {
+                    if storage_failure(&error) {
+                        return Err(error);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(outcomes)
     }
 
     pub(crate) fn with_authoritative_override(
@@ -1960,7 +2043,7 @@ impl Store {
         source: &str,
         submission: Submission<'_>,
     ) -> Result<Vec<&'static str>> {
-        self.apply_authoritative_bundle(source, submission, None)
+        self.apply_authoritative_bundle(source, submission, None, &mut Attempt::default())
     }
 
     // Both ordinary upserts and restoration from the suspension archive
@@ -2016,6 +2099,7 @@ impl Store {
         source: &str,
         submission: Submission<'_>,
         intake: Option<&crate::mail_intake::Envelope>,
+        attempt: &mut Attempt,
     ) -> Result<Vec<&'static str>> {
         let source = canonical_source(source)?;
         let set_changes;
@@ -2049,7 +2133,7 @@ impl Store {
                     (changes, Credentials::Operator(approval))
                 }
                 Submission::Token { changes, access } => {
-                    account_access::verify(&write, &records, &source, &changes, access)?;
+                    account_access::verify(&write, &records, &source, &changes, access, attempt)?;
                     token_access = Some(access);
                     (changes, Credentials::Token(access))
                 }
@@ -2087,14 +2171,16 @@ impl Store {
                     indexes.has_strong_reference_excluding(&source, class, key, &deleted_identities)
                 },
                 |object| indexes.allocation_parent(&records, object),
+                attempt,
             )
             .and_then(|authenticated| {
-                for change in &changes {
+                for (index, change) in changes.iter().enumerate() {
+                    attempt.at = Some(index);
                     if let Change::Upsert(object) = change {
                         self.admit_route(&source, object, &mut admission)?;
                     }
                 }
-
+                attempt.at = None;
                 Ok(authenticated)
             });
             if let Some(notice) = notice {
@@ -2129,6 +2215,38 @@ impl Store {
                 read_object(&records, &source, "key-cert", key)
             })?;
 
+            // Names are checked before the key lifecycle and password hashing, so
+            // that a refused one costs neither.
+            let pending_deletions: HashSet<_> = changes
+                .iter()
+                .filter_map(|change| match change {
+                    Change::Delete(object) => {
+                        protected_name((&object.source, &object.class, &object.key))
+                    }
+                    Change::Upsert(_) => None,
+                })
+                .collect();
+            {
+                let protected = write.open_table(PROTECTED_NAMES)?;
+                for (index, change) in changes.iter().enumerate() {
+                    attempt.at = Some(index);
+                    let Change::Upsert(object) = change else {
+                        continue;
+                    };
+                    let identity = validate_identity(&source, object)?;
+                    suspension::check_name(&write, identity)?;
+                    if let Some(name) = protected_name(identity)
+                        && (pending_deletions.contains(&name) || protected.get(name)?.is_some())
+                    {
+                        ensure!(
+                            records.get(identity)?.is_some(),
+                            "authoritative object name is protected after deletion"
+                        );
+                    }
+                }
+                attempt.at = None;
+            }
+
             key_lifecycle::apply(
                 &write,
                 &records,
@@ -2158,15 +2276,6 @@ impl Store {
                 .get(source.as_str())?
                 .map_or(0, |serial| serial.value());
             let mut protected = write.open_table(PROTECTED_NAMES)?;
-            let pending_deletions: HashSet<_> = changes
-                .iter()
-                .filter_map(|change| match change {
-                    Change::Delete(object) => {
-                        protected_name((&object.source, &object.class, &object.key))
-                    }
-                    Change::Upsert(_) => None,
-                })
-                .collect();
             let mut sequence = audit
                 .range((source.as_str(), 0)..=(source.as_str(), u64::MAX))?
                 .next_back()
@@ -2183,15 +2292,6 @@ impl Store {
                 let (identity, audit_action, report_action, journal_text) = match change {
                     Change::Upsert(object) => {
                         let identity = validate_identity(&source, object)?;
-                        suspension::check_name(&write, identity)?;
-                        if let Some(name) = protected_name(identity)
-                            && (pending_deletions.contains(&name) || protected.get(name)?.is_some())
-                        {
-                            ensure!(
-                                records.get(identity)?.is_some(),
-                                "authoritative object name is protected after deletion"
-                            );
-                        }
                         let (updated, skipped) =
                             upsert_object(&mut records, &mut indexes, identity, object)?;
                         ensure!(

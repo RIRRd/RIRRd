@@ -1754,6 +1754,7 @@ async fn serve(
         let settings = graphql::HttpServiceConfig {
             authoritative_sources: config.authoritative_sources.clone(),
             update_sources,
+            partial_submissions: config.http_partial_submissions,
             timeout,
             public_queries: config.http_public_queries,
             resident_lookups: config.graphql_resident_lookups,

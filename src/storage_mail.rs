@@ -10,7 +10,7 @@ use redb::{
 use tokio::sync::OwnedRwLockWriteGuard;
 
 use super::{
-    Change, Durability, ObjectWriteTable, Store, Submission, canonical_source, read_object,
+    Attempt, Change, Durability, ObjectWriteTable, Store, Submission, canonical_source, read_object,
 };
 use crate::{
     authoritative_validation::notice_addresses,
@@ -226,6 +226,7 @@ impl Store {
         &self,
         source: &str,
         submission: Submission<'_>,
+        attempt: &mut Attempt,
     ) -> Result<Vec<&'static str>> {
         let envelope = self
             .mail
@@ -233,7 +234,7 @@ impl Store {
             .filter(|settings| settings.source == source)
             .map(|_| Envelope::http())
             .transpose()?;
-        self.apply_authoritative_bundle(source, submission, envelope.as_ref())
+        self.apply_authoritative_bundle(source, submission, envelope.as_ref(), attempt)
     }
     pub(crate) fn apply_intake(
         &self,
@@ -283,19 +284,17 @@ impl Store {
         } else {
             None
         };
-        match self.apply_authoritative_bundle(source, submission, Some(envelope)) {
+        match self.apply_authoritative_bundle(
+            source,
+            submission,
+            Some(envelope),
+            &mut Attempt::default(),
+        ) {
             Ok(_) => Ok(Outcome::Accepted),
             Err(e) => match e.downcast_ref::<QueueError>() {
                 Some(QueueError::Duplicate) => Ok(Outcome::Replay),
                 Some(QueueError::Busy) => Ok(Outcome::Deferred),
-                None if e.is::<redb::StorageError>()
-                    || e.is::<redb::TableError>()
-                    || e.is::<redb::CommitError>()
-                    || e.is::<redb::TransactionError>()
-                    || e.is::<std::io::Error>() =>
-                {
-                    Err(e)
-                }
+                None if super::storage_failure(&e) => Err(e),
                 None if publication.is_some_and(|old| {
                     self.current_rpki()
                         .is_none_or(|current| !std::sync::Arc::ptr_eq(&old, &current))

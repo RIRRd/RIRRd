@@ -5,6 +5,7 @@
 ## Unreleased
 
 - **Configuration** — `[imports.SOURCE]` accepts `ftp://` and `http://` URLs with `allow_plaintext = true`, for the many registries which publish in no other way. Off by default, because neither authenticates the server or the data. The configuration converter writes it. 0.1.7 refuses to start with the new key. [FTP and HTTP](docs/operations/SCHEDULED_IMPORTS.md#ftp-and-http)
+- **Configuration** — `http_partial_submissions = true` lets `/v1/submit/` accept the valid objects of a submission and refuse only the others, each with a reason, as IRRd does. Off by default: one refused object still refuses the whole submission. [Partial submissions](docs/operations/AUTHORITY.md#accept-part-of-a-submission)
 - A reload refuses to replace an NRTMv4 mirror by an NRTMv3 mirror or an import. Before, it was accepted and the new worker then failed.
 - The private dashboard no longer counts the objects of a source which a reload removed.
 

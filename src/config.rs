@@ -183,6 +183,10 @@ pub struct Config {
     pub whois: WhoisConfig,
     #[serde(default)]
     pub http_authoritative_updates: bool,
+    /// Like IRRd, commit the acceptable objects of an HTTP submission when
+    /// others are refused. Otherwise one refused object refuses them all.
+    #[serde(default)]
+    pub http_partial_submissions: bool,
     pub max_connections: usize,
     /// Defaults to a quarter of `max_connections` for non-loopback peers.
     pub max_connections_per_ip: Option<usize>,
@@ -763,6 +767,10 @@ impl Config {
             !config.http_authoritative_updates
                 || (config.http_listen.is_some() && !config.authoritative_sources.is_empty()),
             "HTTP updates require http_listen and at least one authoritative source"
+        );
+        ensure!(
+            !config.http_partial_submissions || config.http_authoritative_updates,
+            "http_partial_submissions requires http_authoritative_updates"
         );
         ensure!(
             config

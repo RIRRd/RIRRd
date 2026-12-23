@@ -372,7 +372,7 @@ class Converter:
             if value:
                 self.note(CONVERTED, path, 'authoritative_sources')
                 self.note(MANUAL, path, 'submissions are off until http_authoritative_updates, signed mail or '
-                          'the account portal is set up')
+                          'the account portal is set up; http_partial_submissions accepts part of one, as IRRd does')
             else:
                 self.note(UNNEEDED, path, 'the default')
         self.setting((*base, 'authoritative'), authoritative)

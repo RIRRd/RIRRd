@@ -116,6 +116,37 @@ credentials. Rejected text is never echoed. `new_object_text` is null for
 `key-cert`, whose generated attributes are added at commit. Malformed JSON,
 an invalid credential shape, inline metadata and size limits return HTTP 400.
 
+#### Accept part of a submission
+
+With `http_partial_submissions = true`, `/v1/submit/` decides each object
+separately, as IRRd does. The accepted objects are committed together in one
+transaction, and the others are reported. It is off by default, needs
+`http_authoritative_updates` and a restart, and does not apply to signed
+e-mail or the command line.
+
+An object is also refused if it needs one which was refused, such as a new
+contact. A deletion is refused if an object which still refers to it stays.
+Objects of another source than the first are refused; IRRd accepts several
+sources. An object which is identical to the stored one is recorded as a
+change; IRRd skips it.
+
+In this mode refused objects also report these reasons:
+
+- `authorization failed, or the object to delete does not exist`
+- `object still has strong references`
+- `referenced maintainer does not exist`, `referenced contact does not exist`
+- `new maintainers require operator provisioning`
+- `no covering AS-block in this source`
+- `parent object would be deleted by this submission`
+- `duplicate authoritative object identity in submission`
+- `route is outside the authoritative scope policy`
+- `route conflicts with the authoritative RPKI policy`
+
+Everything else stays `submission rejected`, such as a protected name. If the
+cause does not belong to one object, such as an expired token or a key-cert
+lifecycle error, the objects which are left are all refused. All tries at one
+submission share the limits on password checks.
+
 The authority preserves shared objects while another owner remains active.
 Restoration uses the owners at suspension, skips occupied object identities
 and reports them. Review every skip against your pre-change backup before

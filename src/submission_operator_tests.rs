@@ -58,6 +58,7 @@ fn http(store: Arc<Store>) -> Result<HttpState> {
     Ok(HttpState {
         store,
         sources: Arc::new(config()?.authoritative_sources),
+        partial: false,
         timeout: Duration::from_secs(8),
         body_slots: Arc::new(Semaphore::new(4)),
         write_slot: Arc::new(Semaphore::new(1)),
@@ -178,9 +179,9 @@ fn accepts_only_direct_loopback_with_one_proof() -> Result<()> {
         assert!(!direct(&req), "{name}");
     }
     let mut data = body(&[CONTACT], SECRET);
-    assert!(decode_http(&serde_json::to_vec(&data)?, false, true, false).is_err());
+    assert!(decode_http(&serde_json::to_vec(&data)?, false, true, false, false).is_err());
     assert!(matches!(
-        decode_http(&serde_json::to_vec(&data)?, false, true, true)?,
+        decode_http(&serde_json::to_vec(&data)?, false, true, true, false)?,
         Decoded::Ready(submission) if submission.operator.is_some()
     ));
     for (name, value) in [
@@ -189,7 +190,7 @@ fn accepts_only_direct_loopback_with_one_proof() -> Result<()> {
         ("signature", json!("not accepted")),
     ] {
         data[name] = value;
-        assert!(decode_http(&serde_json::to_vec(&data)?, false, true, true).is_err());
+        assert!(decode_http(&serde_json::to_vec(&data)?, false, true, true, false).is_err());
         data.as_object_mut().unwrap().remove(name);
     }
     Ok(())
