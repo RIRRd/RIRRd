@@ -77,8 +77,8 @@ irrd:
     MIRROR:
       nrtm_host: 192.0.2.53
       nrtm_port: 4343
-      import_source: ftp://ftp.example.net/mirror.db.gz
-      import_serial_source: ftp://ftp.example.net/MIRROR.CURRENTSERIAL
+      import_source: [https://ftp.example.net/mirror.db.gz, file:///srv/rest.gz]
+      import_serial_source: https://ftp.example.net/MIRROR.CURRENTSERIAL
       import_timer: 120
       object_class_filter: [route, Route6]
       rpki_excluded: true
@@ -112,6 +112,25 @@ irrd:
       unknown_key: 5
     lower:
       authoritative: true
+'''
+
+IMPORTS = '''
+irrd:
+  rpki: {roa_source: null}
+  sources:
+    TIMED: {import_source: 'https://irr.example.net/a.gz', import_serial_source: 'https://irr.example.net/s',
+            import_timer: 604800, object_class_filter: route}
+    HOURLY: {import_source: ['https://irr.example.net/a.gz']}
+    FTP: {import_source: 'ftp://irr.example.net/a.gz', import_timer: 60}
+    SECRET: {import_source: 'https://user:dbpassword@irr.example.net/a.gz'}
+    NO-SERIAL: {nrtm_host: nrtm.example.net, import_source: 'https://irr.example.net/a.gz'}
+    FTP-SERIAL: {nrtm_host: '2001:db8::1', import_source: 'https://irr.example.net/a.gz',
+                 import_serial_source: 'ftp://irr.example.net/s'}
+    NO-DATA: {nrtm_host: localhost, nrtm_port: 4343}
+    NUMBER: {nrtm_host: '127.1'}
+    WRONG: {nrtm_host: 'http://dbpassword'}
+    OPEN: {nrtm_host: 0.0.0.0}
+    OWN: {authoritative: true, import_source: 'https://irr.example.net/a.gz'}
 '''
 
 
@@ -185,11 +204,15 @@ class ConverterTest(unittest.TestCase):
         self.assertEqual(config['nrtm3_sync']['MIRROR'], {
             'endpoint': '192.0.2.53:4343', 'interval_seconds': 120,
             'object_class_filter': ['route', 'route6']})
+        self.assertEqual(config['imports'], {'MIRROR': {
+            'urls': ['https://ftp.example.net/mirror.db.gz', 'file:///srv/rest.gz'],
+            'serial_url': 'https://ftp.example.net/MIRROR.CURRENTSERIAL'}})
         self.assertEqual(config['nrtm4_sync']['NEWMIRROR']['public_key'], 'irrd.toml.NEWMIRROR.nrtm4.pem')
         self.assertEqual((self.root / 'irrd.toml.NEWMIRROR.nrtm4.pem').read_text(), PUBLIC_KEY)
         self.assertEqual(config['authoritative_sources'], ['LOCAL'])
         self.assertEqual(config['authoritative_rpki_sources'], ['LOCAL'])
-        self.assertEqual(config['legacy_md5_sources'], ['LOCAL'])
+        self.assertEqual(config['password_hashers'], {'md5-pw': 'legacy', 'crypt-pw': 'disabled'})
+        self.assertNotIn('legacy_md5_sources', config)
         self.assertEqual(config['rpki_excluded_sources'], ['MIRROR'])
         self.assertTrue(config['rpki_rov_filter'])
         self.assertEqual(config['rpki']['roa_url'], 'https://rpki.example.net/export.json')
@@ -203,9 +226,12 @@ class ConverterTest(unittest.TestCase):
             'destination': '/var/exports/public', 'destination_unfiltered': '/var/exports/private',
             'interval_seconds': 7200}})
         self.assertIn('must already exist', report)
+        self.assertIn('nrtm4_publish.directory', report)
+        self.assertNotIn('nrtm4_publish', config)
+        self.assertNotIn('PRIVATEKEYMATERIAL', report)
         manual = self.section(report, 'Manual action')
         for path in ('database_url', 'auth.override_password', 'sources.LOCAL.export_destination',
-                     'sources.LOCAL.export_destination_unfiltered', 'sources.LOCAL.nrtm4_server_private_key', 'sources.MIRROR.import_source'):
+                     'sources.LOCAL.export_destination_unfiltered', 'sources.LOCAL.nrtm4_server_private_key', 'sources.LOCAL.nrtm4_server_local_path', 'sources.MIRROR.import_source'):
             self.assertIn(f'  {path}: ', manual)
 
     def test_unsupported_settings_block_output_unless_allowed(self):
@@ -217,7 +243,7 @@ class ConverterTest(unittest.TestCase):
         for path in ('readonly_standby', 'made_up_setting', '<redacted>', 'access_lists.broken',
                      'server.whois.access_list', 'server.http.event_stream_access_list',
                      'email.footer', 'rpki.roa_source',
-                     'sources.MIRROR.nrtm_host', 'sources.MIRROR.nrtm_dummified_attributes',
+                     'sources.MIRROR.nrtm_dummified_attributes',
                      'sources.MIRROR.unknown_key', 'sources.lower'):
             self.assertIn(f'  {path}: ', unsupported)
         code, _, _ = self.run_tool(UNSUPPORTED, '--allow-unsupported')
@@ -228,8 +254,36 @@ class ConverterTest(unittest.TestCase):
         self.assertNotIn('status_access_list', config)
         self.assertNotIn('event_stream_access_list', config)
         self.assertNotIn('rpki', config)
-        self.assertNotIn('nrtm3_sync', config)
+        self.assertEqual(config['nrtm3_sync'], {'MIRROR': {
+            'endpoint': 'rr.example.net:43', 'interval_seconds': 300}})
         self.assertEqual(config['compatibility'], {'asdot_queries': True})
+
+    def test_password_hashers_keep_their_modes_and_stay_off_when_unset(self):
+        def convert(hashers, authoritative='true', *options):
+            self.output.unlink(missing_ok=True)
+            return self.run_tool(
+                f'irrd:\n  rpki: {{roa_source: null}}\n  auth: {{password_hashers: {hashers}}}\n'
+                f'  sources: {{LOCAL: {{authoritative: {authoritative}}}}}\n', *options)
+        for given, expected in (
+                ('{}', {'crypt-pw': 'disabled', 'md5-pw': 'disabled'}),
+                ('{md5-pw: Enabled}', {'crypt-pw': 'disabled', 'md5-pw': 'enabled'}),
+                ('{md5-pw: disabled, crypt-pw: enabled, bcrypt-pw: enabled}',
+                 {'crypt-pw': 'enabled', 'md5-pw': 'disabled'})):
+            code, report, _ = convert(given)
+            self.assertEqual(code, 0, report)
+            self.assertEqual(self.config()['password_hashers'], expected)
+            added = self.section(report, 'Added')
+            for kind in expected:
+                self.assertEqual(f'  password_hashers.{kind}: ' in added, kind not in given, report)
+        self.assertEqual(convert('{crypt-pw: enabled}', 'false')[0], 0)
+        self.assertNotIn('password_hashers', self.config())
+        for refused in ('{bcrypt-pw: legacy}', '{crypt-pw: dbpassword}'):
+            code, report, _ = convert(refused)
+            self.assertEqual(code, 1, report)
+            self.assertIn('auth.password_hashers.', self.section(report, 'Unsupported'))
+        # An unreadable mode never switches a weak scheme on.
+        self.assertEqual(convert('{crypt-pw: dbpassword}', 'true', '--allow-unsupported')[0], 0)
+        self.assertEqual(self.config()['password_hashers']['crypt-pw'], 'disabled')
 
     def test_export_settings_convert_per_source_and_bad_ones_are_refused(self):
         code, report, _ = self.run_tool('''
@@ -254,6 +308,26 @@ irrd:
             self.assertIn(f'  sources.{path}: ', unneeded)
         self.assertIn('  sources.ONLY-PRIVATE.export_destination_unfiltered: ',
                       self.section(report, 'Different meaning'))
+
+    def test_imports_and_host_names_convert_when_rirrd_can_use_them(self):
+        code, report, _ = self.run_tool(IMPORTS, '--allow-unsupported')
+        self.assertEqual(code, 0, report)
+        config = self.config()
+        data = 'https://irr.example.net/a.gz'
+        self.assertEqual(config['imports'], {
+            'TIMED': {'urls': [data], 'interval_seconds': 604800, 'object_class_filter': ['route']},
+            'HOURLY': {'urls': [data], 'interval_seconds': 3600}})
+        self.assertEqual({name: table['endpoint'] for name, table in config['nrtm3_sync'].items()}, {
+            'NO-SERIAL': 'nrtm.example.net:43', 'FTP-SERIAL': '[2001:db8::1]:43', 'NO-DATA': 'localhost:4343'})
+        for heading, paths in {
+                'Unsupported': ['NUMBER.nrtm_host', 'WRONG.nrtm_host', 'OPEN.nrtm_host'],
+                'Manual action': ['FTP.import_source', 'SECRET.import_source', 'NO-SERIAL.import_source',
+                                  'FTP-SERIAL.import_source', 'FTP-SERIAL.import_serial_source', 'NO-DATA.nrtm_host',
+                                  'OWN.import_source', 'TIMED.import_source'],
+                'Not needed': ['TIMED.import_serial_source', 'FTP.import_timer']}.items():
+            section = self.section(report, heading)
+            for path in paths:
+                self.assertIn(f'  sources.{path}: ', section)
 
     def test_output_is_never_overwritten(self):
         self.output.write_text('keep me')
@@ -290,7 +364,7 @@ irrd:
         for name in ('public', 'private'):
             (self.root / name).mkdir()
         supported = SUPPORTED.replace('/var/exports', str(self.root))
-        for text in (supported, restricted, minimal):
+        for text in (supported, restricted, minimal, IMPORTS):
             for stale in self.root.glob('irrd.toml*'):
                 stale.unlink()
             self.assertEqual(self.run_tool(text, '--allow-unsupported')[0], 0)

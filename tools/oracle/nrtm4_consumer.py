@@ -4,23 +4,6 @@ import gzip
 import json
 
 
-def keys(root, name):
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    key = ec.generate_private_key(ec.SECP256R1())
-    private = root / name
-    public = root / (name + ".pub")
-    private.write_bytes(key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ))
-    public.write_bytes(key.public_key().public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
-    ))
-    return private, public
-
-
 def exercise(root, lab):
     import pydantic.main  # Load the upstream model base before IRRd imports its schemas.
     from irrd.mirroring.nrtm4 import UPDATE_NOTIFICATION_FILENAME
@@ -31,9 +14,9 @@ def exercise(root, lab):
 
     same = lab.same
     source = lab.SOURCE
-    a, a_public = keys(root, "a")
-    b, b_public = keys(root, "b")
-    unknown, _ = keys(root, "unknown")
+    a, a_public = lab.keys(root, "a")
+    b, b_public = lab.keys(root, "b")
+    unknown, _ = lab.keys(root, "unknown")
     feed = root / "feed"
     feed.mkdir()
     public = feed / "public"

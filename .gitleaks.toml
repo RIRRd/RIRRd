@@ -92,3 +92,14 @@ condition = "AND"
 paths = ['''(^|/)src/maintainer_auth\.rs$''']
 regexTarget = "line"
 regexes = ['''^\s*"auth: PGPKEY-ABCDEF01 DummyValue\\n",\s*$''']
+
+[[allowlists]]
+targetRules = ["generic-api-key"]
+description = "Published crypt(3) test vector for the word password, and a synthetic public PGP ID"
+condition = "AND"
+paths = ['''(^|/)src/legacy_crypt\.rs$''', '''(^|/)src/maintainer_auth\.rs$''']
+regexTarget = "match"
+regexes = [
+  '''^password", "abJnggxhB/yWI"$''',
+  '''^auth: PGPKEY-ABCDEF01"$''',
+]

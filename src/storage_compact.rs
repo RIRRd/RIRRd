@@ -396,6 +396,8 @@ pub(crate) fn validate(config: &Config, source: &str) -> Result<()> {
         config.sources.len() == 1
             && config.snapshot_only(source)
             && config.nrtm3_serve.is_empty()
+            && config.nrtm4_publish.is_empty()
+            && config.imports.is_empty()
             && config.snapshot_control_socket.is_none()
             && !config.http_authoritative_updates
             && config.accounts.is_none()

@@ -76,6 +76,7 @@ pub(crate) mod events;
 
 #[path = "storage_reconcile.rs"]
 mod reconcile;
+pub(crate) use reconcile::{ImportCursor, ImportLimits};
 
 #[path = "storage_key_lifecycle.rs"]
 mod key_lifecycle;
@@ -171,6 +172,22 @@ pub struct ReconcileReport {
     pub unchanged: u64,
 }
 
+/// A journal request which only a full reload of the client can answer. The
+/// text is IRRd's.
+#[derive(Debug)]
+pub(crate) struct SerialsUnavailable {
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+}
+
+impl std::fmt::Display for SerialsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Serials {} - {} do not exist", self.from, self.to)
+    }
+}
+
+impl std::error::Error for SerialsUnavailable {}
+
 type ObjectReader = ReadTable<IdentityKey, &'static str>;
 type OriginIndex = ReadMulti<IdentityKey>;
 
@@ -224,6 +241,10 @@ impl QueryView {
         }
         let _restore = Restore(QUERY_VIEW.with(|active| active.replace(Some(self.clone()))));
         work()
+    }
+
+    pub(crate) fn rpki(&self) -> Option<&Arc<crate::rpki::Snapshot>> {
+        self.rpki.as_ref()
     }
 
     #[cfg(test)]
@@ -510,7 +531,7 @@ pub struct Store {
     query_gate: Arc<RwLock<()>>,
     /// Memory and concurrency shared by the WHOIS replies of every listener.
     pub(crate) replies: Arc<Replies>,
-    legacy_md5_sources: HashSet<String>,
+    auth_policies: HashMap<String, crate::maintainer_auth::AuthPolicy>,
     accounts: Option<(crate::accounts::Config, std::path::PathBuf)>,
     suspension_hash: Option<zeroize::Zeroizing<String>>,
     operator: Option<Arc<crate::submission_http::Operator>>,
@@ -519,6 +540,9 @@ pub struct Store {
     mirror_status:
         std::sync::Mutex<std::collections::BTreeMap<String, crate::mirror_worker::Status>>,
     export_serials: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    nrtm4_servers: std::sync::Mutex<
+        std::collections::BTreeMap<String, crate::nrtm4_publish::schedule::Status>,
+    >,
     snapshot_comparisons:
         std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<AtomicBool>>>,
     /// Set by the first admitted event stream client, never otherwise.
@@ -716,7 +740,7 @@ impl Store {
             rpki_excluded: Default::default(),
             rpki_reloads: Default::default(),
             query_policy: None,
-            legacy_md5_sources: HashSet::new(),
+            auth_policies: HashMap::new(),
             accounts: None,
             suspension_hash: None,
             operator: None,
@@ -724,6 +748,7 @@ impl Store {
             route_policy: RoutePolicy::default(),
             mirror_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             export_serials: Default::default(),
+            nrtm4_servers: Default::default(),
             snapshot_comparisons: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             events: Default::default(),
         })
@@ -1007,6 +1032,14 @@ impl Store {
             .clone()
     }
 
+    /// Forget a mirror or scheduled import which is no longer configured.
+    pub(crate) fn remove_mirror_status(&self, source: &str) {
+        self.mirror_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(source);
+    }
+
     /// Serial of the latest scheduled export (`rpsl_export`), if it has one.
     pub(crate) fn set_export_serial(&self, source: &str, serial: Option<u64>) {
         let mut serials = self
@@ -1025,6 +1058,39 @@ impl Store {
             .unwrap_or_else(|error| error.into_inner())
             .get(source)
             .copied()
+    }
+
+    /// Change what is reported about the scheduled NRTMv4 publication.
+    pub(crate) fn update_nrtm4_server(
+        &self,
+        source: &str,
+        update: impl FnOnce(&mut crate::nrtm4_publish::schedule::Status),
+    ) {
+        let mut servers = self
+            .nrtm4_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        update(servers.entry(source.to_owned()).or_default());
+    }
+
+    /// Forget a scheduled NRTMv4 publication which is no longer configured.
+    pub(crate) fn remove_nrtm4_server(&self, source: &str) {
+        self.nrtm4_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(source);
+    }
+
+    /// The scheduled NRTMv4 publication of a source, if it has one.
+    pub(crate) fn nrtm4_server(
+        &self,
+        source: &str,
+    ) -> Option<crate::nrtm4_publish::schedule::Status> {
+        self.nrtm4_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(source)
+            .cloned()
     }
 
     /// Transactionally maintained counts; no object scan during status polling.
@@ -1182,9 +1248,16 @@ impl Store {
         self
     }
 
-    pub fn with_legacy_md5_sources(mut self, sources: HashSet<String>) -> Self {
-        self.legacy_md5_sources = sources;
+    pub fn with_auth_policies(
+        mut self,
+        policies: HashMap<String, crate::maintainer_auth::AuthPolicy>,
+    ) -> Self {
+        self.auth_policies = policies;
         self
+    }
+
+    pub(crate) fn auth_policy(&self, source: &str) -> crate::maintainer_auth::AuthPolicy {
+        self.auth_policies.get(source).copied().unwrap_or_default()
     }
 
     pub(crate) fn route_in_scope(&self, source: &str, prefix: &str, origin: u32) -> Result<bool> {
@@ -1946,6 +2019,7 @@ impl Store {
     ) -> Result<Vec<&'static str>> {
         let source = canonical_source(source)?;
         let set_changes;
+        let verified;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         let mut actions = Vec::new();
@@ -1982,18 +2056,12 @@ impl Store {
                 Submission::Passwords { changes, passwords }
                 | Submission::Revocation {
                     changes, passwords, ..
-                } => (
-                    changes,
-                    Credentials::Passwords {
-                        passwords,
-                        legacy_md5: self.legacy_md5_sources.contains(&source),
-                    },
-                ),
+                } => (changes, Credentials::Passwords(passwords)),
                 Submission::Signed(request) => {
-                    let (change, verified, plan) =
-                        signed_update::verify(&write, &records, *request)?;
+                    let (change, proof, plan) = signed_update::verify(&write, &records, *request)?;
                     notice = plan;
-                    (vec![change], Credentials::Signature(verified))
+                    verified = proof;
+                    (vec![change], Credentials::Signature(&verified))
                 }
             };
             // Signatures were verified over the submitted bytes above. Deletes
@@ -2013,6 +2081,7 @@ impl Store {
                 &source,
                 &changes,
                 credentials,
+                self.auth_policy(&source),
                 |class, key| read_object(&records, &source, class, key),
                 |class, key| {
                     indexes.has_strong_reference_excluding(&source, class, key, &deleted_identities)
@@ -2298,13 +2367,30 @@ impl Store {
         }
         let open_ended = end.is_none();
         let mut end = end.unwrap_or(committed);
+        let last = if open_ended { start } else { end };
         ensure!(
-            start <= end && end <= committed,
-            "NRTMv3 journal range unavailable"
+            last <= committed,
+            SerialsUnavailable {
+                from: committed,
+                to: last
+            }
         );
+        ensure!(start <= end, "NRTMv3 journal range is reversed");
+        let journal = read
+            .open_table(JOURNAL)
+            .context("NRTMv3 journal unavailable")?;
+        let first = journal
+            .range((source.as_str(), 0)..=(source.as_str(), u64::MAX))?
+            .next()
+            .transpose()?
+            .map_or(committed.saturating_add(1), |(key, _)| key.value().1)
+            .max(committed.saturating_sub(NRTM3_RETAINED_OPERATIONS) + 1);
         ensure!(
-            start > committed.saturating_sub(NRTM3_RETAINED_OPERATIONS),
-            "NRTMv3 journal range unavailable"
+            start >= first,
+            SerialsUnavailable {
+                from: start,
+                to: first
+            }
         );
         if open_ended {
             // Always serve at least one operation so the requester advances.
@@ -2314,9 +2400,6 @@ impl Store {
             end - start < max_entries.max(1) as u64 && (open_ended || max_entries > 0),
             "NRTMv3 journal entry limit exceeded"
         );
-        let journal = read
-            .open_table(JOURNAL)
-            .context("NRTMv3 journal unavailable")?;
         let mut operations = Vec::new();
         let mut remaining_bytes = max_bytes;
         for entry in journal.range((source.as_str(), start)..=(source.as_str(), end))? {

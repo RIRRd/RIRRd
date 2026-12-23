@@ -138,7 +138,6 @@ pub struct Settings {
 
 pub(crate) struct Hub {
     store: Arc<Store>,
-    sources: Vec<String>,
     settings: Settings,
     public_queries: bool,
     streams: Arc<Semaphore>,
@@ -164,13 +163,11 @@ impl Drop for Slot {
 
 pub(crate) fn router(
     store: Arc<Store>,
-    sources: Vec<String>,
     settings: Settings,
     public_queries: bool,
 ) -> (Router, Arc<Hub>) {
     let hub = Arc::new(Hub {
         store,
-        sources,
         public_queries,
         streams: Arc::new(Semaphore::new(settings.config.max_connections)),
         downloads: Arc::new(Semaphore::new(settings.config.max_downloads)),
@@ -262,7 +259,7 @@ impl Hub {
             return Ok(());
         }
         let scope = Scope {
-            sources: self.sources.clone(),
+            sources: self.settings.live.borrow().http_sources().to_vec(),
             authoritative: self.settings.authoritative.clone(),
         };
         let (hub, runtime) = (self.clone(), tokio::runtime::Handle::current());
@@ -946,7 +943,7 @@ mod tests {
             authoritative: HashSet::new(),
             generated_on: String::new(),
         };
-        let (_, hub) = router(store.clone(), vec!["TEST".into()], settings, false);
+        let (_, hub) = router(store.clone(), settings, false);
         // The request is dropped while the order starts.
         let mut request = Box::pin(hub.start());
         let _ = futures::poll!(&mut request);

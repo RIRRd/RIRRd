@@ -15,3 +15,14 @@ The authoritative public key validator uses
 [rPGP](https://github.com/rpgp/rpgp/tree/eb05aadd5744d8e633cdffa7c34293e7fb99a147)
 and [RustCrypto RSA](https://github.com/RustCrypto/RSA), each dual licensed
 under MIT or Apache-2.0. The exact revisions are recorded in Cargo.lock.
+
+Optional `CRYPT-PW` verification uses
+[crypt3_rs](https://github.com/imgurbot12/crypt3), licensed under MIT,
+copyright (c) 2024 Andrew Scott. Its DES code is copyright (c) 2016 Ivan
+Nejgebauer, also under MIT, and carries this notice:
+
+> Copyright (c) 1996 Aki Yoshida. All rights reserved.
+>
+> Permission to use, copy, modify and distribute this software for non-commercial
+> or commercial purposes and without fee is hereby granted provided that this
+> copyright notice appears in all copies.

@@ -18,7 +18,7 @@ use axum::{
     routing::get,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{sync::Semaphore, sync::watch};
+use tokio::sync::Semaphore;
 
 use crate::{
     config::{Config, Reloadable},
@@ -32,37 +32,43 @@ pub(crate) const PATH: &str = "/v1/status/";
 /// What the page needs from the configuration. The default admits nobody.
 #[derive(Clone, Default)]
 pub struct Settings {
-    live: Option<watch::Receiver<Arc<Reloadable>>>,
-    whois: Option<SocketAddr>,
-    authoritative: HashSet<String>,
-    remotes: HashMap<String, String>,
+    pub live: Option<Arc<Reloadable>>,
+    pub whois: Option<SocketAddr>,
+    pub authoritative: HashSet<String>,
+}
+
+/// The upstream of every source which follows one, as the page names it.
+pub fn remotes(config: &Config) -> HashMap<String, String> {
+    let nrtm3 = config.nrtm3_sync.iter().map(|(source, mirror)| {
+        let (host, port) = (mirror.endpoint.host(), mirror.endpoint.port());
+        (source.clone(), format!("NRTM host: {host} port {port}"))
+    });
+    let nrtm4 = config.nrtm4_sync.iter().map(|(source, mirror)| {
+        let url = &mirror.notification_url;
+        (
+            source.clone(),
+            format!("NRTMv4 client Update Notification File URL: {url}"),
+        )
+    });
+    let snapshots = config
+        .imports
+        .iter()
+        .filter(|(source, _)| config.snapshot_only(source))
+        .map(|(source, import)| {
+            let seconds = import.interval(false).as_secs();
+            (
+                source.clone(),
+                format!("Snapshot import every {seconds} seconds"),
+            )
+        });
+    nrtm3.chain(nrtm4).chain(snapshots).collect()
 }
 
 impl Settings {
-    pub fn new(config: &Config, live: watch::Receiver<Arc<Reloadable>>, whois: SocketAddr) -> Self {
-        let nrtm3 = config.nrtm3_sync.iter().map(|(source, mirror)| {
-            let (host, port) = (mirror.endpoint.ip(), mirror.endpoint.port());
-            (source.clone(), format!("NRTM host: {host} port {port}"))
-        });
-        let nrtm4 = config.nrtm4_sync.iter().map(|(source, mirror)| {
-            let url = &mirror.notification_url;
-            (
-                source.clone(),
-                format!("NRTMv4 client Update Notification File URL: {url}"),
-            )
-        });
-        Self {
-            live: Some(live),
-            whois: Some(whois),
-            authoritative: config.authoritative_sources.clone(),
-            remotes: nrtm3.chain(nrtm4).collect(),
-        }
-    }
-
     fn permits(&self, client: IpAddr) -> bool {
         self.live
             .as_ref()
-            .is_some_and(|live| live.borrow().permits_status(client))
+            .is_some_and(|live| live.permits_status(client))
     }
 }
 
@@ -82,6 +88,7 @@ pub(crate) fn router(
     settings: Settings,
     public_queries: bool,
     deadline: Duration,
+    slot: Arc<Semaphore>,
 ) -> Router {
     Router::new()
         .route(PATH, get(status))
@@ -91,7 +98,7 @@ pub(crate) fn router(
             settings,
             public_queries,
             deadline,
-            slot: Arc::new(Semaphore::new(2)),
+            slot,
         }))
 }
 
@@ -281,6 +288,7 @@ fn detail(
         .journal
         .is_some_and(|(_, newest)| Some(newest) == status.serial);
     let rpki = page.store.rpki_configured && !page.store.rpki_excluded.contains(source);
+    let published = status.published();
     // A failing mirror: the time of its latest attempt.
     let failed = mirror
         .filter(|mirror| mirror.consecutive_failures > 0)
@@ -298,11 +306,11 @@ fn detail(
          Newest serial number mirrored: {}\n    \
          NRTMv4 client: current session: {}\n    \
          NRTMv4 client: current version: {}\n    \
-         NRTMv4 server: current session: None\n    \
-         NRTMv4 server: current version: None\n    \
-         NRTMv4 server: last Update Notification File update: None\n    \
-         NRTMv4 server: last snapshot version: None\n    \
-         NRTMv4 server: number of deltas: 0\n    \
+         NRTMv4 server: current session: {}\n    \
+         NRTMv4 server: current version: {}\n    \
+         NRTMv4 server: last Update Notification File update: {}\n    \
+         NRTMv4 server: last snapshot version: {}\n    \
+         NRTMv4 server: number of deltas: {}\n    \
          Synchronised NRTM serials: {}\n    \
          Last change to RPSL data: None\n    \
          Last internal status update: None\n    \
@@ -310,7 +318,7 @@ fn detail(
          Last import error occurred at: {}\n    \
          RPKI validation enabled: {}\n    \
          Scope filter enabled: {}\n    \
-         Route object preference: {}\n\nRemote information:\n",
+         Route object preference: {}\n",
         yes(status.authoritative),
         known(newest(status)),
         known(status.journal.map(|(oldest, _)| oldest)),
@@ -319,6 +327,11 @@ fn detail(
         known(status.serial),
         known(status.nrtm4.as_ref().map(|(session, _)| session)),
         known(status.nrtm4.as_ref().map(|(_, version)| version)),
+        known(published.map(|server| &server.session)),
+        known(published.map(|server| server.version)),
+        known(published.map(|server| date(server.updated / 1_000_000))),
+        known(published.map(|server| server.snapshot_version)),
+        published.map_or(0, |server| server.deltas),
         yes(synchronised),
         yes(journal_kept),
         known(failed),
@@ -326,7 +339,32 @@ fn detail(
         yes(status.scope),
         known(status.preference),
     )?;
-    let Some(remote) = page.settings.remotes.get(source) else {
+    if let Some(server) = &status.nrtm4_server {
+        writeln!(out, "    NRTMv4 server: state: {}", server.state)?;
+        writeln!(
+            out,
+            "    NRTMv4 server: published serial: {}",
+            known(published.map(|server| server.serial))
+        )?;
+        writeln!(
+            out,
+            "    NRTMv4 server: consecutive failures: {}",
+            server.consecutive_failures
+        )?;
+        writeln!(
+            out,
+            "    NRTMv4 server: snapshot failures: {}",
+            server.snapshot_failures
+        )?;
+        writeln!(
+            out,
+            "    NRTMv4 server: last error: {}",
+            known(server.last_error)
+        )?;
+    }
+    out.push_str("\nRemote information:\n");
+    let live = page.settings.live.as_ref();
+    let Some(remote) = live.and_then(|live| live.remotes.get(source)) else {
         out.push_str("    No NRTM configured.\n\n");
         return Ok(());
     };

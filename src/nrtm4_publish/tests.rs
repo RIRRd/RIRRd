@@ -93,6 +93,7 @@ impl Lab {
             options: &self.opts,
             local: false,
             limit: LIMIT,
+            daemon: None,
         }
     }
 
@@ -234,25 +235,38 @@ fn interruption_before_and_after_checkpoint_never_exposes_partial_publication() 
     let pending = {
         let repo = Repo::open(&lab.opts.directory)?;
         assert!(Repo::open(&lab.opts.directory).is_err());
-        lab.publisher()
-            .prepare(&lab.store, &repo, &signer, lab.at(1))?
+        let mut pending = lab.publisher().prepare(
+            &lab.store.publication(SOURCE, false)?,
+            &repo,
+            &signer,
+            lab.at(1),
+        )?;
+        pending.place(&repo, &mut Vec::new())?;
+        pending
     };
     assert_eq!(lab.data()?, old);
     // Power loss before checkpoint. Retry must reuse the immutable data file.
     {
         let repo = Repo::open(&lab.opts.directory)?;
-        let retry = lab
-            .publisher()
-            .prepare(&lab.store, &repo, &signer, lab.at(1))?;
+        let mut retry = lab.publisher().prepare(
+            &lab.store.publication(SOURCE, false)?,
+            &repo,
+            &signer,
+            lab.at(1),
+        )?;
         assert_eq!(pending.state.compact, retry.state.compact);
-        repo.commit(&retry.state.encode()?)?;
+        retry.commit(&repo)?;
     }
     assert_eq!(lab.data()?, old);
     // Power loss after checkpoint. Reopen completes the exact signed commit.
     {
         let repo = Repo::open(&lab.opts.directory)?;
-        let repaired = Previous::load(&repo, SOURCE, false, false)?.unwrap();
-        repo.verify(&repaired.notification)?;
+        let public = fs::read_to_string(lab.dir.path().join("a.pub"))?;
+        let repaired = Loaded::read(&repo, SOURCE, false, &public, false, None)?;
+        repo.verify(
+            &repaired.previous.unwrap().notification,
+            &mut Verified::new(),
+        )?;
         assert_eq!(lab.data()?, pending.state.compact.as_bytes());
     }
     let report = lab.publish(2)?;
@@ -487,13 +501,21 @@ fn process_exit_at_publication_boundaries_recovers_on_reopen() -> Result<()> {
             options: &opts,
             local: false,
             limit: LIMIT,
+            daemon: None,
         };
         let store = Store::open_existing_with_cache(&dir.join("registry.redb"), 4 * 1024 * 1024)?;
         let repo = Repo::open(&opts.directory)?;
         let signer = writer::signing_key(&opts.private_key, &opts.directory)?;
-        let pending = publisher.prepare(&store, &repo, &signer, SystemTime::now())?;
+        let mut pending = publisher.prepare(
+            &store.publication(SOURCE, false)?,
+            &repo,
+            &signer,
+            SystemTime::now(),
+        )?;
         if phase == "checkpoint" {
-            repo.commit(&pending.state.encode()?)?;
+            pending.commit(&repo)?;
+        } else {
+            pending.place(&repo, &mut Vec::new())?;
         }
         let _partial = repo.stage()?;
         std::process::exit(77);
@@ -533,6 +555,7 @@ fn process_exit_at_publication_boundaries_recovers_on_reopen() -> Result<()> {
         options: &opts,
         local: false,
         limit: LIMIT,
+        daemon: None,
     };
     let report = publisher.publish(&store, SystemTime::now())?;
     assert_eq!(report["version"], 2);
@@ -546,5 +569,52 @@ fn process_exit_at_publication_boundaries_recovers_on_reopen() -> Result<()> {
             .to_string_lossy()
             .starts_with(".publishing-")
     }));
+    Ok(())
+}
+
+#[test]
+fn a_checkpoint_which_cannot_be_written_leaves_no_data_files() -> Result<()> {
+    let lab = Lab::new()?;
+    let signer = writer::signing_key(&lab.opts.private_key, &lab.opts.directory)?;
+    let repo = Repo::open(&lab.opts.directory)?;
+    let files = || {
+        fs::read_dir(lab.opts.directory.join("public"))
+            .unwrap()
+            .count()
+    };
+    for _ in 0..3 {
+        let view = lab.store.publication(SOURCE, false)?;
+        let mut pending = lab.publisher().prepare(&view, &repo, &signer, lab.at(0))?;
+        // Larger than a checkpoint may be.
+        for number in 0..300_000 {
+            pending.state.retired.insert(format!("{number:0>120}"), 0);
+        }
+        assert!(pending.commit(&repo).is_err());
+        assert_eq!(files(), 0);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_command_never_replaces_the_publication_of_a_copied_state() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.publish(0)?;
+    let state = lab.opts.directory.join("publisher.json");
+    let copy = lab.dir.path().join("copy.json");
+    fs::copy(&state, &copy)?;
+    lab.advance()?;
+    lab.publish(1)?;
+    let newer = lab.data()?;
+    fs::rename(&copy, &state)?;
+    for notification in [newer.as_slice(), b"foreign"] {
+        fs::write(lab.path(files::UNF), notification)?;
+        let error = lab.publish(2).unwrap_err().to_string();
+        assert!(
+            error.contains("copied or restored") && error.contains("--new-session"),
+            "{error}"
+        );
+        assert_eq!(lab.data()?, notification);
+    }
     Ok(())
 }

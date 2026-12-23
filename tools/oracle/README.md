@@ -153,6 +153,14 @@ argument records metadata and does not reconfigure the daemon. Retain each run.
 The 24-CPU VM checkpoint uses five runs, eight IRRd workers and a Rust connection
 cap of eight; the historical single-worker reference results are a different profile.
 
+## Legacy password hashes
+
+`make_auth_fixture.py` adds one maintainer with a `CRYPT-PW` hash and one with
+an `MD5-PW` hash. `compare_allocation_auth.py` checks that both daemons verify
+them, refuse other passwords and treat a resubmitted hash alike. Set the
+candidate's `[password_hashers]` to IRRd's defaults, `crypt-pw = "legacy"` and
+`md5-pw = "enabled"`, as the workflow does.
+
 ## AS-block and domain continuation
 
 `check_delegation_schema.py` covers 16 AS-block/domain schema cases. The normal

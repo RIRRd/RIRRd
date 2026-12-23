@@ -50,7 +50,24 @@ DATABASE = "postgresql://publisher@127.0.0.1:55432/postgres"
 REDIS = "redis://127.0.0.1:56379/0"
 
 
-def configure_irrd(root, settings, migrate):
+def keys(root, name):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    private = root / name
+    public = root / (name + ".pub")
+    private.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+    public.write_bytes(key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    return private, public
+
+
+def configure_irrd(root, settings, migrate, extra=None):
     from irrd.conf import config_init, get_setting
 
     config = {"irrd": {
@@ -62,6 +79,7 @@ def configure_irrd(root, settings, migrate):
         "rpki": {"roa_source": None},
         "server": {"http": {"url": "http://127.0.0.1:8080"}},
         "sources": {SOURCE: settings},
+        **(extra or {}),
     }}
     path = root / "irrd.yaml"
     path.write_text(json.dumps(config))
@@ -208,11 +226,14 @@ max_snapshot_bytes = 65536
                       "nrtm4": publication.cursor}, "persisted cursor")
         verified = self.command("database", "verify")
         same(verified["objects"], len(publication.objects), "database verification")
+        same(self.public_objects(len(publication.objects)), publication.objects, "public records")
+
+    def public_objects(self, count):
         self.export.unlink(missing_ok=True)
         self.command("export", "snapshot", "--source", SOURCE, "--public", "--file", self.export)
         records = self.export.read_text().strip().split("\n\n")
-        same(len(records), len(publication.objects), "public export count")
-        same(dict(canonical(record) for record in records), publication.objects, "public records")
+        same(len(records), count, "public export count")
+        return dict(canonical(record) for record in records)
 
 
 def wait_for_services():
@@ -345,11 +366,11 @@ def container(user, network, memory):
 
 
 @contextmanager
-def service(user, image, network, memory, volume, command):
+def service(user, image, network, memory, volume, command, lifetime=150):
     args = container(user, network, memory) + [
         "--detach", "--tmpfs", f"{volume}:rw,noexec,nosuid,nodev,size=4m,mode=1777",
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777",
-        image, "--kill-after=3s", "150s", *command,
+        image, "--kill-after=3s", f"{lifetime}s", *command,
     ]
     identity = subprocess.check_output(args, timeout=15, text=True).strip()
     try:
@@ -361,7 +382,7 @@ def service(user, image, network, memory, volume, command):
                        timeout=10, check=True, stdout=subprocess.DEVNULL)
 
 
-def run_isolated(candidate, image, rust_publisher, suspension=False):
+def run_isolated(candidate, image, case=None, seconds=90, helpers=()):
     postgres = [
         "/bin/sh", "-ec",
         "initdb -D /tmp/db -U publisher --locale=C --encoding=UTF8 --auth=trust --no-sync "
@@ -374,20 +395,22 @@ def run_isolated(candidate, image, rust_publisher, suspension=False):
         "--appendonly", "no", "--dir", "/tmp", "--maxmemory", "16mb",
     ]
     # Share only the private loopback device of the network-none DB container.
-    with service("postgres", POSTGRES, "none", 192, "/var/lib/postgresql", postgres) as db:
+    with service("postgres", POSTGRES, "none", 192, "/var/lib/postgresql", postgres, seconds + 60) as db:
         namespace = "container:" + db
-        with service("redis", REDIS_IMAGE, namespace, 64, "/data", redis):
+        with service("redis", REDIS_IMAGE, namespace, 64, "/data", redis, seconds + 60):
             extra = []
-            if rust_publisher or suspension:
-                fixture = Path(__file__).resolve().with_name("suspension_case.py" if suspension else "nrtm4_consumer.py")
+            if case:
+                fixture = Path(__file__).resolve().with_name(case)
                 extra = ["--mount", f"type=bind,src={fixture},dst=/consumer.py,readonly"]
+            for name in helpers:  # Modules which the case loads by path.
+                extra += ["--mount", f"type=bind,src={fixture.with_name(name)},dst=/{name},readonly"]
             subprocess.run(container("irrd", namespace, 384) + extra + [
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
                 "--mount", f"type=bind,src={candidate},dst={BINARY},readonly",
                 "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/case.py,readonly",
-                image, "--kill-after=2s", "90s", "python", "-I", "-B", "-u", "/case.py",
-                "--inside-consumer" if rust_publisher or suspension else "--inside",
-            ], check=True, timeout=110)
+                image, "--kill-after=2s", f"{seconds}s", "python", "-I", "-B", "-u", "/case.py",
+                "--inside-consumer" if case else "--inside",
+            ], check=True, timeout=seconds + 20)
 
 
 def main():
@@ -400,6 +423,10 @@ def main():
     cases.add_argument("--suspension", action="store_true", help="Compare authoritative suspension and restoration")
     cases.add_argument("--rust-publisher", action="store_true",
                         help="Consume Rust publications using IRRd's NRTM4Client")
+    cases.add_argument("--rust-daemon", action="store_true",
+                       help="Follow the scheduled publication of a running daemon with IRRd's NRTM4Client")
+    cases.add_argument("--nrtm3-reload", action="store_true",
+                       help="Mirror IRRd over NRTMv3 and reload from its exports after serial gaps")
     args = parser.parse_args()
     candidate = args.binary.resolve(strict=True)
     with candidate.open("rb") as binary:
@@ -413,7 +440,14 @@ def main():
     same(labels["org.opencontainers.image.revision"], RELEASES[VERSION][0], "image revision")
     print("IRRd", VERSION, RELEASES[VERSION][0], "image", image, flush=True)
     print("Candidate SHA-256", digest, flush=True)
-    run_isolated(candidate, image, args.rust_publisher, args.suspension)
+    if args.rust_daemon:  # Some changes wait for the timer of a minute.
+        run_isolated(candidate, image, "nrtm4_daemon_case.py", 480)
+    elif args.nrtm3_reload:
+        run_isolated(candidate, image, "nrtm3_reload_case.py", 240, ["nrtm4_daemon_case.py"])
+    elif args.rust_publisher:
+        run_isolated(candidate, image, "nrtm4_consumer.py")
+    else:
+        run_isolated(candidate, image, "suspension_case.py" if args.suspension else None)
 
 
 if __name__ == "__main__":

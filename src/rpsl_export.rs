@@ -28,18 +28,18 @@ use crate::{
 };
 
 /// How soon an export notices that RPKI data has arrived.
-const RPKI_POLL: Duration = Duration::from_secs(5);
+pub(crate) const RPKI_POLL: Duration = Duration::from_secs(5);
 
 fn default_interval_seconds() -> u64 {
     3600
 }
 
-fn default_min_free_bytes() -> u64 {
+pub(crate) fn default_min_free_bytes() -> u64 {
     2 * 1024 * 1024 * 1024
 }
 
 /// Exports of one source, keyed by its name under `[exports]`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// IRRd `export_destination`: credentials are removed, files are 0644.
@@ -58,7 +58,7 @@ pub struct Config {
 impl Config {
     /// Directories with whether each receives redacted text. The first one
     /// supplies the reported export serial, at run time and after a restart.
-    fn targets(&self) -> impl Iterator<Item = (&Path, bool)> {
+    pub(crate) fn targets(&self) -> impl Iterator<Item = (&Path, bool)> {
         let public = self.destination.as_deref().map(|path| (path, true));
         let private = self.destination_unfiltered.as_deref();
         public.into_iter().chain(private.map(|path| (path, false)))
@@ -122,15 +122,15 @@ pub fn check_directories(exports: &BTreeMap<String, Config>) -> Result<()> {
     Ok(())
 }
 
-/// Report the serials published before a restart.
-pub fn restore(store: &Store, exports: &BTreeMap<String, Config>) {
-    for (source, config) in exports {
-        if let Some((directory, _)) = config.targets().next()
-            && let Published::Serial(serial) = published(&directory.join(serial_name(source)))
-        {
-            store.set_export_serial(source, Some(serial));
+/// Report the serial published before a restart or a change of `config`.
+pub fn restore(store: &Store, source: &str, config: &Config) {
+    let serial = config.targets().next().and_then(|(directory, _)| {
+        match published(&directory.join(serial_name(source))) {
+            Published::Serial(serial) => Some(serial),
+            _ => None,
         }
-    }
+    });
+    store.set_export_serial(source, serial);
 }
 
 pub async fn run(
@@ -251,19 +251,19 @@ fn published(path: &Path) -> Published {
     }
 }
 
-const SPACE_STEP: u64 = 16 * 1024 * 1024;
+pub(crate) const SPACE_STEP: u64 = 16 * 1024 * 1024;
 
-struct Space<'a> {
-    directory: &'a Path,
-    reserve: u64,
+pub(crate) struct Space<'a> {
+    pub(crate) directory: &'a Path,
+    pub(crate) reserve: u64,
     /// Output written between two looks at the free space.
-    step: u64,
-    available: &'a dyn Fn(&Path) -> io::Result<u64>,
+    pub(crate) step: u64,
+    pub(crate) available: &'a dyn Fn(&Path) -> io::Result<u64>,
 }
 
 impl Space<'_> {
     /// Refuse the next `bytes` when they would cut into the reserve.
-    fn require(&self, bytes: u64) -> io::Result<()> {
+    pub(crate) fn require(&self, bytes: u64) -> io::Result<()> {
         let free = (self.available)(self.directory)?;
         if free < self.reserve.saturating_add(bytes) {
             return Err(io::Error::new(
@@ -279,10 +279,20 @@ impl Space<'_> {
 }
 
 /// Checks the free space again for every step of output.
-struct Metered<'a, W> {
+pub(crate) struct Metered<'a, W> {
     output: W,
     space: &'a Space<'a>,
     allowed: u64,
+}
+
+impl<'a, W: Write> Metered<'a, W> {
+    pub(crate) fn new(output: W, space: &'a Space<'a>) -> Self {
+        Self {
+            output,
+            space,
+            allowed: 0,
+        }
+    }
 }
 
 impl<W: Write> Write for Metered<'_, W> {
@@ -326,14 +336,7 @@ fn publish(
     };
     let report = {
         let mut gzip = GzEncoder::new(
-            BufWriter::with_capacity(
-                256 * 1024,
-                Metered {
-                    output: data.as_file(),
-                    space,
-                    allowed: 0,
-                },
-            ),
+            BufWriter::with_capacity(256 * 1024, Metered::new(data.as_file(), space)),
             Compression::default(),
         );
         let report = store.export_visible(view, source, redacted, &mut gzip, &check)?;
@@ -591,7 +594,7 @@ mod tests {
         let restarted = Store::open(&dir.path().join("restarted.redb"))?;
         assert_eq!(restarted.export_serial("TEST"), None);
         let exports = config(&format!("[TEST]\ndestination = {:?}\n", public.path()))?;
-        restore(&restarted, &exports);
+        restore(&restarted, "TEST", &exports["TEST"]);
         assert_eq!(
             restarted.export_serial("TEST"),
             store.source_local_serial("TEST")?

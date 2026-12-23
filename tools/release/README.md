@@ -1,8 +1,8 @@
 # Signed releases
 
 The canonical repository is **RIRRd/RIRRd**.
-The [release notes](../../docs/releases/v0.1.6.md)
-cover version 0.1.6.
+The [release notes](../../docs/releases/v0.1.7.md)
+cover version 0.1.7.
 Use a reviewed PR into protected main. Never force-push main or bypass required
 reviews/checks. The first organization repository is initialized from the
 verified project history; subsequent changes use the normal protected PR path.
@@ -45,7 +45,7 @@ published attestations. A stable `vX.Y.Z` tag produces a regular release.
 A `vX.Y.Z-beta.N` tag sets GitHub's prerelease flag. Both paths require
 matching Cargo and installer versions and release notes at the same tag.
 
-Create a new matching `v0.1.6` tag only at the verified release commit.
+Create a new matching `v0.1.7` tag only at the verified release commit.
 Preserve historical tags. Publication calls the
 shared CI matrix, web, coverage, audit and workflow gates, plus pinned upstream
 oracle, BIRD/FRR integration, Docker deployment and fuzz checks. The tag must be

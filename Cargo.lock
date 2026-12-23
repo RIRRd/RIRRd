@@ -818,6 +818,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crypt3_rs"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46daae2230bccc0e33021a0b960fc2001818e199fb99fa5de9bf8be27733d3a"
+dependencies = [
+ "rand 0.9.5",
+]
+
+[[package]]
 name = "crypto-bigint"
 version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2885,7 +2894,7 @@ dependencies = [
 
 [[package]]
 name = "rust-irrd"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -2894,6 +2903,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "clap",
+ "crypt3_rs",
  "flate2",
  "fs2",
  "futures",

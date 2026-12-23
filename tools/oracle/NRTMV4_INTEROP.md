@@ -80,6 +80,45 @@ gzip deltas containing seven journal operations in total.
 For the opposite direction, see the [Rust publisher and IRRd consumer
 check](../../docs/operations/NRTMV4_PUBLISHER.md#repeatable-verification).
 
+The `--rust-daemon` option runs [nrtm4_daemon_case.py](nrtm4_daemon_case.py)
+against the [scheduled publication](../../docs/operations/NRTMV4_PUBLISHER.md#scheduled-publication)
+of a running daemon. First IRRd's own `NRTM4ServerWriter`, `ROAImportRunner` and
+`ScopeFilterUpdateRunner` publish a sequence of steps. The daemon publishes the
+same sequence, and every version must hold the same records. IRRd's
+`NRTM4Client` then follows changes, RPKI data and a key rotation in the running
+daemon, 48 kills with changes waiting, and a source loaded again. A second
+reader checks every notification and all its files in between.
+
+One difference is deliberate and not part of the sequence: IRRd announces the
+deletion of an object which was hidden already, and the daemon does not.
+
+## NRTMv3 mirror and reload
+
+The same lab and `--nrtm3-reload` run [nrtm3_reload_case.py](nrtm3_reload_case.py).
+A running daemon mirrors IRRd over NRTMv3: IRRd's WHOIS server answers from its
+journal, and the daemon reads the files of IRRd's export through
+[`[imports.TEST]`](../../docs/operations/SCHEDULED_IMPORTS.md) `file://` URLs.
+Objects and serial must equal IRRd's after each load, and stay as they were otherwise.
+
+| Part | IRRd | Daemon |
+| --- | --- | --- |
+| Empty, no `base_serial` | Export, then adds, modifications, deletions | Loads the export once and follows |
+| Stopped | Changes, journal expiry, more changes | Gets the range error, reloads once, follows later changes |
+| Stopped | The same, with an older and then a truncated export published | `snapshot-outdated`, then `snapshot-rejected`, data and serial kept; recovers with the good export |
+| Ahead | Source loaded again, serials start lower | Four failed polls, no download |
+
+IRRd 4.5.6 answers a `-g` query which it cannot serve with these lines:
+
+```text
+%% ERROR: Serials <first wanted> - <oldest kept> do not exist
+%% ERROR: Serials <newest> - <first wanted> do not exist
+```
+
+IRRd only expires entries which are at least two days old. The case therefore
+moves the journal timestamps into the past and then calls IRRd's
+`expire_journal`, the function behind `irrd_expire_journal`. The reload after
+the serials restarted needs an hour of such answers and is not run here.
+
 ## Repeat the public RIPE test
 
 Run this separately from the isolated oracle. Use a private empty directory

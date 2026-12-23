@@ -100,6 +100,8 @@ pub struct Settings {
     authoritative: Arc<HashSet<String>>,
     class_filters: Arc<HashMap<String, Vec<String>>>,
     compatibility: Compatibility,
+    /// Name the missing serials to an NRTMv3 client which has to reload.
+    nrtm_ranges: bool,
     sources_default: Arc<[String]>,
 }
 
@@ -125,6 +127,7 @@ impl Settings {
             authoritative: Arc::new(config.authoritative_sources.clone()),
             class_filters: Arc::new(class_filters),
             compatibility: config.compatibility,
+            nrtm_ranges: !config.imports.is_empty(),
             sources_default: config.sources_default.clone().into(),
         }
     }
@@ -331,7 +334,12 @@ pub fn http_router(store: Arc<Store>, sources: Vec<String>, deadline: Duration) 
         SourceAliases::new(),
         Default::default(),
         deadline,
+        http_slots(),
     )
+}
+
+pub(crate) fn http_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(MAX_HTTP_LOOKUPS))
 }
 
 pub fn http_router_with_aliases(
@@ -340,6 +348,7 @@ pub fn http_router_with_aliases(
     aliases: SourceAliases,
     settings: Settings,
     deadline: Duration,
+    slots: Arc<Semaphore>,
 ) -> Router {
     let aliases = query_sources::visible(&sources, &aliases);
     let defaults = settings.default_selection(&sources, &aliases);
@@ -358,7 +367,7 @@ pub fn http_router_with_aliases(
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         },
         store,
-        slots: Arc::new(Semaphore::new(MAX_HTTP_LOOKUPS)),
+        slots,
         deadline,
     };
     Router::new()
@@ -621,7 +630,7 @@ pub async fn serve(
     serve_reloadable(listener, config, store, stopped, live).await
 }
 
-/// As `serve`, following per-IP limits and access lists published by a
+/// As `serve`, following the limits, access lists and sources published by a
 /// configuration reload. Open sessions keep the settings they started with.
 pub async fn serve_reloadable(
     listener: TcpListener,
@@ -636,21 +645,21 @@ pub async fn serve_reloadable(
     let session = Duration::from_secs(config.whois.session_seconds);
     let mut clients = JoinSet::new();
     let mut limits = live.borrow_and_update().clone();
-    let settings = Settings::new(config);
-    let access = |limits: &crate::config::Reloadable| {
+    let access = |live: &crate::config::Reloadable| {
         Arc::new(Access {
-            sources: config.sources.clone().into(),
-            aliases: config.source_aliases.clone(),
-            defaults: settings.default_selection(&config.sources, &config.source_aliases),
-            nrtm3: limits.nrtm3_serve.clone(),
-            settings: settings.clone(),
+            sources: live.sources.clone().into(),
+            aliases: live.source_aliases.clone(),
+            defaults: live
+                .whois
+                .default_selection(&live.sources, &live.source_aliases),
+            nrtm3: live.nrtm3_serve.clone(),
+            settings: live.whois.clone(),
         })
     };
     let mut current = access(&limits);
     let mut reported = None::<Instant>;
     let mut warned: Option<Instant> = None;
 
-    tracing::info!(address = %listener.local_addr()?, "WHOIS listening");
     loop {
         tokio::select! {
             biased;
@@ -1222,6 +1231,7 @@ async fn lookup(
     permit: ConnectionPermit,
 ) -> Result<(String, ConnectionPermit, crate::storage::QueryControl), String> {
     let nrtm = matches!(&query, Query::Nrtm3 { .. });
+    let nrtm_ranges = client.access.settings.nrtm_ranges;
     let irrd = query.uses_irrd_framing();
     let control = crate::storage::QueryControl::with_objects(
         deadline,
@@ -1299,16 +1309,22 @@ async fn lookup(
             // A queued worker can start after its deadline has already passed.
             let message = if error.is::<crate::storage::QueryDeadlineExceeded>() {
                 tracing::debug!("WHOIS query timed out");
-                QUERY_TIMED_OUT
+                QUERY_TIMED_OUT.into()
+            } else if let Some(range) = error
+                .downcast_ref::<crate::storage::SerialsUnavailable>()
+                .filter(|_| nrtm_ranges)
+            {
+                tracing::info!(%range, "NRTMv3 client must reload");
+                range.to_string()
             } else {
                 tracing::error!(%error, "WHOIS lookup failed");
                 if nrtm {
-                    "Requested NRTMv3 range is unavailable"
+                    "Requested NRTMv3 range is unavailable".into()
                 } else {
-                    INTERNAL_ERROR
+                    INTERNAL_ERROR.to_owned()
                 }
             };
-            (error_frame(irrd, message), permit)
+            (error_frame(irrd, &message), permit)
         }
         Ok(Err(error)) => {
             tracing::error!(%error, "WHOIS worker failed");
@@ -1716,6 +1732,9 @@ fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -
             let mirror = store.source_serial(source)?;
             let nrtm4 = store.nrtm4_state(source)?;
             let policy = store.query_policy.as_ref();
+            let server = store
+                .nrtm4_server(source)
+                .and_then(|server| server.publication);
             let status = SourceStatus::Regular {
                 source_type: "regular",
                 authoritative: settings.authoritative.contains(source),
@@ -1734,10 +1753,14 @@ fn source_status(store: &Store, client: &Client, requested: Option<&[String]>) -
                 serial_newest_mirror: mirror,
                 nrtm4_client_session_id: nrtm4.as_ref().map(|state| state.session_id.clone()),
                 nrtm4_client_version: nrtm4.as_ref().map(|state| state.version),
-                nrtm4_server_session_id: None,
-                nrtm4_server_version: None,
-                nrtm4_server_last_update_notification_file_update: None,
-                nrtm4_server_last_snapshot_version: None,
+                nrtm4_server_session_id: server.as_ref().map(|server| server.session.clone()),
+                nrtm4_server_version: server.as_ref().map(|server| server.version),
+                nrtm4_server_last_update_notification_file_update: server
+                    .as_ref()
+                    .and_then(|server| server.updated_text()),
+                nrtm4_server_last_snapshot_version: server
+                    .as_ref()
+                    .map(|server| server.snapshot_version),
                 rpsl_data_updated: None,
                 last_update: None,
                 synchronised_serials: journal.is_some_and(|(_, newest)| Some(newest) == mirror),
@@ -4595,6 +4618,67 @@ max_idle_timeout_seconds = 4
         let log = std::fs::read_to_string(log)?;
         assert!(log.contains("WHOIS query timed out"), "{log}");
         assert!(!log.contains("ERROR"), "{log}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_nrtm3_client_learns_the_missing_serials_only_with_imports() -> Result<()> {
+        use crate::nrtm3::{Kind, Operation};
+
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("irrd.toml");
+        let store = Arc::new(Store::open(&directory.path().join("registry.redb"))?);
+        let object = crate::rpsl::parse("aut-num: AS64496\nsource: TEST").unwrap();
+        let writer = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let operations = [41, 42].map(|serial| {
+                Ok(Operation {
+                    kind: Kind::Add,
+                    serial,
+                    object: object.clone(),
+                })
+            });
+            writer.replace_source("TEST", [Ok(object.clone())])?;
+            writer.apply_nrtm3("TEST", (41, 42), Some(40), operations)
+        })
+        .await??;
+        for imports in [false, true] {
+            let mut text = String::from(
+                "database='registry.redb'\nsources=['TEST','COPY']\nlisten='127.0.0.1:0'\n\
+                 max_connections=4\nio_timeout_seconds=2\nmax_snapshot_bytes=4096\n\
+                 [nrtm3_serve]\nTEST=['127.0.0.1']\n",
+            );
+            if imports {
+                text.push_str("[imports.COPY]\nurls=['file:///C:/copy']\n");
+            }
+            std::fs::write(&file, text)?;
+            let config = Config::load(&file)?;
+            let listener = TcpListener::bind(config.listen).await?;
+            let address = listener.local_addr()?;
+            let (stop, stopped) = watch::channel(false);
+            let registry = store.clone();
+            let server =
+                tokio::spawn(async move { serve(listener, &config, registry, stopped).await });
+            for (range, missing) in [
+                ("40-LAST", "40 - 41"),
+                ("44-LAST", "42 - 44"),
+                ("41-43", "42 - 43"),
+            ] {
+                let mut socket = TcpStream::connect(address).await?;
+                let query = format!("-g TEST:3:{range}\n");
+                socket.write_all(query.as_bytes()).await?;
+                let mut reply = String::new();
+                timeout(Duration::from_secs(3), socket.read_to_string(&mut reply)).await??;
+                let expected = if imports {
+                    format!("%% ERROR: Serials {missing} do not exist\n\n\n")
+                } else {
+                    "%% ERROR: Requested NRTMv3 range is unavailable\n\n\n".into()
+                };
+                assert_eq!(reply, expected, "{range}");
+            }
+            let _ = stop.send(true);
+            timeout(Duration::from_secs(3), server).await???;
+        }
         Ok(())
     }
 

@@ -8,6 +8,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::maintainer_auth::{AuthPolicy, Hasher, Hashers};
+
 pub const DEFAULT_DATABASE_CACHE_MIB: usize = 64;
 
 fn default_snapshot_reserve_bytes() -> u64 {
@@ -23,7 +25,17 @@ fn default_http_max_connections() -> usize {
 }
 
 /// Top-level keys applied by SIGHUP; a change to any other needs a restart.
-pub const RELOADABLE_KEYS: [&str; 8] = [
+pub const RELOADABLE_KEYS: [&str; 18] = [
+    "sources",
+    "source_aliases",
+    "sources_default",
+    "http_sources",
+    "http_whois_sources",
+    "nrtm3_sync",
+    "nrtm4_sync",
+    "imports",
+    "exports",
+    "nrtm4_publish",
     "whois_access_list",
     "status_access_list",
     "event_stream_access_list",
@@ -47,9 +59,26 @@ pub struct Reloadable {
     pub whois_access_list: Option<HashSet<PeerNet>>,
     pub status_access_list: Option<HashSet<PeerNet>>,
     pub event_stream_access_list: Option<HashSet<PeerNet>>,
+    pub sources: Vec<String>,
+    pub source_aliases: crate::query_sources::SourceAliases,
+    pub http_sources: Option<Vec<String>>,
+    pub http_whois_sources: Option<Vec<String>>,
+    pub whois: crate::whois::Settings,
+    /// Sources which the snapshot control socket may replace.
+    #[cfg_attr(not(unix), allow(dead_code))] // Read by the control socket.
+    pub snapshot_sources: HashSet<String>,
+    /// Sources with a scheduled NRTMv4 publication.
+    pub nrtm4_published: HashSet<String>,
+    /// What the status page says about the upstream of each source.
+    pub remotes: HashMap<String, String>,
 }
 
 impl Reloadable {
+    /// The sources of GraphQL and every other HTTP endpoint but HTTP WHOIS.
+    pub fn http_sources(&self) -> &[String] {
+        self.http_sources.as_deref().unwrap_or(&self.sources)
+    }
+
     /// IRRd `server.whois.access_list`: without a list every client is served.
     pub fn permits_whois(&self, client: IpAddr) -> bool {
         self.whois_access_list
@@ -122,6 +151,12 @@ pub struct Config {
     pub authoritative_rpki_sources: HashSet<String>,
     #[serde(default)]
     pub legacy_md5_sources: HashSet<String>,
+    /// IRRd's `auth.password_hashers` for every authoritative source.
+    #[serde(default)]
+    pub password_hashers: Hashers,
+    /// Sources where `auth: PGPKEY-` lines authorize signed CLI updates.
+    #[serde(default)]
+    pub pgpkey_auth: HashMap<String, crate::signed_update::KeyAuth>,
     /// Pin authenticated primary key identities and accept verified revocations.
     #[serde(default)]
     pub key_lifecycle_sources: HashSet<String>,
@@ -171,9 +206,15 @@ pub struct Config {
     pub nrtm3_sync: HashMap<String, MirrorConfig>,
     #[serde(default)]
     pub nrtm4_sync: HashMap<String, Mirror4Config>,
+    /// Snapshots the daemon loads itself, off unless a source is listed.
+    #[serde(default)]
+    pub imports: BTreeMap<String, crate::source_import::Config>,
     /// Scheduled RPSL exports per source, off unless a source is listed.
     #[serde(default)]
     pub exports: BTreeMap<String, crate::rpsl_export::Config>,
+    /// Scheduled NRTMv4 publication per source, off unless a source is listed.
+    #[serde(default)]
+    pub nrtm4_publish: BTreeMap<String, crate::nrtm4_publish::schedule::Config>,
     pub io_timeout_seconds: u64,
     pub max_snapshot_bytes: u64,
 }
@@ -409,10 +450,11 @@ impl Default for NodeConfig {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MirrorConfig {
-    pub endpoint: SocketAddr,
+    /// `address:port` or `hostname:port`; a name is resolved for every request.
+    pub endpoint: crate::nrtm_client::Endpoint,
     pub interval_seconds: u64,
     pub base_serial: Option<u64>,
     /// Character set of this specific upstream peer; UTF-8 remains strict by default.
@@ -427,7 +469,7 @@ pub struct MirrorConfig {
     pub allow_serial_gaps: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Mirror4Config {
     pub notification_url: String,
@@ -468,6 +510,24 @@ pub struct ScopeConfig {
 }
 
 impl Config {
+    /// Accepted maintainer credentials for each authoritative source.
+    pub fn auth_policies(&self) -> HashMap<String, AuthPolicy> {
+        let policy = |source: &String| {
+            let mut hashers = self.password_hashers;
+            if self.legacy_md5_sources.contains(source) {
+                hashers.md5 = hashers.md5.max(Hasher::Legacy);
+            }
+            AuthPolicy {
+                hashers,
+                pgpkey: self.pgpkey_auth.contains_key(source),
+            }
+        };
+        self.authoritative_sources
+            .iter()
+            .map(|source| (source.clone(), policy(source)))
+            .collect()
+    }
+
     pub fn database_cache_bytes(&self) -> usize {
         self.database_cache_mib * 1024 * 1024
     }
@@ -494,6 +554,19 @@ impl Config {
             whois_access_list: self.whois_access_list.clone(),
             status_access_list: self.status_access_list.clone(),
             event_stream_access_list: self.event_stream_access_list.clone(),
+            sources: self.sources.clone(),
+            source_aliases: self.source_aliases.clone(),
+            http_sources: self.http_sources.clone(),
+            http_whois_sources: self.http_whois_sources.clone(),
+            whois: crate::whois::Settings::new(self),
+            snapshot_sources: self
+                .sources
+                .iter()
+                .filter(|source| self.snapshot_only(source))
+                .cloned()
+                .collect(),
+            nrtm4_published: self.nrtm4_publish.keys().cloned().collect(),
+            remotes: crate::status_page::remotes(self),
         }
     }
 
@@ -705,6 +778,7 @@ impl Config {
         );
         crate::signed_update::validate_delegations(
             &config.signed_cli_delegations,
+            &config.pgpkey_auth,
             &config.authoritative_sources,
         )?;
         if let Some(scope) = &config.authoritative_scope {
@@ -754,8 +828,8 @@ impl Config {
                 "scheduled NRTMv3 source must be configured and non-authoritative"
             );
             ensure!(
-                !mirror.endpoint.ip().is_unspecified() && mirror.endpoint.port() != 0,
-                "NRTMv3 mirror endpoint must specify a peer IP and port"
+                mirror.endpoint.usable(),
+                "NRTMv3 mirror endpoint must specify a peer address or host name and a port"
             );
             ensure!(
                 (1..=86_400).contains(&mirror.interval_seconds),
@@ -785,6 +859,8 @@ impl Config {
                     .collect();
             }
         }
+        crate::source_import::validate(&config)?;
+        crate::nrtm4_publish::schedule::validate(&config)?;
         ensure!(
             (1..=4096).contains(&config.max_connections),
             "max_connections must be between 1 and 4096"
@@ -1091,6 +1167,45 @@ mod tests {
             assert!(load(&format!("sources_default={entries}\n")).is_err());
         }
         assert!(load("[compatibility]\nunknown=true\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn weak_hashers_and_pgpkey_auth_are_off_unless_set() -> Result<()> {
+        let base = "authoritative_sources=['TEST']\n";
+        let policy = |extra: &str| -> Result<AuthPolicy> {
+            Ok(load(&format!("{base}{extra}"))?.auth_policies()["TEST"])
+        };
+        assert_eq!(policy("")?, AuthPolicy::default());
+        assert_eq!(policy("")?.hashers.md5, Hasher::Disabled);
+        assert_eq!(policy("[password_hashers]\n")?, AuthPolicy::default());
+        assert!(load("")?.auth_policies().is_empty());
+        let old = policy("legacy_md5_sources=['TEST']\n")?.hashers;
+        assert_eq!((old.md5, old.crypt), (Hasher::Legacy, Hasher::Disabled));
+        let set = policy("[password_hashers]\ncrypt-pw='legacy'\nmd5-pw='enabled'\n")?;
+        assert_eq!(
+            (set.hashers.md5, set.hashers.crypt, set.pgpkey),
+            (Hasher::Enabled, Hasher::Legacy, false)
+        );
+        let context = "F6AA23D8AE6D73A2FA5D03520EFA44FD";
+        let key = format!("[pgpkey_auth.TEST]\ncontext='{context}'\n");
+        assert!(policy(&key)?.pgpkey);
+        assert_eq!(policy(&key)?.hashers, Hashers::default());
+        assert!(load(&key).is_err(), "source is not authoritative");
+        for invalid in [
+            "[password_hashers]\nbcrypt-pw='disabled'\n",
+            "[password_hashers]\ncrypt-pw='on'\n",
+            "[pgpkey_auth.TEST]\n",
+            "[pgpkey_auth.TEST]\ncontext='f6aa23d8ae6d73a2fa5d03520efa44fd'\n",
+            "[pgpkey_auth.TEST]\ncontext='00000000000000000000000000000000'\n",
+        ] {
+            assert!(policy(invalid).is_err(), "{invalid}");
+        }
+        let grant = format!(
+            "[[signed_cli_delegations]]\nsource='TEST'\nmaintainer='A-MNT'\nfingerprint='{context}ABCDEF01'\ncontext='{context}'\nkey_serial=1\n"
+        );
+        assert!(policy(&grant).is_ok());
+        assert!(policy(&format!("{grant}{key}")).is_err(), "shared context");
         Ok(())
     }
 }

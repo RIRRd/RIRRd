@@ -1,6 +1,6 @@
 [package]
 name = "rust-irrd"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 publish = false
 description = "A lightweight Rust Internet Routing Registry daemon"
@@ -16,6 +16,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 base64 = "0.22"
 bcrypt = { version = "=0.19.3", default-features = false, features = ["std", "zeroize"] }
 clap = { version = "4", features = ["derive"] }
+crypt3_rs = { version = "=0.1.1", default-features = false, features = ["bsdi", "unix"] }
 flate2 = "1"
 futures = "0.3"
 fs2 = "=0.4.3"

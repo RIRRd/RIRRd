@@ -12,7 +12,8 @@ The daemon imports local snapshots and can poll configured NRTMv3 feeds in
 process. It validates complete responses before committing objects and serials
 together. Its existing polling interval retries failed attempts without marking
 the failed attempt as a successful update. Initial snapshots, their verified
-starting serials and snapshot-only refresh scheduling remain operator tasks.
+starting serials and snapshot-only refreshes are operator tasks, unless the
+source has [scheduled imports](SCHEDULED_IMPORTS.md).
 The package does not include the community site's source catalog, download
 service, mirror selection or generation activation scripts.
 
@@ -36,7 +37,8 @@ object_class_filter = [
 ]
 ```
 
-Replace the documentation address with your actual peer's IP and port. The
+Replace the documentation address with your actual peer's address or host name
+and port. The
 source must also appear in the top-level `sources` list and already contain a
 matching initial snapshot. Preserve an existing committed serial. On first
 bootstrap only, configure `base_serial` from that snapshot's verified serial;

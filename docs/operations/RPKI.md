@@ -1,6 +1,6 @@
 # Optional origin validation and RTR
 
-RPKI support is optional in 0.1.6. Without configuration the server does
+RPKI support is optional in 0.1.7. Without configuration the server does
 no validation, opens no RTR socket and exposes no RPKI HTTP routes.
 Beta.5 predates this interface.
 
@@ -102,7 +102,7 @@ export and cache.
 
 Native refresh on Linux locks the cache directory itself. Use a local
 filesystem that supports exclusive directory locks. Stop older validators
-before upgrading. Version 0.1.6 can reuse a native cache from 0.1.0 or later.
+before upgrading. Version 0.1.7 can reuse a native cache from 0.1.0 or later.
 For a first installation or migration from a beta, choose an empty dedicated
 cache directory. The worker creates its repository subtree on first use.
 Keep the previous cache and current export for rollback. Never create a

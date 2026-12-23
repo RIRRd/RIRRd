@@ -36,6 +36,10 @@ SOURCE_NAME = re.compile(r'[A-Z][A-Z0-9_-]{0,30}[A-Z0-9]')
 CLASSES = frozenset('''as-block as-set aut-num domain filter-set inet-rtr inet6num inetnum irt
 key-cert mntner organisation peering-set person role route route-set route6 rtr-set'''.split())
 
+# A host name as RIRRd reads it; a numeric last label would be an address.
+LABEL = '[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?'
+HOST_NAME = re.compile(rf'(?=.{{1,253}}$)(?:{LABEL}\.)*(?=[A-Za-z]){LABEL}\.?')
+
 
 class ConversionError(Exception):
     """A problem whose message holds no configuration value."""
@@ -129,19 +133,21 @@ class Converter:
             self.note(UNSUPPORTED, path, 'unknown setting; no conversion rule')
 
     def setting(self, path, handler):
-        """Run handler for a set value. A malformed value is unsupported, never skipped."""
+        """Run handler for a set value. A malformed value is unsupported, never skipped.
+        Returns whether there was a value."""
         present, value = self.take(*path)
         if not present:
-            return
+            return False
         if value is None or value == {}:
             self.note(UNNEEDED, path, 'empty')
-            return
+            return False
         try:
             handler(path, value)
         except ConversionError as error:
             self.note(UNSUPPORTED, path, str(error))
         except (TypeError, ValueError, AttributeError, KeyError):
             self.note(UNSUPPORTED, path, 'the value has an unexpected form')
+        return True
 
     def fixed(self, kind, path, text):
         self.setting(path, lambda p, _: self.note(kind, p, text))
@@ -374,9 +380,15 @@ class Converter:
         self.filters(name, base, state)
         self.serving(name, base, state)
         self.exports(name, base)
-        for key in ('nrtm4_server_private_key', 'nrtm4_server_private_key_next', 'nrtm4_server_local_path',
-                    'nrtm4_server_snapshot_frequency'):
-            self.fixed(MANUAL, (*base, key), 'publish with "source publish-nrtm4" from a scheduler; see the runbook')
+        # The keys are not copied, and the directory of IRRd cannot be continued.
+        for key, text in (
+                ('nrtm4_server_private_key', 'write a P-256 key as PKCS#8 PEM to a file of mode 0600 yourself and set '
+                 'nrtm4_publish.private_key to its path'),
+                ('nrtm4_server_private_key_next', 'as nrtm4_server_private_key, for nrtm4_publish.next_private_key'),
+                ('nrtm4_server_local_path', 'set nrtm4_publish.directory to a new empty directory and serve public/ '
+                 'inside it; clients start a new session'),
+                ('nrtm4_server_snapshot_frequency', 'becomes nrtm4_publish.snapshot_interval_seconds, 3600 to 86400')):
+            self.fixed(MANUAL, (*base, key), text + '; see docs/operations/NRTMV4_PUBLISHER.md')
         for key in ('nrtm_query_serial_range_limit', 'nrtm_query_serial_days_limit', 'nrtm_response_header',
                     'nrtm_dummified_attributes', 'nrtm_dummified_object_classes', 'nrtm_dummified_remarks'):
             self.fixed(UNSUPPORTED, (*base, key), 'NRTM and exports cannot be adjusted this way')
@@ -423,16 +435,13 @@ class Converter:
         self.tables.setdefault('exports', {})[name] = table
 
     def mirror(self, name, base, state):
-        def interval(default):
+        def interval(default, longest=86400):
             seconds = [default]
 
             def handler(path, value):
-                seconds[0] = integer(value, 1, 86400)
+                seconds[0] = integer(value, 1, longest)
                 self.note(CONVERTED, path, 'interval_seconds')
-            if self.peek(name, 'nrtm_host') or self.peek(name, 'nrtm4_client_notification_file_url'):
-                self.setting((*base, 'import_timer'), handler)
-            else:
-                self.fixed(MANUAL, (*base, 'import_timer'), 'set the interval in the scheduler which imports snapshots')
+            self.setting((*base, 'import_timer'), handler)
             return seconds[0]
 
         def v4(path, url):
@@ -460,36 +469,77 @@ class Converter:
         def v3(path, host):
             if state['authoritative']:
                 raise ConversionError('an authoritative source cannot mirror')
+            host = str(host).strip()
             try:
-                ip = ipaddress.ip_address(str(host).strip())
+                ip = ipaddress.ip_address(host)
+                if ip.is_unspecified:
+                    raise ConversionError('not a peer address')
             except ValueError:
-                self.take(*base, 'nrtm_port')
-                raise ConversionError('RIRRd needs an IP address, not a host name; add the nrtm3_sync table '
-                                      'with the address and port yourself') from None
+                if not HOST_NAME.fullmatch(host):
+                    raise ConversionError('neither an IP address nor a host name') from None
+                ip = None
             port = [43]
 
             def set_port(port_path, value):
                 port[0] = integer(value, 1, 65535)
                 self.note(CONVERTED, port_path, 'endpoint')
             self.setting((*base, 'nrtm_port'), set_port)
-            if ip.is_unspecified:
-                raise ConversionError('not a peer address')
             self.tables.setdefault('nrtm3_sync', {})[name] = {
-                'endpoint': address(str(ip), port[0]), 'interval_seconds': interval(300)}
+                'endpoint': address(str(ip), port[0]) if ip else f'{host}:{port[0]}', 'interval_seconds': interval(300)}
             self.note(CONVERTED, path, 'nrtm3_sync')
-            self.note(MANUAL, path, 'import a snapshot first and set base_serial to its serial; mirroring is plaintext TCP')
         self.setting((*base, 'nrtm_host'), v3)
         self.fixed(UNNEEDED, (*base, 'nrtm_port'), 'no nrtm_host is configured')
-        interval(300)
-        for key in ('import_source', 'import_serial_source'):
-            self.fixed(MANUAL, (*base, key), 'fetch with "source fetch-snapshots" and load with "import snapshot"; '
-                       'RIRRd does not reload a mirror by itself')
+        self.imports(name, base, state, interval)
+        self.fixed(UNNEEDED, (*base, 'import_timer'), 'nothing is imported or mirrored on a timer')
+
+    def imports(self, name, base, state, interval):
+        mirror = self.tables.get('nrtm3_sync', {}).get(name)
+        load = 'load the first snapshot with "import snapshot"'
+        if state['authoritative'] or state['v4']:
+            kind, text = (UNNEEDED, 'an NRTMv4 mirror loads its own snapshot') if state['v4'] else (
+                MANUAL, load + ' --authoritative-restore')
+            for key in ('import_source', 'import_serial_source'):
+                self.fixed(kind, (*base, key), text)
+            return
+        if mirror:
+            load += f' and set nrtm3_sync.{name}.base_serial to its serial'
+
+        def urls(value):
+            found = [value] if isinstance(value, str) else list(value)
+            for url in found:
+                parts = urlsplit(url)
+                plain = not any(c.isspace() or not c.isprintable() for c in url) and '\\' not in url
+                remote = parts.scheme == 'https' and parts.hostname and '@' not in parts.netloc and not parts.fragment
+                file = url.startswith('file:///') and not set(url) & set('%?#')
+                if not plain or not (remote or file):
+                    return None
+            return found if 1 <= len(found) <= 64 else None
+
+        serial = self.peek(name, 'import_serial_source') if mirror else None
+        data, serials = urls(self.peek(name, 'import_source') or []), urls(serial or [])
+        if data and (not mirror or (serials and len(serials) == 1)):
+            table = {'urls': data}
+            if mirror:
+                table['serial_url'] = serials[0]
+                self.fixed(CONVERTED, (*base, 'import_serial_source'), 'imports.serial_url')
+            else:
+                table['interval_seconds'] = interval(3600, 604800)
+            self.tables.setdefault('imports', {})[name] = table
+            self.fixed(CONVERTED, (*base, 'import_source'), 'imports.urls')
+            self.note(MANUAL, (*base, 'import_source'), 'imports need a compact database; RIRRd creates one if the file is '
+                      'missing')
+        elif mirror and not self.peek(name, 'import_source'):
+            self.note(MANUAL, (*base, 'nrtm_host'), load)
+        self.fixed(MANUAL, (*base, 'import_source'), 'RIRRd imports https:// and file:/// URLs'
+                   + (' with an import_serial_source' if mirror else '') + ' only; change it, or ' + load)
+        self.fixed(MANUAL if mirror else UNNEEDED, (*base, 'import_serial_source'),
+                   'left out with import_source' if mirror else 'a source without NRTM keeps no serial')
 
     def filters(self, name, base, state):
         def classes(path, value):
             wanted = [value] if isinstance(value, str) else value
             wanted = sorted({item.strip().lower() for item in wanted})
-            table = self.tables.get('nrtm3_sync', {}).get(name)
+            table = self.tables.get('nrtm3_sync', {}).get(name) or self.tables.get('imports', {}).get(name)
             if not wanted:
                 self.note(UNNEEDED, path, 'empty')
                 return
@@ -497,7 +547,7 @@ class Converter:
             if not set(wanted) <= CLASSES:
                 raise ConversionError('names an unknown object class')
             if table is None:
-                raise ConversionError('class filters apply to scheduled NRTMv3 mirrors only')
+                raise ConversionError('class filters apply to NRTMv3 mirrors and scheduled imports only')
             table['object_class_filter'] = wanted
             self.note(CONVERTED, path, 'object_class_filter')
         self.setting((*base, 'object_class_filter'), classes)
@@ -630,7 +680,8 @@ class Converter:
     def auth(self):
         self.fixed(MANUAL, ('auth', 'override_password'), 'put a new bcrypt hash in a private file and pass '
                    '--authoritative-override-hash-file')
-        self.fixed(MANUAL, ('auth', 'gnupg_keyring'), 'no keyring is read; configure signed_cli_delegations')
+        self.fixed(MANUAL, ('auth', 'gnupg_keyring'), 'no keyring is read; configure pgpkey_auth or '
+                   'signed_cli_delegations')
         self.flag(('auth', 'authenticate_parents_route_creation'),
                   (UNNEEDED, 'RIRRd always checks parent maintainers'),
                   (UNSUPPORTED, 'parent authentication cannot be switched off'))
@@ -655,28 +706,29 @@ class Converter:
             self.note(DIFFERS, ('auth', 'set_creation'), "IRRd's default is opportunistic aut-num authentication; "
                       'RIRRd requires it')
 
+        # Both schemes are weak, so only an explicit setting turns them on.
+        hashers = {'crypt-pw': 'disabled', 'md5-pw': 'disabled'} if self.authoritative else {}
+
         def hasher(path, value):
             kind, mode = path[-1], str(value).lower()
             if mode not in ('enabled', 'legacy', 'disabled'):
                 raise ConversionError('the value has an unexpected form')
-            if kind == 'md5-pw' and mode == 'enabled':
-                self.note(DIFFERS, path, 'existing hashes verify, new MD5 hashes are refused')
-            elif (kind, mode) in (('md5-pw', 'legacy'), ('md5-pw', 'disabled'), ('crypt-pw', 'disabled'),
-                                  ('bcrypt-pw', 'enabled')):
-                self.note(CONVERTED if kind == 'md5-pw' else UNNEEDED, path,
-                          'legacy_md5_sources' if kind == 'md5-pw' else 'RIRRd already behaves this way')
+            if kind == 'bcrypt-pw':
+                if mode != 'enabled':
+                    raise ConversionError('BCRYPT-PW is always enabled')
+                self.note(UNNEEDED, path, 'RIRRd already behaves this way')
+            elif self.authoritative:
+                hashers[kind] = mode
+                self.note(CONVERTED, path, f'password_hashers.{kind}')
             else:
-                raise ConversionError('this hasher mode is not available')
+                self.note(UNNEEDED, path, 'no source is authoritative')
         for kind in ('crypt-pw', 'md5-pw', 'bcrypt-pw'):
-            self.setting(('auth', 'password_hashers', kind), hasher)
-        if self.authoritative:
-            hashers = (self.irrd.get('auth') or {}).get('password_hashers') or {}
-            if str(hashers.get('md5-pw', 'enabled')).lower() != 'disabled':
-                self.top['legacy_md5_sources'] = self.authoritative
-                self.note(ADDED, ('legacy_md5_sources',), 'IRRd verifies MD5-PW unless disabled')
-            if 'crypt-pw' not in hashers:
-                self.note(MANUAL, ('auth', 'password_hashers'), 'IRRd accepts existing CRYPT-PW hashes by default; '
-                          'RIRRd cannot, so those maintainers need a new password first')
+            path = ('auth', 'password_hashers', kind)
+            if not self.setting(path, hasher) and kind in hashers:
+                self.note(ADDED, ('password_hashers', kind), 'disabled, where IRRd verifies existing hashes; '
+                          'set "legacy" if maintainers still use them')
+        if hashers:
+            self.tables['password_hashers'] = hashers
 
     def other(self):
         for key in ('from', 'smtp'):

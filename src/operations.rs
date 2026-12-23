@@ -28,7 +28,13 @@ struct Monitor {
     started: Instant,
 }
 
-pub fn router(store: Arc<Store>, sources: Vec<String>, http: Option<Arc<PublicHttp>>) -> Router {
+pub fn router(
+    store: Arc<Store>,
+    sources: Vec<String>,
+    http: Option<Arc<PublicHttp>>,
+    slots: Arc<Semaphore>,
+    started: Instant,
+) -> Router {
     let bgp = crate::bgp::router(store.clone());
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
@@ -38,8 +44,8 @@ pub fn router(store: Arc<Store>, sources: Vec<String>, http: Option<Arc<PublicHt
             store,
             sources,
             http,
-            slots: Arc::new(Semaphore::new(2)),
-            started: Instant::now(),
+            slots,
+            started,
         }))
         .merge(bgp)
         .layer(middleware::from_fn(local))
@@ -160,11 +166,40 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> Result<Response, StatusCode> 
             }
         }};
     }
-    mirror!("following", s => Some(u8::from(s.state == "following")));
+    mirror!("following", s => Some(u8::from(matches!(s.state, "following" | "snapshot"))));
     mirror!("serial", s => s.serial);
     mirror!("consecutive_failures", s => Some(s.consecutive_failures));
     mirror!("last_success_timestamp_seconds", s => s.last_success_unix_seconds);
     mirror!("next_retry_timestamp_seconds", s => s.next_retry_unix_seconds);
+    let servers: Vec<_> = m
+        .sources
+        .iter()
+        .filter_map(|source| Some((source, m.store.nrtm4_server(source)?)))
+        .collect();
+    macro_rules! published {
+        ($name:literal, $server:ident => $value:expr) => {
+            if !servers.is_empty() {
+                writeln!(out, concat!("# TYPE rirrd_nrtm4_server_", $name, " gauge")).unwrap();
+                for (source, $server) in &servers {
+                    if let Some(value) = $value {
+                        writeln!(
+                            out,
+                            concat!("rirrd_nrtm4_server_", $name, "{{source=\"{}\"}} {}"),
+                            source, value
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        };
+    }
+    published!("version", s => s.publication.as_ref().map(|p| p.version));
+    published!("snapshot_version", s => s.publication.as_ref().map(|p| p.snapshot_version));
+    published!("serial", s => s.publication.as_ref().map(|p| p.serial));
+    published!("notification_timestamp_seconds", s => s.publication.as_ref().map(|p| p.updated / 1_000_000));
+    published!("consecutive_failures", s => Some(s.consecutive_failures));
+    published!("snapshot_failures", s => Some(s.snapshot_failures));
+    published!("ended_sessions", s => s.publication.as_ref().map(|p| p.ended_sessions));
     if let Some(view) = m.store.bgp.get() {
         let rib = view.try_read().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let sessions = rib.sessions();

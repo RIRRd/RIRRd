@@ -43,6 +43,38 @@ appear only once. Registration alone grants no signing authority. The grant
 authorizes the named maintainer for ordinary objects in that source. A signed
 operation cannot create, change or delete a `mntner` or `key-cert`.
 
+## Use the PGPKEY lines of a maintainer
+
+IRRd accepts a signature from any key named in `auth: PGPKEY-xxxxxxxx`. RIRRd
+can do the same for the `signed-update` command, without a delegation for each
+maintainer. This suits maintainers and key-certs restored from an IRRd export.
+It is off by default. Add one table for each source, with a fresh context:
+
+```toml
+[pgpkey_auth.EXAMPLE]
+context = "<32 random uppercase hex digits>"
+```
+
+The signer uses the request format below with `key-serial: 0`. A request is
+accepted when, in the current registry:
+
+- the maintainer it names lists `PGPKEY-` and the last eight digits of the
+  signed fingerprint in `auth`;
+- that key-cert is in the same source, matches the full fingerprint and passes
+  the checks below; and
+- that maintainer is the only `mnt-by` of the key-cert.
+
+The last rule is stricter than IRRd. Eight digits can be matched by a different
+key in minutes, so anyone else who maintains the key-cert could replace the key
+behind them. Current serial, context, age and signature checks are the same as
+for a delegation. IRRd accepts a bare signed e-mail, which can be replayed;
+RIRRd does not, so signers must adopt this request format. Signed mail still
+needs a delegation, and a signature cannot change a `mntner` or `key-cert`.
+
+While the table is set, password-authenticated maintainer updates may contain
+`auth: PGPKEY-` lines. Removing the line, the key-cert or the table revokes the
+key at once. Replace the context after restoring an older database.
+
 ## Sign and apply
 
 Read the current `local_serial` for the source before signing. In this example

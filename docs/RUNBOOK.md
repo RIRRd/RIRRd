@@ -11,7 +11,7 @@ Run shell examples from the repository root.
 - [Full database backup and restore](#full-database-backup-and-restore)
 - [HTTP WHOIS](#http-whois)
 - [GraphQL](#graphql)
-- [Rolling back to 0.1.5](#rolling-back-to-015)
+- [Rolling back to 0.1.6](#rolling-back-to-016)
 - [Index upgrades and source purge](#index-upgrades-and-source-purge)
 - [Offline NRTMv3 mirroring](#offline-nrtmv3-mirroring)
 - [NRTMv4 verification and mirroring](#nrtmv4-verification-and-mirroring)
@@ -24,7 +24,7 @@ With `http_listen` configured, open `/ui/` on that loopback listener. The bundle
 read-only dashboard queries the same local WHOIS/GraphQL APIs, shows source and
 replication status, and displays optional `[node]` name/location/sponsor labels.
 No Node process or external page assets are required. Missing freshness remains
-unreported. Check each source's actual age. 0.1.6 provides a
+unreported. Check each source's actual age. 0.1.7 provides a
 [private authority and account UI](operations/AUTHORITY.md) on a
 separate opt-in listener. The public community service hosts a read-only registry at irrd.tools.
 Its node directory and submission service are deployed separately from the daemon.
@@ -65,9 +65,9 @@ python3 tools/testing/run.py --profile web --out /tmp/rirrd-web
 
 ## Install on Linux
 
-[0.1.6 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.6) support Linux x86-64
+[0.1.7 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.7) support Linux x86-64
 and ARM64. See [installation and configuration](operations/GETTING_STARTED.md).
-For 0.1.6, [authenticate the installer](releases/v0.1.6.md#download-and-verify)
+For 0.1.7, [authenticate the installer](releases/v0.1.7.md#download-and-verify)
 before running it. It verifies provenance for the package and checksum manifest
 against the release workflow and tag, then checks the package SHA-256 digest.
 Use `--download-only` for inspection. Service startup is always explicit.
@@ -223,24 +223,59 @@ checked when it is next opened. Keep the supervisor's stop timeout above
 
 `SIGHUP` (`systemctl reload rust-irrd`) reads the configuration file again and
 validates all of it. These keys then apply without a restart:
-`whois_access_list`, `status_access_list`, `event_stream_access_list`, `max_connections_per_ip`, `connection_limit_exempt_ips`, `nrtm3_serve`,
-`http_public_policy` (`rate_per_second`, `burst`, `max_response_bytes` and `event_stream`) and
-`log_level`. Open WHOIS sessions are not closed and keep the access lists they
-started with, for at most `whois.session_seconds`; they count against the
-reloaded per-client limit. If the file is invalid, or any other
-key differs from the running configuration, nothing is applied, the daemon
-keeps serving with its current settings and logs the keys that need a restart.
-The `[whois]` table is one of them: its session budgets are read at startup.
-A changed `--rpki-config` file is reported the same way, as `--rpki-config`.
-The file must also be one the daemon could start with: on a compact database a
-non-empty `nrtm3_serve` is refused. The signal handlers are installed before
-the database is opened, and a `SIGHUP` received during startup is applied once
-the daemon serves.
+
+| Keys | Effect |
+| --- | --- |
+| `nrtm3_sync`, `nrtm4_sync`, `imports`, `exports`, `nrtm4_publish` | Starts, stops or replaces the workers whose settings changed |
+| `sources`, `source_aliases`, `sources_default`, `http_sources`, `http_whois_sources` | New WHOIS sessions, and new requests over HTTP and GraphQL |
+| `whois_access_list`, `status_access_list`, `event_stream_access_list`, `nrtm3_serve` | New sessions and requests; open event streams of refused clients are closed |
+| `max_connections_per_ip`, `connection_limit_exempt_ips` | New WHOIS sessions; open ones count against the new limit |
+| `http_public_policy` | `rate_per_second`, `burst`, `max_response_bytes` and `event_stream` |
+| `log_level` | At once |
+
+If the file is invalid, or any other key differs from the running
+configuration, nothing is applied. The daemon keeps serving with its current
+settings and logs the reason, or the keys that need a restart. Among those are
+`authoritative_sources`, the listeners, the database, `[rpki]`, `[accounts]`
+and `[whois]`. A changed `--rpki-config` file is reported as `--rpki-config`.
+The file must also be one the daemon could start with. Export directories,
+publication directories and key files are checked again, `[imports]` needs a
+compact database, and a new NRTMv4 mirror needs a `public_key`.
+
+- A worker whose settings did not change keeps running, with its connection,
+  retry delay and status.
+- A changed or removed worker finishes or rolls back its present work first. A
+  mirror that waits for a slow peer, or a large commit, can take a while. Its
+  replacement starts afterwards; queries, other sources and further signals do not wait.
+  The log shows `worker stopping`, `worker stopped` and `worker started` with
+  the source and the table.
+- After several signals the last file applies.
+- To replace `nrtm3_sync` of a source by `nrtm4_sync`, remove the first, reload,
+  and add the second after the log shows `worker stopped`. Until then the old
+  mirror could still commit an NRTMv3 serial, so the reload is refused.
+- Removing a source from the configuration keeps its objects and serials in
+  the database. They are served again when it is added back. A source added to
+  `sources` without data is empty, and `/readyz` reports it, until it is
+  loaded.
+- Open WHOIS sessions keep the sources and access lists they started with, for
+  at most `whois.session_seconds`.
+- While `event_stream_access_list` is set, or once a client has used the event
+  stream, a change of the sources visible over HTTP or of their order needs a
+  restart: the stream
+  numbers the changes of a fixed list.
+- The read-only database format of `import snapshot --compact-read-only` is
+  built for one source, so `sources` cannot change, and its other
+  [restrictions](operations/COMPACT_SNAPSHOTS.md) still hold.
+
+The signal handlers are installed before the database is opened, and a `SIGHUP`
+received during startup is applied once the daemon serves.
 
 `SIGUSR1` is logged and ignored. Logs are JSON on standard error, so there is no
 file to reopen. Closing the terminal of a daemon started in the
 foreground sends `SIGHUP`, which reloads and no longer stops it; use `SIGTERM`
 or `SIGINT`.
+
+The running daemon can also [import snapshots on a timer](operations/SCHEDULED_IMPORTS.md).
 
 Import accepts local UTF-8 RPSL in plain text or gzip. Each successful import replaces the named source atomically. Empty, malformed, duplicate or wrong-source input fails the import. Stop the local daemon before running import, export or verification commands because redb takes exclusive process ownership of the database file. The verifier checks stored identities against both indexes.
 
@@ -322,7 +357,8 @@ exit status is 1; review the list and repeat with `--allow-unsupported`. Status
 overwritten. A configured NRTMv4 client key is written beside the output.
 
 The result is a configuration only. It points at an empty database, so import
-your data before starting. Directories in `[exports.SOURCE]` must already exist,
+your data before starting. If every source is in `[imports.SOURCE]`, the daemon
+creates the database and loads them itself. Directories in `[exports.SOURCE]` must already exist,
 or `config check` and startup fail. Check `--database` and `--rpki-export`, which set the
 two paths the converter cannot take from IRRd.
 
@@ -335,7 +371,7 @@ With `http_listen` enabled, send a URL-encoded WHOIS command in the `q` paramete
 ## GraphQL
 
 Set `http_listen = "127.0.0.1:8080"` in TOML and send JSON by POST to
-`/graphql/` with a `query` field. 0.1.6 supports the
+`/graphql/` with a `query` field. 0.1.7 supports the
 [IRRd 4.5.6 query schema](compatibility/GRAPHQL_456.md), including
 all 19 RPSL classes, resource and status filters, contact traversal and
 bounded pages. `asnPrefixes` and `asSetPrefixes` return routing prefixes.
@@ -359,12 +395,15 @@ The optional [GraphQL journal](operations/GRAPHQL_JOURNAL.md) exposes
 redacted history for selected authoritative sources on a direct, private
 loopback listener. It is disabled by default.
 
-## Rolling back to 0.1.5
+## Rolling back to 0.1.6
 
-0.1.5 refuses to start with a configuration key it does not know. Before adding
-keys of a later release, such as the `[whois]` table, `sources_default`, `[exports.SOURCE]`
-or an access list, keep a copy of the file. To roll back, install the 0.1.5 package
-and restore that copy with it. A file without new keys works with both.
+An older release refuses to start with a configuration key or value it does not know.
+0.1.6 does not accept `[imports.SOURCE]`, `[nrtm4_publish.SOURCE]`,
+`[password_hashers]`, `[pgpkey_auth.SOURCE]` or a host name in
+`nrtm3_sync.SOURCE.endpoint`. 0.1.5 also refuses `[whois]`, `sources_default`,
+`[exports.SOURCE]` and the access lists. Keep a copy of the file before adding
+such keys. To roll back, install the older package and restore that copy with
+it. A file without new keys works with both.
 
 ## Index upgrades and source purge
 
@@ -390,7 +429,7 @@ rust-irrd source sync-nrtm3 --source EXAMPLE --base-serial 41 --endpoint 127.0.0
 
 Subsequent updates use the committed serial automatically. Run `rust-irrd source status --source EXAMPLE` to read it. A full snapshot replacement or purge clears the recorded serial.
 
-This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. An upstream that omits serials, such as an IRRd source with synchronised serials or suppressed journal entries, needs `allow_serial_gaps = true` in its `[nrtm3_sync.SOURCE]` table. That profile accepts increasing serials with omissions, keeps every supported class and retains no downstream journal, so the source cannot also appear in `nrtm3_serve`. Changing the setting on an existing mirror requires a fresh snapshot. Remote sync uses plaintext TCP with an explicitly supplied peer IP and port. Use a trusted network or authenticated tunnel for replication traffic.
+This client profile accepts finite, unfiltered version 3 responses with explicit contiguous serials. It commits object changes, indexes and the last serial together after validating the complete response. An upstream that omits serials, such as an IRRd source with synchronised serials or suppressed journal entries, needs `allow_serial_gaps = true` in its `[nrtm3_sync.SOURCE]` table. That profile accepts increasing serials with omissions, keeps every supported class and retains no downstream journal, so the source cannot also appear in `nrtm3_serve`. Changing the setting on an existing mirror requires a fresh snapshot. Remote sync uses plaintext TCP with an explicitly supplied peer address or host name and port. Use a trusted network or authenticated tunnel for replication traffic.
 
 The registry retains up to 4,096 recently applied operations per source. To serve those records over WHOIS, list the trusted peer addresses or CIDR prefixes for each source, up to 256 entries:
 
@@ -415,6 +454,10 @@ endpoint = "127.0.0.1:8043"
 interval_seconds = 300
 base_serial = 41
 ```
+
+`endpoint` is an address or a host name with a port. A name is looked up for every request, for at most five seconds, and its addresses are tried in order.
+
+RIRRd can also load the first snapshot, and reload the mirror when the upstream has dropped the changes it needs. See [scheduled imports](operations/SCHEDULED_IMPORTS.md).
 
 The first update uses the snapshot's base serial. Subsequent attempts read the committed serial. The worker stages each response privately before acquiring the write gate, retries on the configured interval, and publishes only complete, valid transcripts. Each scheduled response is capped at 64 MiB. Each request has a deadline of `io_timeout_seconds`, at most 15 seconds, and one poll may spend four of them. A reply that is too large or too slow is narrowed to a finite serial range; the worker remembers the range that fitted, requests it directly on later polls and fetches the next batch at once, up to 256 batches before the interval applies again. A failed poll logs its full reason. `/ui/mirrors.json` reports only a fixed `last_error` category: `deadline`, `oversized`, `server-error`, `serial-gap`, `filter-changed`, `not-started` (no thread for the poll), `transport` or `invalid-response`.
 
@@ -479,8 +522,9 @@ max_files = 4096
 - One NRTMv4 poll at a time stages and verifies signed files outside the writer lock. `max_snapshot_bytes` independently bounds the combined compressed size and the combined decoded size. Verified downloads are appended to one private file per poll. `max_files` bounds the snapshot and delta files one signed plan may apply; it defaults to 4,096 and accepts 1–65,536. A day of one-minute deltas is 1,440 files. When a delta chain is longer than the limit and the signed snapshot is newer than the committed version, the poll restarts from that snapshot. Allow temporary space for the compressed files plus space for the database transaction. Shutdown cancels queued work and checks for cancellation between reads and records. In-flight network operations can wait for their timeout. A durable commit already in progress finishes before exit.
 - `/ui/mirrors.json` exposes `nrtm4_session_id` and reports the committed version as `serial`. The `rirrd_mirror_*` metrics track progress, failures and retries. Check the session before comparing versions across a rollover.
 
-Use the [offline NRTMv4 publisher](operations/NRTMV4_PUBLISHER.md)
-for signed public snapshots and retained deltas. See
+To serve NRTMv4 yourself, let the daemon [publish a source on a
+timer](operations/NRTMV4_PUBLISHER.md#scheduled-publication), or run the
+[offline publisher](operations/NRTMV4_PUBLISHER.md#offline-publication). See
 [public views](operations/PUBLIC_VIEWS.md) for query scope, route
 preference and a separate distribution journal including RPKI-derived routes.
 
@@ -488,7 +532,7 @@ preference and a separate distribution journal including RPKI-derived routes.
 
 Set `authoritative_sources = ["EXAMPLE"]` alongside `sources` in TOML. Bootstrap operator-managed records and maintainers through a trusted snapshot using `import snapshot --authoritative-restore`. This flag explicitly permits full source replacement. The NRTMv3 client rejects authoritative sources.
 
-Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`. Pipe one password per line to standard input. Use `--delete` when every record in the file is a deletion. The supported write profile covers person, role, organisation, inetnum, inet6num, irt, key-cert, route, route6, AS-set, route-set, filter-set, peering-set, rtr-set, inet-rtr, aut-num, AS-block and domain creation, modification and deletion, and existing-maintainer changes. Operators bootstrap the first maintainer. AS-blocks can then be managed through authenticated updates. Domain objects require strong admin-c, tech-c and zone-c references and store delegation descriptions without changing DNS. New autonomous system records require authentication against the narrowest covering AS-block in the same source. Missing or equally specific overlapping AS-blocks cause creation to fail. Validation of aut-num identities and route origins rejects AS0, AS23456, AS65535 and AS4294967295 and accepts private-use ASNs. Authentication requires bounded `BCRYPT-PW` verification. An update requires a valid maintainer for both the existing and proposed record. A maintainer update also verifies the proposed credentials. Strong references are checked and can prevent deletion. New AS-, route-, filter-, peering- and router-sets require a leading ASN in their names. Creation also requires authentication against the same-source parent `aut-num` when it exists.
+Stop the server and run `rust-irrd update --source EXAMPLE --file changes.rpsl`. Pipe one password per line to standard input. Use `--delete` when every record in the file is a deletion. The supported write profile covers person, role, organisation, inetnum, inet6num, irt, key-cert, route, route6, AS-set, route-set, filter-set, peering-set, rtr-set, inet-rtr, aut-num, AS-block and domain creation, modification and deletion, and existing-maintainer changes. Operators bootstrap the first maintainer. AS-blocks can then be managed through authenticated updates. Domain objects require strong admin-c, tech-c and zone-c references and store delegation descriptions without changing DNS. New autonomous system records require authentication against the narrowest covering AS-block in the same source. Missing or equally specific overlapping AS-blocks cause creation to fail. Validation of aut-num identities and route origins rejects AS0, AS23456, AS65535 and AS4294967295 and accepts private-use ASNs. Authentication requires bounded `BCRYPT-PW` verification, or an older scheme enabled in `[password_hashers]`. An update requires a valid maintainer for both the existing and proposed record. A maintainer update also verifies the proposed credentials. Strong references are checked and can prevent deletion. New AS-, route-, filter-, peering- and router-sets require a leading ASN in their names. Creation also requires authentication against the same-source parent `aut-num` when it exists.
 
 For a private installation, follow the [Linux authority runbook](operations/AUTHORITY.md).
 It covers the [signed account editor](compatibility/ACCOUNT_PORTAL.md),
@@ -517,12 +561,28 @@ sources to exempt from origin validation in `rpki_excluded_sources`.
 
 The submission applies atomically. Run `source history --source EXAMPLE` offline to read recent committed identities and actions. The history omits passwords, hashes and object bodies.
 
-To migrate stored `MD5-PW` credentials, temporarily list the authoritative source in `legacy_md5_sources`. Existing MD5-Crypt hashes can then authenticate, but proposed maintainer records must use bcrypt. To rotate a self-maintained record, supply the current password and the password matching the proposed bcrypt hash. Remove the source from this list once migration is complete.
+Maintainers moved from IRRd can hold `MD5-PW` or `CRYPT-PW` hashes. Both schemes are weak and off by default. `[password_hashers]` is IRRd's `auth.password_hashers` and applies to every authoritative source:
+
+```toml
+[password_hashers]
+crypt-pw = "legacy"
+md5-pw = "legacy"
+```
+
+- `disabled`, the default, never verifies a stored hash and refuses new ones.
+- `legacy` verifies stored hashes. A submitted maintainer that contains one is refused, even if the hash is unchanged.
+- `enabled` also accepts them in submitted maintainers.
+
+IRRd's own defaults are `legacy` for `crypt-pw` and `enabled` for `md5-pw`. `BCRYPT-PW` is always enabled. As in IRRd, only the first eight bytes of a `CRYPT-PW` password count, and only seven bits of each, so anyone who learns or guesses those can authenticate. Accented and other non-ASCII characters add less than they seem to. Passwords longer than 72 bytes are refused for every scheme. `legacy_md5_sources` still lists single sources whose stored `MD5-PW` hashes verify.
+
+To rotate a self-maintained record to bcrypt, supply the current password and the password matching the proposed bcrypt hash, or submit a placeholder as described below. Set the scheme back to `disabled` once migration is complete.
+
+`auth: PGPKEY-` lines are refused in submitted maintainers and authorize nothing unless `[pgpkey_auth.SOURCE]` is set. See [signed updates](compatibility/SIGNED_CLI_UPDATES.md#use-the-pgpkey-lines-of-a-maintainer).
 
 An existing maintainer can submit only `DummyValue` auth placeholders with one
 distinct password. `BCRYPT-PW`, `MD5-PW` and `CRYPT-PW` placeholders are
 accepted, as IRRd renders them. Public text from this server has no `auth`
-line, so add the placeholder before resubmitting a fetched maintainer. After authenticating the stored maintainers, the
+line, so add the placeholder, and any `PGPKEY-` lines to keep, before resubmitting a fetched maintainer. After authenticating the stored maintainers, the
 server replaces all placeholders with a fresh bcrypt hash at the library's
 default cost (currently 12). Duplicate identical passwords count once. Multiple
 distinct passwords, mixed real/dummy hashes and new-maintainer creation fail.

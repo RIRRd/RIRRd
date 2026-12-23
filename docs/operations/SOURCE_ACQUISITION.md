@@ -139,6 +139,6 @@ Peer admission and writer/query permits are released before the retry wait.
 Existing per-peer concurrency and transaction limits are unchanged. Shutdown
 interrupts the wait. Mirror status adds `consecutive_failures` and
 `next_retry_unix_seconds`; the latter also describes the next poll after success.
-Failures do not reset the committed cursor, automatically replace source data,
-or relax journal validation. A genuine retention gap still needs the explicit
-recovery procedure in [source recovery](SOURCE_RECOVERY.md).
+Failures do not reset the committed cursor or relax journal validation. After a
+genuine retention gap, a source with [scheduled imports](SCHEDULED_IMPORTS.md)
+reloads itself; any other needs [source recovery](SOURCE_RECOVERY.md).

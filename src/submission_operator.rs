@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     config::Config,
-    maintainer_auth::{AuthBudget, authenticates, dummy_update, validate_new},
+    maintainer_auth::{AuthBudget, AuthPolicy, authenticates, dummy_update, validate_new},
     rpsl::Object,
 };
 use axum::{extract::ConnectInfo, http::uri::Authority};
@@ -170,7 +170,12 @@ impl Approval {
         Ok(())
     }
 
-    pub(crate) fn check_object(&self, object: &Object, budget: &mut AuthBudget) -> Result<()> {
+    pub(crate) fn check_object(
+        &self,
+        object: &Object,
+        budget: &mut AuthBudget,
+        policy: AuthPolicy,
+    ) -> Result<()> {
         ensure!(
             object.source == self.source
                 && !object.text.contains(self.password.as_str())
@@ -182,9 +187,14 @@ impl Approval {
                 !dummy_update(object)?,
                 "operator cannot supply placeholder credentials"
             );
-            validate_new(object)?;
+            validate_new(object, policy)?;
             ensure!(
-                !authenticates(object, std::slice::from_ref(&*self.password), budget)?,
+                !authenticates(
+                    object,
+                    std::slice::from_ref(&*self.password),
+                    budget,
+                    policy
+                )?,
                 "maintainer and operator credentials must be independent"
             );
         }

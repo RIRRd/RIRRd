@@ -27,3 +27,13 @@ max_snapshot_bytes = 1073741824
 # min_write_bytes_per_second = 65536
 # max_objects = 262144
 # max_object_bytes = 100663296
+
+# Publish a source over NRTMv4 every minute; serve DIRECTORY/public over HTTPS.
+# See docs/operations/NRTMV4_PUBLISHER.md. The values shown are the defaults.
+# [nrtm4_publish.EXAMPLE]
+# directory = "/var/lib/rust-irrd/nrtm4/EXAMPLE"
+# private_key = "/etc/rust-irrd/nrtm4-example.pem"
+# next_private_key = "/etc/rust-irrd/nrtm4-example-next.pem"
+# interval_seconds = 60
+# snapshot_interval_seconds = 14400
+# min_free_bytes = 2147483648

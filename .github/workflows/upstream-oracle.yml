@@ -4,7 +4,7 @@ on:
   workflow_call:
   workflow_dispatch:
   push:
-    branches: [main, dev, 'release/**', 'feature/**', 'fix/**']
+    branches: [main, dev, 'next-**', 'release/**', 'feature/**', 'fix/**']
   pull_request:
     paths:
       - '.github/workflows/upstream-oracle.yml'
@@ -23,7 +23,7 @@ permissions:
 jobs:
   whois:
     runs-on: ubuntu-24.04
-    timeout-minutes: 32
+    timeout-minutes: 42
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +77,10 @@ jobs:
           max_connections = 8
           io_timeout_seconds = 5
           max_snapshot_bytes = 65536
+
+          [password_hashers]
+          crypt-pw = "legacy"
+          md5-pw = "enabled"
           TOML
           bin=target/release/rust-irrd
           "$bin" --config "$config" import snapshot --source DIFFERENTIAL --file docs/compatibility/differential-whois.rpsl
@@ -165,6 +169,8 @@ jobs:
           binary=target/release/rust-irrd
           python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary"
           python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary" --rust-publisher
+          python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary" --rust-daemon
+          python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary" --nrtm3-reload
           python3 tools/oracle/check_nrtm4.py --image "$image" --binary "$binary" --suspension
           python3 tools/oracle/run_graphql_parity.py --reference-image "$image" --binary "$binary" --report "$RUNNER_TEMP/graphql-456.json"
           cmp docs/compatibility/GRAPHQL_456.json "$RUNNER_TEMP/graphql-456.json"

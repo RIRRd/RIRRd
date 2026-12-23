@@ -161,6 +161,11 @@ pub(crate) fn parse_filtered_mirror(text: &str) -> Result<Object, String> {
     parse_with_limit(Cow::Borrowed(text), MAX_SNAPSHOT_OBJECT_BYTES, true)
 }
 
+/// As `parse_filtered_mirror`, for a snapshot record.
+pub(crate) fn parse_filtered_snapshot_owned(text: String) -> Result<Object, String> {
+    parse_with_limit(Cow::Owned(text), MAX_SNAPSHOT_OBJECT_BYTES, true)
+}
+
 fn parse_with_limit(
     text: Cow<'_, str>,
     max_bytes: usize,

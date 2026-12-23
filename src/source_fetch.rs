@@ -160,15 +160,16 @@ fn now() -> u64 {
         .as_secs()
 }
 
-struct Budget {
+struct Budget<'a> {
+    stopped: &'a (dyn Fn() -> bool + Sync),
     bytes: AtomicU64,
     cancelled: AtomicBool,
     limit: u64,
     deadline: Instant,
 }
-impl Budget {
+impl Budget<'_> {
     fn remaining(&self) -> Result<Duration> {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.cancelled.load(Ordering::Acquire) || (self.stopped)() {
             return Err(Failure::new("cancelled", false));
         }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
@@ -523,10 +524,37 @@ fn download(
 }
 
 pub fn fetch(urls: &[String], output: &Path, limits: Limits) -> Result<Report> {
-    fetch_inner(urls, output, limits, Policy::Https)
+    fetch_while(urls, output, limits, &|| false)
 }
 
-fn fetch_inner(urls: &[String], output: &Path, limits: Limits, policy: Policy) -> Result<Report> {
+/// As `fetch`, ending with `cancelled` soon after `stopped` turns true.
+pub(crate) fn fetch_while(
+    urls: &[String],
+    output: &Path,
+    limits: Limits,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<Report> {
+    let policy = Policy::Https;
+    #[cfg(test)]
+    let policy = if urls.iter().all(|url| url.starts_with("http://127.0.0.1:")) {
+        Policy::LoopbackHttp
+    } else {
+        policy
+    };
+    fetch_inner(urls, output, limits, policy, stopped)
+}
+
+pub(crate) fn check_url(url: &str) -> Result<()> {
+    parse_uri(url, Policy::Https).map(|_| ())
+}
+
+fn fetch_inner(
+    urls: &[String],
+    output: &Path,
+    limits: Limits,
+    policy: Policy,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<Report> {
     if urls.is_empty()
         || urls.len() > MAX_FILES
         || !(1..=2).contains(&limits.parallel)
@@ -590,6 +618,7 @@ fn fetch_inner(urls: &[String], output: &Path, limits: Limits, policy: Policy) -
         }
     }
     let budget = Budget {
+        stopped,
         bytes: AtomicU64::new(0),
         cancelled: AtomicBool::new(false),
         limit: limits.max_total_bytes,
@@ -840,6 +869,7 @@ mod tests {
                 ..limits()
             },
             Policy::LoopbackHttp,
+            &|| false,
         )
         .unwrap();
         task.join().unwrap();
@@ -929,7 +959,8 @@ mod tests {
         let root = private_root();
         let output = root.path().join("batch");
         let urls = vec![format!("{endpoint}/one"), format!("{endpoint}/two")];
-        let report = fetch_inner(&urls, &output, limits(), Policy::LoopbackHttp).unwrap();
+        let report =
+            fetch_inner(&urls, &output, limits(), Policy::LoopbackHttp, &|| false).unwrap();
         task.join().unwrap();
         assert_eq!(
             report
@@ -959,6 +990,7 @@ mod tests {
                 ..limits()
             },
             Policy::LoopbackHttp,
+            &|| false,
         )
         .unwrap_err();
         task.join().unwrap();
@@ -979,6 +1011,7 @@ mod tests {
             &root.path().join("batch"),
             limits(),
             Policy::LoopbackHttp,
+            &|| false,
         )
         .unwrap_err();
         task.join().unwrap();
@@ -999,6 +1032,7 @@ mod tests {
             &root.path().join("batch"),
             limits(),
             Policy::LoopbackHttp,
+            &|| false,
         )
         .unwrap();
         task.join().unwrap();
@@ -1021,6 +1055,7 @@ mod tests {
                 ..limits()
             },
             Policy::LoopbackHttp,
+            &|| false,
         )
         .unwrap_err();
         task.join().unwrap();
@@ -1047,6 +1082,7 @@ mod tests {
                 ..limits()
             },
             Policy::LoopbackHttp,
+            &|| false,
         )
         .unwrap_err();
         task.join().unwrap();
