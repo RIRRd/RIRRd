@@ -18,13 +18,13 @@ use tokio::sync::Semaphore;
 use super::{Snapshot, VALIDATE_PATH};
 use crate::{
     network_prefix::Prefix,
-    storage::{QueryControl, QueryDeadlineExceeded, QueryScanLimit, Store},
+    storage::{QueryControl, QueryDeadlineExceeded, QueryScanLimit, Store, check_query_deadline},
 };
 
 const PAGE: usize = 100;
 /// Registrations of one origin across all sources. The largest origins hold
 /// tens of thousands.
-const MAX_REGISTRATIONS: usize = 500_000;
+const MAX_REGISTRATIONS: usize = 200_000;
 
 #[derive(Clone)]
 struct Service {
@@ -168,6 +168,7 @@ impl Registry<'_> {
         let mut totals = Totals::default();
         let (mut routes, mut selected) = (Vec::new(), 0);
         for group in found.chunk_by(|a, b| a.0 == b.0) {
+            check_query_deadline()?;
             let prefix = group[0].0;
             let state = self.snapshot.evaluate(prefix, asn, None).0;
             totals.add(state);

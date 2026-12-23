@@ -279,6 +279,7 @@ window.RIRRdRpki = ({json, el, text, count, ago}) => {
     const reasons = {dns: 'DNS lookup failed', network_unreachable: 'Network unreachable', connection_refused: 'Connection refused', timeout: 'Timed out', tls: 'TLS error', not_fetched: 'Fetch skipped', other: 'Transfer failed'};
     const rows = (health.failures || []).map(item => [item.host || 'Unavailable', methods[item.method] || 'Unknown', reasons[item.category] || 'Unknown']);
     el('rpki-sync').hidden = !rows.length;
+    if (!rows.length) el('rpki-sync').open = false;
     text('rpki-sync-count', plural(failed, 'unreachable repository', 'unreachable repositories'));
     el('rpki-sync-rows').replaceChildren(...rows.map(row => make('tr', '', ...row.map(cell => make('td', '', cell)))));
   }

@@ -1,10 +1,10 @@
 # Changelog
 
-[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.8](https://github.com/RIRRd/RIRRd/compare/v0.1.8...dev)
+[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.9](https://github.com/RIRRd/RIRRd/compare/v0.1.9...dev)
 
-## 0.1.9 · unreleased
+## [0.1.9](docs/releases/v0.1.9.md) · 24 December 2026
 
-No new settings, and the database stays the same.
+No new settings, and the database stays the same. Read the [upgrade notes](docs/releases/v0.1.9.md#upgrading) first.
 
 - The console has an RPKI validator page. It checks one announcement, or shows everything registered for a prefix, an address or a network with its RPKI status, the ROAs behind each answer and the state of the publication. The address of a check can be shared.
 - `/v1/rpki/validate` accepts a prefix or an address without an origin, and an origin without a prefix. A request with both answers as before. [RPKI over HTTP](docs/operations/API_COMMANDS.md#check-rpki-coverage-and-an-origin)

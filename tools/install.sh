@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Download a tagged package and check provenance and SHA-256.
 set -euo pipefail
-version=0.1.8
+version=0.1.9
 format=auto
 download_only=0
 destination=
