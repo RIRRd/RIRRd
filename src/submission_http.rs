@@ -25,7 +25,7 @@ use crate::{
     authoritative_validation::{strip_generated, validate_with},
     maintainer_auth::MAX_PASSWORDS,
     rpsl::{MAX_OBJECT_BYTES, parse},
-    storage::{Proof, Store},
+    storage::{Proof, Store, storage_failure},
 };
 
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -547,6 +547,10 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
         .await;
         let outcomes = match result {
             Ok(Ok(outcomes)) if outcomes.len() == positions.len() => outcomes,
+            Ok(Err(error)) if storage_failure(&error) => {
+                tracing::error!(source=%submission.source, error=%format!("{error:#}"), "submission failed");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
             // Refused as a whole, such as an expired token.
             Ok(Err(_)) => return failed(&state, submission.source, fail(lines, REJECTED)).await,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1093,23 +1097,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_partial_submission_checks_each_password_once() -> Result<()> {
-        // Each try at 31 refused objects would check the password again. The
-        // budget of one submission allows 32 checks of this cost.
+        // Each try would check the passwords and charge for the replacement
+        // hash again. One submission may spend 32 checks of this cost.
         let password = "synthetic costly proof";
-        let (_directory, state) = partial(&[&bcrypt::hash(password, 12)?])?;
-        let mut objects: Vec<_> = (0..31)
+        let (_directory, state) = partial(&[
+            &bcrypt::hash("another synthetic proof", 12)?,
+            &bcrypt::hash(password, 12)?,
+        ])?;
+        let mut objects: Vec<_> = (0..30)
             .map(|index| {
                 let extra = "admin-c: NONE-TEST\nmnt-by: TEST-MNT\n";
                 json!({"object_text": holder("role", &format!("R{index}-TEST"), extra)})
             })
             .collect();
         objects.push(json!({"object_text": holder("person", "LAST-TEST", "mnt-by: TEST-MNT\n")}));
-        let body = json!({"objects": objects, "passwords": ["wrong synthetic proof", password]});
+        objects.push(json!({"object_text": "mntner: TEST-MNT\nadmin-c: LAST-TEST\nupd-to: noc@example.invalid\nauth: BCRYPT-PW DummyValue\nmnt-by: TEST-MNT\nsource: TEST\n"}));
+        let body = json!({"objects": objects, "passwords": [password]});
         let report = post(&state, "POST", body).await?;
-        assert_eq!(report["summary"]["successful"], 1);
-        assert_eq!(report["objects"][31]["successful"], true);
+        assert_eq!(report["summary"]["successful"], 2, "{report}");
+        assert_eq!(report["objects"][31]["type"], "modify");
         assert_eq!(
-            report["objects"][30]["error_messages"],
+            report["objects"][29]["error_messages"],
             json!(["referenced contact does not exist"])
         );
         Ok(())

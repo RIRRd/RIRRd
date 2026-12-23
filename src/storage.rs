@@ -94,8 +94,21 @@ pub(crate) enum Proof<'a> {
     Passwords(&'a [String]),
 }
 
-fn storage_failure(error: &anyhow::Error) -> bool {
-    error.is::<redb::StorageError>()
+/// An index and the objects disagree: nothing which a submitter did.
+#[derive(Debug)]
+struct Corrupt(&'static str);
+
+impl std::fmt::Display for Corrupt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Corrupt {}
+
+pub(crate) fn storage_failure(error: &anyhow::Error) -> bool {
+    error.is::<Corrupt>()
+        || error.is::<redb::StorageError>()
         || error.is::<redb::TableError>()
         || error.is::<redb::CommitError>()
         || error.is::<redb::TransactionError>()
@@ -1949,7 +1962,12 @@ impl Store {
         // Held to the end: no other write can come between two tries.
         self.require_write_guard(guard)?;
         let access = match &proof {
-            Proof::Token(token) => Some(self.token_access(token)?),
+            // Also a busy account file refuses the token, and is no failure of
+            // the registry.
+            Proof::Token(token) => Some(
+                self.token_access(token)
+                    .map_err(|error| anyhow::anyhow!("account token refused: {error:#}"))?,
+            ),
             _ => None,
         };
         let mut attempt = Attempt::default();
@@ -4164,8 +4182,9 @@ impl<'txn> WriteIndexes<'txn> {
         else {
             return Ok(None);
         };
-        let parent = read_object(records, source, "as-block", &key)?
-            .context("AS-block cover index points to a missing allocation")?;
+        let parent = read_object(records, source, "as-block", &key)?.ok_or(Corrupt(
+            "AS-block cover index points to a missing allocation",
+        ))?;
         Ok(Some(parent))
     }
 
@@ -4188,8 +4207,9 @@ impl<'txn> WriteIndexes<'txn> {
                 prefix.length,
                 "inetnum",
             )? {
-                let parent = read_object(records, source, "inetnum", &key)?
-                    .context("inetnum cover index points to a missing allocation")?;
+                let parent = read_object(records, source, "inetnum", &key)?.ok_or(Corrupt(
+                    "inetnum cover index points to a missing allocation",
+                ))?;
                 return Ok(Some(parent));
             }
         } else {

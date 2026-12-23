@@ -1,6 +1,6 @@
 //! Authorization for explicitly enabled authoritative sources.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 
@@ -56,12 +56,16 @@ pub(crate) struct Attempt {
     budget: AuthBudget,
     /// Results by the exact text of the maintainer.
     checked: HashMap<String, bool>,
+    /// Maintainers whose replacement password hash is paid for.
+    replaced: HashSet<String>,
     /// The change being examined, so an error can be traced to it.
     pub(crate) at: Option<usize>,
 }
 
 impl Attempt {
-    fn authenticates(
+    /// One attempt always has the same passwords, so the text is enough to
+    /// find an earlier result.
+    pub(crate) fn authenticates(
         &mut self,
         maintainer: &Object,
         passwords: &[String],
@@ -73,6 +77,14 @@ impl Attempt {
         let passed = authenticates(maintainer, passwords, &mut self.budget, policy)?;
         self.checked.insert(maintainer.text.clone(), passed);
         Ok(passed)
+    }
+
+    fn authorize_replacement(&mut self, maintainer: &Object, passwords: &[String]) -> Result<()> {
+        if !self.replaced.contains(&maintainer.text) {
+            authorize_dummy_update(passwords, &mut self.budget)?;
+            self.replaced.insert(maintainer.text.clone());
+        }
+        Ok(())
     }
 }
 
@@ -117,6 +129,7 @@ impl std::fmt::Display for Denial {
 }
 impl std::error::Error for Denial {}
 
+#[allow(clippy::too_many_arguments)]
 pub fn authorize(
     source: &str,
     changes: &[Change],
@@ -179,7 +192,7 @@ pub fn authorize(
                 "operator cannot manage key certificates"
             );
             validate_with(object, policy)?;
-            proof.check_object(object, &mut attempt.budget, policy)?;
+            proof.check_object(object, attempt, policy)?;
         } else if matches!(change, Change::Upsert(_)) {
             validate_with(object, policy)?;
             if object.class == "mntner" && !dummy_update(object)? {
@@ -231,7 +244,7 @@ pub fn authorize(
                 "new maintainers require operator provisioning"
             );
             if dummy_update(object)? {
-                authorize_dummy_update(credentials.passwords()?, &mut attempt.budget)?;
+                attempt.authorize_replacement(object, credentials.passwords()?)?;
             } else {
                 ensure!(
                     attempt.authenticates(object, credentials.passwords()?, policy)?,

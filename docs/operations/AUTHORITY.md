@@ -125,7 +125,8 @@ transaction, and the others are reported. It is off by default, needs
 e-mail or the command line.
 
 An object is also refused if it needs one which was refused, such as a new
-contact. A deletion is refused if an object which still refers to it stays.
+contact. Of two objects with the same identity only the first is considered,
+also when it is refused itself. A deletion is refused if an object which still refers to it stays.
 Objects of another source than the first are refused; IRRd accepts several
 sources. An object which is identical to the stored one is recorded as a
 change; IRRd skips it.
