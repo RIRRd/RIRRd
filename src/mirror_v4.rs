@@ -610,7 +610,7 @@ mod tests {
         };
         let config = load("", valid)?;
         let mirror = &config.nrtm4_sync[SOURCE];
-        assert_eq!(mirror.timeout_seconds, 600);
+        assert_eq!(mirror.timeout_seconds, 1800);
         assert_eq!(mirror.max_files, 4096);
         assert_eq!(
             load("", &format!("{valid}max_files=1500"))?.nrtm4_sync[SOURCE].max_files,

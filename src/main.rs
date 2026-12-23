@@ -308,7 +308,7 @@ enum SourceCommand {
         #[arg(long)]
         public_key: Option<PathBuf>,
         /// Overall download budget in seconds.
-        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: u64,
     },
     /// Read committed authoritative changes, newest first.

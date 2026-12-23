@@ -495,7 +495,7 @@ pub struct Mirror4Config {
 }
 
 fn default_v4_timeout_seconds() -> u64 {
-    600
+    1800
 }
 
 fn default_v4_max_files() -> usize {

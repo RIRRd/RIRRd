@@ -501,7 +501,7 @@ rust-irrd source sync-nrtm4 --source EXAMPLE --public-key peer.pem \
   --notification-url https://mirror.example.net/nrtm4/update-notification-file.jose
 ```
 
-Set the URL to a trusted peer. TLS uses the WebPKI root set. The client rejects redirects and fetches only signed relative references on the same HTTPS origin, after authenticating the notification. A sync processes up to 4,096 referenced files within the configured byte limits and a 600-second default download budget. Use `--timeout-seconds` to set that budget. Subsequent syncs use the persisted signing key.
+Set the URL to a trusted peer. TLS uses the WebPKI root set. The client rejects redirects and fetches only signed relative references on the same HTTPS origin, after authenticating the notification. A sync processes up to 4,096 referenced files within the configured byte limits and a 1,800-second default download budget. Use `--timeout-seconds` to set that budget. Subsequent syncs use the persisted signing key.
 
 ### Scheduled NRTMv4 client
 
@@ -512,13 +512,13 @@ To poll a trusted peer while serving an existing database, include `EXAMPLE` in 
 notification_url = "https://mirror.example.net/nrtm4/update-notification-file.jose"
 public_key = "peer.pem"
 interval_seconds = 300
-timeout_seconds = 600
+timeout_seconds = 1800
 max_files = 4096
 ```
 
 - A source without committed NRTMv4 trust needs an independently obtained `public_key`. Relative paths resolve beside the TOML file. After the first successful sync, you can remove the `public_key` setting. Any file still configured must be readable at startup. Only the persisted signer and its authenticated successor are trusted for later updates. If the database does not exist yet, initialize it with the one-shot sync above before starting `server`.
 - Use a non-authoritative source with no NRTMv3 receive or serving configuration and no committed NRTMv3 or local serial. Scheduled sources reject generic snapshot imports, online snapshot reconciliation and NRTMv3 updates. Up to 16 scheduled peers are supported across both protocols.
-- The first poll runs as soon as a slot is available. The interval is 1–86,400 seconds. Failed polls retain the last committed source and retry with exponential backoff and jitter. The download budget defaults to 600 seconds and accepts 1–3,600 seconds. Each HTTPS request uses the shortest of `io_timeout_seconds`, 30 seconds and the remaining download budget.
+- The first poll runs as soon as a slot is available. The interval is 1–86,400 seconds. Failed polls retain the last committed source and retry with exponential backoff and jitter. The download budget defaults to 1,800 seconds and accepts 1–3,600 seconds. Within it, a request may take as long as data keeps arriving: it fails after `io_timeout_seconds` without any, 30 seconds at most. When the publisher answers that there are too many requests, the client waits and then spaces the rest, 125 ms apart at first and at most a second.
 - One NRTMv4 poll at a time stages and verifies signed files outside the writer lock. `max_snapshot_bytes` independently bounds the combined compressed size and the combined decoded size. Verified downloads are appended to one private file per poll. `max_files` bounds the snapshot and delta files one signed plan may apply; it defaults to 4,096 and accepts 1–65,536. A day of one-minute deltas is 1,440 files. When a delta chain is longer than the limit and the signed snapshot is newer than the committed version, the poll restarts from that snapshot. Allow temporary space for the compressed files plus space for the database transaction. Shutdown cancels queued work and checks for cancellation between reads and records. In-flight network operations can wait for their timeout. A durable commit already in progress finishes before exit.
 - `/ui/mirrors.json` exposes `nrtm4_session_id` and reports the committed version as `serial`. The `rirrd_mirror_*` metrics track progress, failures and retries. Check the session before comparing versions across a rollover.
 

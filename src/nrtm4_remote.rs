@@ -2,7 +2,7 @@
 
 use std::{
     io::{self, Read, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -21,23 +21,24 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 pub struct Fetcher {
     agent: Agent,
-    throttled: AtomicBool,
+    /// Pause before each request, once the server asked for fewer.
+    pace_ms: AtomicU64,
     notification_uri: Uri,
     shutdown: Option<watch::Receiver<bool>>,
     #[cfg(test)]
     pub(crate) loopback_tls_fixture: bool,
-    per_request_timeout: Duration,
+    idle_timeout: Duration,
     deadline: Instant,
 }
 
 impl Fetcher {
     pub fn new(
         notification_url: &str,
-        per_request_timeout: Duration,
+        idle_timeout: Duration,
         overall_timeout: Duration,
     ) -> Result<Self> {
         ensure!(
-            !per_request_timeout.is_zero() && !overall_timeout.is_zero(),
+            !idle_timeout.is_zero() && !overall_timeout.is_zero(),
             "NRTMv4 fetch timeouts must be positive"
         );
         let notification_uri = parse_notification_uri(notification_url)?;
@@ -60,12 +61,12 @@ impl Fetcher {
             .into();
         Ok(Self {
             agent,
-            throttled: AtomicBool::new(false),
+            pace_ms: AtomicU64::new(0),
             notification_uri,
             shutdown: None,
             #[cfg(test)]
             loopback_tls_fixture: false,
-            per_request_timeout,
+            idle_timeout,
             deadline,
         })
     }
@@ -106,9 +107,12 @@ impl Fetcher {
 
     fn get(&self, uri: &Uri, limit: u64) -> Result<Response<Body>> {
         // One chain can contain hundreds of deltas. A burst limit on the
-        // origin must not restart the complete snapshot download.
-        if self.throttled.load(Ordering::Relaxed) {
-            self.pause(Duration::from_secs(1))?;
+        // origin must not restart the complete snapshot download. A whole
+        // second between the 1,440 deltas of a day would use up the deadline,
+        // so slow down only as far as the server insists.
+        let pace = self.pace_ms.load(Ordering::Relaxed);
+        if pace > 0 {
+            self.pause(Duration::from_millis(pace))?;
         }
         for attempt in 0..=3 {
             let response = self.request(uri)?;
@@ -127,7 +131,8 @@ impl Fetcher {
                     SystemTime::now(),
                 )?;
                 drop(response);
-                self.throttled.store(true, Ordering::Relaxed);
+                let pace = self.pace_ms.load(Ordering::Relaxed);
+                self.pace_ms.store(slower(pace), Ordering::Relaxed);
                 self.pause(delay)?;
                 continue;
             }
@@ -174,13 +179,18 @@ impl Fetcher {
 
     fn request(&self, uri: &Uri) -> Result<Response<Body>> {
         check_active(self.shutdown.as_ref())?;
-        let timeout = require_time(self.deadline)?.min(self.per_request_timeout);
+        let remaining = require_time(self.deadline)?;
+        let timeout = remaining.min(self.idle_timeout);
         let request = self
             .agent
             .get(uri.clone())
             .header(header::ACCEPT_ENCODING, "identity")
             .config()
-            .timeout_global(Some(timeout))
+            // A large snapshot takes longer than any single wait may.
+            .timeout_global(Some(remaining))
+            .timeout_per_read(Some(timeout))
+            .timeout_per_write(Some(timeout))
+            .timeout_connect(Some(timeout))
             .timeout_resolve(Some(timeout));
         // Never change the process or machine trust store. Even in tests this
         // CA is scoped to an explicit request to an IPv4 loopback listener.
@@ -208,6 +218,10 @@ impl Fetcher {
             .context("NRTMv4 HTTPS request failed")?;
         Ok(response)
     }
+}
+
+fn slower(pace_ms: u64) -> u64 {
+    (pace_ms * 2).clamp(125, 1000)
 }
 
 fn retry_delay(value: Option<&str>, attempt: u32, now: SystemTime) -> Result<Duration> {
@@ -529,5 +543,126 @@ mod tests {
         ));
         assert!(!config.tls_config().disable_verification());
         Ok(())
+    }
+
+    type Answer = Box<dyn Fn(&mut dyn Write) -> io::Result<()> + Send>;
+
+    /// Answers one request per connection on loopback, with the test leaf.
+    fn serve(listener: std::net::TcpListener, answers: Vec<Answer>) -> std::thread::JoinHandle<()> {
+        use p256::pkcs8::EncodePrivateKey;
+        use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types};
+        let leaf = ureq::tls::Certificate::from_pem(include_bytes!(
+            "../tests/fixtures/nrtm4-loopback-leaf.pem"
+        ))
+        .unwrap();
+        let key = p256::ecdsa::SigningKey::from_slice(&[11; 32])
+            .unwrap()
+            .to_pkcs8_der()
+            .unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls = std::sync::Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![pki_types::CertificateDer::from(leaf.der().to_vec())],
+                    pki_types::PrivatePkcs8KeyDer::from(key.as_bytes().to_vec()).into(),
+                )
+                .unwrap(),
+        );
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let connection = ServerConnection::new(tls.clone()).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                // The client may have given up on the answer.
+                let _ = answer(&mut stream);
+            }
+        })
+    }
+
+    fn loopback(idle: Duration, listener: &std::net::TcpListener) -> Fetcher {
+        let url = format!("https://{}/update.jose", listener.local_addr().unwrap());
+        let mut fetcher = Fetcher::new(&url, idle, Duration::from_secs(30)).unwrap();
+        fetcher.loopback_tls_fixture = true;
+        fetcher
+    }
+
+    #[test]
+    fn a_long_download_may_outlast_the_idle_limit_but_a_silent_one_may_not() {
+        const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fetcher = loopback(Duration::from_millis(1500), &listener);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let server = serve(
+            listener,
+            vec![
+                Box::new(|out| {
+                    out.write_all(HEAD)?;
+                    for byte in b"signed" {
+                        std::thread::sleep(Duration::from_millis(400));
+                        out.write_all(&[*byte])?;
+                        out.flush()?;
+                    }
+                    Ok(())
+                }),
+                Box::new(move |out| {
+                    out.write_all(HEAD)?;
+                    out.write_all(b"sig")?;
+                    out.flush()?;
+                    let _ = held.lock().unwrap().recv();
+                    Ok(())
+                }),
+            ],
+        );
+        let start = Instant::now();
+        assert_eq!(fetcher.notification().unwrap(), b"signed");
+        assert!(start.elapsed() > fetcher.idle_timeout);
+        let start = Instant::now();
+        assert!(fetcher.notification().is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_throttled_client_slows_down_step_by_step() {
+        assert_eq!(slower(0), 125);
+        assert_eq!(slower(125), 250);
+        assert_eq!(slower(1000), 1000);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fetcher = loopback(Duration::from_secs(10), &listener);
+        let server = serve(
+            listener,
+            vec![
+                Box::new(|out| {
+                    out.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                }),
+                Box::new(|out| {
+                    out.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                }),
+            ],
+        );
+        let start = Instant::now();
+        assert_eq!(fetcher.notification().unwrap(), b"ok");
+        // The backoff of the refused request itself is unchanged.
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        assert_eq!(fetcher.pace_ms.load(Ordering::Relaxed), 125);
+        server.join().unwrap();
     }
 }
