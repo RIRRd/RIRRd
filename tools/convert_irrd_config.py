@@ -509,7 +509,11 @@ class Converter:
             for url in found:
                 parts = urlsplit(url)
                 plain = not any(c.isspace() or not c.isprintable() for c in url) and '\\' not in url
-                remote = parts.scheme == 'https' and parts.hostname and '@' not in parts.netloc and not parts.fragment
+                remote = parts.scheme in ('https', 'http', 'ftp') and parts.hostname and '@' not in parts.netloc \
+                    and not parts.fragment
+                if parts.scheme == 'ftp':  # As source_fetch/ftp.rs: one file, and no way to add a command.
+                    remote = remote and not parts.query and '%' not in parts.path and parts.path.isascii() \
+                        and all(part not in ('', '.', '..') for part in parts.path[1:].split('/'))
                 file = url.startswith('file:///') and not set(url) & set('%?#')
                 if not plain or not (remote or file):
                     return None
@@ -519,6 +523,10 @@ class Converter:
         data, serials = urls(self.peek(name, 'import_source') or []), urls(serial or [])
         if data and (not mirror or (serials and len(serials) == 1)):
             table = {'urls': data}
+            if any(url.startswith(('http:', 'ftp:')) for url in data + (serials or [])):
+                table['allow_plaintext'] = True
+                self.note(MANUAL, (*base, 'import_source'), 'HTTP and FTP authenticate neither server nor data; use '
+                          'https:// if the registry offers it')
             if mirror:
                 table['serial_url'] = serials[0]
                 self.fixed(CONVERTED, (*base, 'import_serial_source'), 'imports.serial_url')
@@ -530,7 +538,7 @@ class Converter:
                       'missing')
         elif mirror and not self.peek(name, 'import_source'):
             self.note(MANUAL, (*base, 'nrtm_host'), load)
-        self.fixed(MANUAL, (*base, 'import_source'), 'RIRRd imports https:// and file:/// URLs'
+        self.fixed(MANUAL, (*base, 'import_source'), 'RIRRd imports https://, http://, ftp:// and file:/// URLs without credentials'
                    + (' with an import_serial_source' if mirror else '') + ' only; change it, or ' + load)
         self.fixed(MANUAL if mirror else UNNEEDED, (*base, 'import_serial_source'),
                    'left out with import_source' if mirror else 'a source without NRTM keeps no serial')

@@ -2,6 +2,12 @@
 
 [Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.7](https://github.com/RIRRd/RIRRd/compare/v0.1.7...dev)
 
+## Unreleased
+
+- **Configuration** — `[imports.SOURCE]` accepts `ftp://` and `http://` URLs with `allow_plaintext = true`, for the many registries which publish in no other way. Off by default, because neither authenticates the server or the data. The configuration converter writes it. 0.1.7 refuses to start with the new key. [FTP and HTTP](docs/operations/SCHEDULED_IMPORTS.md#ftp-and-http)
+- A reload refuses to replace an NRTMv4 mirror by an NRTMv3 mirror or an import. Before, it was accepted and the new worker then failed.
+- The private dashboard no longer counts the objects of a source which a reload removed.
+
 ## [0.1.7](docs/releases/v0.1.7.md) · 23 December 2026
 
 New features are off until configured. `SIGHUP` now applies changes which it refused before. Read the [upgrade notes](docs/releases/v0.1.7.md#upgrading) first.

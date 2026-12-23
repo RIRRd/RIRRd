@@ -122,6 +122,7 @@ irrd:
             import_timer: 604800, object_class_filter: route}
     HOURLY: {import_source: ['https://irr.example.net/a.gz']}
     FTP: {import_source: 'ftp://irr.example.net/a.gz', import_timer: 60}
+    LISTING: {import_source: 'ftp://irr.example.net/pub/'}
     SECRET: {import_source: 'https://user:dbpassword@irr.example.net/a.gz'}
     NO-SERIAL: {nrtm_host: nrtm.example.net, import_source: 'https://irr.example.net/a.gz'}
     FTP-SERIAL: {nrtm_host: '2001:db8::1', import_source: 'https://irr.example.net/a.gz',
@@ -316,15 +317,17 @@ irrd:
         data = 'https://irr.example.net/a.gz'
         self.assertEqual(config['imports'], {
             'TIMED': {'urls': [data], 'interval_seconds': 604800, 'object_class_filter': ['route']},
-            'HOURLY': {'urls': [data], 'interval_seconds': 3600}})
+            'HOURLY': {'urls': [data], 'interval_seconds': 3600},
+            'FTP': {'urls': ['ftp://irr.example.net/a.gz'], 'allow_plaintext': True, 'interval_seconds': 60},
+            'FTP-SERIAL': {'urls': [data], 'serial_url': 'ftp://irr.example.net/s', 'allow_plaintext': True}})
         self.assertEqual({name: table['endpoint'] for name, table in config['nrtm3_sync'].items()}, {
             'NO-SERIAL': 'nrtm.example.net:43', 'FTP-SERIAL': '[2001:db8::1]:43', 'NO-DATA': 'localhost:4343'})
         for heading, paths in {
                 'Unsupported': ['NUMBER.nrtm_host', 'WRONG.nrtm_host', 'OPEN.nrtm_host'],
-                'Manual action': ['FTP.import_source', 'SECRET.import_source', 'NO-SERIAL.import_source',
-                                  'FTP-SERIAL.import_source', 'FTP-SERIAL.import_serial_source', 'NO-DATA.nrtm_host',
+                'Manual action': ['FTP.import_source', 'LISTING.import_source', 'SECRET.import_source', 'NO-SERIAL.import_source',
+                                  'FTP-SERIAL.import_source', 'NO-DATA.nrtm_host',
                                   'OWN.import_source', 'TIMED.import_source'],
-                'Not needed': ['TIMED.import_serial_source', 'FTP.import_timer']}.items():
+                'Not needed': ['TIMED.import_serial_source']}.items():
             section = self.section(report, heading)
             for path in paths:
                 self.assertIn(f'  sources.{path}: ', section)

@@ -49,6 +49,10 @@ fn default_max_shrink_percent() -> u8 {
 pub struct Config {
     /// IRRd `import_source`: `https://` or `file://` URLs, read in this order.
     pub urls: Vec<String>,
+    /// Also accept `ftp://` and `http://`, where anyone on the path can change
+    /// the data. Many registries publish in no other way.
+    #[serde(default)]
+    pub allow_plaintext: bool,
     /// IRRd `import_serial_source`, required for an NRTMv3 mirror.
     pub serial_url: Option<String>,
     /// Time between two imports of a snapshot-only source, by default an hour.
@@ -82,15 +86,15 @@ fn local(url: &str) -> Option<&Path> {
     url.strip_prefix(prefix).map(Path::new)
 }
 
-fn check_url(url: &str) -> Result<()> {
+fn check_url(url: &str, plaintext: bool) -> Result<()> {
     match local(url) {
         Some(path) => ensure!(
             path.is_absolute() && !url.contains(['%', '?', '#']) && !url.contains(char::is_control),
             "file:// requires a plain absolute path"
         ),
         None => ensure!(
-            source_fetch::check_url(url).is_ok(),
-            "only https:// URLs without credentials and file:// paths are supported"
+            source_fetch::check_url(url, plaintext).is_ok(),
+            "only https:// URLs without credentials and file:// paths are supported, and with allow_plaintext = true also http:// and ftp://"
         ),
     }
     Ok(())
@@ -110,7 +114,7 @@ pub fn validate(config: &crate::config::Config) -> Result<()> {
             "imports.{source}.urls requires 1 to 64 URLs"
         );
         for url in import.urls.iter().chain(&import.serial_url) {
-            check_url(url).with_context(|| format!("imports.{source}"))?;
+            check_url(url, import.allow_plaintext).with_context(|| format!("imports.{source}"))?;
         }
         if config.nrtm3_sync.contains_key(source) {
             ensure!(
@@ -535,7 +539,14 @@ impl Importer {
                 timeout: Duration::from_secs(self.config.timeout_seconds),
                 parallel: 1,
             };
-            source_fetch::fetch_while(&remote, directory, limits, stopped)?.downloads
+            source_fetch::fetch_while(
+                &remote,
+                directory,
+                limits,
+                self.config.allow_plaintext,
+                stopped,
+            )?
+            .downloads
         }
         .into_iter();
         urls.iter()
