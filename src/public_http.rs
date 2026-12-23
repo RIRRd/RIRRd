@@ -24,7 +24,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::PublicHttpPolicy;
 
-const MAX_CLIENTS: usize = 4096;
+// About 1 MiB when full. An address leaves once its budget has refilled.
+const MAX_CLIENTS: usize = 16 * 1024;
 const CLIENT_HEADER: &str = "x-rirrd-client";
 const SAMPLES: usize = 512;
 const OVERFLOW_SHARE: f64 = 8.0;
@@ -501,7 +502,7 @@ async fn admit(State(state): State<Arc<PublicHttp>>, request: Request, next: Nex
         let response = next.run(request).await;
         return state.response(response, started, id);
     }
-    let Ok(permit) = state.slots.clone().try_acquire_owned() else {
+    let Some(permit) = crate::runtime::slot(&state.slots).await else {
         state.metrics.lock().unwrap().admission_busy += 1;
         return state.response(StatusCode::SERVICE_UNAVAILABLE.into_response(), started, id);
     };
@@ -776,7 +777,7 @@ mod tests {
         reply
     }
     #[tokio::test]
-    async fn admission_rejections_do_not_queue_behind_slow_queries() {
+    async fn admission_rejections_stay_prompt_behind_slow_queries() {
         let state = PublicHttp::new(Duration::from_secs(10), PublicHttpPolicy::default());
         let release = Arc::new(tokio::sync::Notify::new());
         let signal = release.clone();
@@ -807,17 +808,22 @@ mod tests {
         })
         .await
         .unwrap();
-        for _ in 0..4 {
-            let reply = tokio::time::timeout(Duration::from_secs(1), request(address, "192.0.2.1"))
-                .await
-                .unwrap();
-            assert!(reply.starts_with("HTTP/1.1 503"));
-            assert!(reply.to_lowercase().contains("retry-after: 1"));
+        // Four more requests fit the burst of this client and wait briefly for a
+        // slot. The fifth has no token left and is refused at once.
+        let more = (0..5)
+            .map(|_| tokio::time::timeout(Duration::from_secs(1), request(address, "192.0.2.1")));
+        let (mut busy, mut limited) = (0, 0);
+        for reply in futures::future::join_all(more).await {
+            let reply = reply.unwrap();
+            if reply.starts_with("HTTP/1.1 429") {
+                limited += 1;
+            } else {
+                assert!(reply.starts_with("HTTP/1.1 503"));
+                assert!(reply.to_lowercase().contains("retry-after: 1"));
+                busy += 1;
+            }
         }
-        let reply = tokio::time::timeout(Duration::from_secs(1), request(address, "192.0.2.1"))
-            .await
-            .unwrap();
-        assert!(reply.starts_with("HTTP/1.1 429"));
+        assert_eq!((busy, limited), (4, 1));
         release.notify_waiters();
         for task in tasks {
             assert!(task.await.unwrap().starts_with("HTTP/1.1 200"));

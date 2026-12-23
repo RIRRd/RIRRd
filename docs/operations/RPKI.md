@@ -15,6 +15,20 @@ curl -fsS 'https://irrd.tools/v1/rpki/status'
 curl -fsS 'https://irrd.tools/v1/rpki/validate?prefix=1.0.0.0%2F24&asn=13335'
 ```
 
+Leave out the origin or the prefix to see what this node holds:
+
+```sh
+curl -fsS 'https://irrd.tools/v1/rpki/validate?prefix=1.0.0.0%2F24'
+curl -fsS 'https://irrd.tools/v1/rpki/validate?asn=13335&status=invalid'
+```
+
+A prefix or an address alone returns the ROAs which cover it, the registered
+routes which cover it with their status, and more specific routes. A network
+alone returns its registered routes in pages of 100, with totals for each
+status. See the [API guide](API_COMMANDS.md#check-rpki-coverage-and-an-origin).
+The [RPKI validator](https://irrd.tools/dashboard/#validation) page of the
+console shows the same answers, and its address can be shared.
+
 Inspect `available` and `degraded` together. A usable publication can
 have incomplete coverage. Check `generated`, `valid_until`,
 `unsynced_repositories` and `repository_health` for timing and publisher

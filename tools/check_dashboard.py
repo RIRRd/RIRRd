@@ -198,12 +198,63 @@ def check_query_edits(browser, url):
         assert command() == expected
 
 
+def check_cards(browser):
+    """Answers read as cards by default, with the RPSL text one click away."""
+    browser.js('location.hash="query";document.getElementById("query-kind").value="object";'
+               'document.getElementById("query-value").value="AS64496:AS-DOCS";'
+               'document.getElementById("query-form").requestSubmit()')
+    browser.wait('document.querySelectorAll("#result-cards .object-card").length === 1')
+    assert browser.js('document.getElementById("query-result").hidden')
+    assert browser.js('document.querySelector("#result-cards h3").textContent') == 'AS64496:AS-DOCS'
+    browser.js('document.querySelector("#result-view [data-view=text]").click()')
+    assert browser.js('!document.getElementById("query-result").hidden && document.getElementById("result-cards").hidden')
+    browser.js('document.querySelector("#result-view [data-view=cards]").click()')
+    # A name inside an object leads to that object.
+    browser.js('[...document.querySelectorAll("#result-cards button")].find(b => b.textContent === "AS64496:AS-CHILD").click()')
+    browser.wait('document.querySelector("#result-cards h3")?.textContent === "AS64496:AS-CHILD"')
+
+
+def check_rpki(browser):
+    """The fixture export authorizes 192.0.2.0/24 from AS64496, and AS64496 alone for 198.51.100.0/24."""
+    def check(prefix, asn=''):
+        browser.js(f'''location.hash = "validation";
+            document.getElementById("rpki-output").replaceChildren();
+            document.getElementById("rpki-prefix").value = {json.dumps(prefix)};
+            document.getElementById("rpki-asn").value = {json.dumps(asn)};
+            document.getElementById("rpki-form").requestSubmit()''')
+        browser.wait('!document.getElementById("rpki-output").hasAttribute("aria-busy") &&'
+                     'document.getElementById("rpki-output").childElementCount > 0')
+        return browser.js('document.getElementById("rpki-output").textContent')
+
+    reason = 'document.getElementById("rpki-verdict").dataset.reason'
+    browser.wait('!document.getElementById("rpki-panel").hidden')
+    for prefix, asn, expected in [('192.0.2.0/24', 'AS64496', 'authorized'),
+                                  ('192.0.2.0/25', '64496', 'invalid_length'),
+                                  ('198.51.100.0/24', 'as64497', 'invalid_asn'),
+                                  ('203.0.113.0/24', 'AS64496', 'no_covering_roa')]:
+        check(prefix, asn)
+        assert browser.js(reason) == expected, prefix
+    # One field takes an announcement as people paste it, and the address can be shared.
+    check('192.0.2.0/24 AS64496')
+    assert browser.js(reason) == 'authorized'
+    assert browser.js('location.hash') == '#validation?prefix=192.0.2.0%2F24&asn=64496'
+    assert 'registered route' in check('192.0.2.1')
+    assert 'AS64497' in check('AS64497')
+    assert browser.js('document.querySelector("#rpki-output .state-chip.invalid strong").textContent') == '1'
+    browser.js('document.querySelector("#rpki-output .state-chip.invalid").click()')
+    browser.wait('document.querySelector("#rpki-output .state-chip.invalid")?.getAttribute("aria-pressed") === "true"')
+    # Pasted markup stays text and never becomes a request.
+    browser.js('document.getElementById("rpki-prefix").value = "<b>x</b>"; document.getElementById("rpki-form").requestSubmit()')
+    assert 'Enter a prefix' in browser.js('document.getElementById("rpki-result").textContent')
+
+
 def main():
     parser=argparse.ArgumentParser(description='Check the independent bundled RIRRd console')
     parser.add_argument('--url',required=True)
     parser.add_argument('--mode',choices=['live'],required=True)
     parser.add_argument('--browser',default=shutil.which('chromium') or shutil.which('google-chrome'))
     parser.add_argument('--screenshots',type=Path)
+    parser.add_argument('--rpki',action='store_true',help='the instance has the fixture RPKI export')
     args=parser.parse_args()
     if not args.browser:parser.error('Chromium or Google Chrome is required')
     with tempfile.TemporaryDirectory(prefix='rirrd-console-browser-') as profile:
@@ -240,13 +291,15 @@ def main():
             assert browser.js('document.querySelectorAll("#command-examples .command-card").length')==6
             assert '!6AS64496' in browser.js('document.getElementById("command-examples").textContent')
             check_query_edits(browser, args.url)
+            check_cards(browser)
+            if args.rpki:check_rpki(browser)
             for width in [320,390,1440]:
                 browser.call('Emulation.setDeviceMetricsOverride',{'width':width,'height':1100,'deviceScaleFactor':1,'mobile':width<650},True)
-                for page in ['overview','query','sources','api','connect','system']:
+                for page in ['overview','query','sources','api','connect','system']+['validation']*args.rpki:
                     browser.js('location.hash='+json.dumps(page));browser.wait('!document.getElementById("page-'+page+'").hidden')
                     assert browser.js('document.documentElement.scrollWidth<=innerWidth'),(width,page)
             assert not [event for event in browser.events if event.get('method')=='Runtime.exceptionThrown']
-            print('Independent self-hosted console: no community directory/hosting data, real object/prefix/v4/v6/set/member queries, credential redaction, schema/workbench and seven responsive views passed')
+            print('Independent self-hosted console: no community directory/hosting data, real object/prefix/v4/v6/set/member queries, credential redaction, schema/workbench, object cards, '+('RPKI checks, 'if args.rpki else'')+'and responsive views passed')
         finally:browser.close()
 
 

@@ -2451,7 +2451,7 @@ async fn bound_http(
     mut req: HttpRequest,
     next: Next,
 ) -> Response {
-    let Ok(_permit) = limits.slots.try_acquire() else {
+    let Some(_permit) = crate::runtime::slot(&limits.slots).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if let Some(access) = journal::Access::direct(&req, &limits.journal_sources) {
@@ -2586,6 +2586,7 @@ struct HttpSlots {
     probes: Arc<Semaphore>,
     status: Arc<Semaphore>,
     objects: Arc<Semaphore>,
+    origins: Arc<Semaphore>,
 }
 
 /// Builds the routes of the HTTP listener for one configuration at a time, so
@@ -2634,6 +2635,7 @@ impl HttpService {
                 probes: slots(2),
                 status: slots(2),
                 objects: slots(8),
+                origins: slots(8),
             },
             started: std::time::Instant::now(),
             public: config
@@ -2710,6 +2712,12 @@ impl HttpService {
                 slots.whois.clone(),
             ))
             .merge(self.fixed.clone())
+            .merge(crate::rpki::explorer(
+                store.clone(),
+                sources.clone(),
+                timeout,
+                slots.origins.clone(),
+            ))
             .merge(crate::dashboard::router(
                 crate::dashboard::Metadata {
                     sources: sources.clone(),

@@ -45,7 +45,7 @@ async fn objects(State(context): State<Context>, Query(page): Query<Page>) -> Re
         )
             .into_response();
     }
-    let Ok(permit) = context.slots.clone().try_acquire_owned() else {
+    let Some(permit) = crate::runtime::slot(&context.slots).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let after = page.after.map(|value| value.to_ascii_uppercase());

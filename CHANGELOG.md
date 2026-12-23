@@ -2,6 +2,18 @@
 
 [Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.8](https://github.com/RIRRd/RIRRd/compare/v0.1.8...dev)
 
+## 0.1.9 · unreleased
+
+No new settings, and the database stays the same.
+
+- The console has an RPKI validator page. It checks one announcement, or shows everything registered for a prefix, an address or a network with its RPKI status, the ROAs behind each answer and the state of the publication. The address of a check can be shared.
+- `/v1/rpki/validate` accepts a prefix or an address without an origin, and an origin without a prefix. A request with both answers as before. [RPKI over HTTP](docs/operations/API_COMMANDS.md#check-rpki-coverage-and-an-origin)
+- The console shows registry answers as cards with links between objects. The RPSL text stays one click away.
+- Queries for what covers an address, a prefix or an AS number search the index for blocks which exist, instead of trying every length in every source. They answer the same with much less work.
+- An HTTP request waits up to 250 milliseconds for a free slot before it is refused with 503, so a short burst no longer fails.
+- Browsers check the files of the console with an ETag instead of downloading them again, and the console asks for fresh numbers less often.
+- The public HTTP limiter remembers 16,384 clients instead of 4,096.
+
 ## [0.1.8](docs/releases/v0.1.8.md) · 23 December 2026
 
 New features are off until configured. Read the [upgrade notes](docs/releases/v0.1.8.md#upgrading) first.

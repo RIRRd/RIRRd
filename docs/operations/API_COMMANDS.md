@@ -171,6 +171,8 @@ historical samples indicate missing measurements.
 ```sh
 curl -fsS 'https://irrd.tools/v1/rpki/status'
 curl -fsS 'https://irrd.tools/v1/rpki/validate?prefix=1.0.0.0%2F24&asn=13335'
+curl -fsS 'https://irrd.tools/v1/rpki/validate?prefix=1.0.0.0%2F24'
+curl -fsS 'https://irrd.tools/v1/rpki/validate?asn=13335&status=invalid'
 curl -fsS 'https://irrd.tools/v1/rpki/roas?asn=13335'
 curl -fsS 'https://irrd.tools/v1/rpki/aspa?asn=13335'
 ```
@@ -180,6 +182,20 @@ before interpreting a result. An available but degraded view may lack
 authorizations from unreachable publishers. `not_found` means the current
 view has no covering authorization. The ASPA endpoint looks up a customer’s
 providers. It does not validate an AS path.
+
+`/v1/rpki/validate` answers three questions:
+
+| Parameters | Answer |
+| --- | --- |
+| `prefix` and `asn` | `status` and `reason` of this announcement, with the ROAs in `covering` |
+| `prefix` | `covering` ROAs, `registered` routes which cover it, and `more_specific` routes. An address counts as its /32 or /128 |
+| `asn` | `registered` routes of this origin. `status` selects `valid`, `invalid` or `not_found` |
+
+`registered` counts the routes of all public sources by status and lists up to
+100. For an origin, continue with `offset` set to the previous `next_offset`
+until it is null. These answers show invalid routes even where the operator
+hides them from other queries. They return HTTP 503 without a current
+validator view.
 
 The ROA endpoint returns up to 100 records. To continue, send the same
 `asn` and `revision` with `offset` set to the previous `next_offset`.

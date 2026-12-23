@@ -105,7 +105,8 @@ unlimited queries or raises the daemon's query-completeness limits.
   successful GraphQL operation.
 - **429 + Retry-After:** per-client token or client-table exhaustion.
 - **503 + Retry-After:** admission, handler or aggregate response-buffer capacity
-  is busy. Rejected work does not wait in a public admission queue.
+  stays busy for 250 milliseconds. A short burst passes; a lasting overload
+  is refused.
 - **422:** the serialized response exceeds the operator's public-response cap;
   no partial routing list is returned. Narrow the query or review the budget.
 - **504:** request deadline reached. Inspect worker occupancy and query costs.

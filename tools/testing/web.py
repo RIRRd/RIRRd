@@ -337,6 +337,15 @@ remote_as = 64496
             b.call('Emulation.setDeviceMetricsOverride',{'width':width,'height':860,'deviceScaleFactor':1,'mobile':width<650},True)
             self.assertTrue(b.js('document.documentElement.scrollWidth<=innerWidth'),width)
 
+    def check_rpki(self, prefix, asn=''):
+        self.browser.js('document.getElementById("rpki-output").replaceChildren();'
+                        'document.getElementById("rpki-prefix").value='+json.dumps(prefix)+
+                        ';document.getElementById("rpki-asn").value='+json.dumps(asn)+
+                        ';document.getElementById("rpki-form").requestSubmit()')
+        self.browser.wait('!document.getElementById("rpki-output").hasAttribute("aria-busy") && '
+                          'document.getElementById("rpki-output").childElementCount > 0')
+        return self.browser.js('document.getElementById("rpki-output").textContent')
+
     def test_validation_form_and_degraded_feed(self):
         self.assertTrue(self.browser.js('document.getElementById("rpki-panel").hidden'))
         registry = Registry(ARGS.binary)
@@ -353,13 +362,13 @@ remote_as = 64496
                          {'customer_asid':64497,'providers':[64500,64501]}]}))
             registry.config.write_text(registry.config.read_text()+'\n[rpki]\nreload_seconds=1\nexport='+json.dumps(str(feed))+'\n')
             registry.start()
-            url='http://'+registry.http[0]+':'+str(registry.http[1])+'/ui/#query'
+            url='http://'+registry.http[0]+':'+str(registry.http[1])+'/ui/#validation'
             self.browser.call('Page.navigate',{'url':url},True)
-            self.browser.wait('document.getElementById("rpki-summary")?.textContent.includes("2 repositories")')
+            self.browser.wait('document.getElementById("rpki-sync-description")?.textContent.includes("2 repositories")')
             self.assertFalse(self.browser.js('document.getElementById("rpki-sync").hidden'))
-            self.assertIn('Publication age limit',self.browser.js('document.getElementById("validation-expiry").textContent'))
+            self.assertTrue(self.browser.js('document.getElementById("rpki-until").textContent'))
             self.assertIn('18 of 20',self.browser.js('document.getElementById("rpki-sync-label").textContent'))
-            self.browser.js('document.getElementById("rpki-sync-label").click()')
+            self.browser.js('document.getElementById("rpki-sync-count").click()')
             self.assertEqual(self.browser.js('Array.from(document.querySelectorAll("#rpki-sync-rows td"),cell=>cell.innerText)'),
                              ['rpki.example.org','rsync','DNS lookup failed','Unavailable','RRDP','Timed out'])
             self.assertEqual(self.browser.js('document.querySelectorAll("#rpki-sync-rows a").length'),0)
@@ -367,30 +376,27 @@ remote_as = 64496
             self.browser.js('location.hash="validation"')
             self.browser.wait('document.querySelector("#page-validation #rpki-panel") && document.querySelector("#anchor-counts strong")')
             self.assertTrue(self.browser.js('document.querySelector("#page-validation #rpki-panel").offsetHeight>0'))
-            self.browser.js('location.hash="query"')
-            self.browser.wait('document.querySelector("#page-query #rpki-panel")!==null')
-            for prefix, asn, message in [('192.0.2.0/25','AS64496','Valid.'),
-                                         ('192.0.2.0/26','64496','Invalid length.'),
-                                         ('192.0.2.0/24','64497','Invalid origin.'),
-                                         ('203.0.113.0/24','64496','Not found.'),
-                                         ('','64497','AS64500, AS64501'),
-                                         ('','64496','declares no providers'),
-                                         ('','64498','No provider authorization')]:
-                self.browser.js('document.getElementById("rpki-prefix").value='+json.dumps(prefix)+
-                                ';document.getElementById("rpki-asn").value='+json.dumps(asn)+
-                                ';document.getElementById("rpki-form").requestSubmit()')
-                self.browser.wait('document.getElementById("rpki-result").textContent.includes('+json.dumps(message)+')')
-                if message=='Valid.':
-                    self.assertEqual(self.browser.js('document.querySelector("#rpki-rows td:last-child").textContent'),'<test>')
-                if not prefix and asn=='64496':
-                    self.assertEqual(self.browser.js('document.querySelectorAll("#rpki-rows tr").length'),100)
-                    self.browser.js('document.getElementById("rpki-next").click()')
-                    self.browser.wait('document.querySelectorAll("#rpki-rows tr").length === 2')
-                    self.assertTrue(self.browser.js('document.getElementById("rpki-next").disabled'))
-                    self.browser.js('document.getElementById("rpki-prev").click()')
-                    self.browser.wait('document.querySelectorAll("#rpki-rows tr").length === 100')
-                elif not prefix:
-                    self.assertTrue(self.browser.js('document.getElementById("rpki-cover").hidden'))
+            for prefix, asn, reason in [('192.0.2.0/25','AS64496','authorized'),
+                                        ('192.0.2.0/26','64496','invalid_length'),
+                                        ('192.0.2.0/24','64497','invalid_asn'),
+                                        ('203.0.113.0/24','64496','no_covering_roa')]:
+                self.check_rpki(prefix, asn)
+                self.assertEqual(self.browser.js('document.getElementById("rpki-verdict").dataset.reason'),reason)
+                if reason=='authorized':
+                    # Names from the export stay text, whatever they contain.
+                    self.assertEqual(self.browser.js('document.querySelector("#rpki-output [data-label=\\"Trust anchor\\"]").textContent'),'<TEST>')
+            for asn, message in [('64497','AS64500'),('64496','declares that it has no providers'),
+                                 ('64498','has not published an ASPA')]:
+                self.assertIn(message, self.check_rpki('AS'+asn))
+            self.check_rpki('AS64496')
+            rows='document.querySelectorAll("#rpki-output [aria-label=ROAs] tbody tr").length'
+            pager='[...document.querySelectorAll("#rpki-output .pager button")]'
+            self.assertEqual(self.browser.js(rows),100)
+            self.browser.js(pager+'.find(button=>button.textContent==="Next").click()')
+            self.browser.wait(rows+' === 2')
+            self.assertTrue(self.browser.js(pager+'.find(button=>button.textContent==="Next").disabled'))
+            self.browser.js(pager+'.find(button=>button.textContent==="Previous").click()')
+            self.browser.wait(rows+' === 100')
             recovered = json.loads(feed.read_text())
             recovered['rirrd_unsynced_repositories'] = 0
             recovered['rirrd_repository_health'] = {'total':20,'synced':20,'omitted':0,'failures':[]}

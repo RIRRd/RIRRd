@@ -56,7 +56,12 @@ jobs:
           max_connections = 8
           io_timeout_seconds = 5
           max_snapshot_bytes = 65536
+          [rpki]
+          export = "$state/rpki.json"
           TOML
+          jq -n '{metadata: {generated: (now | floor)}, roas: [
+            {prefix: "192.0.2.0/24", maxLength: 24, asn: 64496, ta: "test"},
+            {prefix: "198.51.100.0/24", maxLength: 24, asn: 64496, ta: "test"}]}' > "$state/rpki.json"
           target/release/rust-irrd --config "$state/irrd.toml" import snapshot --source EXAMPLE --file tools/router-integration/fixture.rpsl
           target/release/rust-irrd --config "$state/irrd.toml" server > "$state/server.log" 2>&1 &
           registry_pid=$!
@@ -64,7 +69,7 @@ jobs:
           curl -sSf --retry 10 --retry-all-errors --retry-delay 1 --max-time 2 http://127.0.0.1:9180/ui/meta.json
           python3 tools/router-integration/check.py --candidate 127.0.0.1:9143
           browser=$(command -v google-chrome || command -v chromium)
-          python3 tools/check_dashboard.py --url http://127.0.0.1:9180/ui/ --mode live --browser "$browser"
+          python3 tools/check_dashboard.py --url http://127.0.0.1:9180/ui/ --mode live --rpki --browser "$browser"
       - name: Check private account lifecycle, signed RPSL changes and loopback delivery
         run: |
           browser=$(command -v google-chrome || command -v chromium)

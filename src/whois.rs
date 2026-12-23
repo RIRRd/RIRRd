@@ -440,7 +440,7 @@ async fn http_query(State(state): State<HttpWhois>, request: Request) -> Respons
     } else {
         state.client.clone()
     };
-    let Ok(permit) = state.slots.try_acquire_owned() else {
+    let Some(permit) = crate::runtime::slot(&state.slots).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let control = crate::storage::QueryControl::with_objects(

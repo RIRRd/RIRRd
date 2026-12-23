@@ -27,6 +27,7 @@ use axum::{
 };
 #[cfg(target_os = "linux")]
 pub(crate) mod collector;
+mod explorer;
 mod export;
 mod rtr;
 use export::{RoaExport, load_export};
@@ -1669,12 +1670,6 @@ pub(crate) async fn serve(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RouteInput {
-    prefix: String,
-    asn: u32,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Customer {
     asn: u32,
 }
@@ -1705,16 +1700,6 @@ async fn status(State(store): State<Arc<Store>>) -> Json<Value> {
         },
     ))
 }
-async fn validate(
-    State(store): State<Arc<Store>>,
-    Query(q): Query<RouteInput>,
-) -> Result<Json<Value>, StatusCode> {
-    let prefix = Prefix::parse(&q.prefix).ok_or(StatusCode::BAD_REQUEST)?;
-    let snapshot = store
-        .current_rpki()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(snapshot.explain(prefix, q.asn)))
-}
 async fn aspa(
     State(store): State<Arc<Store>>,
     Query(q): Query<Customer>,
@@ -1727,13 +1712,14 @@ async fn aspa(
         json!({"customer":q.asn,"providers":providers,"generated":snapshot.built}),
     ))
 }
+pub(crate) use explorer::router as explorer;
+
 pub(crate) fn router(store: Arc<Store>) -> Router {
     if !store.rpki_configured {
         return Router::new();
     }
     Router::new()
         .route(STATUS_PATH, get(status))
-        .route(VALIDATE_PATH, get(validate))
         .route(ORIGIN_PATH, get(origins))
         .route(ASPA_PATH, get(aspa))
         .with_state(store)

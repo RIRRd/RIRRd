@@ -8,6 +8,8 @@
   <link rel="icon" href="mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
   <script src="charts.js" defer></script>
+  <script src="rpki.js" defer></script>
+  <script src="results.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -20,7 +22,7 @@
     <a href="#overview" data-page="overview"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Overview</a>
     <a href="#query" data-page="query"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>Registry explorer</a>
     <a href="#sources" data-page="sources"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg>Sources</a>
-    <a id="validation-link" href="#validation" data-page="validation" hidden><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6zM8 12l3 3 5-6"/></svg>Validation</a>
+    <a id="validation-link" href="#validation" data-page="validation" hidden><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6zM8 12l3 3 5-6"/></svg>RPKI validator</a>
     <span class="nav-label nav-divider">Tools</span>
     <a id="filters-link" href="#filters" data-page="filters" hidden><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg>Filter builder</a>
     <a href="#api" data-page="api"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 3l-4 18"/></svg>API &amp; commands</a>
@@ -88,7 +90,7 @@
         </div></article>
         <article class="panel"><div class="panel-heading"><h2>Source freshness</h2><a href="#sources">View all &#8599;</a></div><div id="health-strip" aria-hidden="true"></div><p id="freshness-summary">Reading source status…</p><div id="overview-sources" class="source-chips"></div><p id="live-observed" class="fine">Current counts are loading.</p><p id="refresh-observed" class="fine" aria-live="polite" hidden></p></article>
       </div>
-      <a class="panel validation-card" id="overview-validation" href="#validation" hidden><span><strong>RPKI validation</strong><span id="validation-brief">Waiting for validation status</span></span><span>Inspect &#8599;</span></a>
+      <a class="panel validation-card" id="overview-validation" href="#validation" hidden><span><strong>RPKI validation</strong><span id="validation-brief">Waiting for validation status</span></span><span>Check a route &#8599;</span></a>
       <section id="overview-history" class="history-section" hidden><div class="panel-heading"><h2>Node activity</h2><div class="history-controls"><label>Show<select id="history-scope" data-history-scope><option value="run" selected>Current daemon run</option><option value="all">All recorded runs</option></select></label><label>Time range<select id="history-range" data-history-range><option value="3600" selected>Last hour</option><option value="21600">Last 6 hours</option><option value="86400">Last 24 hours</option></select></label></div></div><p id="history-note" class="fine"></p><div class="two-column"><article class="panel"><h2>HTTP queries per second</h2><div id="query-chart" class="chart"><p class="chart-empty">Loading measured data…</p></div></article><article class="panel"><h2>Response time · p95</h2><div id="latency-chart" class="chart"><p class="chart-empty">Loading measured data…</p></div></article></div></section>
       <article id="http-admission" class="panel" hidden><h2>Request handling</h2><div id="http-admission-metrics" class="mini-metrics"></div><p id="http-admission-note" class="fine">Counters cover requests forwarded to the Rust service since it started. Requests rejected by the reverse proxy are excluded. Successful handler latency excludes rejections, TLS and network delivery. No query-result cache is used.</p></article>
       <article class="panel"><div class="panel-heading"><h2>Objects by source</h2><span class="fine">Current committed counts</span></div><div id="source-chart" class="chart"><p class="chart-empty">Loading measured data…</p></div></article>
@@ -104,45 +106,41 @@
           <div class="form-row"><div class="grow"><label for="query-value">ASN, AS-set, IP address or object key</label><input id="query-value" placeholder="AS3333, AS-RIPENCC or 193.0.0.1" maxlength="256" required autocomplete="off" spellcheck="false"></div><button id="query-submit" type="submit" disabled>Run query</button><button id="query-cancel" class="secondary" type="button" hidden disabled>Cancel query</button></div>
           <div class="form-grid"><div><label for="query-kind">Return</label><select id="query-kind"><option value="object">RPSL object / exact prefix</option><option value="covering">Routes covering an IP</option><option value="more">More-specific routes</option><option value="origin">Prefixes originated by ASN</option><option value="recursive">All ASNs in AS-set (recursive)</option><option value="members">Direct set members</option><option value="set">Prefixes from AS-set</option></select></div><div><label for="query-source">IRR source</label><select id="query-source" aria-describedby="query-source-order query-source-precedence"><option value="">All configured sources</option></select></div><div><label for="query-family">Address family</label><select id="query-family"><option value="4">IPv4</option><option value="6">IPv6</option></select></div></div>
           <p id="query-help" class="fine query-help">Look up an exact object or prefix. Choose a source when you need repeatable results.</p>
-          <p id="query-source-order" class="fine" aria-live="polite">Reading the configured source order…</p>
-          <p id="query-source-precedence" class="fine">AS-set queries use the first source containing each set name, even if that definition is empty. Origin-ASN queries combine matching prefixes from all selected sources. Choose a single source to query its definition.</p>
+          <details class="query-notes"><summary>How sources are used</summary><p id="query-source-order" class="fine" aria-live="polite">Reading the configured source order…</p>
+          <p id="query-source-precedence" class="fine">AS-set queries use the first source containing each set name, even if that definition is empty. Origin-ASN queries combine matching prefixes from all selected sources. Choose a single source to query its definition.</p></details>
         </form>
         <div class="inline-command"><div><span class="eyebrow">Equivalent HTTP request</span><pre id="query-command">Choose a query to see its command.</pre></div><button id="copy-command" class="secondary" type="button">Copy command</button></div>
       </article>
-      <article class="panel"><div class="panel-heading"><div><h2>Results <span id="result-count" class="count-tag"></span></h2><p id="query-status" role="status" aria-live="polite">Choose an example above, or enter your own query.</p></div><div class="quick-actions" role="group" aria-label="Complete query result"><button id="copy-result" class="secondary" type="button" disabled>Copy results</button><button id="download-result" class="secondary" type="button" disabled>Download complete</button></div></div><p id="result-preview-note" class="fine" hidden></p><pre id="query-result" class="result" tabindex="0" aria-describedby="result-preview-note">No query submitted.</pre><p class="fine">Large responses show a preview of at most 1,000 items or 64 KiB. Downloads retain the complete original response. Expansion has service limits; an error or timeout is not an empty routing policy.</p></article>
-      <article id="rpki-panel" class="panel" hidden>
-        <div class="panel-heading"><div><h2>RPKI validation</h2><p id="rpki-summary" class="muted" role="status"></p></div></div>
-        <details id="rpki-sync" hidden>
-          <summary id="rpki-sync-label">Repository status</summary>
-          <p class="fine" id="rpki-sync-description"></p>
-          <div class="table-scroll" tabindex="0" role="region" aria-label="Repositories that did not sync">
-            <table><thead><tr><th>Repository host</th><th>Last method</th><th>Reason</th></tr></thead><tbody id="rpki-sync-rows"></tbody></table>
-          </div>
-        </details>
-        <form id="rpki-form" class="form-grid">
-          <div><label for="rpki-prefix">Route prefix</label><input id="rpki-prefix" placeholder="192.0.2.0/24" maxlength="64" autocomplete="off" spellcheck="false"></div>
-          <div><label for="rpki-asn">Origin ASN</label><input id="rpki-asn" placeholder="AS64496" required maxlength="12" autocomplete="off" spellcheck="false"></div>
-          <button type="submit" id="rpki-submit">Check origin</button>
-        </form>
-        <p class="fine">Leave the prefix blank to browse authorized prefixes and AS provider authorizations (ASPAs).</p>
-        <p id="rpki-result" role="status" aria-live="polite"></p>
-        <div class="table-wrap" id="rpki-cover" hidden>
-          <table><thead><tr><th id="rpki-column">Prefix</th><th>Origin</th><th>Max length</th><th>Expires</th><th>Trust anchor</th></tr></thead><tbody id="rpki-rows"></tbody></table>
-        </div>
-        <div id="rpki-pages" hidden>
-          <button type="button" class="secondary" id="rpki-prev">Previous page</button>
-          <button type="button" class="secondary" id="rpki-next">Next page</button>
-        </div>
-      </article>
+      <article class="panel"><div class="panel-heading"><div><h2>Results <span id="result-count" class="count-tag"></span></h2><p id="query-status" role="status" aria-live="polite">Choose an example above, or enter your own query.</p></div><div class="quick-actions" role="group" aria-label="Complete query result"><button id="copy-result" class="secondary" type="button" disabled>Copy results</button><button id="download-result" class="secondary" type="button" disabled>Download complete</button></div></div><p id="result-preview-note" class="fine" hidden></p><div id="result-view" class="segmented" role="group" aria-label="Result format" hidden><button type="button" data-view="cards" aria-pressed="true">Readable</button><button type="button" data-view="text" aria-pressed="false">RPSL text</button></div><div id="result-cards" hidden></div><pre id="query-result" class="result" tabindex="0" aria-describedby="result-preview-note">No query submitted.</pre><p class="fine">Large responses show a preview of at most 1,000 items or 64 KiB. Downloads retain the complete original response. Expansion has service limits; an error or timeout is not an empty routing policy.</p></article>
     </section>
 
     <section id="page-validation" class="page" hidden>
-      <div class="page-heading"><div><p class="eyebrow">Routing security</p><h1>Validation</h1><p class="muted" id="validation-intro">Check origin permissions and provider authorizations.</p></div></div>
-      <article id="anchor-panel" class="panel" hidden>
-        <div class="panel-heading"><h2>Trust anchors</h2><span class="fine">Validated route origin payloads</span></div>
-        <div id="anchor-counts"></div><p class="fine" id="validation-expiry"></p>
-      </article>
-      <div id="validation-workspace"></div>
+      <div class="page-heading"><div><p class="eyebrow">Routing security</p><h1>RPKI validator</h1><p class="muted" id="validation-intro">Is this route authorized by the holder of the addresses?</p></div><span id="rpki-summary" class="badge" role="status"></span></div>
+      <div id="rpki-panel" hidden>
+        <article class="panel rpki-search">
+          <form id="rpki-form">
+            <div class="grow"><label for="rpki-prefix">Prefix, IP address or AS number</label><input id="rpki-prefix" placeholder="1.1.1.0/24, 8.8.8.8 or AS3333" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" required></div>
+            <div class="rpki-origin"><label for="rpki-asn">Origin AS <span>optional</span></label><input id="rpki-asn" placeholder="AS13335" maxlength="12" autocomplete="off" spellcheck="false"></div>
+            <button type="submit" id="rpki-submit">Validate</button>
+          </form>
+          <div class="rpki-examples"><span>Try</span><a data-rpki="prefix=1.1.1.0/24&amp;asn=13335">1.1.1.0/24 from AS13335</a><a data-rpki="prefix=8.8.8.8">8.8.8.8</a><a data-rpki="asn=3333">AS3333</a><button type="button" class="link-button" id="rpki-copy" hidden>Copy link to this check</button></div>
+          <p id="rpki-result" role="status" aria-live="polite"></p>
+        </article>
+        <div id="rpki-output" aria-live="off"></div>
+        <div id="rpki-data" hidden>
+          <article class="panel">
+            <div class="panel-heading"><h2>Validation data</h2></div>
+            <dl class="fact-row"><div><dt>ROA payloads</dt><dd id="rpki-vrps"></dd></div><div><dt>ASPAs</dt><dd id="rpki-aspas"></dd></div><div><dt>Last validation</dt><dd id="rpki-age"></dd></div><div><dt>Usable until</dt><dd id="rpki-until"></dd></div></dl>
+            <h3>Trust anchors</h3><div id="anchor-counts"></div>
+          </article>
+          <article class="panel" id="rpki-repositories">
+            <div class="panel-heading"><h2>Repositories</h2><span class="fine" id="rpki-sync-label"></span></div>
+            <progress id="rpki-sync-bar" aria-label="Repositories reached"></progress>
+            <p class="fine" id="rpki-sync-description"></p>
+            <details id="rpki-sync"><summary id="rpki-sync-count"></summary><div class="table-scroll" tabindex="0" role="region" aria-label="Repositories that could not be reached"><table><thead><tr><th>Repository host</th><th>Last method</th><th>Reason</th></tr></thead><tbody id="rpki-sync-rows"></tbody></table></div></details>
+          </article>
+        </div>
+      </div>
       <article class="panel" id="bgp-observations" hidden>
         <div class="panel-heading"><h2>Collector observations</h2><span class="badge neutral">Receive only</span></div>
         <p class="fine" id="bgp-sessions" role="status">Reading collector status</p>
