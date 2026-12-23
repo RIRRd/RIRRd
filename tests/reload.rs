@@ -512,6 +512,18 @@ fn nrtm4_replaces_an_nrtm3_mirror_only_after_it_ended() {
     until("the NRTMv4 mirror", || {
         server.status("TEST")["state"] == "error"
     });
+
+    // Its session may be committed at any moment, and NRTMv3 cannot continue it.
+    for tables in [
+        silent.mirror("TEST"),
+        format!(
+            "[imports.TEST]\nurls = [\"file://{}\"]\n",
+            lab.path("none").display()
+        ),
+    ] {
+        lab.configure(&["TEST"], "", &tables);
+        assert!(server.refused().contains("cannot take over from NRTMv4"));
+    }
 }
 
 #[test]
@@ -591,6 +603,9 @@ fn sources_and_the_default_selection_change_on_every_interface() {
     assert_eq!(server.sources(), same("TEST", "TEST"));
     assert!(!server.whois("AS64496").contains("OTHER"));
     assert!(!server.get("/metrics").contains("OTHER"));
+    let console: Value = serde_json::from_str(&server.get("/ui/mirrors.json")).unwrap();
+    assert!(console["class_counts"]["OTHER"].is_null());
+    assert_eq!(console["total_objects"], 1);
     lab.configure(&["TEST", "OTHER"], "", "");
     server.reload();
     assert!(server.whois("AS64496").contains("OTHER"));

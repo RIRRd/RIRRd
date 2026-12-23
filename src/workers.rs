@@ -138,12 +138,27 @@ impl Workers {
 
     /// An NRTMv3 mirror can commit a serial until it has ended, also after the
     /// check that NRTMv4 finds none. Only then may NRTMv4 take the source over.
+    /// Its session in turn stops every other worker which updates the source.
     pub fn check(&self, config: &Config) -> Result<()> {
         for source in config.nrtm4_sync.keys() {
             let running = self.running.get(&(Role::Update, source.clone()));
             ensure!(
                 !running.is_some_and(|worker| matches!(worker.task, Task::Nrtm3(..))),
                 "nrtm4_sync.{source} cannot replace a running NRTMv3 mirror: remove nrtm3_sync.{source}, reload, and add nrtm4_sync.{source} after the log shows `worker stopped`"
+            );
+        }
+        for ((role, source), task) in tasks(config) {
+            let running = self.running.get(&(role, source.clone()));
+            if role != Role::Update
+                || matches!(task, Task::Nrtm4(_))
+                || running.is_some_and(|worker| !matches!(worker.task, Task::Nrtm4(_)))
+            {
+                continue;
+            }
+            ensure!(
+                running.is_none() && self.store.nrtm4_state(&source)?.is_none(),
+                "{}.{source} cannot take over from NRTMv4: the source follows an NRTMv4 session",
+                task.table()
             );
         }
         Ok(())

@@ -46,6 +46,8 @@ pub fn router(
     store: std::sync::Arc<crate::storage::Store>,
     prefix_lists: bool,
 ) -> Result<Router> {
+    // The data of a source stays after a reload removes the source.
+    let sources: std::sync::Arc<[String]> = metadata.sources.clone().into();
     let mut metadata = serde_json::to_value(metadata)?;
     if store.bgp.get().is_some() {
         metadata["bgp"] = true.into();
@@ -97,14 +99,17 @@ pub fn router(
         .route(
             "/ui/mirrors.json",
             get(move || {
-                let store = store.clone();
+                let (store, sources) = (store.clone(), sources.clone());
                 async move {
                     let result = tokio::task::spawn_blocking(move || -> Result<_> {
                         store.query_view()?.run(|| {
+                            let mut counts = store.class_counts()?;
+                            counts.retain(|source, _| sources.contains(source));
+                            let total: u64 = counts.values().flat_map(|c| c.values()).sum();
                             Ok(serde_json::json!({
                                 "sources":store.mirror_status(),
-                                "total_objects":store.object_count()?,
-                                "class_counts":store.class_counts()?,
+                                "total_objects":total,
+                                "class_counts":counts,
                             }))
                         })
                     })
