@@ -1990,7 +1990,7 @@ mod tests {
         // compact format is built for its one source.
         fs::write(
             &path,
-            format!("{base}[imports.TEST]\nurls = [\"file:///snapshot\"]\n"),
+            format!("{base}[imports.TEST]\nurls = [\"file:///C:/snapshot\"]\n"),
         )?;
         assert!(rejected(&redb).starts_with("[imports] requires a compact database"));
         fs::write(&path, base.replace("TEST", "OTHER"))?;

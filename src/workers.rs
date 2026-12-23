@@ -284,7 +284,11 @@ impl Workers {
 mod tests {
     use super::*;
 
-    const EXPORT: &str = "[exports.TEST]\ndestination = '/nonexistent'\n";
+    const EXPORT: &str = if cfg!(windows) {
+        "[exports.TEST]\ndestination = 'C:/nonexistent'\n"
+    } else {
+        "[exports.TEST]\ndestination = '/nonexistent'\n"
+    };
 
     fn config(directory: &std::path::Path, tables: &str) -> Result<Arc<Config>> {
         let file = directory.join("irrd.toml");
