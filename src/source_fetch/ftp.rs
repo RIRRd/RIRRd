@@ -5,6 +5,7 @@ use super::{Budget, Failure, Result};
 use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use ureq::http::Uri;
@@ -32,6 +33,32 @@ fn transport<E>(_: E) -> Failure {
 
 fn protocol() -> Failure {
     Failure::new("protocol", false)
+}
+
+/// The system resolver has no deadline of its own, so it gets a thread which a
+/// stop or the deadline leaves behind.
+fn resolve(host: &str, port: u16, budget: &Budget) -> Result<Vec<SocketAddr>> {
+    let (sender, receiver) = mpsc::channel();
+    let host = host.to_owned();
+    std::thread::Builder::new()
+        .name("ftp-resolve".into())
+        .spawn(move || {
+            let _ = sender.send(
+                (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|found| found.collect()),
+            );
+        })
+        .map_err(|_| Failure::new("internal", false))?;
+    let start = Instant::now();
+    loop {
+        budget.remaining()?;
+        match receiver.recv_timeout(POLL) {
+            Ok(found) => return found.map_err(transport),
+            Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() < IDLE => {}
+            Err(error) => return Err(transport(error)),
+        }
+    }
 }
 
 fn connect(address: &SocketAddr, budget: &Budget) -> Result<TcpStream> {
@@ -188,10 +215,7 @@ pub(super) struct Transfer {
 impl Transfer {
     pub(super) fn start(uri: &Uri, budget: &Budget) -> Result<Self> {
         let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-        let addresses: Vec<_> = (host, uri.port_u16().unwrap_or(21))
-            .to_socket_addrs()
-            .map_err(transport)?
-            .collect();
+        let addresses = resolve(host, uri.port_u16().unwrap_or(21), budget)?;
         let mut result = Err(Failure::new("transport", true));
         for address in addresses {
             result = connect(&address, budget);

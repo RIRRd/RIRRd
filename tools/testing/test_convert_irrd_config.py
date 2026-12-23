@@ -121,7 +121,7 @@ irrd:
     TIMED: {import_source: 'https://irr.example.net/a.gz', import_serial_source: 'https://irr.example.net/s',
             import_timer: 604800, object_class_filter: route}
     HOURLY: {import_source: ['https://irr.example.net/a.gz']}
-    FTP: {import_source: 'ftp://irr.example.net/a.gz', import_timer: 60}
+    FTP: {import_source: 'FTP://irr.example.net/a.gz', import_timer: 60}
     LISTING: {import_source: 'ftp://irr.example.net/pub/'}
     SECRET: {import_source: 'https://user:dbpassword@irr.example.net/a.gz'}
     NO-SERIAL: {nrtm_host: nrtm.example.net, import_source: 'https://irr.example.net/a.gz'}

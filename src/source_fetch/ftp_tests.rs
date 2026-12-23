@@ -309,6 +309,43 @@ fn plaintext_accepts_plain_paths_and_never_weakens_https() {
     }
 }
 
+#[test]
+fn plain_http_needs_a_length_to_notice_a_cut_transfer() {
+    for (response, code) in [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata", None),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n",
+            None,
+        ),
+        ("HTTP/1.1 200 OK\r\n\r\nda", Some("protocol")),
+        ("HTTP/1.0 200 OK\r\n\r\nda", Some("protocol")),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while input.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let result = fetch(&endpoint, 1024, &|| false);
+        task.join().unwrap();
+        match (result, code) {
+            (Ok((report, data)), None) => {
+                assert_eq!(data, b"data");
+                let download = &report.downloads[0];
+                assert_eq!(download.transport, "http");
+                assert!(!download.transport_authenticated);
+            }
+            (Err(error), Some(code)) => assert_eq!(error.code, code),
+            (result, _) => panic!("{response}: {result:?}"),
+        }
+    }
+}
+
 /// `RIRRD_TEST_FTP=ftp://HOST/PATH cargo test real_server -- --ignored --nocapture`
 #[test]
 #[ignore = "downloads a file from a public registry"]

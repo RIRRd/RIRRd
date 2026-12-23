@@ -482,6 +482,15 @@ fn attempt(
             failure.retry_after_seconds = advised.or(refused.then_some(60));
             return Err(failure);
         }
+        // Without a length, a connection cut short looks like the end.
+        if uri.scheme_str() == Some("http")
+            && matches!(policy, Policy::Plaintext)
+            && !response.headers().contains_key(header::CONTENT_LENGTH)
+            && !(response.version() == ureq::http::Version::HTTP_11
+                && response.headers().contains_key(header::TRANSFER_ENCODING))
+        {
+            return Err(Failure::new("protocol", false));
+        }
         if response.headers().contains_key(header::CONTENT_RANGE) {
             return Err(Failure::new("protocol", false));
         }
@@ -538,12 +547,12 @@ fn download(
         match attempt(url, &path, limits, agent, budget, policy) {
             Ok((final_url, bytes, sha256, last_modified)) => {
                 let transport = match final_url.split_once(':') {
-                    Some(("ftp", _)) => "ftp",
-                    Some(("http", _)) => "http",
+                    Some((scheme, _)) if scheme.eq_ignore_ascii_case("ftp") => "ftp",
+                    Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => "http",
                     _ => "https",
                 };
                 // One hop without TLS could have chosen every later one.
-                let authenticated = url.starts_with("https:") && transport == "https";
+                let authenticated = parse_uri(url, Policy::Https).is_ok() && transport == "https";
                 return Ok(Download {
                     url: url.into(),
                     final_url,

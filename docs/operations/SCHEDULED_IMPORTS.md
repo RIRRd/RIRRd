@@ -62,7 +62,8 @@ change them. Prefer HTTPS where the registry offers it. `min_objects` and
   and only with the size it announced.
 - An FTP path is relative to the login directory. Credentials, `%` escapes and
   directories are refused.
-- An HTTP server may redirect to HTTPS or within itself. A redirect from HTTPS
+- An HTTP server must send a length or a chunked body, so that a transfer cut
+  short is noticed. It may redirect to HTTPS or within itself. A redirect from HTTPS
   to HTTP or FTP is always refused.
 
 ## Requirements

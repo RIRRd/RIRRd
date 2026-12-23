@@ -437,6 +437,20 @@ fn a_reload_during_an_import_rolls_it_back_before_the_next_one() {
 }
 
 #[test]
+fn an_import_over_ftp_needs_consent_and_is_not_called_authenticated() {
+    let lab = Lab::new(&["TEST"]);
+    lab.configure(&["TEST"], "", "");
+    let server = lab.start();
+    let table = "[imports.TEST]\nurls = [\"ftp://127.0.0.1:1/data\"]\n";
+    lab.configure(&["TEST"], "", table);
+    assert!(server.refused().contains("allow_plaintext"));
+    lab.configure(&["TEST"], "", &format!("{table}allow_plaintext = true\n"));
+    server.reload();
+    until("the import", || !server.status("TEST").is_null());
+    assert_eq!(server.status("TEST")["transport_authenticated"], false);
+}
+
+#[test]
 fn exports_follow_the_file_and_startup_checks_are_repeated() {
     let lab = Lab::new(&["TEST"]);
     let server = lab.start();
@@ -609,6 +623,14 @@ fn sources_and_the_default_selection_change_on_every_interface() {
     lab.configure(&["TEST", "OTHER"], "", "");
     server.reload();
     assert!(server.whois("AS64496").contains("OTHER"));
+
+    // The private console also counts what HTTP queries do not show.
+    lab.configure(&["TEST", "OTHER"], "http_sources = [\"TEST\"]", "");
+    server.reload();
+    let console: Value = serde_json::from_str(&server.get("/ui/mirrors.json")).unwrap();
+    assert_eq!(console["total_objects"], 2);
+    lab.configure(&["TEST", "OTHER"], "", "");
+    server.reload();
 
     // The event stream numbers the changes of a fixed list of sources.
     lab.configure(&["TEST"], "event_stream_access_list = [\"127.0.0.1\"]", "");

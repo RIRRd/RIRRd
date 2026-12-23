@@ -506,7 +506,9 @@ class Converter:
 
         def urls(value):
             found = [value] if isinstance(value, str) else list(value)
-            for url in found:
+            for i, url in enumerate(found):  # RIRRd compares schemes in lower case.
+                scheme, colon, rest = url.partition(':')
+                found[i] = url = scheme.lower() + colon + rest
                 parts = urlsplit(url)
                 plain = not any(c.isspace() or not c.isprintable() for c in url) and '\\' not in url
                 remote = parts.scheme in ('https', 'http', 'ftp') and parts.hostname and '@' not in parts.netloc \

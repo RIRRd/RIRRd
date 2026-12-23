@@ -587,7 +587,11 @@ pub async fn run(importer: Arc<Importer>, mut shutdown: watch::Receiver<bool>) -
         serial: None,
         interval_seconds: importer.config.interval(false).as_secs(),
         object_class_filter: classes,
-        transport_authenticated: importer.config.urls.iter().all(|url| local(url).is_none()),
+        transport_authenticated: importer
+            .config
+            .urls
+            .iter()
+            .all(|url| source_fetch::check_url(url, false).is_ok()),
         nrtm4_session_id: None,
         consecutive_failures: recorded.failures,
         next_retry_unix_seconds: None,

@@ -43,11 +43,12 @@ async fn headers(request: Request, next: Next) -> Response {
 
 pub fn router(
     metadata: Metadata,
+    configured: Vec<String>,
     store: std::sync::Arc<crate::storage::Store>,
     prefix_lists: bool,
 ) -> Result<Router> {
     // The data of a source stays after a reload removes the source.
-    let sources: std::sync::Arc<[String]> = metadata.sources.clone().into();
+    let sources: std::sync::Arc<[String]> = configured.into();
     let mut metadata = serde_json::to_value(metadata)?;
     if store.bgp.get().is_some() {
         metadata["bgp"] = true.into();
