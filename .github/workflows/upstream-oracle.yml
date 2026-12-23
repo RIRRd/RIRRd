@@ -72,6 +72,7 @@ jobs:
           sources = ["DIFFERENTIAL", "AUTH-TEST", "AUTH-OTHER"]
           authoritative_sources = ["AUTH-TEST", "AUTH-OTHER"]
           http_authoritative_updates = true
+          http_partial_submissions = true
           listen = "127.0.0.1:9043"
           http_listen = "127.0.0.1:9080"
           max_connections = 8
@@ -105,6 +106,7 @@ jobs:
           python3 tools/oracle/check_allocation_schema.py
           python3 tools/oracle/compare_allocation_auth.py
           python3 tools/oracle/compare_policy_set_auth.py
+          python3 tools/oracle/compare_partial_submissions.py
           python3 tools/oracle/compare_organisation_graphql.py
           python3 tools/oracle/compare_policy_graphql.py
           python3 tools/oracle/compare_inverse_graphql.py

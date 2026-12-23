@@ -508,6 +508,9 @@ fn configuration_errors_are_found_at_start() -> Result<()> {
     let url = "urls=['https://example.net/a.gz','file:///C:/b.gz']";
     check("")?;
     check(&format!("[imports.TEST]\n{url}"))?;
+    check(
+        "[imports.TEST]\nurls=['ftp://example.net/a','http://example.net/a']\nallow_plaintext=true",
+    )?;
     check(&format!(
         "[imports.TEST]\n{url}\nencoding='latin-1'\nobject_class_filter=['route']"
     ))?;
@@ -528,6 +531,7 @@ fn configuration_errors_are_found_at_start() -> Result<()> {
         "[imports.TEST]\nurls=[]".into(),
         "[imports.TEST]\nurls=['ftp://example.net/a']".into(),
         "[imports.TEST]\nurls=['http://example.net/a']".into(),
+        "[imports.TEST]\nurls=['ftp://example.net/a/']\nallow_plaintext=true".into(),
         "[imports.TEST]\nurls=['file://relative']".into(),
         "[imports.TEST]\nurls=['https://user:pass@example.net/a']".into(),
     ] {

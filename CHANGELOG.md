@@ -1,6 +1,17 @@
 # Changelog
 
-[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.7](https://github.com/RIRRd/RIRRd/compare/v0.1.7...dev)
+[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.8](https://github.com/RIRRd/RIRRd/compare/v0.1.8...dev)
+
+## [0.1.8](docs/releases/v0.1.8.md) · 23 December 2026
+
+New features are off until configured. Read the [upgrade notes](docs/releases/v0.1.8.md#upgrading) first.
+
+- **Configuration** — `[imports.SOURCE]` accepts `ftp://` and `http://` URLs with `allow_plaintext = true`, for the many registries which publish in no other way. Off by default, because neither authenticates the server or the data. The configuration converter writes it. 0.1.7 refuses to start with the new key. [FTP and HTTP](docs/operations/SCHEDULED_IMPORTS.md#ftp-and-http)
+- **Configuration** — `http_partial_submissions = true` lets `/v1/submit/` accept the valid objects of a submission and refuse only the others, each with a reason, as IRRd does. Off by default: one refused object still refuses the whole submission. [Partial submissions](docs/operations/AUTHORITY.md#accept-part-of-a-submission)
+- **Configuration** — `[text_repair.SOURCE]` restores letters such as `ł` which RIPE and others send as `?` in their NRTMv3 journal. Once a day it compares the mirror with the UTF-8 snapshot of the registry, and changes only objects which are otherwise identical. Off by default. [Text repair](docs/operations/TEXT_REPAIR.md)
+- A first NRTMv4 download of a large source no longer fails on a slower line. Before, the whole snapshot had to arrive within `io_timeout_seconds`, 30 seconds at most; now only silence of that length ends it. The download budget is 1,800 seconds by default instead of 600, and after a publisher asks for fewer requests the client no longer waits a full second before each remaining file.
+- A reload refuses to replace an NRTMv4 mirror by an NRTMv3 mirror or an import. Before, it was accepted and the new worker then failed.
+- The private dashboard no longer counts the objects of a source which a reload removed.
 
 ## [0.1.7](docs/releases/v0.1.7.md) · 23 December 2026
 
@@ -40,7 +51,7 @@ Several defaults change. Read the [upgrade notes](docs/releases/v0.1.6.md#upgrad
 - Selecting an unknown source with `!s` returns IRRd's error text.
 - WHOIS object queries such as `!o`, `!r…,M` and `-i origin` return up to 262,144 objects and 96 MiB instead of failing above 16 objects or 2 MiB. Set `whois.max_objects` and `whois.max_object_bytes` to change the budgets.
 - WHOIS replies above 256 KiB, over TCP and HTTP, share `whois.reply_memory_bytes` (default 256 MiB) until they are delivered, and at most four lookups of more than 4,096 objects collect at once; while four do, others stop at 1,024 objects. A lookup that does not fit answers `Large query capacity busy; retry later`; other small replies are not affected. Replies with whole objects leave a quarter of that memory to set and origin replies. A large reply must be read within five minutes plus `io_timeout_seconds`, and a very large one faster while others need the memory. A slow WHOIS reader no longer blocks large set expansions for others.
-- **Rolling back to 0.1.5 needs the 0.1.5 configuration file.** 0.1.5 refuses to start with a key it does not know, such as the `[whois]` table. Keep a copy of the file before adding new keys. [Rolling back](docs/RUNBOOK.md#rolling-back-to-016)
+- **Rolling back to 0.1.5 needs the 0.1.5 configuration file.** 0.1.5 refuses to start with a key it does not know, such as the `[whois]` table. Keep a copy of the file before adding new keys. [Rolling back](docs/RUNBOOK.md#rolling-back-to-017)
 - WHOIS supports `-K` for key fields and set members, `-t <class>` for object templates and `!J` for JSON source status. `-t` replies and a bare `!J` match IRRd's exact output.
 - WHOIS sessions wait 30 seconds for the next line by default and honour `!t` up to 1,000 seconds. `io_timeout_seconds` no longer limits idle time. The new `[whois]` table sets both values.
 - When upgrading, check the WHOIS idle limits. With `io_timeout_seconds` below 30, idle clients now hold connection slots longer, within the per-client limit and session lifetime below: set `max_connections_per_ip` or lower `whois.max_idle_timeout_seconds`. With it above 30, the idle wait drops to 30 seconds: set `whois.idle_timeout_seconds` to keep the old wait. The packaged and example configurations set `max_connections_per_ip = 32`.

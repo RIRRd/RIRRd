@@ -11,7 +11,7 @@ Run shell examples from the repository root.
 - [Full database backup and restore](#full-database-backup-and-restore)
 - [HTTP WHOIS](#http-whois)
 - [GraphQL](#graphql)
-- [Rolling back to 0.1.6](#rolling-back-to-016)
+- [Rolling back to 0.1.7](#rolling-back-to-017)
 - [Index upgrades and source purge](#index-upgrades-and-source-purge)
 - [Offline NRTMv3 mirroring](#offline-nrtmv3-mirroring)
 - [NRTMv4 verification and mirroring](#nrtmv4-verification-and-mirroring)
@@ -24,7 +24,7 @@ With `http_listen` configured, open `/ui/` on that loopback listener. The bundle
 read-only dashboard queries the same local WHOIS/GraphQL APIs, shows source and
 replication status, and displays optional `[node]` name/location/sponsor labels.
 No Node process or external page assets are required. Missing freshness remains
-unreported. Check each source's actual age. 0.1.7 provides a
+unreported. Check each source's actual age. 0.1.8 provides a
 [private authority and account UI](operations/AUTHORITY.md) on a
 separate opt-in listener. The public community service hosts a read-only registry at irrd.tools.
 Its node directory and submission service are deployed separately from the daemon.
@@ -65,9 +65,9 @@ python3 tools/testing/run.py --profile web --out /tmp/rirrd-web
 
 ## Install on Linux
 
-[0.1.7 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.7) support Linux x86-64
+[0.1.8 packages](https://github.com/RIRRd/RIRRd/releases/tag/v0.1.8) support Linux x86-64
 and ARM64. See [installation and configuration](operations/GETTING_STARTED.md).
-For 0.1.7, [authenticate the installer](releases/v0.1.7.md#download-and-verify)
+For 0.1.8, [authenticate the installer](releases/v0.1.8.md#download-and-verify)
 before running it. It verifies provenance for the package and checksum manifest
 against the release workflow and tag, then checks the package SHA-256 digest.
 Use `--download-only` for inspection. Service startup is always explicit.
@@ -226,7 +226,7 @@ validates all of it. These keys then apply without a restart:
 
 | Keys | Effect |
 | --- | --- |
-| `nrtm3_sync`, `nrtm4_sync`, `imports`, `exports`, `nrtm4_publish` | Starts, stops or replaces the workers whose settings changed |
+| `nrtm3_sync`, `nrtm4_sync`, `imports`, `text_repair`, `exports`, `nrtm4_publish` | Starts, stops or replaces the workers whose settings changed |
 | `sources`, `source_aliases`, `sources_default`, `http_sources`, `http_whois_sources` | New WHOIS sessions, and new requests over HTTP and GraphQL |
 | `whois_access_list`, `status_access_list`, `event_stream_access_list`, `nrtm3_serve` | New sessions and requests; open event streams of refused clients are closed |
 | `max_connections_per_ip`, `connection_limit_exempt_ips` | New WHOIS sessions; open ones count against the new limit |
@@ -371,7 +371,7 @@ With `http_listen` enabled, send a URL-encoded WHOIS command in the `q` paramete
 ## GraphQL
 
 Set `http_listen = "127.0.0.1:8080"` in TOML and send JSON by POST to
-`/graphql/` with a `query` field. 0.1.7 supports the
+`/graphql/` with a `query` field. 0.1.8 supports the
 [IRRd 4.5.6 query schema](compatibility/GRAPHQL_456.md), including
 all 19 RPSL classes, resource and status filters, contact traversal and
 bounded pages. `asnPrefixes` and `asSetPrefixes` return routing prefixes.
@@ -395,12 +395,13 @@ The optional [GraphQL journal](operations/GRAPHQL_JOURNAL.md) exposes
 redacted history for selected authoritative sources on a direct, private
 loopback listener. It is disabled by default.
 
-## Rolling back to 0.1.6
+## Rolling back to 0.1.7
 
 An older release refuses to start with a configuration key or value it does not know.
-0.1.6 does not accept `[imports.SOURCE]`, `[nrtm4_publish.SOURCE]`,
-`[password_hashers]`, `[pgpkey_auth.SOURCE]` or a host name in
-`nrtm3_sync.SOURCE.endpoint`. 0.1.5 also refuses `[whois]`, `sources_default`,
+0.1.7 does not accept `[text_repair.SOURCE]`, `allow_plaintext` in
+`[imports.SOURCE]` or `http_partial_submissions`. 0.1.6 also refuses
+`[imports.SOURCE]`, `[nrtm4_publish.SOURCE]`, `[password_hashers]`,
+`[pgpkey_auth.SOURCE]` and a host name in `nrtm3_sync.SOURCE.endpoint`. 0.1.5 also refuses `[whois]`, `sources_default`,
 `[exports.SOURCE]` and the access lists. Keep a copy of the file before adding
 such keys. To roll back, install the older package and restore that copy with
 it. A file without new keys works with both.
@@ -457,7 +458,7 @@ base_serial = 41
 
 `endpoint` is an address or a host name with a port. A name is looked up for every request, for at most five seconds, and its addresses are tried in order.
 
-RIRRd can also load the first snapshot, and reload the mirror when the upstream has dropped the changes it needs. See [scheduled imports](operations/SCHEDULED_IMPORTS.md).
+RIRRd can also load the first snapshot, and reload the mirror when the upstream has dropped the changes it needs. See [scheduled imports](operations/SCHEDULED_IMPORTS.md). It can also [restore characters](operations/TEXT_REPAIR.md) which an ISO-8859-1 journal lost.
 
 The first update uses the snapshot's base serial. Subsequent attempts read the committed serial. The worker stages each response privately before acquiring the write gate, retries on the configured interval, and publishes only complete, valid transcripts. Each scheduled response is capped at 64 MiB. Each request has a deadline of `io_timeout_seconds`, at most 15 seconds, and one poll may spend four of them. A reply that is too large or too slow is narrowed to a finite serial range; the worker remembers the range that fitted, requests it directly on later polls and fetches the next batch at once, up to 256 batches before the interval applies again. A failed poll logs its full reason. `/ui/mirrors.json` reports only a fixed `last_error` category: `deadline`, `oversized`, `server-error`, `serial-gap`, `filter-changed`, `not-started` (no thread for the poll), `transport` or `invalid-response`.
 
@@ -480,8 +481,8 @@ the filtered `poem` and `poetic-form` extensions.
 
 Use a separate database when comparing a signed feed with an NRTMv3 mirror.
 [NRTMv4 versions and NRTMv3 serials are independent](https://www.rfc-editor.org/rfc/rfc10063.html#section-2).
-RIPE-NONAUTH can replace `descr` and `remarks` values with `Dummified` in
-the signed feed. A difference alone cannot establish a bad NRTMv3 update.
+RIPE and RIPE-NONAUTH replace many `descr` and `remarks` values with
+`Dummified` in the signed feed. A difference alone cannot establish a bad NRTMv3 update.
 Keep the matching UTF-8 dump and its published serial for NRTMv3 verification.
 
 To mirror from local files, stop the daemon and use `source apply-nrtm4`. Supply `--public-key` on the first application only. Repeat `--file` in the order required by the signed plan, starting with the snapshot if the plan requires one, then deltas in ascending version order:
@@ -501,7 +502,7 @@ rust-irrd source sync-nrtm4 --source EXAMPLE --public-key peer.pem \
   --notification-url https://mirror.example.net/nrtm4/update-notification-file.jose
 ```
 
-Set the URL to a trusted peer. TLS uses the WebPKI root set. The client rejects redirects and fetches only signed relative references on the same HTTPS origin, after authenticating the notification. A sync processes up to 4,096 referenced files within the configured byte limits and a 600-second default download budget. Use `--timeout-seconds` to set that budget. Subsequent syncs use the persisted signing key.
+Set the URL to a trusted peer. TLS uses the WebPKI root set. The client rejects redirects and fetches only signed relative references on the same HTTPS origin, after authenticating the notification. A sync processes up to 4,096 referenced files within the configured byte limits and a 1,800-second default download budget. Use `--timeout-seconds` to set that budget. Subsequent syncs use the persisted signing key.
 
 ### Scheduled NRTMv4 client
 
@@ -512,13 +513,13 @@ To poll a trusted peer while serving an existing database, include `EXAMPLE` in 
 notification_url = "https://mirror.example.net/nrtm4/update-notification-file.jose"
 public_key = "peer.pem"
 interval_seconds = 300
-timeout_seconds = 600
+timeout_seconds = 1800
 max_files = 4096
 ```
 
 - A source without committed NRTMv4 trust needs an independently obtained `public_key`. Relative paths resolve beside the TOML file. After the first successful sync, you can remove the `public_key` setting. Any file still configured must be readable at startup. Only the persisted signer and its authenticated successor are trusted for later updates. If the database does not exist yet, initialize it with the one-shot sync above before starting `server`.
 - Use a non-authoritative source with no NRTMv3 receive or serving configuration and no committed NRTMv3 or local serial. Scheduled sources reject generic snapshot imports, online snapshot reconciliation and NRTMv3 updates. Up to 16 scheduled peers are supported across both protocols.
-- The first poll runs as soon as a slot is available. The interval is 1–86,400 seconds. Failed polls retain the last committed source and retry with exponential backoff and jitter. The download budget defaults to 600 seconds and accepts 1–3,600 seconds. Each HTTPS request uses the shortest of `io_timeout_seconds`, 30 seconds and the remaining download budget.
+- The first poll runs as soon as a slot is available. The interval is 1–86,400 seconds. Failed polls retain the last committed source and retry with exponential backoff and jitter. The download budget defaults to 1,800 seconds and accepts 1–3,600 seconds. Within it, a request may take as long as data keeps arriving: it fails after `io_timeout_seconds` without any, 30 seconds at most. When the publisher answers that there are too many requests, the client waits and then spaces the rest, 125 ms apart at first and at most a second.
 - One NRTMv4 poll at a time stages and verifies signed files outside the writer lock. `max_snapshot_bytes` independently bounds the combined compressed size and the combined decoded size. Verified downloads are appended to one private file per poll. `max_files` bounds the snapshot and delta files one signed plan may apply; it defaults to 4,096 and accepts 1–65,536. A day of one-minute deltas is 1,440 files. When a delta chain is longer than the limit and the signed snapshot is newer than the committed version, the poll restarts from that snapshot. Allow temporary space for the compressed files plus space for the database transaction. Shutdown cancels queued work and checks for cancellation between reads and records. In-flight network operations can wait for their timeout. A durable commit already in progress finishes before exit.
 - `/ui/mirrors.json` exposes `nrtm4_session_id` and reports the committed version as `serial`. The `rirrd_mirror_*` metrics track progress, failures and retries. Check the session before comparing versions across a rollover.
 

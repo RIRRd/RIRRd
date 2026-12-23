@@ -25,7 +25,7 @@ fn default_http_max_connections() -> usize {
 }
 
 /// Top-level keys applied by SIGHUP; a change to any other needs a restart.
-pub const RELOADABLE_KEYS: [&str; 18] = [
+pub const RELOADABLE_KEYS: [&str; 19] = [
     "sources",
     "source_aliases",
     "sources_default",
@@ -34,6 +34,7 @@ pub const RELOADABLE_KEYS: [&str; 18] = [
     "nrtm3_sync",
     "nrtm4_sync",
     "imports",
+    "text_repair",
     "exports",
     "nrtm4_publish",
     "whois_access_list",
@@ -183,6 +184,10 @@ pub struct Config {
     pub whois: WhoisConfig,
     #[serde(default)]
     pub http_authoritative_updates: bool,
+    /// Like IRRd, commit the acceptable objects of an HTTP submission when
+    /// others are refused. Otherwise one refused object refuses them all.
+    #[serde(default)]
+    pub http_partial_submissions: bool,
     pub max_connections: usize,
     /// Defaults to a quarter of `max_connections` for non-loopback peers.
     pub max_connections_per_ip: Option<usize>,
@@ -209,6 +214,9 @@ pub struct Config {
     /// Snapshots the daemon loads itself, off unless a source is listed.
     #[serde(default)]
     pub imports: BTreeMap<String, crate::source_import::Config>,
+    /// Characters restored in an ISO-8859-1 mirror, off unless it is listed.
+    #[serde(default)]
+    pub text_repair: BTreeMap<String, crate::source_import::text_repair::Config>,
     /// Scheduled RPSL exports per source, off unless a source is listed.
     #[serde(default)]
     pub exports: BTreeMap<String, crate::rpsl_export::Config>,
@@ -491,7 +499,7 @@ pub struct Mirror4Config {
 }
 
 fn default_v4_timeout_seconds() -> u64 {
-    600
+    1800
 }
 
 fn default_v4_max_files() -> usize {
@@ -765,6 +773,10 @@ impl Config {
             "HTTP updates require http_listen and at least one authoritative source"
         );
         ensure!(
+            !config.http_partial_submissions || config.http_authoritative_updates,
+            "http_partial_submissions requires http_authoritative_updates"
+        );
+        ensure!(
             config
                 .legacy_md5_sources
                 .is_subset(&config.authoritative_sources),
@@ -860,6 +872,7 @@ impl Config {
             }
         }
         crate::source_import::validate(&config)?;
+        crate::source_import::text_repair::validate(&config)?;
         crate::nrtm4_publish::schedule::validate(&config)?;
         ensure!(
             (1..=4096).contains(&config.max_connections),

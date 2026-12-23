@@ -122,15 +122,14 @@ impl Drop for Server {
     }
 }
 
+/// Password hashing alone takes seconds on a busy Windows runner.
+const REQUEST: Duration = Duration::from_secs(60);
+
 fn http(address: SocketAddr, method: &str, path: &str, payload: Value) -> Value {
     let body = serde_json::to_string(&payload).unwrap();
-    let mut connection = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
-    connection
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    connection
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut connection = TcpStream::connect_timeout(&address, REQUEST).unwrap();
+    connection.set_read_timeout(Some(REQUEST)).unwrap();
+    connection.set_write_timeout(Some(REQUEST)).unwrap();
     write!(connection, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();
     connection.read_to_string(&mut response).unwrap();
@@ -154,7 +153,7 @@ fn submit(address: SocketAddr, objects: &[&str], passwords: &[&str], delete: boo
 
 fn setup(path: &Path) -> PathBuf {
     let config = path.join("irrd.toml");
-    fs::write(&config, "database = \"registry.redb\"\nsources = [\"TEST\", \"OTHER\"]\nauthoritative_sources = [\"TEST\", \"OTHER\"]\nlisten = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"\nhttp_authoritative_updates = true\nmax_connections = 8\nio_timeout_seconds = 5\nmax_snapshot_bytes = 65536\n").unwrap();
+    fs::write(&config, "database = \"registry.redb\"\nsources = [\"TEST\", \"OTHER\"]\nauthoritative_sources = [\"TEST\", \"OTHER\"]\nlisten = \"127.0.0.1:0\"\nhttp_listen = \"127.0.0.1:0\"\nhttp_authoritative_updates = true\nmax_connections = 8\nio_timeout_seconds = 60\nmax_snapshot_bytes = 65536\n").unwrap();
     let fixture = path.join("bootstrap.rpsl");
     let mut text = String::new();
     for (name, password) in [("PARENT-MNT", PARENT), ("OWNER-MNT", OWNER)] {

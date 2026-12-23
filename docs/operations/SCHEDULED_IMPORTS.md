@@ -24,6 +24,7 @@ serial_url = "https://irr.example.net/MIRROR.CURRENTSERIAL"
 | Key | IRRd setting | Meaning |
 | --- | --- | --- |
 | `urls` | `import_source` | 1 to 64 `https://` or `file:///` URLs of plain or gzip-compressed RPSL. Together they are one complete snapshot. On Windows, `file:///C:/data/example.db`. |
+| `allow_plaintext` | none | `true` also accepts `http://` and `ftp://` in `urls` and `serial_url`. The default is `false`. See [FTP and HTTP](#ftp-and-http). |
 | `serial_url` | `import_serial_source` | File with the serial of the snapshot. Required for a mirror, refused for other sources. |
 | `interval_seconds` | `import_timer` | Time between two imports, by default 3,600. For a mirror: shortest time between two reloads, by default 21,600. 1 to 604,800. |
 | `timeout_seconds` | none | Time for downloading all files, 1 to 3,600. The default is 1,800. |
@@ -32,12 +33,38 @@ serial_url = "https://irr.example.net/MIRROR.CURRENTSERIAL"
 | `encoding` | none | `utf-8` (default) or `iso-8859-1`. A mirror uses the value in `nrtm3_sync`. |
 | `object_class_filter` | `object_class_filter` | Keep only these classes. A mirror uses the value in `nrtm3_sync`. |
 
-FTP and plain HTTP are not supported. For those, download with another tool and
-use a `file:///` URL; replace the file by a rename. Changes to `[imports]` apply on
+Changes to `[imports]` apply on
 [`SIGHUP`](../RUNBOOK.md#signals), which stops a running import of a changed
 source and keeps its present data. Authoritative sources and NRTMv4 mirrors cannot be listed.
 
 `tools/convert_irrd_config.py` converts the IRRd settings.
+
+## FTP and HTTP
+
+Several registries publish their snapshots over FTP only. NRTMv3 itself has no
+encryption either. To use such a server, allow it for that source:
+
+```toml
+[imports.ALTDB]
+urls = ["ftp://ftp.radb.net/radb/dbase/altdb.db.gz"]
+serial_url = "ftp://ftp.radb.net/radb/dbase/ALTDB.CURRENTSERIAL"
+allow_plaintext = true
+```
+
+Neither the server nor the data is authenticated: anyone on the network path can
+change them. Prefer HTTPS where the registry offers it. `min_objects` and
+`max_shrink_percent` limit missing objects, not changed ones.
+
+- FTP is anonymous, binary and passive (`EPSV`, then `PASV`). RIRRd connects
+  only to the address it logged in to, on a port from 1024, so a firewall must
+  allow outgoing connections to it.
+- A file is accepted only after the server confirms the end of the transfer,
+  and only with the size it announced.
+- An FTP path is relative to the login directory. Credentials, `%` escapes and
+  directories are refused.
+- An HTTP server must send a length or a chunked body, so that a transfer cut
+  short is noticed. It may redirect to HTTPS or within itself. A redirect from HTTPS
+  to HTTP or FTP is always refused.
 
 ## Requirements
 

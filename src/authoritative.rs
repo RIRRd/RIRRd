@@ -1,6 +1,6 @@
 //! Authorization for explicitly enabled authoritative sources.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 
@@ -14,6 +14,7 @@ use crate::{
 
 pub const MAX_CHANGES: usize = 32;
 
+#[derive(Clone)]
 pub enum Change {
     Upsert(Object),
     Delete(Object),
@@ -48,6 +49,68 @@ impl<'a> Credentials<'a> {
     }
 }
 
+/// What several tries at one submission share: a single budget, so that trying
+/// again costs no more password checks than a single try may.
+#[derive(Default)]
+pub(crate) struct Attempt {
+    budget: AuthBudget,
+    /// Results by the exact text of the maintainer.
+    checked: HashMap<String, bool>,
+    /// Maintainers whose replacement password hash is paid for.
+    replaced: HashSet<String>,
+    /// The change being examined, so an error can be traced to it.
+    pub(crate) at: Option<usize>,
+}
+
+impl Attempt {
+    /// One attempt always has the same passwords, so the text is enough to
+    /// find an earlier result.
+    pub(crate) fn authenticates(
+        &mut self,
+        maintainer: &Object,
+        passwords: &[String],
+        policy: AuthPolicy,
+    ) -> Result<bool> {
+        if let Some(passed) = self.checked.get(&maintainer.text) {
+            return Ok(*passed);
+        }
+        let passed = authenticates(maintainer, passwords, &mut self.budget, policy)?;
+        self.checked.insert(maintainer.text.clone(), passed);
+        Ok(passed)
+    }
+
+    fn authorize_replacement(&mut self, maintainer: &Object, passwords: &[String]) -> Result<()> {
+        if !self.replaced.contains(&maintainer.text) {
+            authorize_dummy_update(passwords, &mut self.budget)?;
+            self.replaced.insert(maintainer.text.clone());
+        }
+        Ok(())
+    }
+}
+
+/// What a submitter may learn about a refused object. Everything else stays
+/// "submission rejected", such as a name which is suspended.
+pub(crate) fn reason(error: &anyhow::Error) -> Option<&'static str> {
+    const MISSING: &str = "object to delete does not exist";
+    const PUBLIC: [&str; 9] = [
+        "object still has strong references",
+        "referenced maintainer does not exist",
+        "referenced contact does not exist",
+        "new maintainers require operator provisioning",
+        "no covering AS-block in this source",
+        "parent object would be deleted by this submission",
+        "duplicate authoritative object identity in submission",
+        "route is outside the authoritative scope policy",
+        "route conflicts with the authoritative RPKI policy",
+    ];
+    let message = error.to_string();
+    // One answer for both, as an object can exist without being public.
+    if error.is::<Denial>() || message == MISSING {
+        return Some("authorization failed, or the object to delete does not exist");
+    }
+    PUBLIC.into_iter().find(|public| *public == message)
+}
+
 /// Preserve the exact failing authority for local mail reporting. The error
 /// display contains no maintainer names or addresses.
 #[derive(Debug)]
@@ -66,6 +129,7 @@ impl std::fmt::Display for Denial {
 }
 impl std::error::Error for Denial {}
 
+#[allow(clippy::too_many_arguments)]
 pub fn authorize(
     source: &str,
     changes: &[Change],
@@ -74,15 +138,16 @@ pub fn authorize(
     existing: impl Fn(&str, &str) -> Result<Option<Object>>,
     referenced: impl Fn(&str, &str) -> Result<bool>,
     allocation_parent: impl Fn(&Object) -> Result<Option<Object>>,
+    attempt: &mut Attempt,
 ) -> Result<HashMap<String, bool>> {
     ensure!(
         (1..=MAX_CHANGES).contains(&changes.len()),
         "invalid number of authoritative changes"
     );
     let operator = matches!(credentials, Credentials::Operator(_));
-    let mut budget = AuthBudget::default();
     let mut pending = HashMap::new();
-    for change in changes {
+    for (index, change) in changes.iter().enumerate() {
+        attempt.at = Some(index);
         let object = change.object();
         ensure!(
             object.source == source,
@@ -127,7 +192,7 @@ pub fn authorize(
                 "operator cannot manage key certificates"
             );
             validate_with(object, policy)?;
-            proof.check_object(object, &mut budget, policy)?;
+            proof.check_object(object, attempt, policy)?;
         } else if matches!(change, Change::Upsert(_)) {
             validate_with(object, policy)?;
             if object.class == "mntner" && !dummy_update(object)? {
@@ -143,7 +208,8 @@ pub fn authorize(
         }
     };
     let mut authenticated = HashMap::new();
-    for change in changes {
+    for (index, change) in changes.iter().enumerate() {
+        attempt.at = Some(index);
         let object = change.object();
         let previous = existing(&object.class, &object.key)?;
         if !operator && let Some(previous) = &previous {
@@ -153,7 +219,7 @@ pub fn authorize(
                     &existing,
                     credentials,
                     policy,
-                    &mut budget,
+                    attempt,
                     &mut authenticated,
                 )?,
                 Denial {
@@ -178,10 +244,10 @@ pub fn authorize(
                 "new maintainers require operator provisioning"
             );
             if dummy_update(object)? {
-                authorize_dummy_update(credentials.passwords()?, &mut budget)?;
+                attempt.authorize_replacement(object, credentials.passwords()?)?;
             } else {
                 ensure!(
-                    authenticates(object, credentials.passwords()?, &mut budget, policy)?,
+                    attempt.authenticates(object, credentials.passwords()?, policy)?,
                     "proposed maintainer authentication failed"
                 );
             }
@@ -193,7 +259,7 @@ pub fn authorize(
                     &existing,
                     credentials,
                     policy,
-                    &mut budget,
+                    attempt,
                     &mut authenticated,
                 )?,
             Denial {
@@ -239,7 +305,7 @@ pub fn authorize(
                         &existing,
                         credentials,
                         policy,
-                        &mut budget,
+                        attempt,
                         &mut authenticated,
                     )?,
                 Denial {
@@ -262,6 +328,7 @@ pub fn authorize(
             );
         }
     }
+    attempt.at = None;
     // Only genuinely authenticated maintainers can receive unattended mail notices.
     Ok(authenticated)
 }
@@ -271,7 +338,7 @@ fn any_maintainer(
     lookup: impl Fn(&str, &str) -> Result<Option<Object>>,
     credentials: Credentials<'_>,
     policy: AuthPolicy,
-    budget: &mut AuthBudget,
+    attempt: &mut Attempt,
     authenticated: &mut HashMap<String, bool>,
 ) -> Result<bool> {
     for key in maintainers(object).context("invalid maintainer references")? {
@@ -283,7 +350,7 @@ fn any_maintainer(
             None => {
                 let passed = match credentials {
                     Credentials::Passwords(passwords) => {
-                        authenticates(&maintainer, passwords, budget, policy)?
+                        attempt.authenticates(&maintainer, passwords, policy)?
                     }
                     Credentials::Operator(_) => anyhow::bail!("operator is not a maintainer"),
                     Credentials::Token(access) => access.authorizes(&key),

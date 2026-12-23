@@ -2565,6 +2565,7 @@ pub struct HttpView {
 pub struct HttpServiceConfig {
     pub authoritative_sources: HashSet<String>,
     pub update_sources: Option<HashSet<String>>,
+    pub partial_submissions: bool,
     pub timeout: Duration,
     /// Its `sources` are those of the current `HttpView`.
     pub dashboard: crate::dashboard::Metadata,
@@ -2612,6 +2613,7 @@ impl HttpService {
             fixed = fixed.merge(crate::submission_http::router(
                 store.clone(),
                 update_sources,
+                config.partial_submissions,
                 config.timeout,
             ));
         }
@@ -2658,6 +2660,11 @@ impl HttpService {
         } = view;
         let (store, config, slots) = (&self.store, &self.config, &self.slots);
         let timeout = config.timeout;
+        // The private console also counts sources hidden from HTTP queries.
+        let configured = match &status.live {
+            Some(live) => live.sources.clone(),
+            None => sources.clone(),
+        };
         journal::validate(
             &config.journal_sources,
             &sources,
@@ -2708,6 +2715,7 @@ impl HttpService {
                     sources: sources.clone(),
                     ..config.dashboard.clone()
                 },
+                configured,
                 store.clone(),
                 config.prefix_lists.enabled,
             )?)
@@ -3205,6 +3213,7 @@ mod tests {
             event_stream: None,
             authoritative_sources: HashSet::new(),
             update_sources,
+            partial_submissions: false,
             timeout: Duration::from_secs(2),
             public_queries: false,
             resident_lookups: false,

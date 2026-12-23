@@ -22,6 +22,8 @@ use crate::{
     storage::{ImportCursor, ImportLimits, ReconcileReport, Store},
 };
 
+pub mod text_repair;
+
 const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 16 * MAX_FILE_BYTES;
 const MAX_SERIAL_BYTES: u64 = 1024;
@@ -49,6 +51,10 @@ fn default_max_shrink_percent() -> u8 {
 pub struct Config {
     /// IRRd `import_source`: `https://` or `file://` URLs, read in this order.
     pub urls: Vec<String>,
+    /// Also accept `ftp://` and `http://`, where anyone on the path can change
+    /// the data. Many registries publish in no other way.
+    #[serde(default)]
+    pub allow_plaintext: bool,
     /// IRRd `import_serial_source`, required for an NRTMv3 mirror.
     pub serial_url: Option<String>,
     /// Time between two imports of a snapshot-only source, by default an hour.
@@ -82,15 +88,15 @@ fn local(url: &str) -> Option<&Path> {
     url.strip_prefix(prefix).map(Path::new)
 }
 
-fn check_url(url: &str) -> Result<()> {
+fn check_url(url: &str, plaintext: bool) -> Result<()> {
     match local(url) {
         Some(path) => ensure!(
             path.is_absolute() && !url.contains(['%', '?', '#']) && !url.contains(char::is_control),
             "file:// requires a plain absolute path"
         ),
         None => ensure!(
-            source_fetch::check_url(url).is_ok(),
-            "only https:// URLs without credentials and file:// paths are supported"
+            source_fetch::check_url(url, plaintext).is_ok(),
+            "only https:// URLs without credentials and file:// paths are supported, and with allow_plaintext = true also http:// and ftp://"
         ),
     }
     Ok(())
@@ -110,7 +116,7 @@ pub fn validate(config: &crate::config::Config) -> Result<()> {
             "imports.{source}.urls requires 1 to 64 URLs"
         );
         for url in import.urls.iter().chain(&import.serial_url) {
-            check_url(url).with_context(|| format!("imports.{source}"))?;
+            check_url(url, import.allow_plaintext).with_context(|| format!("imports.{source}"))?;
         }
         if config.nrtm3_sync.contains_key(source) {
             ensure!(
@@ -244,6 +250,8 @@ fn private_directory(path: &Path) -> Result<()> {
 pub struct Importer {
     store: Arc<Store>,
     source: String,
+    /// Of its files; a source has at most one job with the same name.
+    name: String,
     config: Config,
     mirror: bool,
     encoding: Encoding,
@@ -266,12 +274,28 @@ impl Importer {
         live: watch::Receiver<Arc<Reloadable>>,
         admission: Arc<Semaphore>,
     ) -> Arc<Self> {
+        let name = source.to_owned();
+        Arc::new(Self::named(
+            config, source, name, import, store, live, admission,
+        ))
+    }
+
+    fn named(
+        config: &crate::config::Config,
+        source: &str,
+        name: String,
+        import: &Config,
+        store: Arc<Store>,
+        live: watch::Receiver<Arc<Reloadable>>,
+        admission: Arc<Semaphore>,
+    ) -> Self {
         let mirror = config.nrtm3_sync.get(source);
         let mut directory = config.database.clone().into_os_string();
         directory.push(".imports");
         let mut importer = Self {
             store,
             source: source.to_owned(),
+            name,
             config: import.clone(),
             mirror: mirror.is_some(),
             encoding: mirror.map_or(import.encoding.unwrap_or_default(), |mirror| {
@@ -295,11 +319,11 @@ impl Importer {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default(),
         );
-        Arc::new(importer)
+        importer
     }
 
     fn record_path(&self) -> PathBuf {
-        self.directory.join(format!("{}.json", self.source))
+        self.directory.join(format!("{}.json", self.name))
     }
 
     fn attempts(&self) -> MutexGuard<'_, Attempts> {
@@ -425,7 +449,7 @@ impl Importer {
         restarted: bool,
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> Result<(ReconcileReport, Option<u64>)> {
-        let workspace = Workspace::new(self.directory.join(&self.source))?;
+        let workspace = Workspace::new(self.directory.join(&self.name))?;
         let previous = self.store.source_serial(&self.source)?;
         // Read before the data: a snapshot which is newer than its serial only
         // repeats changes, one which is older would lose some.
@@ -535,7 +559,14 @@ impl Importer {
                 timeout: Duration::from_secs(self.config.timeout_seconds),
                 parallel: 1,
             };
-            source_fetch::fetch_while(&remote, directory, limits, stopped)?.downloads
+            source_fetch::fetch_while(
+                &remote,
+                directory,
+                limits,
+                self.config.allow_plaintext,
+                stopped,
+            )?
+            .downloads
         }
         .into_iter();
         urls.iter()
@@ -576,7 +607,11 @@ pub async fn run(importer: Arc<Importer>, mut shutdown: watch::Receiver<bool>) -
         serial: None,
         interval_seconds: importer.config.interval(false).as_secs(),
         object_class_filter: classes,
-        transport_authenticated: importer.config.urls.iter().all(|url| local(url).is_none()),
+        transport_authenticated: importer
+            .config
+            .urls
+            .iter()
+            .all(|url| source_fetch::check_url(url, false).is_ok()),
         nrtm4_session_id: None,
         consecutive_failures: recorded.failures,
         next_retry_unix_seconds: None,

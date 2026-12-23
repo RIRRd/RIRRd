@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     config::Config,
-    maintainer_auth::{AuthBudget, AuthPolicy, authenticates, dummy_update, validate_new},
+    maintainer_auth::{AuthPolicy, dummy_update, validate_new},
     rpsl::Object,
 };
 use axum::{extract::ConnectInfo, http::uri::Authority};
@@ -173,7 +173,7 @@ impl Approval {
     pub(crate) fn check_object(
         &self,
         object: &Object,
-        budget: &mut AuthBudget,
+        attempt: &mut crate::authoritative::Attempt,
         policy: AuthPolicy,
     ) -> Result<()> {
         ensure!(
@@ -189,12 +189,7 @@ impl Approval {
             );
             validate_new(object, policy)?;
             ensure!(
-                !authenticates(
-                    object,
-                    std::slice::from_ref(&*self.password),
-                    budget,
-                    policy
-                )?,
+                !attempt.authenticates(object, std::slice::from_ref(&*self.password), policy)?,
                 "maintainer and operator credentials must be independent"
             );
         }

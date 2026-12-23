@@ -70,6 +70,37 @@ pub fn snapshots(
     }))
 }
 
+/// Pass on the objects of UTF-8 files which hold characters outside ISO-8859-1.
+/// Records which a mirror would not accept are skipped. Only an `Ok` says that
+/// every file was read to its verified end.
+pub fn wide_records(
+    paths: Vec<PathBuf>,
+    max_bytes: u64,
+    stopped: &dyn Fn() -> bool,
+    mut each: impl FnMut(Object) -> Result<()>,
+) -> Result<()> {
+    let mut remaining = max_bytes;
+    for path in paths {
+        let mut input = open(&path, remaining, Encoding::Utf8)?;
+        let mut records = 0_u64;
+        while let Some(raw) = next_record(&mut input, &mut remaining)? {
+            records += 1;
+            ensure!(
+                !records.is_multiple_of(1024) || !stopped(),
+                "reading the snapshot was cancelled"
+            );
+            // The first byte of every such character is at least 0xC4.
+            if raw.bytes().any(|byte| byte >= 0xC4)
+                && let Ok(object) = parse_filtered_snapshot_owned(raw)
+            {
+                each(object)?;
+            }
+        }
+        ensure!(records > 0, "snapshot has no objects");
+    }
+    Ok(())
+}
+
 /// Latin-1 bytes as UTF-8.
 struct Latin1<R>(R);
 

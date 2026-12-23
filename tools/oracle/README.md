@@ -130,6 +130,12 @@ submission outcomes: wrong/owner/parent proofs, create/modify/delete, missing
 contacts and cross-source denial, with secret-free reports. It does not compare
 notification delivery or establish account/API-token/OpenPGP parity.
 
+`compare_partial_submissions.py` sends mixed submissions to both and compares
+whether each object was accepted, with its type and key. The candidate needs
+`http_partial_submissions = true`. It covers the refusals of each check, chains
+of new objects and deletions, not the messages or duplicates in one submission,
+which RIRRd treats differently.
+
 `check_policy_set_schema.py` checks 17 strict parser decisions mirrored by the
 Rust validator tests, including the reference's empty comma-token handling.
 The reference runtime starts `smtp_sink.py` on container loopback port 1025.

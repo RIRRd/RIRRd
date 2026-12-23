@@ -1,4 +1,7 @@
-//! Bounded HTTPS snapshot acquisition; publishing this batch never opens a database.
+//! Bounded snapshot acquisition over HTTPS or, where the operator allows it for a
+//! source, over HTTP and FTP. Publishing this batch never opens a database.
+mod ftp;
+
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -86,6 +89,8 @@ pub struct Report {
 #[derive(Clone, Copy)]
 enum Policy {
     Https,
+    /// Also `http://` and `ftp://`, which authenticate neither server nor data.
+    Plaintext,
     #[cfg(test)]
     LoopbackHttp,
 }
@@ -112,6 +117,11 @@ fn parse_uri(url: &str, policy: Policy) -> Result<Uri> {
     }
     let permitted = match policy {
         Policy::Https => uri.scheme_str() == Some("https"),
+        Policy::Plaintext => match uri.scheme_str() {
+            Some("https" | "http") => true,
+            Some("ftp") => ftp::valid(&uri),
+            _ => false,
+        },
         #[cfg(test)]
         Policy::LoopbackHttp => {
             uri.scheme_str() == Some("http")
@@ -131,6 +141,7 @@ fn parse_uri(url: &str, policy: Policy) -> Result<Uri> {
 fn agent(policy: Policy) -> Agent {
     let https_only = match policy {
         Policy::Https => true,
+        Policy::Plaintext => false,
         #[cfg(test)]
         Policy::LoopbackHttp => false,
     };
@@ -270,6 +281,11 @@ fn retry_after(value: &str, current: i64) -> Option<u64> {
 
 fn redirect_uri(base: &Uri, location: &str, policy: Policy) -> Result<Uri> {
     let fail = || Failure::new("redirect", false);
+    // Never from HTTPS to less, and from HTTP only to HTTPS or the same server.
+    let policy = match policy {
+        Policy::Plaintext if base.scheme_str() == Some("https") => Policy::Https,
+        policy => policy,
+    };
     if location.is_empty()
         || location.len() > MAX_URL
         || location
@@ -325,7 +341,64 @@ fn redirect_uri(base: &Uri, location: &str, policy: Policy) -> Result<Uri> {
         }
         format!("{scheme}://{authority}{path}")
     };
-    parse_uri(&resolved, policy).map_err(|_| fail())
+    let target = parse_uri(&resolved, policy).map_err(|_| fail())?;
+    if matches!(policy, Policy::Plaintext)
+        && target.scheme_str() != Some("https")
+        && (target.scheme() != base.scheme() || target.authority() != base.authority())
+    {
+        return Err(fail());
+    }
+    Ok(target)
+}
+
+/// Write one body to a new private file, within every limit.
+fn save(
+    path: &Path,
+    limits: Limits,
+    budget: &Budget,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+) -> Result<(u64, String)> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options
+        .open(path)
+        .map_err(|_| Failure::new("disk_io", false))?;
+    let mut digest = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        budget.remaining()?;
+        let capacity = (limits.max_file_bytes - bytes).min(buffer.len() as u64) as usize;
+        let read = read(&mut buffer[..capacity.max(1)])?;
+        budget.remaining()?;
+        if read == 0 {
+            break;
+        }
+        budget.charge(read as u64)?;
+        if bytes + read as u64 > limits.max_file_bytes {
+            return Err(Failure::new("file_byte_limit", false));
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|_| Failure::new("disk_io", false))?;
+        digest.update(&buffer[..read]);
+        bytes += read as u64;
+    }
+    output
+        .sync_all()
+        .map_err(|_| Failure::new("disk_io", false))?;
+    budget.remaining()?;
+    let mut hash = String::with_capacity(64);
+    use fmt::Write as _;
+    for byte in digest.finalize() {
+        write!(&mut hash, "{byte:02x}").expect("writing to String");
+    }
+    Ok((bytes, hash))
 }
 
 fn attempt(
@@ -337,6 +410,15 @@ fn attempt(
     policy: Policy,
 ) -> Result<(String, u64, String, Option<String>)> {
     let mut uri = parse_uri(original, policy)?;
+    if uri.scheme_str() == Some("ftp") {
+        let mut transfer = ftp::Transfer::start(&uri, budget)?;
+        if transfer.size.is_some_and(|n| n > limits.max_file_bytes) {
+            return Err(Failure::new("file_byte_limit", false));
+        }
+        let (bytes, hash) = save(path, limits, budget, |buffer| transfer.read(buffer, budget))?;
+        transfer.finish(bytes, budget)?;
+        return Ok((uri.to_string(), bytes, hash, None));
+    }
     for redirects in 0..=MAX_REDIRECTS {
         let remaining = budget.remaining()?;
         let mut response = agent
@@ -400,6 +482,15 @@ fn attempt(
             failure.retry_after_seconds = advised.or(refused.then_some(60));
             return Err(failure);
         }
+        // Without a length, a connection cut short looks like the end.
+        if uri.scheme_str() == Some("http")
+            && matches!(policy, Policy::Plaintext)
+            && !response.headers().contains_key(header::CONTENT_LENGTH)
+            && !(response.version() == ureq::http::Version::HTTP_11
+                && response.headers().contains_key(header::TRANSFER_ENCODING))
+        {
+            return Err(Failure::new("protocol", false));
+        }
         if response.headers().contains_key(header::CONTENT_RANGE) {
             return Err(Failure::new("protocol", false));
         }
@@ -424,49 +515,12 @@ fn attempt(
             .and_then(|v| v.to_str().ok())
             .filter(|value| value.len() <= 2048)
             .map(str::to_owned);
-        let mut options = File::options();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut output = options
-            .open(path)
-            .map_err(|_| Failure::new("disk_io", false))?;
         let mut reader = response.body_mut().as_reader();
-        let mut digest = Sha256::new();
-        let mut bytes = 0u64;
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            budget.remaining()?;
-            let capacity = (limits.max_file_bytes - bytes).min(buffer.len() as u64) as usize;
-            let read = reader
-                .read(&mut buffer[..capacity.max(1)])
-                .map_err(|_| Failure::new("transport", true))?;
-            budget.remaining()?;
-            if read == 0 {
-                break;
-            }
-            budget.charge(read as u64)?;
-            if bytes + read as u64 > limits.max_file_bytes {
-                return Err(Failure::new("file_byte_limit", false));
-            }
-            output
-                .write_all(&buffer[..read])
-                .map_err(|_| Failure::new("disk_io", false))?;
-            digest.update(&buffer[..read]);
-            bytes += read as u64;
-        }
-        output
-            .sync_all()
-            .map_err(|_| Failure::new("disk_io", false))?;
-        budget.remaining()?;
-        let mut hash = String::with_capacity(64);
-        use fmt::Write as _;
-        for byte in digest.finalize() {
-            write!(&mut hash, "{byte:02x}").expect("writing to String");
-        }
+        let (bytes, hash) = save(path, limits, budget, |buffer| {
+            reader
+                .read(buffer)
+                .map_err(|_| Failure::new("transport", true))
+        })?;
         return Ok((uri.to_string(), bytes, hash, modified));
     }
     Err(Failure::new("redirect", false))
@@ -492,14 +546,21 @@ fn download(
         }
         match attempt(url, &path, limits, agent, budget, policy) {
             Ok((final_url, bytes, sha256, last_modified)) => {
+                let transport = match final_url.split_once(':') {
+                    Some((scheme, _)) if scheme.eq_ignore_ascii_case("ftp") => "ftp",
+                    Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => "http",
+                    _ => "https",
+                };
+                // One hop without TLS could have chosen every later one.
+                let authenticated = parse_uri(url, Policy::Https).is_ok() && transport == "https";
                 return Ok(Download {
                     url: url.into(),
                     final_url,
                     file,
                     bytes,
                     sha256,
-                    transport: "https",
-                    transport_authenticated: matches!(policy, Policy::Https),
+                    transport,
+                    transport_authenticated: authenticated,
                     last_modified,
                     fetched_at_unix_seconds: now(),
                     attempts: number,
@@ -524,17 +585,18 @@ fn download(
 }
 
 pub fn fetch(urls: &[String], output: &Path, limits: Limits) -> Result<Report> {
-    fetch_while(urls, output, limits, &|| false)
+    fetch_while(urls, output, limits, false, &|| false)
 }
 
-/// As `fetch`, ending with `cancelled` soon after `stopped` turns true.
+/// As `fetch`, with `plaintext` also over HTTP and FTP, ending with `cancelled` soon after `stopped` turns true.
 pub(crate) fn fetch_while(
     urls: &[String],
     output: &Path,
     limits: Limits,
+    plaintext: bool,
     stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<Report> {
-    let policy = Policy::Https;
+    let policy = policy(plaintext);
     #[cfg(test)]
     let policy = if urls.iter().all(|url| url.starts_with("http://127.0.0.1:")) {
         Policy::LoopbackHttp
@@ -544,8 +606,16 @@ pub(crate) fn fetch_while(
     fetch_inner(urls, output, limits, policy, stopped)
 }
 
-pub(crate) fn check_url(url: &str) -> Result<()> {
-    parse_uri(url, Policy::Https).map(|_| ())
+fn policy(plaintext: bool) -> Policy {
+    if plaintext {
+        Policy::Plaintext
+    } else {
+        Policy::Https
+    }
+}
+
+pub(crate) fn check_url(url: &str, plaintext: bool) -> Result<()> {
+    parse_uri(url, policy(plaintext)).map(|_| ())
 }
 
 fn fetch_inner(
