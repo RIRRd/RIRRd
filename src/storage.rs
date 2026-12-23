@@ -76,6 +76,8 @@ pub(crate) mod events;
 
 #[path = "storage_reconcile.rs"]
 mod reconcile;
+#[path = "storage_text_repair.rs"]
+mod text_repair;
 pub(crate) use reconcile::{ImportCursor, ImportLimits};
 
 #[path = "storage_key_lifecycle.rs"]

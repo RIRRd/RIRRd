@@ -2,7 +2,7 @@ mod reader;
 
 use crate::rpsl::Object;
 use anyhow::{Result, anyhow};
-pub use reader::{snapshot, snapshots};
+pub use reader::{snapshot, snapshots, wide_records};
 
 /// Overlap decompression and parsing with the single durable writer. A
 /// rendezvous channel keeps at most one batch on each side. Only explicit

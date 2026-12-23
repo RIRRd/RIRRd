@@ -226,7 +226,7 @@ validates all of it. These keys then apply without a restart:
 
 | Keys | Effect |
 | --- | --- |
-| `nrtm3_sync`, `nrtm4_sync`, `imports`, `exports`, `nrtm4_publish` | Starts, stops or replaces the workers whose settings changed |
+| `nrtm3_sync`, `nrtm4_sync`, `imports`, `text_repair`, `exports`, `nrtm4_publish` | Starts, stops or replaces the workers whose settings changed |
 | `sources`, `source_aliases`, `sources_default`, `http_sources`, `http_whois_sources` | New WHOIS sessions, and new requests over HTTP and GraphQL |
 | `whois_access_list`, `status_access_list`, `event_stream_access_list`, `nrtm3_serve` | New sessions and requests; open event streams of refused clients are closed |
 | `max_connections_per_ip`, `connection_limit_exempt_ips` | New WHOIS sessions; open ones count against the new limit |
@@ -457,7 +457,7 @@ base_serial = 41
 
 `endpoint` is an address or a host name with a port. A name is looked up for every request, for at most five seconds, and its addresses are tried in order.
 
-RIRRd can also load the first snapshot, and reload the mirror when the upstream has dropped the changes it needs. See [scheduled imports](operations/SCHEDULED_IMPORTS.md).
+RIRRd can also load the first snapshot, and reload the mirror when the upstream has dropped the changes it needs. See [scheduled imports](operations/SCHEDULED_IMPORTS.md). It can also [restore characters](operations/TEXT_REPAIR.md) which an ISO-8859-1 journal lost.
 
 The first update uses the snapshot's base serial. Subsequent attempts read the committed serial. The worker stages each response privately before acquiring the write gate, retries on the configured interval, and publishes only complete, valid transcripts. Each scheduled response is capped at 64 MiB. Each request has a deadline of `io_timeout_seconds`, at most 15 seconds, and one poll may spend four of them. A reply that is too large or too slow is narrowed to a finite serial range; the worker remembers the range that fitted, requests it directly on later polls and fetches the next batch at once, up to 256 batches before the interval applies again. A failed poll logs its full reason. `/ui/mirrors.json` reports only a fixed `last_error` category: `deadline`, `oversized`, `server-error`, `serial-gap`, `filter-changed`, `not-started` (no thread for the poll), `transport` or `invalid-response`.
 
@@ -480,8 +480,8 @@ the filtered `poem` and `poetic-form` extensions.
 
 Use a separate database when comparing a signed feed with an NRTMv3 mirror.
 [NRTMv4 versions and NRTMv3 serials are independent](https://www.rfc-editor.org/rfc/rfc10063.html#section-2).
-RIPE-NONAUTH can replace `descr` and `remarks` values with `Dummified` in
-the signed feed. A difference alone cannot establish a bad NRTMv3 update.
+RIPE and RIPE-NONAUTH replace many `descr` and `remarks` values with
+`Dummified` in the signed feed. A difference alone cannot establish a bad NRTMv3 update.
 Keep the matching UTF-8 dump and its published serial for NRTMv3 verification.
 
 To mirror from local files, stop the daemon and use `source apply-nrtm4`. Supply `--public-key` on the first application only. Repeat `--file` in the order required by the signed plan, starting with the snapshot if the plan requires one, then deltas in ascending version order:

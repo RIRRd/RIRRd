@@ -25,7 +25,7 @@ fn default_http_max_connections() -> usize {
 }
 
 /// Top-level keys applied by SIGHUP; a change to any other needs a restart.
-pub const RELOADABLE_KEYS: [&str; 18] = [
+pub const RELOADABLE_KEYS: [&str; 19] = [
     "sources",
     "source_aliases",
     "sources_default",
@@ -34,6 +34,7 @@ pub const RELOADABLE_KEYS: [&str; 18] = [
     "nrtm3_sync",
     "nrtm4_sync",
     "imports",
+    "text_repair",
     "exports",
     "nrtm4_publish",
     "whois_access_list",
@@ -213,6 +214,9 @@ pub struct Config {
     /// Snapshots the daemon loads itself, off unless a source is listed.
     #[serde(default)]
     pub imports: BTreeMap<String, crate::source_import::Config>,
+    /// Characters restored in an ISO-8859-1 mirror, off unless it is listed.
+    #[serde(default)]
+    pub text_repair: BTreeMap<String, crate::source_import::text_repair::Config>,
     /// Scheduled RPSL exports per source, off unless a source is listed.
     #[serde(default)]
     pub exports: BTreeMap<String, crate::rpsl_export::Config>,
@@ -868,6 +872,7 @@ impl Config {
             }
         }
         crate::source_import::validate(&config)?;
+        crate::source_import::text_repair::validate(&config)?;
         crate::nrtm4_publish::schedule::validate(&config)?;
         ensure!(
             (1..=4096).contains(&config.max_connections),

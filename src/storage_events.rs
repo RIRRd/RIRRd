@@ -1208,6 +1208,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restored_characters_do_not_make_clients_load_the_source_again() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = fixture(directory.path())?;
+        let text = |name: &str| {
+            object(&format!(
+                "aut-num: AS3\ndescr: {name}\nlast-modified: 2026-12-23T10:00:00Z\nsource: AA\n"
+            ))
+        };
+        mirror(&store, "AA", 2, &[(Kind::Add, text("K?opotek"))])?;
+        let before = *store.events().unwrap().subscribe().borrow();
+        assert_eq!(store.repair_text("AA", &[text("Kłopotek")])?, 1);
+        assert_eq!(*store.events().unwrap().subscribe().borrow(), before);
+        mirror(&store, "AA", 3, &[(Kind::Add, aut("AA", 4, "NEXT"))])?;
+        assert_eq!(read(&store, before, before + 1)?, ["+ AA AS4 3 mirror"]);
+        Ok(())
+    }
+
+    #[test]
     fn a_reload_replaces_the_history_of_its_source_only() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = fixture(dir.path())?;

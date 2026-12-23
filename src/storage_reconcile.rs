@@ -301,11 +301,31 @@ impl Store {
         write: WriteTransaction,
         changes: crate::sets::cache::Changes,
     ) -> Result<()> {
+        self.commit_source(source, write, changes, self.events.get().map(|log| &**log))
+    }
+
+    /// `commit_source_write` for restored characters. An event stream has no
+    /// serial for them, and clients should not load a whole source again.
+    pub(super) fn commit_source_text(
+        &self,
+        source: &str,
+        write: WriteTransaction,
+        changes: crate::sets::cache::Changes,
+    ) -> Result<()> {
+        self.commit_source(source, write, changes, None)
+    }
+
+    fn commit_source(
+        &self,
+        source: &str,
+        write: WriteTransaction,
+        changes: crate::sets::cache::Changes,
+        events: Option<&events::Log>,
+    ) -> Result<()> {
         let comparisons = self
             .snapshot_comparisons
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let events = self.events.get();
         let observed = events.and_then(|log| log.observe(&write, source));
         let committed = self.set_cache.commit(changes, || self.publish_write(write));
         if let Some(log) = events {
