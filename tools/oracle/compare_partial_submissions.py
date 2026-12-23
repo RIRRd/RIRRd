@@ -32,9 +32,10 @@ def compare(method, objects, passwords, expected):
         assert found == expected, f'{label}: case {cases}: {found}, not {expected}: {rows}'
         assert report['summary']['successful'] == expected.count('+'), f'{label}: case {cases}'
         assert all(bool(row['error_messages']) != row['successful'] for row in rows), f'{label}: case {cases}'
-        # Neither can name an object it cannot read.
-        outcomes[label] = [(row['type'], row['object_class'], row['rpsl_pk']) for row in rows if row['type']]
-    assert outcomes['reference'] == outcomes['candidate'], f'case {cases}: {outcomes}'
+        outcomes[label] = [(row['type'], row['object_class'], row['rpsl_pk']) for row in rows]
+    for reference, candidate in zip(outcomes['reference'], outcomes['candidate'], strict=True):
+        # IRRd gives no type to an object which fails its schema; RIRRd does.
+        assert reference[0] is None or reference == candidate, f'case {cases}: {outcomes}'
 
 
 def contact(handle, maintainer='OWNER-MNT', extra='', kind='role'):
