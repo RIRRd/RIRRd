@@ -113,6 +113,7 @@ fn fetch(
     stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<(super::super::Report, Vec<u8>)> {
     let mut root = tempfile::Builder::new();
+    root.prefix("ftp-test-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
