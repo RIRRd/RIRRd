@@ -43,9 +43,9 @@ window.RIRRdCharts = (() => {
   }
   function bars(container,values,title,format=n=>Math.round(n).toLocaleString()){
     const rows=values.filter(v=>Number.isFinite(v.value)&&v.value>=0);if(!rows.length)return empty(container,'No measured data available.');
-    const w=width(container),state=prepare(container,JSON.stringify([w,title,rows.map(r=>[r.label,r.value,!!r.reference,format(r.value)])]),()=>bars(container,values,title,format));if(!state)return;
-    const h=rows.length*32+18,svg=base(container,title+'; '+rows.map(r=>r.label+': '+format(r.value)).join('; '),w,h),max=Math.max(...rows.map(r=>r.value),1),left=w<420?100:145,right=w-80;container.dataset.points=String(rows.length);
-    rows.forEach((r,i)=>{const y=12+i*32;svg.append(node('text',{x:0,y:y+14,class:'chart-label'},r.label));const rect=node('rect',{x:left,y,width:Math.max(0,r.value/max*(right-left)),height:20,rx:4,class:r.reference?'chart-bar reference':'chart-bar'});rect.append(node('title',{},r.label+': '+format(r.value)));svg.append(rect,node('text',{x:w-1,y:y+14,'text-anchor':'end',class:'chart-label'},format(r.value)));});
+    const w=Math.max(280,Math.round(container.clientWidth)||width(container)),state=prepare(container,JSON.stringify([w,title,rows.map(r=>[r.label,r.value,!!r.reference,format(r.value)])]),()=>bars(container,values,title,format));if(!state)return;
+    const h=rows.length*24+10,svg=base(container,title+'; '+rows.map(r=>r.label+': '+format(r.value)).join('; '),w,h),max=Math.max(...rows.map(r=>r.value),1),left=w<420?100:145,right=w-80;container.dataset.points=String(rows.length);
+    rows.forEach((r,i)=>{const y=6+i*24;svg.append(node('text',{x:0,y:y+11,class:'chart-label'},r.label));const rect=node('rect',{x:left,y,width:Math.max(r.value?2:0,r.value/max*(right-left)),height:14,rx:3,class:r.reference?'chart-bar reference':'chart-bar'});rect.append(node('title',{},r.label+': '+format(r.value)));svg.append(rect,node('text',{x:w-1,y:y+11,'text-anchor':'end',class:'chart-label'},format(r.value)));});
   }
   return {line,bars,empty};
 })();

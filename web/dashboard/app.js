@@ -11,13 +11,21 @@
   let historyData, historyFetched = 0, historyScope = 'run', historyWindow = 3600;
   const publicMode = () => metadata?.public_service === true;
   const selectedPage = () => {
-    const name = location.hash.slice(1);
+    const name = location.hash.slice(1).split('?')[0];
     return pages.includes(name) ? name : 'overview';
   };
   const sampleASN = () => metadata?.sources?.includes('EXAMPLE') ? 'AS64496' : 'AS3333';
   const sampleSet = () => metadata?.sources?.includes('EXAMPLE') ? 'AS64496:AS-DOCS' : 'AS-RIPENCC';
   const sourceDefault = () => metadata?.sources?.includes('RIPE') ? 'RIPE' : metadata?.sources?.[0] || '';
 
+  /// Opens a query as if it had been typed, for links inside results.
+  function openQuery(value, kind = 'object', source = '') {
+    el('query-kind').value = kind; el('query-source').value = source; el('query-value').value = value;
+    queryChanged();
+    if (selectedPage() !== 'query') location.hash = 'query';
+    el('query-form').requestSubmit();
+    el('query-form').scrollIntoView({block: 'nearest'});
+  }
   async function json(url, options = {}) {
     const response = await fetch(url, {cache: 'no-store', signal: AbortSignal.timeout(15000), ...options});
     if (!response.ok) throw new Error(httpFailure(response.status));
@@ -38,6 +46,8 @@
     return seconds < 60 ? 'Just now' : seconds < 3600 ? Math.floor(seconds / 60) + 'm ago' : seconds < 86400 ? Math.floor(seconds / 3600) + 'h ago' : Math.floor(seconds / 86400) + 'd ago';
   }
 
+  const rpki = window.RIRRdRpki({json, el, text, count, ago});
+  const results = window.RIRRdResults({el, openQuery, check: params => metadata?.rpki ? rpki.target(params) : null});
   function setTheme(preference) {
     const light = preference === 'light';
     document.documentElement.dataset.theme = light ? 'light' : 'dark';
@@ -62,6 +72,10 @@
     if (!metadata) return;
     const value = el('lookup').value.trim();
     if (!value) { el('lookup').focus(); return; }
+    if (metadata.rpki) {
+      // A prefix together with its origin asks whether that route is authorized.
+      try { const check = rpki.read(value); if (check.prefix && check.asn !== undefined) { location.hash = rpki.target(check); return; } } catch { /* A name or a query. */ }
+    }
     el('query-kind').value = 'object';
     el('query-source').value = '';
     el('query-value').value = value;
@@ -77,9 +91,10 @@
   window.addEventListener('keydown', event => {
     if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey ||
         event.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
-    if (selectedPage() === 'overview') {
+    const field = {overview: 'lookup', query: 'query-value', validation: 'rpki-prefix', sources: 'source-search', filters: 'filter-target'}[selectedPage()];
+    if (field) {
       event.preventDefault();
-      el('lookup').focus();
+      el(field).focus(); el(field).select();
     }
   });
 
@@ -97,15 +112,13 @@
       menuButton.focus();
     }
   });
+  let shown;
   function page() {
     setMenu(false);
-    let key = location.hash.slice(1) || 'overview';
+    const [name, wanted = ''] = location.hash.slice(1).split('?');
+    let key = name || 'overview';
     if (key === 'network' && publicMode()) { location.href = '/#nodes'; return; }
     key = selectedPage();
-    if (metadata?.rpki) {
-      const parent = el(key === 'validation' ? 'validation-workspace' : 'page-query');
-      if (el('rpki-panel').parentNode !== parent) parent.append(el('rpki-panel'));
-    }
     pages.forEach(name => { el('page-' + name).hidden = key !== name; });
     document.querySelectorAll('[data-page]').forEach(link => {
       if (link.dataset.page === key) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
@@ -113,8 +126,11 @@
     const title = document.querySelector('[data-page="' + key + '"]').textContent;
     text('breadcrumb', title); document.title = 'RIRRd · ' + title;
     if (key === 'filters') loadFilters();
+    if (key === 'validation' && metadata?.rpki) rpki.open(wanted);
     if (metadata) refresh();
-    window.scrollTo({top: 0});
+    // A check opened from another check keeps its place on the page.
+    if (key !== shown) window.scrollTo({top: 0});
+    shown = key;
   }
   function badge(label, warning = false) {
     const item = document.createElement('span'); item.className = 'badge' + (warning ? ' warning' : ''); item.textContent = label; return item;
@@ -327,7 +343,7 @@
     if (!publicMode()) return;
     el('overview-history').hidden = false; el('resource-history').hidden = false; el('resource-history-panel').hidden = false;
     try {
-      if (force || Date.now() - historyFetched > 60000) {
+      if (force || Date.now() - historyFetched > 290000) {
         historyData = await json('history.json'); historyFetched = Date.now();
       }
       renderHistory();
@@ -336,7 +352,7 @@
   async function refresh(force = false) {
     if (!metadata || document.hidden) return;
     const selected = selectedPage();
-    if (['query','validation','overview'].includes(selected) && metadata.rpki) refreshValidation();
+    if (['validation','overview'].includes(selected) && metadata.rpki) rpki.refresh(force);
     if (selected === 'validation' && metadata.bgp) refreshCollector();
     if (selected === 'filters' && force && !filterConfig) loadFilters();
     if (loading) return;
@@ -444,6 +460,7 @@
     el('copy-result').disabled = true; el('download-result').disabled = true;
     text('copy-result', 'Copy results'); text('result-count', '');
     text('result-preview-note', ''); el('result-preview-note').hidden = true;
+    results.clear();
   }
   function finishQuery() {
     queryController = null;
@@ -542,7 +559,8 @@
       const empty=setQuery ? 'No ' + (kind==='set'?'prefixes':'members') + ' were returned. An empty list does not prove that the set is missing: its first matching definition may be empty or have no usable members in this scope. Select another IRR source to compare its definition.' :
         kind==='origin' ? 'No prefixes were returned for this ASN in the selected sources.' : 'No matching records were returned for this query.';
       text('query-result', nonempty ? result.preview || 'No complete item fits in the preview. Download the complete response.' : empty);
-      text('result-count', nonempty ? list ? count(result.items) + ' items' : 'RPSL response' : '0 items');
+      const objects = nonempty && !list ? results.show(result.preview, result.large, el('query-value').value) : 0;
+      text('result-count', nonempty ? list ? count(result.items) + ' items' : objects ? count(objects) + (result.large ? '+ objects' : objects === 1 ? ' object' : ' objects') : 'RPSL response' : '0 items');
       if (result.large) {
         text('result-preview-note', 'Preview only — ' + (list ? count(result.shown) + ' of ' + count(result.items) + ' items shown. ' : 'The first 64 KiB of text is shown. ') + 'Download or copy the complete response (' + bytes(result.blob.size) + '). Do not use this preview as a routing policy.');
         el('result-preview-note').hidden = false; text('copy-result', 'Copy complete');
@@ -622,10 +640,10 @@
       if (metadata.rpki || metadata.bgp) {
         pages.push('validation');
         el('validation-link').hidden = false;
-        el('overview-validation').hidden = el('rpki-panel').hidden = !metadata.rpki;
+        el('overview-validation').hidden = el('rpki-panel').hidden = el('rpki-summary').hidden = !metadata.rpki;
         el('bgp-observations').hidden = !metadata.bgp;
         if (!metadata.rpki) text('validation-intro', 'Review routes from connected collectors. This node has no validation feed.');
-        if (location.hash === '#validation') page();
+        if (selectedPage() === 'validation') page();
       }
       if (publicMode() && location.hash === '#network') { location.replace('/#nodes'); return; }
       text('mode-badge', metadata.node?.environment === 'development' ? 'Development' : publicMode() ? 'Live · Read-only' : 'Private instance'); text('brand-caption', publicMode() ? 'Public node' : 'Your instance');
@@ -662,29 +680,6 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   document.querySelectorAll('[data-task]').forEach(button => button.addEventListener('click', () => task(button.dataset.task)));
   ['query-value', 'query-kind', 'query-source', 'query-family'].forEach(id => el(id).addEventListener(id === 'query-value' ? 'input' : 'change', queryChanged));
-  function renderRepositoryHealth(health) {
-    const details = el('rpki-sync'), rows = el('rpki-sync-rows');
-    rows.replaceChildren();
-    details.hidden = !health?.failures?.length;
-    if (details.hidden) {
-      details.open = false;
-      return;
-    }
-    text('rpki-sync-label', count(health.synced) + ' of ' + count(health.total) + ' repositories synced');
-    text('rpki-sync-description', 'These repositories did not sync. The validator checks cached data before reuse.'
-      + (health.omitted ? ' Showing ' + count(health.failures.length) + ' of ' + count(health.total - health.synced) + ' failures.' : ''));
-    const methods = {rrdp: 'RRDP', rsync: 'rsync', https: 'HTTPS', none: 'None'};
-    const reasons = {
-      dns: 'DNS lookup failed', network_unreachable: 'Network unreachable', connection_refused: 'Connection refused',
-      timeout: 'Timed out', tls: 'TLS error', not_fetched: 'Fetch skipped', other: 'Transfer failed'
-    };
-    for (const item of health.failures) {
-      const row = rows.insertRow();
-      row.insertCell().textContent = item.host || 'Unavailable';
-      row.insertCell().textContent = methods[item.method] || 'Unknown';
-      row.insertCell().textContent = reasons[item.category] || 'Unknown';
-    }
-  }
   let filterConfig, filterRequest, filterOutput, filterBlobUrl, filterUrl, loadingFilters;
   function clearFilter() {
     filterRequest?.abort();
@@ -808,38 +803,6 @@
     link.click();
   });
   window.addEventListener('pagehide',clearFilter);
-  function renderValidation(state) {
-    const valid = state?.available === true;
-    el('overview-validation').classList.toggle('degraded', !valid || state.degraded === true);
-    const coverage = state?.repository_health;
-    const summary = coverage ? count(coverage.synced) + ' of ' + count(coverage.total) + ' repositories synced'
-      : state?.degraded ? count(state.unsynced_repositories) + ' repositories unavailable' : 'Origin validation';
-    text('validation-brief', valid ? count(state.vrps) + ' VRPs \u00b7 ' + count(state.aspas) + ' ASPAs \u00b7 ' + summary
-      : 'No current validation data');
-    const anchors = valid ? Object.entries(state.trust_anchors || {}).sort(([a],[b]) => a.localeCompare(b)) : [];
-    el('anchor-panel').hidden = !anchors.length;
-    const target = el('anchor-counts');
-    const largest = Math.max(1, ...anchors.map(([,n]) => n));
-    target.replaceChildren();
-    for (const [name,total] of anchors) {
-      const block = document.createElement('div'), label = document.createElement('span');
-      const number = document.createElement('strong'), bar = document.createElement('progress');
-      label.textContent = name.toUpperCase(); number.textContent = count(total);
-      bar.max = largest; bar.value = total;
-      bar.setAttribute('aria-label', label.textContent + ' relative to the largest trust anchor');
-      block.append(label, number, bar);
-      target.append(block);
-    }
-    const deadline = seconds => new Date(seconds * 1000).toLocaleString();
-    let expiry = '';
-    if (valid && Number.isFinite(state.valid_until)) {
-      if (Number.isFinite(state.max_age_until) && state.max_age_until >= state.valid_until) {
-        if (state.valid_until < state.max_age_until) expiry = 'Next record expiry ' + deadline(state.valid_until) + ' · ';
-        expiry += 'Publication age limit ' + deadline(state.max_age_until);
-      } else expiry = 'Next expiry or age limit ' + deadline(state.valid_until);
-    }
-    text('validation-expiry', expiry);
-  }
   let collectorRequest = 0, observationRequest = 0;
   async function refreshCollector() {
     const generation = ++collectorRequest;
@@ -885,115 +848,6 @@
       if (request === observationRequest) text('bgp-note', error.message);
     }
   });
-  let repositoryRequest = 0;
-  async function refreshValidation() {
-    const request = ++repositoryRequest;
-    try {
-      const state = await json('/v1/rpki/status');
-      if (request !== repositoryRequest) return;
-      renderValidation(state);
-      text('rpki-summary', state.available
-        ? count(state.vrps) + ' validated route authorizations and ' + count(state.aspas) + ' ASPAs. Published ' + new Date(state.generated * 1000).toLocaleString() + '.'
-          + (state.degraded ? ' Partial coverage. ' + count(state.unsynced_repositories) + (state.unsynced_repositories === 1 ? ' repository' : ' repositories') + ' did not sync.' : '')
-        : 'Awaiting a current validation feed.');
-      renderRepositoryHealth(state.available && state.degraded ? state.repository_health : null);
-    } catch (error) {
-      if (request !== repositoryRequest) return;
-      renderValidation(null);
-      renderRepositoryHealth(null);
-      text('rpki-summary', error.message);
-    }
-  }
-
-  let validationPage;
-  let validationRequest = 0;
-  function updateValidationMode() {
-    validationRequest++;
-    validationPage = undefined;
-    el('rpki-pages').hidden = true;
-    el('rpki-cover').hidden = true;
-    el('rpki-submit').disabled = false;
-    text('rpki-result', '');
-    const route = el('rpki-prefix').value.trim();
-    el('rpki-submit').textContent = route ? 'Check origin' : 'Look up ASN';
-    document.querySelector('label[for="rpki-asn"]').textContent = route ? 'Origin ASN' : 'ASN';
-  }
-  el('rpki-prefix').addEventListener('input', updateValidationMode);
-  el('rpki-asn').addEventListener('input', updateValidationMode);
-  updateValidationMode();
-  el('rpki-form').addEventListener('submit', event => {
-    event.preventDefault();
-    lookupValidation();
-  });
-  el('rpki-next').addEventListener('click', () => lookupValidation(validationPage.next_offset, validationPage.revision));
-  el('rpki-prev').addEventListener('click', () => lookupValidation(Math.max(0, validationPage.offset - 100), validationPage.revision));
-  async function lookupValidation(offset = 0, revision) {
-    const request = ++validationRequest;
-    el('rpki-pages').hidden = true;
-    const prefix = el('rpki-prefix').value.trim();
-    const asn = el('rpki-asn').value.trim().replace(/^AS/i, '');
-    el('rpki-cover').hidden = true;
-    el('rpki-rows').replaceChildren();
-    if (!/^[0-9]{1,10}$/.test(asn) || Number(asn) > 4294967295) {
-      text('rpki-result', 'Enter an ASN between 0 and 4294967295.');
-      return;
-    }
-    const query = new URLSearchParams({asn});
-    if (prefix) query.set('prefix', prefix);
-    if (revision) {
-      query.set('offset', offset);
-      query.set('revision', revision);
-    }
-    el('rpki-submit').disabled = true;
-    text('rpki-result', 'Checking the current publication...');
-    try {
-      const result = await json('/v1/rpki/' + (prefix ? 'validate?' : 'roas?') + query);
-      if (request !== validationRequest) return;
-      const rows = prefix ? result.covering : result.roas;
-      text('rpki-column', prefix ? 'Covering prefix' : 'Authorized prefix');
-      if (!prefix) {
-        const providers = !result.providers
-          ? 'No provider authorization in this feed for AS' + asn + '.'
-          : result.providers.length === 1 && result.providers[0] === 0
-            ? 'AS' + asn + ' declares no providers.'
-            : 'AS' + asn + ' authorizes ' + result.providers.map(provider => 'AS' + provider).join(', ') + '.';
-        const range = rows.length
-          ? ' Showing ' + count(offset + 1) + ' to ' + count(offset + rows.length) + ' of ' + count(result.total) + ' route authorizations.'
-          : ' No route authorizations for this ASN.';
-        text('rpki-result', providers + range);
-        validationPage = result;
-        el('rpki-prev').disabled = offset === 0;
-        el('rpki-next').disabled = result.next_offset === null;
-        el('rpki-pages').hidden = result.total <= 100;
-      } else {
-        const reason = {
-          authorized: 'Valid. A covering ROA permits this origin and prefix length.',
-          invalid_asn: 'Invalid origin. No covering ROA permits this ASN.',
-          invalid_length: 'Invalid length. The announcement is more specific than permitted.',
-          no_covering_roa: 'Not found. No ROA covers this prefix.'
-        };
-        text('rpki-result', reason[result.reason] + (result.truncated ? ' Showing 100 of ' + count(result.covering_count) + ' covering records.' : ''));
-      }
-      for (const row of rows) {
-        const tr = document.createElement('tr');
-        for (const value of [row.prefix, 'AS' + row.asn, row.maxLength, row.expires ? new Date(row.expires * 1000).toLocaleString() : 'Unspecified', row.ta]) {
-          const cell = document.createElement('td');
-          cell.textContent = value;
-          tr.append(cell);
-        }
-        el('rpki-rows').append(tr);
-      }
-      el('rpki-cover').hidden = !rows.length;
-    } catch (error) {
-      if (request === validationRequest) text('rpki-result', error.message.includes('HTTP 409')
-        ? 'The publication changed. Submit the ASN again to start from the first page.' : error.message);
-    } finally {
-      if (request === validationRequest) {
-        el('rpki-submit').disabled = false;
-        refreshValidation();
-      }
-    }
-  }
   el('query-form').addEventListener('submit', query); el('refresh').addEventListener('click', () => refresh(true));
   el('copy-result').addEventListener('click', copyResult); el('copy-command').addEventListener('click', event => copy(command, event.currentTarget));
   el('download-result').addEventListener('click', downloadResult);
@@ -1003,5 +857,5 @@
   ['browse-source', 'browse-class'].forEach(id => el(id).addEventListener('change', () => { cursor = null; el('browse-next').disabled = true; el('browse-results').replaceChildren(); text('browse-status', 'Choose Browse to load this selection.'); }));
   el('browse-form').addEventListener('submit', event => { event.preventDefault(); cursor = null; browse(); }); el('browse-next').addEventListener('click', () => browse(true));
   el('graphql-form').addEventListener('submit', event => workbench(event)); el('load-schema').addEventListener('click', event => workbench(event, true));
-  page(); initialize(); setInterval(() => refresh(), 30000);
+  page(); initialize(); setInterval(() => refresh(), 60000);
 })();

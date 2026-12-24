@@ -383,6 +383,25 @@ impl AsyncWrite for Connection {
     }
 }
 
+/// How long a request may wait for a busy slot. Most queries take less than a
+/// millisecond, so a short burst passes instead of being refused. A lasting
+/// overload is still refused, a quarter of a second later.
+const SLOT_WAIT: Duration = Duration::from_millis(250);
+
+/// One of a bounded number of work slots, or `None` when all stay busy. The
+/// connection limit of the listener bounds how many requests wait.
+pub(crate) async fn slot(
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if let Ok(permit) = slots.clone().try_acquire_owned() {
+        return Some(permit);
+    }
+    tokio::time::timeout(SLOT_WAIT, slots.clone().acquire_owned())
+        .await
+        .ok()?
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

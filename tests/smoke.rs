@@ -3070,6 +3070,8 @@ fn bundled_dashboard_serves_local_assets_metadata_and_uses_the_private_api() {
     for (path, content_type) in [
         ("/ui/style.css", "text/css"),
         ("/ui/app.js", "text/javascript"),
+        ("/ui/rpki.js", "text/javascript"),
+        ("/ui/results.js", "text/javascript"),
         ("/ui/network.json", "application/json"),
     ] {
         let result = get(path, "localhost");
@@ -3080,7 +3082,26 @@ fn bundled_dashboard_serves_local_assets_metadata_and_uses_the_private_api() {
         let denied = get(path, "untrusted.example");
         assert!(denied.starts_with("HTTP/1.1 400 "), "{path}");
     }
+    // A returning browser gets no body, a first visit gets a compressed one.
+    let ask = |headers: &str| {
+        whois(
+            address,
+            format!(
+                "GET /ui/rpki.js HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+    };
+    let plain = ask("Accept-Encoding: br\r\n");
+    assert!(plain.contains("RIRRdRpki") && plain.contains("cache-control: no-cache"));
+    assert!(!plain.contains("content-encoding"));
+    let tag = plain.split_once("etag: ").unwrap().1;
+    let tag = tag.split_once("\r\n").unwrap().0;
+    let kept = ask(&format!("If-None-Match: \"other\", W/{tag}\r\n"));
+    assert!(kept.starts_with("HTTP/1.1 304 ") && !kept.contains("RIRRdRpki"));
+    assert!(ask("If-None-Match: \"other\"\r\n").starts_with("HTTP/1.1 200 "));
     let data = get("/ui/meta.json", "localhost");
+    assert!(data.contains("cache-control: no-store"));
     let meta: Value = serde_json::from_str(data.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(meta["mode"], "live");
     assert_eq!(meta["sources"], serde_json::json!(["TEST"]));

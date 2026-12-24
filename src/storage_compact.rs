@@ -212,7 +212,13 @@ pub(in crate::storage) fn put_size(dst: &mut Vec<u8>, mut n: usize) {
     }
     dst.push(n as u8);
 }
+#[inline]
 pub(in crate::storage) fn get_size(src: &mut &[u8]) -> Result<usize> {
+    // Nearly all lengths fit one byte.
+    if let [byte @ 0..128, rest @ ..] = *src {
+        *src = rest;
+        return Ok(usize::from(*byte));
+    }
     let mut n = 0u64;
     for shift in (0..=28).step_by(7) {
         let b = take(src, 1)?[0];
@@ -227,6 +233,7 @@ pub(in crate::storage) fn get_size(src: &mut &[u8]) -> Result<usize> {
     }
     bail!("bad compact length")
 }
+#[inline]
 pub(in crate::storage) fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (a, b) = src
         .split_at_checked(n)
@@ -234,6 +241,7 @@ pub(in crate::storage) fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [
     *src = b;
     Ok(a)
 }
+#[inline]
 pub(in crate::storage) fn common(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
@@ -299,6 +307,56 @@ pub(in crate::storage) fn checked_key(
         }
     }
     Ok(())
+}
+
+/// `checked_key` for a key which follows a checked one, with their order.
+///
+/// Neighbours share most of their bytes. A field equal to its checked
+/// neighbour is valid and leaves the order open, so only the others are read.
+/// Text orders like its bytes and integers are little endian, as redb has it.
+pub(in crate::storage) fn checked_successor(
+    last: &[u8],
+    key: &[u8],
+    layout: &[usize],
+) -> Result<Ordering> {
+    let header = 4 * (layout.len() - 1);
+    let equal = common(last, key);
+    ensure!(key.len() >= header, "short compact key");
+    let size = |key: &[u8], i: usize, at: usize| match key[..header][4 * i..].first_chunk() {
+        Some(size) => u32::from_le_bytes(*size) as usize,
+        None => key.len() - at,
+    };
+    let (mut last_at, mut at) = (header, header);
+    let mut order = Ordering::Equal;
+    for (i, &width) in layout.iter().enumerate() {
+        let (last_end, end) = (last_at + size(last, i, last_at), at + size(key, i, at));
+        ensure!(end <= key.len(), "short compact key");
+        if last_at == at && last_end == end && end <= equal {
+            (last_at, at) = (last_end, end);
+            continue;
+        }
+        let (before, part) = (&last[last_at..last_end], &key[at..end]);
+        (last_at, at) = (last_end, end);
+        if before == part {
+            continue;
+        }
+        ensure!(i > 0, "wrong compact source");
+        let found = if width == 0 {
+            std::str::from_utf8(part)?;
+            before.cmp(part)
+        } else {
+            ensure!(width == part.len(), "bad compact field width");
+            little_endian(before).cmp(&little_endian(part))
+        };
+        order = order.then(found);
+    }
+    Ok(order)
+}
+
+fn little_endian(bytes: &[u8]) -> u128 {
+    let mut wide = [0; 16];
+    wide[..bytes.len()].copy_from_slice(bytes);
+    u128::from_le_bytes(wide)
 }
 
 // Validate every frame and charge its expanded size to one common budget

@@ -160,7 +160,7 @@ impl Read {
 
     /// Expand the only leaf that can hold the first row of this key, unless
     /// it is provably absent.
-    fn leaf<K: Key>(&self, raw: &[u8]) -> Result<Option<Leaf>> {
+    fn leaf(&self, raw: &[u8]) -> Result<Option<Leaf>> {
         let lower = fence(self.kind, raw, &[]);
         let Some((upper, data)) = self.table.range(lower.as_slice()..)?.next().transpose()? else {
             return Ok(None);
@@ -176,7 +176,7 @@ impl Read {
             return Ok(None);
         }
         check_query_deadline()?;
-        let page = Arc::new(decode::<K, false>(self.kind, upper.value(), data.value())?);
+        let page = Arc::new(decode::<false>(self.kind, upper.value(), data.value())?);
         if known.is_none() {
             digests.remember(upper.value(), &page);
         }
@@ -221,7 +221,7 @@ impl ObjectLookup for Objects<'_> {
 
         // A proven miss is cheap to prove again. Retaining it would only
         // displace values, which cost an expansion to recover.
-        let Some(Leaf { page, upper, .. }) = reader.leaf::<IdentityKey>(raw)? else {
+        let Some(Leaf { page, upper, .. }) = reader.leaf(raw)? else {
             return Ok(None);
         };
         let mut result = Run::default();
@@ -282,7 +282,7 @@ pub(in crate::storage) fn visit_origin(
         }
         Ok(false)
     };
-    let Some(leaf) = reader.leaf::<IdentityKey>(raw)? else {
+    let Some(leaf) = reader.leaf(raw)? else {
         return Ok(false);
     };
     let mut stopped = false;

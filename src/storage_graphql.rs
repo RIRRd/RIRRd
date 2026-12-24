@@ -425,23 +425,32 @@ impl Index<'_> {
             if self.selected("as-block") {
                 // The first aligned block starts at the first ASN. Text
                 // searches also include every block containing this ASN.
-                for length in 0..=32u8 {
+                let mut ranges = Vec::new();
+                if text {
+                    let mut above = Enclosing::new(RoutePrefix {
+                        network: asn.into(),
+                        width: 32,
+                        length: 32,
+                    });
+                    while let Some((network, length)) = above.find(|network, length| {
+                        self.charge()?;
+                        blocks.last_block(source, network, length)
+                    })? {
+                        ranges.push((u32::try_from(network)?, length, length + 1));
+                    }
+                    // Widest first.
+                    ranges.reverse();
+                } else {
+                    ranges.push((asn, 0, 33));
+                }
+                for (network, first, end) in ranges {
                     self.charge()?;
-                    let network = if text {
-                        asn & u32::MAX.checked_shl(u32::from(32 - length)).unwrap_or(0)
-                    } else {
-                        asn
-                    };
-                    let end = if text { length + 1 } else { 33 };
                     for row in blocks
-                        .range((source, network, length, 0, "")..(source, network, end, 0, ""))?
+                        .range((source, network, first, 0, "")..(source, network, end, 0, ""))?
                     {
                         if visit(source, "as-block", row?.0.value().4)? {
                             return Ok(true);
                         }
-                    }
-                    if !text {
-                        break;
                     }
                 }
             }
@@ -522,21 +531,61 @@ impl Index<'_> {
             } else {
                 0
             };
-            for length in (start..=prefix.length).rev() {
-                let network = prefix.network_at(length);
-                if let Some(routes) = &routes {
+            let (mut above, mut around) = (Enclosing::new(prefix), Enclosing::new(prefix));
+            // An exact search ends below the first block that is shorter.
+            let nearby = |found: Option<(u128, u8)>| found.filter(|(_, length)| *length >= start);
+            let mut next_route = || match &routes {
+                Some(table) => above
+                    .find(|network, length| {
+                        self.charge()?;
+                        table.last_route(source, class, network, length)
+                    })
+                    .map(nearby),
+                None => Ok(None),
+            };
+            let mut next_block = || match &v4 {
+                Some(table) => around
+                    .find(|network, length| {
+                        self.charge()?;
+                        table.last_block(source, network, length)
+                    })
+                    .map(nearby),
+                None => Ok(None),
+            };
+            let mut allocated = match &v6 {
+                Some(_) if relation == IpRelation::Exact => vec![prefix.length],
+                Some(records) => {
                     self.charge()?;
-                    for row in routes.range(
-                        (source, class, network, length, 0)
-                            ..=(source, class, network, length, u32::MAX),
-                    )? {
-                        let key = route_key(class, network, length, row?.0.value().4)?;
+                    inet6num_lengths(records, source, prefix)?
+                }
+                None => Vec::new(),
+            };
+            let (mut route, mut block) = (next_route()?, next_block()?);
+            loop {
+                let length_of = |found: Option<(u128, u8)>| found.map(|(_, length)| length);
+                let Some(length) = length_of(route)
+                    .max(length_of(block))
+                    .max(allocated.last().copied())
+                else {
+                    break;
+                };
+                let network = prefix.network_at(length);
+                if let Some(routes) = &routes
+                    && length_of(route) == Some(length)
+                {
+                    self.charge()?;
+                    let block = (network, length);
+                    for row in routes.routes(source, class, block, block)? {
+                        let key = route_key(class, network, length, row?.2)?;
                         if visit(source, class, &key)? {
                             return Ok(true);
                         }
                     }
+                    route = next_route()?;
                 }
-                if let Some(v4) = &v4 {
+                if let Some(v4) = &v4
+                    && length_of(block) == Some(length)
+                {
                     self.charge()?;
                     let net = u32::try_from(network)?;
                     for row in
@@ -546,9 +595,14 @@ impl Index<'_> {
                             return Ok(true);
                         }
                     }
-                } else if let Some(records) = &v6 {
+                    block = next_block()?;
+                }
+                if let Some(records) = &v6
+                    && allocated.last() == Some(&length)
+                {
                     self.charge()?;
-                    let key = format!("{}/{length}", Ipv6Addr::from(network)).to_ascii_uppercase();
+                    allocated.pop();
+                    let key = inet6num_key(network, length);
                     if records.get((source, allocation, key.as_str()))?.is_some()
                         && visit(source, allocation, &key)?
                     {
@@ -560,11 +614,9 @@ impl Index<'_> {
         if matches!(relation, IpRelation::Contained | IpRelation::Any) {
             if let Some(routes) = &routes {
                 self.charge()?;
-                for row in routes.range(
-                    (source, class, query.first, 0, 0)
-                        ..=(source, class, query.last, prefix.width, u32::MAX),
-                )? {
-                    let (_, _, network, length, origin) = row?.0.value();
+                let (first, last) = ((query.first, 0), (query.last, prefix.width));
+                for row in routes.routes(source, class, first, last)? {
+                    let (network, length, origin) = row?;
                     let key = route_key(class, network, length, origin)?;
                     if visit(source, class, &key)? {
                         return Ok(true);

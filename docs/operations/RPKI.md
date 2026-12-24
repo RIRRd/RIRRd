@@ -1,6 +1,6 @@
 # Optional origin validation and RTR
 
-RPKI support is optional in 0.1.8. Without configuration the server does
+RPKI support is optional in 0.1.9. Without configuration the server does
 no validation, opens no RTR socket and exposes no RPKI HTTP routes.
 Beta.5 predates this interface.
 
@@ -14,6 +14,20 @@ also covers querying ROAs and ASPA providers.
 curl -fsS 'https://irrd.tools/v1/rpki/status'
 curl -fsS 'https://irrd.tools/v1/rpki/validate?prefix=1.0.0.0%2F24&asn=13335'
 ```
+
+Leave out the origin or the prefix to see what this node holds:
+
+```sh
+curl -fsS 'https://irrd.tools/v1/rpki/validate?prefix=1.0.0.0%2F24'
+curl -fsS 'https://irrd.tools/v1/rpki/validate?asn=13335&status=invalid'
+```
+
+A prefix or an address alone returns the ROAs which cover it, the registered
+routes which cover it with their status, and more specific routes. A network
+alone returns its registered routes in pages of 100, with totals for each
+status. See the [API guide](API_COMMANDS.md#check-rpki-coverage-and-an-origin).
+The [RPKI validator](https://irrd.tools/dashboard/#validation) page of the
+console shows the same answers, and its address can be shared.
 
 Inspect `available` and `degraded` together. A usable publication can
 have incomplete coverage. Check `generated`, `valid_until`,
@@ -102,7 +116,7 @@ export and cache.
 
 Native refresh on Linux locks the cache directory itself. Use a local
 filesystem that supports exclusive directory locks. Stop older validators
-before upgrading. Version 0.1.8 can reuse a native cache from 0.1.0 or later.
+before upgrading. Version 0.1.9 can reuse a native cache from 0.1.0 or later.
 For a first installation or migration from a beta, choose an empty dedicated
 cache directory. The worker creates its repository subtree on first use.
 Keep the previous cache and current export for rollback. Never create a
