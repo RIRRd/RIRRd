@@ -1423,11 +1423,7 @@ fn execute_inner(
             };
             Ok(frame_exact_object(&object, store))
         }
-        Query::Origin { class, origin } => {
-            let prefixes =
-                store.origin_prefixes(class, &origin, sources, crate::sets::MAX_RESULTS + 1)?;
-            Ok(frame_bounded_values(prefixes))
-        }
+        Query::Origin { class, origin } => frame_origin(store, sources, class, &origin),
         Query::Route {
             class,
             prefix,
@@ -1977,8 +1973,7 @@ impl<'a> Reply<'a> {
             return Ok(if irrd { "D\n" } else { NO_ENTRIES }.to_owned());
         } else if irrd {
             // Redaction and annotations settle the length only after framing.
-            response.insert_str(0, &format!("A{}\n", response.len() + 1));
-            response.push_str("\nC\n");
+            frame_in_place(&mut response);
         } else {
             response.push_str("\n\n\n");
         }
@@ -2061,6 +2056,51 @@ fn frame_irrd(body: &str) -> String {
     frame.push_str(body);
     frame.push_str("\nC\n");
     frame
+}
+
+fn frame_in_place(response: &mut String) {
+    response.insert_str(0, &format!("A{}\n", response.len() + 1));
+    response.push_str("\nC\n");
+}
+
+fn frame_origin(store: &Store, sources: &[String], class: &str, origin: &str) -> Result<String> {
+    use crate::sets::{MAX_RESULT_BYTES, MAX_RESULTS};
+    crate::sets::cache::origin_reply(store, sources, origin, class == "route6", || {
+        let mut body = String::new();
+        let mut count = 0;
+        let mut pending = 0;
+        store.distinct_origin_prefixes(class, origin, sources, MAX_RESULTS + 1, |prefix| {
+            count += 1;
+            // Include the final line feed in the wire budget.
+            let separator = if body.is_empty() { "" } else { " " };
+            if count > MAX_RESULTS
+                || body.len() + separator.len() + prefix.len() >= MAX_RESULT_BYTES
+            {
+                return Err(crate::storage::QueryMaterializationLimit.into());
+            }
+            // Charge the wire bytes and allow for deduplication keys and
+            // spare hash buckets. Expansions do not take broad object slots.
+            pending += prefix.len() + 1;
+            if sources.len() > 1 {
+                pending += prefix.len() + 2 * size_of::<Box<str>>();
+            }
+            if pending >= 64 * 1024 {
+                crate::storage::charge_reply(0, pending)?;
+                pending = 0;
+            }
+            body.push_str(separator);
+            body.push_str(prefix);
+            Ok(())
+        })?;
+        crate::storage::charge_reply(0, pending)?;
+        if body.is_empty() {
+            body.push_str("D\n");
+        } else {
+            body.make_ascii_lowercase();
+            frame_in_place(&mut body);
+        }
+        Ok((body, count))
+    })
 }
 
 fn frame_bounded_values(prefixes: Vec<String>) -> String {
@@ -2449,6 +2489,66 @@ fn parse_asn(value: &str, asdot: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_frames_respect_order_filters_and_commit_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_compact(&dir.path().join("origin.redb"))?;
+        let route = |s: &str, p: &str, class: &str| {
+            crate::rpsl::parse(&format!("{class}: {p}\norigin: AS64496\nsource: {s}\n"))
+                .map_err(anyhow::Error::msg)
+        };
+        let prefixes = (0..350)
+            .map(|i| format!("192.0.{}.{}/32", i / 256, i % 256))
+            .collect::<Vec<_>>();
+        store.replace_source("FIRST", prefixes.iter().map(|p| route("FIRST", p, "route")))?;
+        store.replace_source(
+            "NEXT",
+            [
+                route("NEXT", &prefixes[0], "route"),
+                route("NEXT", "198.51.100.0/24", "route"),
+                route("NEXT", "2001:DB8::/32", "route6"),
+            ],
+        )?;
+        let order = ["FIRST".into(), "NEXT".into()];
+        let reverse = ["NEXT".into(), "FIRST".into()];
+        let lookup = |s: &Store| frame_origin(s, &order, "route", "AS64496");
+        let view = store.public_query_view()?;
+        let mut expected = prefixes;
+        expected.sort_unstable();
+        expected.push("198.51.100.0/24".into());
+        let expected = frame_values(expected);
+        assert!(expected.len() > 4096);
+        for _ in 0..2 {
+            assert_eq!(view.run(|| lookup(&store))?, expected);
+        }
+        assert_eq!(store.set_cache.statistics().hits, 1);
+        let reversed = view.run(|| frame_origin(&store, &reverse, "route", "AS64496"))?;
+        assert!(reversed.contains("\n192.0.0.0/32 198.51.100.0/24 "));
+        assert_eq!(
+            view.run(|| frame_origin(&store, &order, "route6", "AS64496"))?,
+            frame_irrd("2001:db8::/32")
+        );
+        assert_eq!(
+            view.run(|| frame_origin(&store, &order, "route", "AS64497"))?,
+            "D\n"
+        );
+        let store = store.with_rpki_filter(true);
+        let filtered = store
+            .public_query_view()?
+            .run(|| lookup(&store))
+            .unwrap_err();
+        assert!(filtered.is::<crate::rov_filter::Unavailable>());
+        let store = store.with_rpki_filter(false);
+        store.replace_source("FIRST", [route("FIRST", "203.0.113.0/24", "route")])?;
+        let new = store.public_query_view()?;
+        assert_eq!(view.run(|| lookup(&store))?, expected);
+        assert_eq!(
+            new.run(|| lookup(&store))?,
+            frame_irrd("203.0.113.0/24 192.0.0.0/32 198.51.100.0/24")
+        );
+        Ok(())
+    }
 
     #[test]
     fn warm_exact_lookup_finishes_in_one_poll_and_redacts_the_worker_frame() -> Result<()> {

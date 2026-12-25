@@ -33,6 +33,7 @@ use async_graphql::{
         Enum, EnumItem, Field, FieldFuture, FieldValue, InputValue, Interface, InterfaceField,
         Object as GraphqlObject, ResolverContext, Scalar, Schema, SchemaBuilder, TypeRef, Union,
     },
+    indexmap::IndexSet,
 };
 use axum::{
     Extension, Json, Router,
@@ -982,11 +983,7 @@ impl Output {
         parent: &VisibleObject,
         ctx: &ResolverContext<'_>,
     ) -> async_graphql::Result<()> {
-        let budget = || {
-            ctx.data_unchecked::<Arc<PrefixListCache>>()
-                .2
-                .get_or_init(Default::default)
-        };
+        let budget = || &ctx.data_unchecked::<Arc<RequestState>>().objects;
         match self {
             Self::First(field) | Self::AsnText(field) => {
                 budget().charge_values(parent.values(field).take(1))
@@ -1072,21 +1069,28 @@ pub(crate) struct QueryDefaults {
     pub(crate) ipv4_only_route_set_members: bool,
 }
 
+/// Physical sources in priority order. Configuration enforces uniqueness,
+/// and both named defaults and explicit lists deduplicate on alias expansion.
+/// Share the configured slices with the worker instead of cloning each name.
 fn source_filter(
     ctx: &ResolverContext<'_>,
-    configured: &[String],
-) -> async_graphql::Result<Vec<String>> {
+    configured: &Arc<[String]>,
+) -> async_graphql::Result<Arc<[String]>> {
     if ctx.args.get("sources").is_none_or(|value| value.is_null()) {
-        let default = ctx.data_unchecked::<QueryDefaults>().sources.as_deref();
-        return Ok(default.unwrap_or(configured).to_vec());
+        let defaults = ctx.data_unchecked::<QueryDefaults>().sources.as_ref();
+        return Ok(defaults.unwrap_or(configured).clone());
     }
     let names = source_names(ctx, configured)?;
+    if names.as_slice() == configured.as_ref() {
+        return Ok(configured.clone());
+    }
     if let [source] = names.as_slice()
         && configured.contains(source)
     {
-        return Ok(names);
+        return Ok(names.into());
     }
     query_sources::expand(&names, configured, ctx.data_unchecked::<SourceAliases>())
+        .map(Into::into)
         .ok_or_else(|| Error::new("Unknown source."))
 }
 
@@ -1150,31 +1154,31 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
     // selections. Aliases do not change the underlying name. Every other
     // field keeps the normal materialization and public text redaction.
     let mut updated = false;
-    let mut identity = filters.is_empty() && !extended;
-    // Selected fields, those of them that read the object text, and those
-    // that may render it as a list.
-    let (mut selected, mut rendered, mut lists) = (0_usize, 0_usize, 0_usize);
+    let mut needs_journal = false;
+    // Count each selection, including aliases and fields in fragments.
+    let (mut selected, mut text_copies, mut lists) = (0_usize, 0_usize, 0_usize);
     for field in ctx.field().selection_set() {
         selected += 1;
         match field.name() {
             "rpslPk" | "objectClass" | "source" | "__typename" => {}
             "updated" => updated = true,
-            _ => {
-                identity = false;
-                rendered += 1;
-                lists += usize::from(field.name() != "objectText");
+            "objectText" => text_copies += 1,
+            name => {
+                needs_journal |= name == "journal";
+                lists += 1;
             }
         }
     }
-    let fields = if identity {
+    let rendered = text_copies + lists;
+    let fields = if rendered == 0 && filters.is_empty() && !extended {
         ExactFields::Identity
     } else {
         ExactFields::Complete
     };
-    let journal = if fields == ExactFields::Identity {
-        None
-    } else {
+    let journal = if needs_journal {
         journal::request(&ctx, &sources, options.explicit_status())?
+    } else {
+        None
     };
 
     if keys.as_ref().is_some_and(Vec::is_empty)
@@ -1185,13 +1189,8 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
         return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
     }
 
-    let request = ctx.data_unchecked::<Arc<PrefixListCache>>();
-    let budget = request.2.get_or_init(Default::default).clone();
-    let copies = if fields == ExactFields::Identity {
-        1
-    } else {
-        references::copies(&ctx)
-    };
+    let request = ctx.data_unchecked::<Arc<RequestState>>().clone();
+    let copies = text_copies.max(1);
     let view = ctx.data::<QueryView>()?.clone();
     let classes = classes.unwrap_or_default();
     // Everything else the closure below does for these rows is in memory:
@@ -1224,6 +1223,14 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                     })
                     .sum();
                 // Commas and lines bound the values of any one list.
+                if request.render_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes
+                    > MAX_IO_TASK_RENDER_BYTES
+                {
+                    return false;
+                }
+                if lists == 0 {
+                    return true;
+                }
                 let items: usize = rows
                     .iter()
                     .map(|row| {
@@ -1231,9 +1238,8 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                         lists * (values.count() + 1)
                     })
                     .sum();
-                request.3.fetch_add(bytes, Ordering::Relaxed) + bytes <= MAX_IO_TASK_RENDER_BYTES
-                    && request.4.fetch_add(items, Ordering::Relaxed) + items
-                        <= MAX_IO_TASK_RENDER_ITEMS
+                request.render_items.fetch_add(items, Ordering::Relaxed) + items
+                    <= MAX_IO_TASK_RENDER_ITEMS
             })
     } else {
         None
@@ -1269,7 +1275,7 @@ async fn objects(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<Field
                 } else {
                     store.filtered_objects(keys.as_deref(), &sources, &classes, &filters, limit)?
                 };
-                budget.charge_roots(&records, copies)?;
+                request.objects.charge_roots(&records, copies)?;
                 let times = store.graphql_times(updated)?;
                 let histories = journal
                     .map(|(budget, copies)| store.graphql_journal(&records, &budget, copies))
@@ -1342,20 +1348,21 @@ struct PrefixListEntry {
     renders: AtomicUsize,
 }
 #[derive(Default)]
-struct PrefixListCache(
-    Mutex<HashMap<String, Arc<PrefixListEntry>>>,
-    Arc<sets::ResultBudget>,
-    OnceLock<Arc<references::Budget>>,
+struct RequestState {
+    prefixes: Mutex<HashMap<String, Arc<PrefixListEntry>>>,
+    // Prefix workers share a separate Arc only when a query requests them.
+    prefix_budget: OnceLock<Arc<sets::ResultBudget>>,
+    objects: references::Budget,
     // Row bytes and list values already rendered on an I/O task; see
     // MAX_IO_TASK_RENDER_BYTES and MAX_IO_TASK_RENDER_ITEMS.
-    AtomicUsize,
-    AtomicUsize,
-);
-struct PrefixListExtension(Arc<PrefixListCache>);
+    render_bytes: AtomicUsize,
+    render_items: AtomicUsize,
+}
+struct PrefixListExtension(Arc<RequestState>);
 struct PrefixLists;
 impl async_graphql::extensions::ExtensionFactory for PrefixLists {
     fn create(&self) -> Arc<dyn async_graphql::extensions::Extension> {
-        Arc::new(PrefixListExtension(Arc::new(PrefixListCache::default())))
+        Arc::new(PrefixListExtension(Arc::new(RequestState::default())))
     }
 }
 #[async_graphql::async_trait::async_trait]
@@ -1477,7 +1484,7 @@ impl async_graphql::extensions::Extension for PrefixListExtension {
         {
             let entry = info.path_node.parent.and_then(|parent| {
                 self.0
-                    .0
+                    .prefixes
                     .lock()
                     .expect("prefix list cache")
                     .get(&parent.to_string())
@@ -1591,14 +1598,14 @@ fn prefix_values(
             "Query exceeds the prefix result budget.",
         )
     })?;
-    if let Some(cache) = ctx.data_opt::<Arc<PrefixListCache>>() {
+    if let Some(cache) = ctx.data_opt::<Arc<RequestState>>() {
         let prefix = ctx
             .path_node
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_default();
         let budget = result_budget(ctx);
-        let mut cache = cache.0.lock().expect("prefix list cache");
+        let mut cache = cache.prefixes.lock().expect("prefix list cache");
         for (index, row) in rows.iter().enumerate() {
             cache.insert(
                 format!("{prefix}.{index}"),
@@ -1620,8 +1627,8 @@ fn result_budget(ctx: &ResolverContext<'_>) -> Arc<sets::ResultBudget> {
     ctx.data_opt::<Arc<sets::ResultBudget>>()
         .cloned()
         .or_else(|| {
-            ctx.data_opt::<Arc<PrefixListCache>>()
-                .map(|cache| cache.1.clone())
+            ctx.data_opt::<Arc<RequestState>>()
+                .map(|state| state.prefix_budget.get_or_init(Default::default).clone())
         })
         .unwrap_or_default()
 }
@@ -1653,7 +1660,10 @@ async fn asn_prefixes(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<
                 for asn in asns {
                     let origin = format!("AS{asn}");
                     let mut prefixes = Vec::new();
-                    let mut seen = HashSet::new();
+                    // Keep just one owned string per distinct prefix while
+                    // deduplicating in source order. A single source already
+                    // guarantees uniqueness and needs no index.
+                    let mut distinct = (sources.len() > 1).then(IndexSet::<String>::new);
                     for (class, ipv6) in [("route", false), ("route6", true)] {
                         if family.is_none_or(|requested| requested == ipv6) {
                             store.visit_origin_prefixes(class, &origin, &sources, |prefix| {
@@ -1661,22 +1671,25 @@ async fn asn_prefixes(ctx: ResolverContext<'_>) -> async_graphql::Result<Option<
                                     .checked_sub(1)
                                     .ok_or(crate::storage::QueryScanLimit)?;
                                 let prefix = prefix.to_ascii_lowercase();
-                                // The origin index has unique prefixes per source
-                                // and route/route6 have disjoint address families.
-                                // Charge every scanned row above, even duplicates.
-                                if sources.len() == 1 || !seen.contains(&prefix) {
-                                    budget.charge(prefix.len() + 1)?;
-                                    remaining = remaining
-                                        .checked_sub(1)
-                                        .ok_or(crate::storage::QueryMaterializationLimit)?;
-                                    if sources.len() != 1 {
-                                        seen.insert(prefix.clone());
-                                    }
+                                // Charge every scan, but only unique outputs.
+                                if distinct.as_ref().is_some_and(|set| set.contains(&prefix)) {
+                                    return Ok(());
+                                }
+                                budget.charge(prefix.len() + 1)?;
+                                remaining = remaining
+                                    .checked_sub(1)
+                                    .ok_or(crate::storage::QueryMaterializationLimit)?;
+                                if let Some(set) = &mut distinct {
+                                    set.insert(prefix);
+                                } else {
                                     prefixes.push(prefix);
                                 }
                                 Ok(())
                             })?;
                         }
+                    }
+                    if let Some(set) = distinct {
+                        prefixes = set.into_iter().collect();
                     }
                     rows.push(Prefixes {
                         key: Value::from(asn),
@@ -1795,9 +1808,7 @@ async fn recursive_set_members(
 ) -> async_graphql::Result<Option<FieldValue<'_>>> {
     let lookup = ctx.data::<Lookup>()?;
     let names = set_names(&ctx)?;
-    let mut sources = source_filter(&ctx, &lookup.sources)?;
-    let mut seen = HashSet::new();
-    sources.retain(|source| seen.insert(source.clone()));
+    let sources = source_filter(&ctx, &lookup.sources)?;
     let root_source = ctx
         .args
         .get("rootSource")
@@ -1839,7 +1850,7 @@ async fn recursive_set_members(
             move |store| {
                 let root_sources = root_source
                     .as_ref()
-                    .map_or(sources.as_slice(), std::slice::from_ref);
+                    .map_or(sources.as_ref(), std::slice::from_ref);
                 let mut rows = Vec::new();
                 let mut members_remaining = MAX_SET_MEMBERS;
                 let mut bytes_remaining = MAX_SET_MEMBER_BYTES;
@@ -4603,6 +4614,63 @@ mod tests {
                 ],
                 "ipv6":[{"asn":64496, "prefixes":["2001:db8::/32"]}],
                 "filtered":[{"asn":64496, "prefixes":["192.0.2.0/24","203.0.113.0/24"]}]
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn source_groups_deduplicate_prefixes_in_request_order_before_charging() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(Store::open_compact(&directory.path().join("origins.redb"))?);
+        for (source, extra) in [("FIRST", "10.0.0.0/8"), ("SECOND", "192.0.2.0/24")] {
+            let routes = [extra, "203.0.113.0/24", "2001:DB8::/32"].map(|prefix| {
+                let class = if prefix.contains(':') {
+                    "route6"
+                } else {
+                    "route"
+                };
+                crate::rpsl::parse(&format!(
+                    "{class}: {prefix}\norigin: AS64496\nsource: {source}"
+                ))
+                .map_err(anyhow::Error::msg)
+            });
+            store.replace_source(source, routes)?;
+        }
+        let schema = make_schema(store, vec!["FIRST".into(), "SECOND".into()], HashSet::new())?;
+        let query = r#"{
+            selected: asnPrefixes(asns:[64496], sources:["GROUP","SECOND"]) { prefixes }
+            defaults: asnPrefixes(asns:[64496]) { prefixes }
+        }"#;
+        let request = |count| {
+            Request::new(query)
+                .data(SourceAliases::from([(
+                    "GROUP".into(),
+                    vec!["SECOND".into(), "FIRST".into()],
+                )]))
+                .data(QueryDefaults {
+                    sources: Some(vec!["FIRST".into()].into()),
+                    ..Default::default()
+                })
+                .data(Arc::new(sets::ResultBudget::new(count, 1024)))
+        };
+        // Four distinct prefixes across the group and three in the default
+        // source. Duplicates within a result use scan budget only.
+        let short = schema.execute(request(6)).await;
+        assert_eq!(short.data, Value::Null);
+        assert!(
+            short
+                .errors
+                .iter()
+                .any(|e| query_failure(e) == Some(QueryFailure::Limit))
+        );
+        let exact = schema.execute(request(7)).await;
+        assert!(exact.errors.is_empty(), "{:?}", exact.errors);
+        assert_eq!(
+            exact.data.into_json()?,
+            json!({
+                "selected": [{"prefixes":["192.0.2.0/24", "203.0.113.0/24", "10.0.0.0/8", "2001:db8::/32"]}],
+                "defaults": [{"prefixes":["10.0.0.0/8", "203.0.113.0/24", "2001:db8::/32"]}]
             })
         );
         Ok(())
