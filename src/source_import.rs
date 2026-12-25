@@ -351,9 +351,7 @@ impl Importer {
     }
 
     pub fn empty(&self) -> bool {
-        self.store
-            .class_counts()
-            .is_ok_and(|counts| !counts.contains_key(&self.source))
+        self.store.source_is_empty(&self.source).unwrap_or(false)
     }
 
     /// Download and load one snapshot; `None` once the daemon stops. `restarted`

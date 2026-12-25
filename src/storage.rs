@@ -1144,6 +1144,16 @@ impl Store {
         Ok(result)
     }
 
+    /// The first count at or after this source answers an importer's bootstrap
+    /// check without collecting every source and class in the registry.
+    pub(crate) fn source_is_empty(&self, source: &str) -> Result<bool> {
+        let source = canonical_source(source)?;
+        let read = self.read_transaction()?;
+        let counts = read.open_table(CLASS_COUNTS)?;
+        let first = counts.range((source.as_str(), "")..)?.next().transpose()?;
+        Ok(first.is_none_or(|(key, _)| key.value().0 != source))
+    }
+
     pub fn object_keys(
         &self,
         source: &str,
@@ -1195,6 +1205,48 @@ impl Store {
         self.objects_table(&read)?.len()
     }
 
+    fn mirror_policy(classes: &HashSet<String>) -> String {
+        let mut policy = classes.iter().map(String::as_str).collect::<Vec<_>>();
+        policy.sort_unstable();
+        policy.join(",")
+    }
+
+    /// A quiet poll of an existing cursor never needs a writer. Check the
+    /// serial and policy together in a fresh snapshot after the network wait.
+    /// If a replacement cleared the serial, do not stamp the old cursor on it.
+    pub(crate) fn check_idle_mirror(
+        &self,
+        source: &str,
+        base: u64,
+        classes: &HashSet<String>,
+    ) -> Result<()> {
+        let source = canonical_source(source)?;
+        let source = source.as_str();
+        let read = self.db.begin_read()?;
+        ensure!(
+            read.open_table(NRTM4_STATE)?.get(source)?.is_none(),
+            "source has committed NRTMv4 state; explicit reset is required"
+        );
+        ensure!(
+            read_serial(&read, AUTH_NRTM3_SERIALS, source)?.is_none()
+                && read
+                    .open_table(AUTH_AUDIT)?
+                    .range((source, 0)..=(source, u64::MAX))?
+                    .next()
+                    .transpose()?
+                    .is_none(),
+            "source has authoritative history or local publication state"
+        );
+        let expected = (!classes.is_empty()).then(|| Self::mirror_policy(classes));
+        let filters = read.open_table(MIRROR_FILTERS)?;
+        ensure!(
+            read_serial(&read, SERIALS, source)? == Some(base)
+                && filters.get(source)?.as_ref().map(|v| v.value()) == expected.as_deref(),
+            "mirror cursor or class filter changed; explicit snapshot reset required"
+        );
+        Ok(())
+    }
+
     /// Persist a verified snapshot cursor after a complete no-new-updates reply.
     /// This also pins the class policy for quiet sources across restarts.
     pub fn confirm_mirror_base(
@@ -1240,9 +1292,7 @@ impl Store {
                     .all(|class| crate::rpsl::supported_class(class)),
             "invalid mirror filter"
         );
-        let mut policy = classes.iter().map(String::as_str).collect::<Vec<_>>();
-        policy.sort_unstable();
-        let policy = policy.join(",");
+        let policy = Self::mirror_policy(classes);
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         {
@@ -1555,17 +1605,10 @@ impl Store {
             let mut indexes = WriteIndexes::open(&write)?;
             let recorded = serials.get(source.as_str())?.map(|serial| serial.value());
             let mut filters = write.open_table(MIRROR_FILTERS)?;
-            let policy = classes.map(|classes| {
-                let mut values = classes.iter().map(String::as_str).collect::<Vec<_>>();
-                values.sort_unstable();
-                values.join(",")
-            });
+            let policy = classes.map(Self::mirror_policy);
             if recorded.is_some() {
                 ensure!(
-                    filters
-                        .get(source.as_str())?
-                        .map(|value| value.value().to_owned())
-                        == policy,
+                    filters.get(source.as_str())?.as_ref().map(|v| v.value()) == policy.as_deref(),
                     "NRTMv3 class filter changed; explicit snapshot reset required"
                 );
             } else if let Some(policy) = &policy {

@@ -252,6 +252,22 @@ fn an_expired_journal_reloads_the_mirror_once_and_the_stream_continues() -> Resu
 }
 
 #[test]
+fn a_bootstrap_checks_only_its_own_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open_compact(&dir.path().join("registry.redb"))?;
+    assert!(store.source_is_empty("TEST")?);
+    for name in ["TES", "TEST-OTHER", "TEST"] {
+        let record = object(64512, "CHECK").replace("source: TEST", &format!("source: {name}"));
+        store.replace_source(name, [parse(&record)])?;
+        assert_eq!(store.source_is_empty("TEST")?, name != "TEST");
+    }
+    store.replace_source("TEST", [])?;
+    assert!(store.source_is_empty("TEST")?);
+    assert!(!store.source_is_empty("TEST-OTHER")?);
+    Ok(())
+}
+
+#[test]
 fn an_empty_mirror_starts_from_its_snapshot() -> Result<()> {
     let mut lab = Lab::new("", "")?;
     lab.store = Arc::new(Store::open_compact(&lab.dir.path().join("empty.redb"))?);

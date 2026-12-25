@@ -403,12 +403,12 @@ pub async fn run(
                 status.state = "following";
                 status.last_error = None;
                 status.last_success_unix_seconds = Some(timestamp());
-                status.serial = serial
-                    .or(store.source_serial(&source)?)
-                    .or(config.base_serial);
-                if let Some(serial) = serial {
+                status.serial = if let Some(serial) = serial {
                     tracing::info!(%source, serial, "scheduled NRTMv3 mirror advanced");
-                }
+                    Some(serial)
+                } else {
+                    store.source_serial(&source)?.or(config.base_serial)
+                };
                 None
             }
             Err(error) => {
@@ -565,13 +565,15 @@ fn fetch_cycle(
                 requested_end.is_none(),
                 "NRTMv3 catch-up range became unavailable"
             );
-            return Ok(
-                if !config.object_class_filter.is_empty() && !stopped(shutdown) {
-                    Prepared::ConfirmBase(base)
-                } else {
-                    Prepared::Idle
-                },
-            );
+            if stopped(shutdown) {
+                return Ok(Prepared::Idle);
+            }
+            if initial_base.is_none() {
+                store.check_idle_mirror(source, base, &config.object_class_filter)?;
+            } else if !config.object_class_filter.is_empty() {
+                return Ok(Prepared::ConfirmBase(base));
+            }
+            return Ok(Prepared::Idle);
         };
         let mut stage = tempfile::tempfile().context("creating private NRTMv3 staging file")?;
         let mut remaining = max_bytes;
@@ -1872,7 +1874,7 @@ mod tests {
         let listener = listener()?;
         let endpoint = listener.local_addr()?;
         let peer = thread::spawn(move || -> Result<()> {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 request(&listener, "-g TEST:3:10-LAST\n")?
                     .write_all(b"% Warning: there are no newer updates available\n")?;
             }
@@ -1902,20 +1904,69 @@ mod tests {
         assert_eq!(store.verify()?, 1);
         drop(store);
         let store = Store::open_for_service(&dir.path().join("registry.redb"))?;
-        config.object_class_filter = [String::from("route")].into();
-        assert!(
-            sync_once(
+        let poll = |config: &MirrorConfig| {
+            fetch_once(
                 &store,
                 "TEST",
-                &config,
+                config,
                 4096,
                 Duration::from_secs(3),
-                &shutdown
+                &mut None,
+                &shutdown,
             )
-            .is_err()
-        );
+        };
+        // A confirmed cursor requires neither a writer nor another thread.
+        assert!(matches!(poll(&config)?, Prepared::Idle));
+        // Both changing and dropping the filter require a fresh snapshot.
+        for changed in [["route".to_owned()].into(), Default::default()] {
+            config.object_class_filter = changed;
+            let Err(error) = poll(&config) else {
+                anyhow::bail!("changed policy accepted on a quiet poll")
+            };
+            assert_eq!(failure_category(&error), "filter-changed");
+        }
         peer.join().expect("peer thread")?;
         assert_eq!(store.source_serial("TEST")?, Some(9));
+        assert_eq!(store.verify()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_poll_cannot_repin_a_cursor_cleared_during_the_fetch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = registry(dir.path())?;
+        let listener = listener()?;
+        let config = MirrorConfig {
+            encoding: Default::default(),
+            endpoint: listener.local_addr()?.into(),
+            base_serial: None,
+            interval_seconds: 60,
+            object_class_filter: ["aut-num".to_owned()].into(),
+            allow_serial_gaps: false,
+        };
+        store.confirm_mirror_base("TEST", 9, &config.object_class_filter)?;
+        let concurrent = store.clone();
+        let peer = thread::spawn(move || -> Result<()> {
+            let mut stream = request(&listener, "-g TEST:3:10-LAST\n")?;
+            let new = crate::rpsl::parse("aut-num: AS64499\nsource: TEST\n")
+                .map_err(anyhow::Error::msg)?;
+            concurrent.replace_source("TEST", [Ok(new)])?;
+            stream.write_all(b"% Warning: there are no newer updates available\n")?;
+            Ok(())
+        });
+        let (_stop, shutdown) = watch::channel(false);
+        let result = sync_once(
+            &store,
+            "TEST",
+            &config,
+            4096,
+            Duration::from_secs(3),
+            &shutdown,
+        );
+        peer.join().expect("peer thread")?;
+        assert!(result.unwrap_err().to_string().contains("cursor"));
+        assert_eq!(store.source_serial("TEST")?, None);
+        assert_eq!(store.mirror_class_filter("TEST")?, None);
         assert_eq!(store.verify()?, 1);
         Ok(())
     }
