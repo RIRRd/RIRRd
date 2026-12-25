@@ -402,9 +402,13 @@ impl Stream {
     }
 
     fn closed(&mut self) -> u16 {
+        self.close_frame().code.into()
+    }
+
+    fn close_frame(&mut self) -> tungstenite::protocol::CloseFrame {
         loop {
             match self.0.read().unwrap() {
-                Message::Close(frame) => return frame.unwrap().code.into(),
+                Message::Close(frame) => return frame.unwrap(),
                 Message::Ping(_) | Message::Pong(_) => {}
                 other => panic!("{other:?}"),
             }
@@ -730,10 +734,14 @@ fn silent_clients_are_disconnected_and_answering_ones_stay() {
     answering.send(r#"{"message_type":"subscribe"}"#);
     // Reading answers pings; the last client does that throughout.
     let kept = thread::spawn(move || (answering.change(), answering));
-    assert_eq!(unsubscribed.closed(), 1008);
-    let closed = server.log("event stream closed");
-    assert_eq!(closed["reason"], "no subscription");
-    assert_eq!(server.log("event stream closed")["reason"], "ping timeout");
+    let frame = unsubscribed.close_frame();
+    assert_eq!(u16::from(frame.code), 1008);
+    assert_eq!(frame.reason.as_str(), "no subscription");
+    // Both timers expire together. Independent close handshakes can finish
+    // in either order, even on the same runtime.
+    let mut reasons = [(); 2].map(|_| string(&server.log("event stream closed")["reason"]));
+    reasons.sort_unstable();
+    assert_eq!(reasons, ["no subscription", "ping timeout"]);
     server.create("STILL-TEST");
     let (change, _answering) = kept.join().unwrap();
     assert_eq!(change["event_data"]["pk"], "STILL-TEST");
