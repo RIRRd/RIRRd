@@ -31,9 +31,14 @@ with fixture.open('w') as stream:
         stream.write(f'filter-set: FLTR-STRESS-{n:02}\nfilter: ' + 'AS64496 OR ' * 150000
                      + 'AS64497\nmnt-by: MNT-STRESS\nsource: STRESS\n\n')
 config = run / 'registry.toml'
+# The fixture fits under the 96 MiB production default. Give both readers
+# the same smaller budget so this actually measures rejection.
+max_object_bytes = 16 * 1024 * 1024
+assert fixture.stat().st_size > max_object_bytes
 config.write_text('database="registry.redb"\nsources=["STRESS"]\nlisten="127.0.0.1:0"\n'
                   'database_cache_mib=8\nworker_threads=1\nmax_blocking_threads=4\n'
-                  'max_connections=4\nio_timeout_seconds=10\nmax_snapshot_bytes=67108864\n')
+                  'max_connections=4\nio_timeout_seconds=10\nmax_snapshot_bytes=67108864\n'
+                  f'whois.max_object_bytes={max_object_bytes}\n')
 binaries = {'before': args.before.resolve(), 'candidate': args.candidate.resolve()}
 
 
@@ -58,7 +63,7 @@ results = {'scope': '17 synthetic large filter-set records; 32 rejected inverse 
            'before_commit': args.before_commit, 'candidate_commit': args.candidate_commit,
            'fixture_bytes': fixture.stat().st_size, 'fixture_sha256': hashlib.sha256(fixture.read_bytes()).hexdigest(),
            'binary_sha256': {name: hashlib.sha256(binary.read_bytes()).hexdigest() for name, binary in binaries.items()},
-           'server_cpu': args.cpu, 'cache_mib': 8, 'runs': []}
+           'server_cpu': args.cpu, 'cache_mib': 8, 'max_object_bytes': max_object_bytes, 'runs': []}
 for repetition in range(3):
     for name in (['before', 'candidate'] if repetition % 2 == 0 else ['candidate', 'before']):
         log = (run / f'{name}-{repetition}.log').open('w+')

@@ -14,6 +14,9 @@ use crate::storage::{Store, check_query_deadline};
 const MAX_ITEMS: usize = 512;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ENTRY: usize = 256 * 1024;
+// A wire frame is copied as a single string. Reserve no more than a quarter
+// of the existing cache for any one large origin, including key overhead.
+const MAX_ORIGIN_ENTRY: usize = MAX_BYTES / 4;
 const MAX_KEY: usize = 8192;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -43,12 +46,13 @@ pub(super) enum Mode {
     Members(bool),
     Root(String, Option<usize>),
     Routes(Option<bool>),
+    Origin { ipv6: bool },
 }
 
 #[derive(Hash, Eq, PartialEq)]
 pub(super) struct Key {
     name: String,
-    sources: Vec<String>,
+    sources: String,
     excluded: Vec<String>,
     mode: Mode,
 }
@@ -147,13 +151,16 @@ impl Key {
             + name.len()
             + string_bytes(sources)
             + string_bytes(excluded);
-        if bytes > MAX_KEY {
+        // Keep the same conservative weight. Source names are nonempty
+        // and cannot contain the separator, so the encoding preserves order
+        // and distinguishes every list without one allocation per name.
+        if bytes > MAX_KEY || sources.iter().any(|s| s.is_empty() || s.contains('\0')) {
             return None;
         }
         Some((
             Self {
                 name: name.into(),
-                sources: sources.to_vec(),
+                sources: sources.join("\0"),
                 excluded: excluded.to_vec(),
                 mode,
             },
@@ -229,17 +236,21 @@ impl<'a> Request<'a> {
         })
     }
 
-    pub(super) fn lookup(&self, budget: Option<&ResultBudget>) -> Result<Option<Vec<String>>> {
+    fn packed(&self) -> Result<Option<(Arc<str>, usize)>> {
         check_query_deadline()?;
-        let (result, count) = {
-            let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.lookups = entries.lookups.saturating_add(1);
-            let Some(item) = entries.current(&self.key, self.revision) else {
-                return Ok(None);
-            };
-            let hit = (item.values.clone(), item.count);
-            entries.hits = entries.hits.saturating_add(1);
-            hit
+        let mut entries = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.lookups = entries.lookups.saturating_add(1);
+        let Some(item) = entries.current(&self.key, self.revision) else {
+            return Ok(None);
+        };
+        let hit = (item.values.clone(), item.count);
+        entries.hits = entries.hits.saturating_add(1);
+        Ok(Some(hit))
+    }
+
+    pub(super) fn lookup(&self, budget: Option<&ResultBudget>) -> Result<Option<Vec<String>>> {
+        let Some((result, count)) = self.packed()? else {
+            return Ok(None);
         };
         let mut output = Vec::with_capacity(count);
         for value in result.split('\0') {
@@ -270,11 +281,20 @@ impl<'a> Request<'a> {
                 return;
             }
         }
+        self.insert(
+            values.join("\0").into(),
+            values.len(),
+            weight,
+            depends_on_routes,
+        );
+    }
+
+    fn insert(self, values: Arc<str>, count: usize, weight: usize, depends_on_routes: bool) {
         let value = Value {
             revision: self.revision,
             depends_on_routes,
-            values: values.join("\0").into(),
-            count: values.len(),
+            values,
+            count,
             weight,
         };
         let key = Arc::new(self.key);
@@ -293,6 +313,41 @@ impl<'a> Request<'a> {
     }
 }
 
+/// Only WHOIS consumes this representation. Keep the complete wire frame
+/// under the existing byte and entry limits.
+/// A policy or ROV decision can change independently of registry revisions.
+pub(crate) fn origin_reply(
+    store: &Store,
+    sources: &[String],
+    origin: &str,
+    ipv6: bool,
+    load: impl FnOnce() -> Result<(String, usize)>,
+) -> Result<String> {
+    let cache = if sources.len() > 1 && !store.rpki_rov_filter && store.query_policy.is_none() {
+        Request::new(store, sources, origin, &[], Mode::Origin { ipv6 })
+    } else {
+        None
+    };
+    if let Some(request) = &cache
+        && let Some((reply, _)) = request.packed()?
+    {
+        crate::storage::charge_reply(0, reply.len())?;
+        return Ok(reply.to_string());
+    }
+    let (reply, count) = load()?;
+    // Tiny queries already have point caching. A scan through unrelated
+    // ASNs should not evict more expensive recursive expansions.
+    if let Some(request) = cache
+        && reply.len() >= 4096
+    {
+        let weight = request.key_bytes + size_of::<Value>() + 128 + reply.len();
+        if weight <= MAX_ORIGIN_ENTRY {
+            request.insert(Arc::from(reply.as_str()), count, weight, true);
+        }
+    }
+    Ok(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +358,46 @@ mod tests {
         text.iter()
             .map(|r| parse_snapshot(&format!("{r}\nsource: TEST\n")).map_err(anyhow::Error::msg))
             .collect()
+    }
+
+    #[test]
+    fn packed_source_keys_preserve_boundaries_and_priority() {
+        let key = |names: &[&str]| {
+            let names = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            Key::build(&names, "AS-TEST", &[], Mode::Members(true)).map(|(key, _)| key)
+        };
+        let first = key(&["A", "BC"]).unwrap();
+        assert!(first != key(&["AB", "C"]).unwrap());
+        assert!(first != key(&["BC", "A"]).unwrap());
+        assert!(key(&["A\0BC"]).is_none());
+        assert!(key(&[""]).is_none());
+    }
+
+    #[test]
+    fn packed_origin_frames_obey_the_shared_memory_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("test.redb"))?;
+        let sources = ["AA".to_owned(), "BB".to_owned()];
+        store.public_query_view()?.run(|| -> Result<()> {
+            let frame = |origin: &str, size| {
+                origin_reply(&store, &sources, origin, false, || {
+                    Ok(("x".repeat(size), 1))
+                })
+            };
+            frame("AS1", 4095)?;
+            frame("AS2", MAX_ORIGIN_ENTRY)?;
+            assert_eq!(store.set_cache.statistics().entries, 0);
+            let size = MAX_ORIGIN_ENTRY - 4096;
+            for asn in 3..=7 {
+                frame(&format!("AS{asn}"), size)?;
+            }
+            assert_eq!(frame("AS7", 0)?.len(), size);
+            assert!(frame("AS3", 0)?.is_empty());
+            let stats = store.set_cache.statistics();
+            assert_eq!((stats.entries, stats.hits), (4, 1));
+            assert!(stats.bytes <= MAX_BYTES);
+            Ok(())
+        })
     }
 
     #[test]

@@ -117,19 +117,19 @@ jobs:
         run: |
           # Use the job's read-only API quota. Keep credentials out of the
           # signing process and containers. The rehearsal verifies this cache.
-          base=v0.1.8
+          base=v0.1.9
           prior="$RUNNER_TEMP/native-packages/previous"
           mkdir -m 700 "$prior"
           gh api "repos/RIRRd/RIRRd/releases/tags/$base" > "$prior/release.json"
           gh release download "$base" --repo RIRRd/RIRRd --dir "$prior" \
             --pattern SHA256SUMS --pattern provenance.sigstore.json \
-            --pattern "rust-irrd_0.1.8-1_${DEB_ARCH}.deb" \
-            --pattern "rust-irrd-0.1.8-1.${RPM_ARCH}.rpm"
+            --pattern "rust-irrd_0.1.9-1_${DEB_ARCH}.deb" \
+            --pattern "rust-irrd-0.1.9-1.${RPM_ARCH}.rpm"
           for asset in "$prior"/{SHA256SUMS,*.deb,*.rpm}; do
             gh attestation verify "$asset" --hostname github.com --repo RIRRd/RIRRd \
               --bundle "$prior/provenance.sigstore.json" --deny-self-hosted-runners \
               --signer-workflow RIRRd/RIRRd/.github/workflows/beta-release.yml \
-              --source-ref "refs/tags/$base" --source-digest 0b0e24c47c985b8b3f73e1191d013e59bceeaa69
+              --source-ref "refs/tags/$base" --source-digest d82ded106ec19f8a1da164b2fa6f6976af593bf9
           done
       - name: Rehearse signed fresh installs, upgrades and rollback
         run: |

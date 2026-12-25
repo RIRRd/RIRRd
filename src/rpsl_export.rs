@@ -10,7 +10,7 @@ use std::{
     io::{self, BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -19,7 +19,7 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 use tokio::{
     sync::{Semaphore, watch},
-    time::MissedTickBehavior,
+    time::Instant,
 };
 
 use crate::{
@@ -133,6 +133,13 @@ pub fn restore(store: &Store, source: &str, config: &Config) {
     store.set_export_serial(source, serial);
 }
 
+/// Keep the original cadence, skipping every expiry spent waiting for
+/// admission, validation data or the export itself.
+fn next_export(previous: Instant, now: Instant, interval_seconds: u64) -> Instant {
+    let elapsed = now.duration_since(previous).as_secs();
+    previous + Duration::from_secs((elapsed / interval_seconds + 1) * interval_seconds)
+}
+
 pub async fn run(
     store: Arc<Store>,
     source: String,
@@ -140,14 +147,12 @@ pub async fn run(
     admission: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut timer = tokio::time::interval(Duration::from_secs(config.interval_seconds));
-    // An export which outlasts its interval waits for the next expiry.
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut next = Instant::now();
     loop {
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
-            _ = timer.tick() => {}
+            _ = tokio::time::sleep_until(next) => {}
         }
         // One scan and compression at a time, whatever the number of sources.
         let mut warned = false;
@@ -184,6 +189,7 @@ pub async fn run(
         if job.await.is_err() {
             tracing::warn!(%source, "RPSL export thread ended early; retrying at the next interval");
         }
+        next = next_export(next, Instant::now(), config.interval_seconds);
     }
 }
 
@@ -895,6 +901,18 @@ mod tests {
         let report = publish(&store, &view, "TEST", true, &space, &|| false)?.unwrap();
         assert_eq!((report.objects, report.hidden), (3, 3));
         Ok(())
+    }
+
+    #[test]
+    fn slow_exports_skip_missed_ticks_without_drifting() {
+        let start = Instant::now();
+        for (elapsed_ms, next_seconds) in [(4999, 5), (5000, 10), (17_200, 20)] {
+            let end = start + Duration::from_millis(elapsed_ms);
+            assert_eq!(
+                next_export(start, end, 5),
+                start + Duration::from_secs(next_seconds)
+            );
+        }
     }
 
     #[tokio::test]

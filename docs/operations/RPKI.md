@@ -1,6 +1,6 @@
 # Optional origin validation and RTR
 
-RPKI support is optional in 0.1.9. Without configuration the server does
+RPKI support is optional in 0.1.10. Without configuration the server does
 no validation, opens no RTR socket and exposes no RPKI HTTP routes.
 Beta.5 predates this interface.
 
@@ -116,7 +116,7 @@ export and cache.
 
 Native refresh on Linux locks the cache directory itself. Use a local
 filesystem that supports exclusive directory locks. Stop older validators
-before upgrading. Version 0.1.9 can reuse a native cache from 0.1.0 or later.
+before upgrading. Version 0.1.10 can reuse a native cache from 0.1.0 or later.
 For a first installation or migration from a beta, choose an empty dedicated
 cache directory. The worker creates its repository subtree on first use.
 Keep the previous cache and current export for rollback. Never create a
@@ -414,3 +414,21 @@ Authorized withdrawals and updates without route upserts remain possible
 during a validation outage. Later ROA changes do not delete existing routes,
 alter journal history or send notifications. Validate a copy of the database
 and provision a working refresh timer before enabling this on a writer.
+
+## Dependency maintenance
+
+Routinator 0.16.2 and the repository component of rpki 0.20.1 require
+[chrono 0.4.46](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
+Routinator also requires
+[rustls-pemfile 2.2.0](https://rustsec.org/advisories/RUSTSEC-2025-0134.html).
+Both advisories concern maintenance. Neither lists a patched version.
+Their use is mandatory in the Linux validator dependency graph even with
+default features off. The daemon's own HTTP and time handling use separate
+dependencies.
+
+Run `cargo tree --locked -i chrono` and `cargo tree --locked -i rustls-pemfile`
+on Linux when updating the validator. CI runs the unfiltered Cargo audit,
+archives its JSON, and reports these exact package versions. Additional
+findings require review. When upstream removes a dependency, retire its
+record in `tools/testing/advisories.py` and recheck cold and warm validation,
+expiry handling and RTR publication before deployment.

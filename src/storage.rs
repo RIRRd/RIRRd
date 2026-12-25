@@ -1144,6 +1144,16 @@ impl Store {
         Ok(result)
     }
 
+    /// The first count at or after this source answers an importer's bootstrap
+    /// check without collecting every source and class in the registry.
+    pub(crate) fn source_is_empty(&self, source: &str) -> Result<bool> {
+        let source = canonical_source(source)?;
+        let read = self.read_transaction()?;
+        let counts = read.open_table(CLASS_COUNTS)?;
+        let first = counts.range((source.as_str(), "")..)?.next().transpose()?;
+        Ok(first.is_none_or(|(key, _)| key.value().0 != source))
+    }
+
     pub fn object_keys(
         &self,
         source: &str,
@@ -1195,6 +1205,48 @@ impl Store {
         self.objects_table(&read)?.len()
     }
 
+    fn mirror_policy(classes: &HashSet<String>) -> String {
+        let mut policy = classes.iter().map(String::as_str).collect::<Vec<_>>();
+        policy.sort_unstable();
+        policy.join(",")
+    }
+
+    /// A quiet poll of an existing cursor never needs a writer. Check the
+    /// serial and policy together in a fresh snapshot after the network wait.
+    /// If a replacement cleared the serial, do not stamp the old cursor on it.
+    pub(crate) fn check_idle_mirror(
+        &self,
+        source: &str,
+        base: u64,
+        classes: &HashSet<String>,
+    ) -> Result<()> {
+        let source = canonical_source(source)?;
+        let source = source.as_str();
+        let read = self.db.begin_read()?;
+        ensure!(
+            read.open_table(NRTM4_STATE)?.get(source)?.is_none(),
+            "source has committed NRTMv4 state; explicit reset is required"
+        );
+        ensure!(
+            read_serial(&read, AUTH_NRTM3_SERIALS, source)?.is_none()
+                && read
+                    .open_table(AUTH_AUDIT)?
+                    .range((source, 0)..=(source, u64::MAX))?
+                    .next()
+                    .transpose()?
+                    .is_none(),
+            "source has authoritative history or local publication state"
+        );
+        let expected = (!classes.is_empty()).then(|| Self::mirror_policy(classes));
+        let filters = read.open_table(MIRROR_FILTERS)?;
+        ensure!(
+            read_serial(&read, SERIALS, source)? == Some(base)
+                && filters.get(source)?.as_ref().map(|v| v.value()) == expected.as_deref(),
+            "mirror cursor or class filter changed; explicit snapshot reset required"
+        );
+        Ok(())
+    }
+
     /// Persist a verified snapshot cursor after a complete no-new-updates reply.
     /// This also pins the class policy for quiet sources across restarts.
     pub fn confirm_mirror_base(
@@ -1240,9 +1292,7 @@ impl Store {
                     .all(|class| crate::rpsl::supported_class(class)),
             "invalid mirror filter"
         );
-        let mut policy = classes.iter().map(String::as_str).collect::<Vec<_>>();
-        policy.sort_unstable();
-        let policy = policy.join(",");
+        let policy = Self::mirror_policy(classes);
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate);
         {
@@ -1555,17 +1605,10 @@ impl Store {
             let mut indexes = WriteIndexes::open(&write)?;
             let recorded = serials.get(source.as_str())?.map(|serial| serial.value());
             let mut filters = write.open_table(MIRROR_FILTERS)?;
-            let policy = classes.map(|classes| {
-                let mut values = classes.iter().map(String::as_str).collect::<Vec<_>>();
-                values.sort_unstable();
-                values.join(",")
-            });
+            let policy = classes.map(Self::mirror_policy);
             if recorded.is_some() {
                 ensure!(
-                    filters
-                        .get(source.as_str())?
-                        .map(|value| value.value().to_owned())
-                        == policy,
+                    filters.get(source.as_str())?.as_ref().map(|v| v.value()) == policy.as_deref(),
                     "NRTMv3 class filter changed; explicit snapshot reset required"
                 );
             } else if let Some(policy) = &policy {
@@ -3312,7 +3355,11 @@ impl Store {
             for entry in prefixes.routes(source, class, first, last)? {
                 check_query_deadline()?;
                 let (net, len, origin) = entry?;
-                if visibility.object_at(source, class, &route_key(class, net, len, origin)?)? {
+                // The range already restricts the address family. Only policy
+                // and ROV need a textual key for these numeric index entries.
+                if visibility.unrestricted()
+                    || visibility.object_at(source, class, &route_key(class, net, len, origin)?)?
+                {
                     let found = crate::network_prefix::Prefix { net, len, ..prefix };
                     if !visit(index, found, origin)? {
                         return Ok(false);
@@ -3350,7 +3397,8 @@ impl Store {
         Ok(())
     }
 
-    /// Find distinct prefixes in source priority order, sorted within each source.
+    /// Collect the same sequence used by WHOIS for tests of the storage layer.
+    #[cfg(test)]
     pub fn origin_prefixes(
         &self,
         class: &str,
@@ -3358,8 +3406,27 @@ impl Store {
         sources: &[String],
         limit: usize,
     ) -> Result<Vec<String>> {
+        let mut prefixes = Vec::new();
+        self.distinct_origin_prefixes(class, origin, sources, limit, |prefix| {
+            prefixes.push(prefix.to_ascii_lowercase());
+            Ok(())
+        })?;
+        Ok(prefixes)
+    }
+
+    /// Visit canonical prefixes in source priority order, sorted within each
+    /// source. A consumer can build a single reply while we deduplicate, with
+    /// no second vector of individually allocated strings.
+    pub(crate) fn distinct_origin_prefixes(
+        &self,
+        class: &str,
+        origin: &str,
+        sources: &[String],
+        limit: usize,
+        mut visit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         if limit == 0 || sources.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let visibility = self.visibility();
         visibility.require_snapshot()?;
@@ -3368,21 +3435,21 @@ impl Store {
         // Values are already unique and ordered inside one source. A common
         // single-source query needs neither a hash set nor duplicate strings.
         if let [source] = sources {
-            let mut result = Vec::new();
+            let mut remaining = limit;
             for prefix in origins.get((source.as_str(), class, origin))? {
                 check_query_deadline()?;
                 let prefix = prefix?;
                 if visibility.route_at(source, class, prefix.value(), origin)? {
-                    result.push(prefix.value().to_ascii_lowercase());
-                    if result.len() == limit {
+                    visit(prefix.value())?;
+                    remaining -= 1;
+                    if remaining == 0 {
                         break;
                     }
                 }
             }
-            return Ok(result);
+            return Ok(());
         }
-        let mut seen = HashSet::new();
-        let mut prefixes = Vec::new();
+        let mut seen = HashSet::<Box<str>>::new();
         let mut remaining_scans = 2_000_000usize;
         for source in sources {
             // A source's first visible entry may come after many invalid registrations.
@@ -3390,19 +3457,21 @@ impl Store {
                 leaf::sparse::visit_origin(&origins, (source.as_str(), class, origin), |prefix| {
                     check_query_deadline()?;
                     remaining_scans = remaining_scans.checked_sub(1).ok_or(QueryScanLimit)?;
-                    if visibility.route_at(source, class, prefix, origin)?
-                        && !seen.contains(prefix)
-                        && seen.insert(prefix.to_owned())
+                    if visibility.route_at(source, class, prefix, origin)? && !seen.contains(prefix)
                     {
-                        prefixes.push(prefix.to_ascii_lowercase());
+                        visit(prefix)?;
+                        if seen.len() + 1 == limit {
+                            return Ok(true);
+                        }
+                        seen.insert(prefix.into());
                     }
-                    Ok(prefixes.len() == limit)
+                    Ok(false)
                 })?;
             if full {
-                return Ok(prefixes);
+                break;
             }
         }
-        Ok(prefixes)
+        Ok(())
     }
 
     /// Nonblocking shortcut for a new public TCP request. Borrow the current
@@ -3433,11 +3502,22 @@ impl Store {
         class: &str,
         origin: &str,
         sources: &[String],
-        visit: impl FnMut(&str) -> Result<()>,
+        mut visit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let read = self.read_transaction()?;
         let origins = self.origin_reader(&read)?;
-        visit_prefixes(&origins, class, origin, sources, &self.visibility(), visit)
+        let visibility = self.visibility();
+        if sources.len() <= 1 {
+            return visit_prefixes(&origins, class, origin, sources, &visibility, visit);
+        }
+        visibility.require_snapshot()?;
+        check_query_deadline()?;
+        // Independent ASN queries benefit from point reads. Large recursive
+        // expansions use SetReader and retain page locality across many ASNs.
+        for source in sources {
+            visit_sparse_origin(&origins, class, origin, source, &visibility, &mut visit)?;
+        }
+        Ok(())
     }
 
     /// The registered prefixes of one origin in one source. Most sources do not
@@ -3453,14 +3533,7 @@ impl Store {
         visibility.require_snapshot()?;
         let read = self.read_transaction()?;
         let origins = self.origin_reader(&read)?;
-        leaf::sparse::visit_origin(&origins, (source, class, origin), |prefix| {
-            check_query_deadline()?;
-            if visibility.route_at(source, class, prefix, origin)? {
-                visit(prefix)?;
-            }
-            Ok(false)
-        })?;
-        Ok(())
+        visit_sparse_origin(&origins, class, origin, source, &visibility, &mut visit)
     }
 
     /// Write raw RPSL from one committed source snapshot, including any sensitive attributes.
@@ -3912,6 +3985,24 @@ impl SetReader {
         };
         visit_prefixes(origins, class, origin, sources, &self.visibility, visit)
     }
+}
+
+fn visit_sparse_origin(
+    origins: &OriginIndex,
+    class: &str,
+    origin: &str,
+    source: &str,
+    visibility: &crate::rov_filter::Visibility,
+    visit: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    leaf::sparse::visit_origin(origins, (source, class, origin), |prefix| {
+        check_query_deadline()?;
+        if visibility.route_at(source, class, prefix, origin)? {
+            visit(prefix)?;
+        }
+        Ok(false)
+    })?;
+    Ok(())
 }
 
 fn visit_prefixes(

@@ -80,15 +80,46 @@ fn directory_matches_full_search_at_boundaries() {
                     }
                     .truncate(len)
                     .net;
+                    let span = bucket.candidates(net);
                     assert_eq!(
-                        bucket.first(net),
+                        span.start,
                         bucket.rows.partition_point(|row| row.0 < net),
                         "family={width} len={len} size={size} key={key}"
                     );
+                    assert!(span.end >= bucket.rows.partition_point(|row| row.0 <= net));
+                    assert!(span.end <= bucket.rows.len());
                 }
             }
         }
     }
+}
+
+#[test]
+fn dense_prefix_evidence_preserves_order_and_counts_authority_beyond_the_first_page() -> Result<()>
+{
+    let mut roas = Vec::new();
+    for asn in (0..513u32).rev() {
+        roas.push(json!({"prefix":"2001:db8::/32","maxLength":48,"asn":asn,"ta":"test"}));
+    }
+    roas.push(json!({"prefix":"2001:db8::/128","maxLength":128,"asn":1,"ta":"test"}));
+    roas.push(json!({"prefix":"192.0.2.1/32","maxLength":32,"asn":2,"ta":"test"}));
+    let bytes = serde_json::to_vec(&json!({"metadata":{"generated":1},"roas":roas}))?;
+    let view = Snapshot::build(load_export(&bytes, None, 1)?, 300)?;
+    let prefix = Prefix::parse("2001:db8::/48").unwrap();
+    let result = view.explain(prefix, Some(512));
+    assert_eq!(result["status"], "valid");
+    assert_eq!(result["covering_count"], 513);
+    assert_eq!(result["truncated"], true);
+    let evidence = result["covering"].as_array().unwrap();
+    assert_eq!(evidence.len(), 100);
+    assert_eq!(evidence[0]["asn"], 0);
+    assert_eq!(evidence[99]["asn"], 99);
+    let prefix_only = view.explain(prefix, None);
+    assert_eq!(prefix_only["covering"], result["covering"]);
+    assert!(prefix_only.get("reason").is_none());
+    assert_eq!(view.status("2001:db8::/128", 1), Some("valid"));
+    assert_eq!(view.status("192.0.2.1/32", 2), Some("valid"));
+    Ok(())
 }
 
 #[test]

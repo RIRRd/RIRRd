@@ -1,6 +1,16 @@
 # Changelog
 
-[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.9](https://github.com/RIRRd/RIRRd/compare/v0.1.9...dev)
+[Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.10](https://github.com/RIRRd/RIRRd/compare/v0.1.10...dev)
+
+## [0.1.10](docs/releases/v0.1.10.md) · 25 December 2026
+
+This release uses the same database and configuration as 0.1.9. Read the [upgrade notes](docs/releases/v0.1.10.md#upgrading) before switching.
+
+- Repeated multi-source WHOIS origin queries can reuse a complete reply. GraphQL prefix queries use indexed reads and avoid duplicate prefix allocations.
+- RPKI prefix pages retain only the first 100 more-specific routes while preserving source overlaps and truncation flags. The validator allocates its prefix buckets from the input counts.
+- Idle NRTMv3 polls check the cursor and class filter together without taking the writer lock. A snapshot replacement during a poll cannot restore the old cursor.
+- Partial HTTP submissions now reserve the first parsed object identity even when its schema check fails.
+- Initial event stream downloads release the database snapshot before flushing the final buffer. Scheduled exports skip intervals missed during a long scan.
 
 ## [0.1.9](docs/releases/v0.1.9.md) · 24 December 2026
 
@@ -63,7 +73,7 @@ Several defaults change. Read the [upgrade notes](docs/releases/v0.1.6.md#upgrad
 - Selecting an unknown source with `!s` returns IRRd's error text.
 - WHOIS object queries such as `!o`, `!r…,M` and `-i origin` return up to 262,144 objects and 96 MiB instead of failing above 16 objects or 2 MiB. Set `whois.max_objects` and `whois.max_object_bytes` to change the budgets.
 - WHOIS replies above 256 KiB, over TCP and HTTP, share `whois.reply_memory_bytes` (default 256 MiB) until they are delivered, and at most four lookups of more than 4,096 objects collect at once; while four do, others stop at 1,024 objects. A lookup that does not fit answers `Large query capacity busy; retry later`; other small replies are not affected. Replies with whole objects leave a quarter of that memory to set and origin replies. A large reply must be read within five minutes plus `io_timeout_seconds`, and a very large one faster while others need the memory. A slow WHOIS reader no longer blocks large set expansions for others.
-- **Rolling back to 0.1.5 needs the 0.1.5 configuration file.** 0.1.5 refuses to start with a key it does not know, such as the `[whois]` table. Keep a copy of the file before adding new keys. [Rolling back](docs/RUNBOOK.md#rolling-back-to-018)
+- **Rolling back to 0.1.5 needs the 0.1.5 configuration file.** 0.1.5 refuses to start with a key it does not know, such as the `[whois]` table. Keep a copy of the file before adding new keys. [Rolling back](docs/RUNBOOK.md#rolling-back-to-019)
 - WHOIS supports `-K` for key fields and set members, `-t <class>` for object templates and `!J` for JSON source status. `-t` replies and a bare `!J` match IRRd's exact output.
 - WHOIS sessions wait 30 seconds for the next line by default and honour `!t` up to 1,000 seconds. `io_timeout_seconds` no longer limits idle time. The new `[whois]` table sets both values.
 - When upgrading, check the WHOIS idle limits. With `io_timeout_seconds` below 30, idle clients now hold connection slots longer, within the per-client limit and session lifetime below: set `max_connections_per_ip` or lower `whois.max_idle_timeout_seconds`. With it above 30, the idle wait drops to 30 seconds: set `whois.idle_timeout_seconds` to keep the old wait. The packaged and example configurations set `max_connections_per_ip = 32`.

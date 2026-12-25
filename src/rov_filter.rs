@@ -67,6 +67,10 @@ impl Visibility {
         )
     }
 
+    pub(crate) fn unrestricted(&self) -> bool {
+        self.0.is_none() && self.1.is_none()
+    }
+
     pub fn object_at(&self, source: &str, class: &str, key: &str) -> Result<bool> {
         self.selected(source, class, key, false, false, false)
     }

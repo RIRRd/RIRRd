@@ -20,297 +20,6 @@ pub struct RepackReport {
     logical_sha256: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn seeded(path: &Path) -> Result<Store> {
-        let store = Store::open(path)?;
-        store.replace_source(
-            "TEST",
-            [Ok(
-                crate::rpsl::parse("aut-num: AS64496\nsource: TEST\n").unwrap()
-            )],
-        )?;
-        Ok(store)
-    }
-
-    #[test]
-    fn repack_uses_one_snapshot_during_concurrent_source_replacement() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let source = Store::open(&dir.path().join("source.redb"))?;
-        let replace = |generation| -> Result<()> {
-            source.replace_source(
-                "TEST",
-                (0..300).map(|index| {
-                    crate::rpsl::parse(&format!(
-                        "aut-num: AS{}\nas-name: GENERATION{generation}\nsource: TEST\n",
-                        64496 + index
-                    ))
-                    .map_err(anyhow::Error::msg)
-                }),
-            )?;
-            Ok(())
-        };
-        replace(0)?;
-        let mut valid_snapshots = vec![logical_hash(&source.db.begin_read()?)?];
-        let path = dir.path().join("packed.redb");
-        std::thread::scope(|scope| -> Result<()> {
-            let packed = scope.spawn(|| source.repack(&path, 1024 * 1024));
-            for generation in 1..=10 {
-                replace(generation)?;
-                valid_snapshots.push(logical_hash(&source.db.begin_read()?)?);
-            }
-            packed.join().unwrap()?;
-            Ok(())
-        })?;
-        let packed = Store::open_existing(&path)?;
-        assert_eq!(packed.verify()?, 300);
-        assert!(valid_snapshots.contains(&logical_hash(&packed.db.begin_read()?)?));
-        assert_eq!(source.verify()?, 300);
-        let cancel = std::sync::atomic::AtomicBool::new(true);
-        let cancelled = dir.path().join("cancelled.redb");
-        assert!(
-            source
-                .repack_with_cancel(&cancelled, 1024 * 1024, Some(&cancel))
-                .is_err()
-        );
-        assert!(!cancelled.exists());
-        assert!(source.verify_with_cancel(Some(&cancel)).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn accounting_and_repack_keep_original_rows_and_refuse_overwrite() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let source = seeded(&dir.path().join("source.redb"))?;
-        let usage = source.storage_usage()?;
-        assert!(usage.stored_bytes > 0);
-        assert_eq!(
-            usage
-                .tables
-                .iter()
-                .find(|row| row.name == OBJECTS.name())
-                .unwrap()
-                .entries,
-            1
-        );
-        let expected = logical_hash(&source.db.begin_read()?)?;
-        let path = dir.path().join("packed.redb");
-        let result = source.repack(&path, 1024 * 1024)?;
-        assert_eq!(result.objects, 1);
-        assert_eq!(result.logical_sha256, expected.1);
-        let packed = Store::open_existing(&path)?;
-        assert_eq!(logical_hash(&packed.db.begin_read()?)?, expected);
-        assert_eq!(logical_hash(&source.db.begin_read()?)?, expected);
-        assert!(source.repack(&path, 1024 * 1024).is_err());
-        assert_eq!(packed.verify()?, 1);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn conversion_preserves_text_times_and_metadata_across_repack() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let source = seeded(&dir.path().join("source.redb"))?;
-        let route = crate::rpsl::parse_snapshot(
-            "route: 192.0.2.0/24\norigin: AS64496\ndescr: Café   du port\nmnt-by: A-MNT\nsource: ALT\n"
-        ).unwrap();
-        source.replace_prepared_source("ALT", [SnapshotRecord::prepare(route.clone())])?;
-        let auth = crate::rpsl::parse("aut-num: AS64497\nsource: LOCAL\n").unwrap();
-        source.replace_authoritative_source("LOCAL", [Ok(auth)], Some(100))?;
-        let path = dir.path().join("leaves.redb");
-        assert_eq!(source.to_compact(&path)?, (3, 3));
-        assert!(source.to_compact(&path).is_err());
-        let converted = Store::open_existing(&path)?;
-        assert!(converted.is_compact());
-        assert_eq!(converted.verify()?, 3);
-        for name in ["ALT", "LOCAL", "TEST"] {
-            let mut expected = Vec::new();
-            let mut actual = Vec::new();
-            source.export_source(name, &mut expected)?;
-            converted.export_source(name, &mut actual)?;
-            assert_eq!(expected, actual);
-        }
-        let read = converted.db.begin_read()?;
-        let original = source.db.begin_read()?;
-        for table in [object_times::DEFAULTS, AUTH_NRTM3_SERIALS] {
-            for entry in original.open_table(table)?.iter()? {
-                let (key, value) = entry?;
-                assert_eq!(
-                    read.open_table(table)?.get(key.value())?.unwrap().value(),
-                    value.value()
-                );
-            }
-        }
-        for entry in original.open_table(object_times::TABLE)?.iter()? {
-            let (key, value) = entry?;
-            assert_eq!(
-                read.open_table(object_times::TABLE)?
-                    .get(key.value())?
-                    .unwrap()
-                    .value(),
-                value.value()
-            );
-        }
-        leaf::builder::verify(&read, "ALT", [Ok(route.clone().into())], None)?;
-        assert!(leaf::builder::verify(&read, "ALT", std::iter::empty(), None).is_err());
-        let mut changed = route;
-        changed.text.push_str("remarks: changed\n");
-        assert!(leaf::builder::verify(&read, "ALT", [Ok(changed.into())], None).is_err());
-
-        let repacked = dir.path().join("packed.redb");
-        assert_eq!(converted.repack(&repacked, 1024 * 1024)?.objects, 3);
-        let reopened = Store::open_existing(&repacked)?;
-        assert!(reopened.is_compact());
-        assert_eq!(
-            logical_hash(&read)?,
-            logical_hash(&reopened.db.begin_read()?)?
-        );
-        drop(reopened);
-        let archive = dir.path().join("leaf.backup");
-        let restored = dir.path().join("restored.redb");
-        let length = crate::backup::create(&repacked, &archive, 1024 * 1024)?;
-        assert_eq!(
-            crate::backup::restore(&archive, &restored, 1024 * 1024)?,
-            length
-        );
-        let restored = Store::open_existing(&restored)?;
-        assert!(restored.is_compact());
-        assert_eq!(
-            logical_hash(&read)?,
-            logical_hash(&restored.db.begin_read()?)?
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn leaf_verification_rejects_text_with_a_different_identity() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("leaves.redb");
-        let source = seeded(&dir.path().join("source.redb"))?;
-        source.to_compact(&path)?;
-        let store = Store::open_existing(&path)?;
-        assert_eq!(store.verify()?, 1);
-        // Keep the external key and every index row untouched. Both changed
-        // bodies are well-formed RPSL with exactly the same inverse fields.
-        for body in [
-            "aut-num: AS64497\nsource: TEST\n",
-            "aut-num: AS64496\nsource: OTHER\n",
-        ] {
-            let write = store.db.begin_write()?;
-            {
-                let mut objects = WriteTable::open(&write, OBJECTS)?;
-                assert!(
-                    objects
-                        .insert(("TEST", "aut-num", "AS64496"), body)?
-                        .is_some()
-                );
-            }
-            write.commit()?;
-            assert!(store.verify().is_err(), "accepted mismatched RPSL: {body}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn conversion_rejects_inconsistent_counts_without_publishing() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let source = seeded(&dir.path().join("source.redb"))?;
-        let write = source.db.begin_write()?;
-        write
-            .open_table(CLASS_COUNTS)?
-            .insert(("TEST", "aut-num"), 2)?;
-        write.commit()?;
-        let output = dir.path().join("leaves.redb");
-        assert!(source.to_compact(&output).is_err());
-        assert!(!output.exists());
-        assert_eq!(source.object_count()?, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn repack_rejects_unknown_tables_savepoints_and_corrupt_indexes() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let source = seeded(&dir.path().join("source.redb"))?;
-        let path = dir.path().join("packed.redb");
-        let foreign: TableDefinition<&str, u64> = TableDefinition::new("future_extension");
-        let write = source.db.begin_write()?;
-        write.open_table(foreign)?.insert("preserve", 42)?;
-        write.commit()?;
-        assert!(
-            source
-                .repack(&path, 1024 * 1024)
-                .unwrap_err()
-                .to_string()
-                .contains("unknown")
-        );
-        assert!(!path.exists());
-        let write = source.db.begin_write()?;
-        write.delete_table(foreign)?;
-        write.commit()?;
-        let write = source.db.begin_write()?;
-        let savepoint = write.persistent_savepoint()?;
-        write.commit()?;
-        assert!(
-            source
-                .repack(&path, 1024 * 1024)
-                .unwrap_err()
-                .to_string()
-                .contains("savepoints")
-        );
-        assert!(!path.exists());
-        let write = source.db.begin_write()?;
-        write.delete_persistent_savepoint(savepoint)?;
-        write
-            .open_multimap_table(EXACT)?
-            .remove_all(("TEST", "AS64496"))?;
-        write.commit()?;
-        assert!(source.repack(&path, 1024 * 1024).is_err());
-        assert!(!path.exists());
-        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
-        Ok(())
-    }
-    #[test]
-    fn repack_preserves_large_rows_and_multiple_classes_for_one_key() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let source = Store::open(&dir.path().join("source.redb"))?;
-        let policy = format!(
-            "filter-set: FLTR-BIG\nfilter: {}\nsource: TEST\n",
-            "AS64496 OR ".repeat(100_000) + "AS64497"
-        );
-        let texts = [
-            "person: Example Person\nnic-hdl: SAME-TEST\nsource: TEST\n",
-            "role: Example Role\nnic-hdl: SAME-TEST\nsource: TEST\n",
-            &policy,
-        ];
-        source.replace_source(
-            "TEST",
-            texts
-                .into_iter()
-                .map(|text| crate::rpsl::parse_snapshot(text).map_err(anyhow::Error::msg)),
-        )?;
-        let path = dir.path().join("packed.redb");
-        source.repack(&path, 1024 * 1024)?;
-        let packed = Store::open_existing(&path)?;
-        let sources = [String::from("TEST")];
-        assert_eq!(packed.exact("SAME-TEST", &sources, 3)?.len(), 2);
-        assert_eq!(
-            packed
-                .first("filter-set", "FLTR-BIG", &sources)?
-                .unwrap()
-                .text,
-            policy
-        );
-        assert_eq!(packed.verify()?, 3);
-        Ok(())
-    }
-}
-
 // Give supported B-tree inserts a dispersed order within a bounded batch.
 // Ascending inserts otherwise repeatedly split the growing edge into half-full
 // leaves. This is solely a packing order, never a security/randomness primitive.
@@ -827,5 +536,296 @@ impl Store {
             fragmented_bytes: stats.fragmented_bytes(),
             tables,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seeded(path: &Path) -> Result<Store> {
+        let store = Store::open(path)?;
+        store.replace_source(
+            "TEST",
+            [Ok(
+                crate::rpsl::parse("aut-num: AS64496\nsource: TEST\n").unwrap()
+            )],
+        )?;
+        Ok(store)
+    }
+
+    #[test]
+    fn repack_uses_one_snapshot_during_concurrent_source_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = Store::open(&dir.path().join("source.redb"))?;
+        let replace = |generation| -> Result<()> {
+            source.replace_source(
+                "TEST",
+                (0..300).map(|index| {
+                    crate::rpsl::parse(&format!(
+                        "aut-num: AS{}\nas-name: GENERATION{generation}\nsource: TEST\n",
+                        64496 + index
+                    ))
+                    .map_err(anyhow::Error::msg)
+                }),
+            )?;
+            Ok(())
+        };
+        replace(0)?;
+        let mut valid_snapshots = vec![logical_hash(&source.db.begin_read()?)?];
+        let path = dir.path().join("packed.redb");
+        std::thread::scope(|scope| -> Result<()> {
+            let packed = scope.spawn(|| source.repack(&path, 1024 * 1024));
+            for generation in 1..=10 {
+                replace(generation)?;
+                valid_snapshots.push(logical_hash(&source.db.begin_read()?)?);
+            }
+            packed.join().unwrap()?;
+            Ok(())
+        })?;
+        let packed = Store::open_existing(&path)?;
+        assert_eq!(packed.verify()?, 300);
+        assert!(valid_snapshots.contains(&logical_hash(&packed.db.begin_read()?)?));
+        assert_eq!(source.verify()?, 300);
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let cancelled = dir.path().join("cancelled.redb");
+        assert!(
+            source
+                .repack_with_cancel(&cancelled, 1024 * 1024, Some(&cancel))
+                .is_err()
+        );
+        assert!(!cancelled.exists());
+        assert!(source.verify_with_cancel(Some(&cancel)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accounting_and_repack_keep_original_rows_and_refuse_overwrite() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = seeded(&dir.path().join("source.redb"))?;
+        let usage = source.storage_usage()?;
+        assert!(usage.stored_bytes > 0);
+        assert_eq!(
+            usage
+                .tables
+                .iter()
+                .find(|row| row.name == OBJECTS.name())
+                .unwrap()
+                .entries,
+            1
+        );
+        let expected = logical_hash(&source.db.begin_read()?)?;
+        let path = dir.path().join("packed.redb");
+        let result = source.repack(&path, 1024 * 1024)?;
+        assert_eq!(result.objects, 1);
+        assert_eq!(result.logical_sha256, expected.1);
+        let packed = Store::open_existing(&path)?;
+        assert_eq!(logical_hash(&packed.db.begin_read()?)?, expected);
+        assert_eq!(logical_hash(&source.db.begin_read()?)?, expected);
+        assert!(source.repack(&path, 1024 * 1024).is_err());
+        assert_eq!(packed.verify()?, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_preserves_text_times_and_metadata_across_repack() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = seeded(&dir.path().join("source.redb"))?;
+        let route = crate::rpsl::parse_snapshot(
+            "route: 192.0.2.0/24\norigin: AS64496\ndescr: Café   du port\nmnt-by: A-MNT\nsource: ALT\n"
+        ).unwrap();
+        source.replace_prepared_source("ALT", [SnapshotRecord::prepare(route.clone())])?;
+        let auth = crate::rpsl::parse("aut-num: AS64497\nsource: LOCAL\n").unwrap();
+        source.replace_authoritative_source("LOCAL", [Ok(auth)], Some(100))?;
+        let path = dir.path().join("leaves.redb");
+        assert_eq!(source.to_compact(&path)?, (3, 3));
+        assert!(source.to_compact(&path).is_err());
+        let converted = Store::open_existing(&path)?;
+        assert!(converted.is_compact());
+        assert_eq!(converted.verify()?, 3);
+        for name in ["ALT", "LOCAL", "TEST"] {
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            source.export_source(name, &mut expected)?;
+            converted.export_source(name, &mut actual)?;
+            assert_eq!(expected, actual);
+        }
+        let read = converted.db.begin_read()?;
+        let original = source.db.begin_read()?;
+        for table in [object_times::DEFAULTS, AUTH_NRTM3_SERIALS] {
+            for entry in original.open_table(table)?.iter()? {
+                let (key, value) = entry?;
+                assert_eq!(
+                    read.open_table(table)?.get(key.value())?.unwrap().value(),
+                    value.value()
+                );
+            }
+        }
+        for entry in original.open_table(object_times::TABLE)?.iter()? {
+            let (key, value) = entry?;
+            assert_eq!(
+                read.open_table(object_times::TABLE)?
+                    .get(key.value())?
+                    .unwrap()
+                    .value(),
+                value.value()
+            );
+        }
+        leaf::builder::verify(&read, "ALT", [Ok(route.clone().into())], None)?;
+        assert!(leaf::builder::verify(&read, "ALT", std::iter::empty(), None).is_err());
+        let mut changed = route;
+        changed.text.push_str("remarks: changed\n");
+        assert!(leaf::builder::verify(&read, "ALT", [Ok(changed.into())], None).is_err());
+
+        let repacked = dir.path().join("packed.redb");
+        assert_eq!(converted.repack(&repacked, 1024 * 1024)?.objects, 3);
+        let reopened = Store::open_existing(&repacked)?;
+        assert!(reopened.is_compact());
+        assert_eq!(
+            logical_hash(&read)?,
+            logical_hash(&reopened.db.begin_read()?)?
+        );
+        drop(reopened);
+        let archive = dir.path().join("leaf.backup");
+        let restored = dir.path().join("restored.redb");
+        let length = crate::backup::create(&repacked, &archive, 1024 * 1024)?;
+        assert_eq!(
+            crate::backup::restore(&archive, &restored, 1024 * 1024)?,
+            length
+        );
+        let restored = Store::open_existing(&restored)?;
+        assert!(restored.is_compact());
+        assert_eq!(
+            logical_hash(&read)?,
+            logical_hash(&restored.db.begin_read()?)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_verification_rejects_text_with_a_different_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("leaves.redb");
+        let source = seeded(&dir.path().join("source.redb"))?;
+        source.to_compact(&path)?;
+        let store = Store::open_existing(&path)?;
+        assert_eq!(store.verify()?, 1);
+        // Keep the external key and every index row untouched. Both changed
+        // bodies are well-formed RPSL with exactly the same inverse fields.
+        for body in [
+            "aut-num: AS64497\nsource: TEST\n",
+            "aut-num: AS64496\nsource: OTHER\n",
+        ] {
+            let write = store.db.begin_write()?;
+            {
+                let mut objects = WriteTable::open(&write, OBJECTS)?;
+                assert!(
+                    objects
+                        .insert(("TEST", "aut-num", "AS64496"), body)?
+                        .is_some()
+                );
+            }
+            write.commit()?;
+            assert!(store.verify().is_err(), "accepted mismatched RPSL: {body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_rejects_inconsistent_counts_without_publishing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = seeded(&dir.path().join("source.redb"))?;
+        let write = source.db.begin_write()?;
+        write
+            .open_table(CLASS_COUNTS)?
+            .insert(("TEST", "aut-num"), 2)?;
+        write.commit()?;
+        let output = dir.path().join("leaves.redb");
+        assert!(source.to_compact(&output).is_err());
+        assert!(!output.exists());
+        assert_eq!(source.object_count()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn repack_rejects_unknown_tables_savepoints_and_corrupt_indexes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = seeded(&dir.path().join("source.redb"))?;
+        let path = dir.path().join("packed.redb");
+        let foreign: TableDefinition<&str, u64> = TableDefinition::new("future_extension");
+        let write = source.db.begin_write()?;
+        write.open_table(foreign)?.insert("preserve", 42)?;
+        write.commit()?;
+        assert!(
+            source
+                .repack(&path, 1024 * 1024)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown")
+        );
+        assert!(!path.exists());
+        let write = source.db.begin_write()?;
+        write.delete_table(foreign)?;
+        write.commit()?;
+        let write = source.db.begin_write()?;
+        let savepoint = write.persistent_savepoint()?;
+        write.commit()?;
+        assert!(
+            source
+                .repack(&path, 1024 * 1024)
+                .unwrap_err()
+                .to_string()
+                .contains("savepoints")
+        );
+        assert!(!path.exists());
+        let write = source.db.begin_write()?;
+        write.delete_persistent_savepoint(savepoint)?;
+        write
+            .open_multimap_table(EXACT)?
+            .remove_all(("TEST", "AS64496"))?;
+        write.commit()?;
+        assert!(source.repack(&path, 1024 * 1024).is_err());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+    #[test]
+    fn repack_preserves_large_rows_and_multiple_classes_for_one_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = Store::open(&dir.path().join("source.redb"))?;
+        let policy = format!(
+            "filter-set: FLTR-BIG\nfilter: {}\nsource: TEST\n",
+            "AS64496 OR ".repeat(100_000) + "AS64497"
+        );
+        let texts = [
+            "person: Example Person\nnic-hdl: SAME-TEST\nsource: TEST\n",
+            "role: Example Role\nnic-hdl: SAME-TEST\nsource: TEST\n",
+            &policy,
+        ];
+        source.replace_source(
+            "TEST",
+            texts
+                .into_iter()
+                .map(|text| crate::rpsl::parse_snapshot(text).map_err(anyhow::Error::msg)),
+        )?;
+        let path = dir.path().join("packed.redb");
+        source.repack(&path, 1024 * 1024)?;
+        let packed = Store::open_existing(&path)?;
+        let sources = [String::from("TEST")];
+        assert_eq!(packed.exact("SAME-TEST", &sources, 3)?.len(), 2);
+        assert_eq!(
+            packed
+                .first("filter-set", "FLTR-BIG", &sources)?
+                .unwrap()
+                .text,
+            policy
+        );
+        assert_eq!(packed.verify()?, 3);
+        Ok(())
     }
 }

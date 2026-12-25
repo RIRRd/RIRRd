@@ -214,6 +214,7 @@ impl Bucket {
         }
         let bits = (self.rows.len().ilog2() - 3).min(14).min(self.len.into());
         self.shift = if v6 { 128 - bits } else { 32 - bits };
+        self.offsets.reserve_exact((1usize << bits) + 1);
         let mut index = 0;
         for key in 0..(1usize << bits) {
             while index < self.rows.len() && ((self.rows[index].0 >> self.shift) as usize) < key {
@@ -223,14 +224,17 @@ impl Bucket {
         }
         self.offsets.push(self.rows.len() as u32);
     }
-    fn first(&self, net: u128) -> usize {
+    // Stop at the directory boundary. A miss in an empty span need not
+    // touch any entry in the much larger payload array.
+    fn candidates(&self, net: u128) -> std::ops::Range<usize> {
         let (lo, hi) = if self.offsets.is_empty() {
             (0, self.rows.len())
         } else {
             let key = (net >> self.shift) as usize;
             (self.offsets[key] as usize, self.offsets[key + 1] as usize)
         };
-        lo + self.rows[lo..hi].partition_point(|row| row.0 < net)
+        let start = lo + self.rows[lo..hi].partition_point(|row| row.0 < net);
+        start..hi
     }
 }
 /// Only the active publication and one survivor view are retained. Readers
@@ -387,7 +391,15 @@ impl Snapshot {
         let mut anchors = BTreeMap::new();
         let mut counts = BTreeMap::new();
         let mut names = Vec::new();
-        let mut buckets = BTreeMap::new();
+        // Prefix lengths are bounded. Count once to allocate each dense
+        // array exactly, avoiding tree lookups and spare capacity retained
+        // by active and precomputed views over millions of records.
+        let mut sizes = [[0usize; 129]; 2];
+        for row in &export.roas {
+            let prefix = row.limit.prefix();
+            sizes[prefix.is_v6() as usize][prefix.len() as usize] += 1;
+        }
+        let mut buckets = sizes.map(|family| family.map(Vec::with_capacity));
         let vrps = export.roas.len();
         let mut intern = |name: &Arc<str>| -> Result<u16> {
             if let Some(id) = anchors.get(name) {
@@ -405,16 +417,13 @@ impl Snapshot {
             let id = intern(&row.trust_anchor)?;
             *counts.entry(id).or_default() += 1;
             let prefix = Prefix::from_address(row.limit.addr(), row.limit.prefix_len());
-            buckets
-                .entry((prefix.v6, prefix.len))
-                .or_insert_with(Vec::new)
-                .push((
-                    prefix.net,
-                    row.asn,
-                    row.limit.resolved_max_len(),
-                    id,
-                    row.expires.unwrap_or(i64::MAX),
-                ));
+            buckets[prefix.v6 as usize][prefix.len as usize].push((
+                prefix.net,
+                row.asn,
+                row.limit.resolved_max_len(),
+                id,
+                row.expires.unwrap_or(i64::MAX),
+            ));
         }
         let filtered = export.filtered.into_iter().map(|row| {
             let end = row.expires.unwrap_or(i64::MAX);
@@ -432,16 +441,21 @@ impl Snapshot {
             .map(|(id, n)| (names[id as usize].clone(), n))
             .collect();
         let mut by_family = [Vec::new(), Vec::new()];
-        for ((v6, len), mut rows) in buckets {
-            rows.sort_unstable();
-            let mut bucket = Bucket {
-                len,
-                rows,
-                offsets: Vec::new(),
-                shift: 0,
-            };
-            bucket.rebuild_directory(v6);
-            by_family[v6 as usize].push(Arc::new(bucket));
+        for (family, lengths) in buckets.into_iter().enumerate() {
+            for (len, mut rows) in lengths.into_iter().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                rows.sort_unstable();
+                let mut bucket = Bucket {
+                    len: len as u8,
+                    rows,
+                    offsets: Vec::new(),
+                    shift: 0,
+                };
+                bucket.rebuild_directory(family == 1);
+                by_family[family].push(Arc::new(bucket));
+            }
         }
         Ok(Self {
             built,
@@ -724,21 +738,23 @@ impl Snapshot {
                 len: bucket.len,
             };
             let class = if prefix.v6 { "route6" } else { "route" };
+            let prefix = prefix.to_string();
             let label = self
                 .safe_anchor(ta)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             let text = format!(
                 "{class}: {prefix}\ndescr: RPKI ROA for {prefix} / AS{asn}\nremarks: Generated from a validated payload\nmax-length: {max_len}\norigin: AS{asn}\nsource: RPKI  # Trust Anchor: {label}\n"
             );
-            rows.push(
-                json!({"prefix":prefix.to_string(),"asn":asn,"maxLength":max_len,
-                "ta":label, "rpslPk":format!("{prefix}AS{asn}/ML{max_len}"),"objectText":text,"expires":(expiry!=i64::MAX).then_some(expiry)}),
-            );
+            let mut row = json!({"asn":asn,"maxLength":max_len,"ta":label,
+                "rpslPk":format!("{prefix}AS{asn}/ML{max_len}"),"expires":(expiry!=i64::MAX).then_some(expiry)});
+            row["prefix"] = Value::String(prefix);
+            row["objectText"] = Value::String(text);
+            rows.push(row);
         }
-        Ok(
-            json!({"asn":q.asn,"providers":self.aspas.get(&q.asn),"generated":self.built,"revision":self.revision,
-            "offset":q.offset,"next_offset":(end<count).then_some(end),"total":count,"roas":rows}),
-        )
+        let mut page = json!({"asn":q.asn,"providers":self.aspas.get(&q.asn),"generated":self.built,"revision":self.revision,
+            "offset":q.offset,"next_offset":(end<count).then_some(end),"total":count});
+        page["roas"] = Value::Array(rows);
+        Ok(page)
     }
 
     pub(crate) fn current(&self) -> bool {
@@ -765,8 +781,7 @@ impl Snapshot {
             candidates.next()
         } {
             let cover = prefix.truncate(bucket.len);
-            let start = bucket.first(cover.net);
-            for &(_, asn, max_len, anchor, expiry) in bucket.rows[start..]
+            for &(_, asn, max_len, anchor, expiry) in bucket.rows[bucket.candidates(cover.net)]
                 .iter()
                 .take_while(|row| row.0 == cover.net)
             {
@@ -818,11 +833,19 @@ impl Snapshot {
         }
         .report()
     }
-    fn explain(&self, prefix: Prefix, origin: u32) -> Value {
+    fn explain(&self, prefix: Prefix, origin: Option<u32>) -> Value {
         let mut evidence = Vec::new();
-        let (state, reason, total) = self.evaluate(prefix, origin, Some(&mut evidence));
-        json!({"prefix":prefix.to_string(),"asn":origin,"status":state,"reason":reason,
-            "covering_count":total,"truncated":total>evidence.len(),"covering":evidence,"generated":self.built})
+        let (state, reason, total) =
+            self.evaluate(prefix, origin.unwrap_or_default(), Some(&mut evidence));
+        let mut answer = json!({"prefix":prefix.to_string(),
+            "covering_count":total,"truncated":total>evidence.len(),"generated":self.built});
+        answer["covering"] = Value::Array(evidence);
+        if let Some(asn) = origin {
+            answer["asn"] = asn.into();
+            answer["status"] = state.into();
+            answer["reason"] = reason.into();
+        }
+        answer
     }
     fn rtr_values(&self) -> Vec<Vrp> {
         let mut values = Vec::with_capacity(self.vrps);
@@ -892,7 +915,7 @@ pub(crate) fn execute(cfg: &Config, command: Command) -> Result<()> {
         }
         Command::Validate { prefix, asn } => read_snapshot(cfg)?.explain(
             Prefix::parse(&prefix).context("invalid canonical prefix")?,
-            asn,
+            Some(asn),
         ),
     };
     println!("{result}");
@@ -2433,7 +2456,7 @@ mod tests {
             ("198.51.100.0/24", 0, "invalid", "invalid_asn"),
             ("203.0.113.0/24", 64496, "not_found", "no_covering_roa"),
         ] {
-            let detail = s.explain(Prefix::parse(prefix).unwrap(), origin);
+            let detail = s.explain(Prefix::parse(prefix).unwrap(), Some(origin));
             assert_eq!(detail["status"], status);
             assert_eq!(detail["reason"], reason);
             assert_eq!(s.status(prefix, origin), Some(status));

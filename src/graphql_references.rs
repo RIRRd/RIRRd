@@ -148,21 +148,12 @@ impl Reference {
     ) -> async_graphql::Result<Option<FieldValue<'_>>> {
         let parent = ctx.parent_value.try_downcast_ref::<VisibleObject>()?;
         let lookup = ctx.data::<Lookup>()?;
-        let budget = ctx
-            .data_unchecked::<Arc<PrefixListCache>>()
-            .2
-            .get_or_init(Default::default)
-            .clone();
-        let copies = copies(&ctx);
-        let sources = if self.sticky {
-            vec![parent.object.source.clone()]
-        } else {
-            // Set members may cross sources, never the HTTP source boundary.
-            lookup.sources.to_vec()
-        };
+        let request = ctx.data_unchecked::<Arc<RequestState>>().clone();
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
-        budget.charge_values(parent.comma_values(self.attribute))?;
+        request
+            .objects
+            .charge_values(parent.comma_values(self.attribute))?;
         for key in parent.comma_values(self.attribute) {
             if key.len() > MAX_FILTER_BYTES {
                 return Err(query_error(QueryFailure::Limit, "Reference key too long."));
@@ -178,6 +169,13 @@ impl Reference {
         if keys.is_empty() {
             return Ok(Some(FieldValue::list(Vec::<FieldValue<'_>>::new())));
         }
+        let copies = copies(&ctx);
+        let sources = if self.sticky {
+            Arc::from([parent.object.source.clone()])
+        } else {
+            // Set members may cross sources, never the HTTP source boundary.
+            lookup.sources.clone()
+        };
         let updated = ctx
             .field()
             .selection_set()
@@ -187,6 +185,7 @@ impl Reference {
                 ctx.data::<QueryView>()?.clone(),
                 ctx.data_opt::<crate::storage::QueryControl>().cloned(),
                 move |store| {
+                    let budget = &request.objects;
                     charge(&budget.lookups, 1, MAX_LOOKUPS)?;
                     charge(&budget.keys, keys.len(), MAX_KEYS)?;
                     let classes = self
