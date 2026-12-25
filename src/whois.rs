@@ -2586,7 +2586,7 @@ mod tests {
         let slots = Arc::new(Semaphore::new(1));
         let mut peers = HashMap::new();
         let permit = admit(&slots, &mut peers, client.peer, Some(1), 1).unwrap();
-        let mut future = Box::pin(lookup(
+        let mut future = std::pin::pin!(lookup(
             query(),
             store,
             sources,
@@ -2638,7 +2638,7 @@ mod tests {
         let slots = Arc::new(Semaphore::new(1));
         let mut peers = HashMap::new();
         let permit = admit(&slots, &mut peers, client.peer, Some(1), 1).unwrap();
-        let mut future = Box::pin(lookup(
+        let mut future = std::pin::pin!(lookup(
             query(),
             store.clone(),
             sources,
