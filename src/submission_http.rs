@@ -476,8 +476,16 @@ async fn submit(State(state): State<HttpState>, request: Request) -> Response {
     // object reveals nothing. The write below repeats the same checks.
     let policy = state.store.auth_policy(&submission.source);
     let mut invalid = false;
+    let mut seen = HashSet::new();
     for (index, change) in submission.positions.iter().zip(&submission.changes) {
         let line = &mut lines[*index];
+        // In a partial batch the first parsed identity wins, even if schema
+        // checks or a later authorization attempt remove it.
+        let object = change.object();
+        if state.partial && !seen.insert((&object.class, &object.key)) {
+            line.error = Some("duplicate authoritative object identity in submission");
+            continue;
+        }
         if let Change::Upsert(object) = change {
             let mut stored = object.clone();
             strip_generated(&mut stored);
@@ -1030,6 +1038,7 @@ mod tests {
             holder("person", "ONE-TEST", own),
             holder("person", "ONE-TEST", own),
             holder("person", "BAD-TEST", own).replace("phone:", "bogus:"),
+            holder("person", "BAD-TEST", own),
             holder("person", "ELSE-TEST", own).replace("source: TEST", "source: ELSE"),
             "nonsense".into(),
         ];
@@ -1049,12 +1058,16 @@ mod tests {
                     Some("duplicate authoritative object identity in submission")
                 ),
                 (Some("create"), Some(INVALID)),
+                (
+                    Some("create"),
+                    Some("duplicate authoritative object identity in submission")
+                ),
                 (Some("create"), Some(ONE_SOURCE)),
                 (None, Some(INVALID)),
             ]
         );
         assert_eq!(report["summary"]["successful_create"], 2);
-        assert_eq!(report["summary"]["failed"], 7);
+        assert_eq!(report["summary"]["failed"], 8);
         assert!(report["objects"][3]["new_object_text"].is_string());
         assert!(report["objects"][0]["new_object_text"].is_null());
         // Both in one transaction, with consecutive serials.
