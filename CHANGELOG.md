@@ -2,6 +2,14 @@
 
 [Home](README.md) · [Signed downloads](https://github.com/RIRRd/RIRRd/releases/latest) · [Changes since 0.1.9](https://github.com/RIRRd/RIRRd/compare/v0.1.9...dev)
 
+## Unreleased
+
+- Repeated multi-source WHOIS origin queries can reuse a complete reply. GraphQL prefix queries use indexed reads and avoid duplicate prefix allocations.
+- RPKI prefix pages retain only the first 100 more-specific routes while preserving source overlaps and truncation flags. The validator allocates its prefix buckets from the input counts.
+- Idle NRTMv3 polls check the cursor and class filter together without taking the writer lock. A snapshot replacement during a poll cannot restore the old cursor.
+- Partial HTTP submissions now reserve the first parsed object identity even when its schema check fails.
+- Initial event stream downloads release the database snapshot before flushing the final buffer. Scheduled exports skip intervals missed during a long scan.
+
 ## [0.1.9](docs/releases/v0.1.9.md) · 24 December 2026
 
 No new settings, and the database stays the same. Read the [upgrade notes](docs/releases/v0.1.9.md#upgrading) first.
