@@ -62,17 +62,17 @@ records both successful release-profile checks and an emulated debug timeout.
 
 ## Install and bootstrap
 
-Complete the [verified download](../../docs/releases/v0.1.9.md#download-and-verify)
+Complete the [verified download](../../docs/releases/v0.1.10.md#download-and-verify)
 first. From the same directory, run **one** command for your system.
 If you used a trusted checkout or built the package yourself, replace
 `./packages/` with the directory containing your verified archive.
 
 | System | Architecture (`uname -m`) | Command |
 | --- | --- | --- |
-| Debian / Ubuntu | `x86_64` | `sudo apt install ./packages/rust-irrd_0.1.9-1_amd64.deb` |
-| Debian / Ubuntu | `aarch64` | `sudo apt install ./packages/rust-irrd_0.1.9-1_arm64.deb` |
-| Fedora | `x86_64` | `sudo dnf install ./packages/rust-irrd-0.1.9-1.x86_64.rpm` |
-| Fedora | `aarch64` | `sudo dnf install ./packages/rust-irrd-0.1.9-1.aarch64.rpm` |
+| Debian / Ubuntu | `x86_64` | `sudo apt install ./packages/rust-irrd_0.1.10-1_amd64.deb` |
+| Debian / Ubuntu | `aarch64` | `sudo apt install ./packages/rust-irrd_0.1.10-1_arm64.deb` |
+| Fedora | `x86_64` | `sudo dnf install ./packages/rust-irrd-0.1.10-1.x86_64.rpm` |
+| Fedora | `aarch64` | `sudo dnf install ./packages/rust-irrd-0.1.10-1.aarch64.rpm` |
 
 Installation creates the `rust-irrd` system account and private state paths
 under `/var/lib/rust-irrd`. The default configuration is
@@ -87,7 +87,7 @@ the package manager. The state remains after package removal.
 Use the unmodified package configuration on a system with systemd and
 an empty database directory. This block imports the same one-route
 `EXAMPLE` fixture as the package tests. No source checkout is needed.
-For an existing registry, follow the [upgrade instructions](../../docs/releases/v0.1.9.md#upgrading)
+For an existing registry, follow the [upgrade instructions](../../docs/releases/v0.1.10.md#upgrading)
 instead.
 
 ```sh
@@ -148,9 +148,9 @@ retain their own licences.
 
 ## Package versions and binary ABI
 
-Version `0.1.9` produces Debian `0.1.9-1` and RPM `0.1.9-1`. The matching
-Linux amd64 packages are `rust-irrd_0.1.9-1_amd64.deb` and
-`rust-irrd-0.1.9-1.x86_64.rpm`. On arm64 the package suffixes are
+Version `0.1.10` produces Debian `0.1.10-1` and RPM `0.1.10-1`. The matching
+Linux amd64 packages are `rust-irrd_0.1.10-1_amd64.deb` and
+`rust-irrd-0.1.10-1.x86_64.rpm`. On arm64 the package suffixes are
 `_arm64.deb` and `.aarch64.rpm`.
 
 Semver `0.1.0-beta.1` becomes Debian `0.1.0~beta.1-1` and RPM

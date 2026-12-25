@@ -74,6 +74,8 @@ jobs:
       - run: cargo install --locked --version 0.22.2 cargo-audit
       - name: Audit the committed lockfile
         run: cargo audit --json > "${{ runner.temp }}/dependency-audit.json"
+      - name: Report validator maintenance advisories and check for changes
+        run: python3 -B tools/testing/advisories.py "${{ runner.temp }}/dependency-audit.json"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
