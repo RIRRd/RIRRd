@@ -52,7 +52,7 @@ pub(super) enum Mode {
 #[derive(Hash, Eq, PartialEq)]
 pub(super) struct Key {
     name: String,
-    sources: Vec<String>,
+    sources: String,
     excluded: Vec<String>,
     mode: Mode,
 }
@@ -151,13 +151,16 @@ impl Key {
             + name.len()
             + string_bytes(sources)
             + string_bytes(excluded);
-        if bytes > MAX_KEY {
+        // Keep the same conservative weight. Source names are nonempty
+        // and cannot contain the separator, so the encoding preserves order
+        // and distinguishes every list without one allocation per name.
+        if bytes > MAX_KEY || sources.iter().any(|s| s.is_empty() || s.contains('\0')) {
             return None;
         }
         Some((
             Self {
                 name: name.into(),
-                sources: sources.to_vec(),
+                sources: sources.join("\0"),
                 excluded: excluded.to_vec(),
                 mode,
             },
@@ -355,6 +358,19 @@ mod tests {
         text.iter()
             .map(|r| parse_snapshot(&format!("{r}\nsource: TEST\n")).map_err(anyhow::Error::msg))
             .collect()
+    }
+
+    #[test]
+    fn packed_source_keys_preserve_boundaries_and_priority() {
+        let key = |names: &[&str]| {
+            let names = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            Key::build(&names, "AS-TEST", &[], Mode::Members(true)).map(|(key, _)| key)
+        };
+        let first = key(&["A", "BC"]).unwrap();
+        assert!(first != key(&["AB", "C"]).unwrap());
+        assert!(first != key(&["BC", "A"]).unwrap());
+        assert!(key(&["A\0BC"]).is_none());
+        assert!(key(&[""]).is_none());
     }
 
     #[test]
