@@ -202,14 +202,20 @@ pub async fn in_flight(request: Request, next: Next) -> Response {
     let Some(gate) = gate else {
         return next.run(request).await;
     };
-    let _handling = Handling(gate.clone());
-    let response_gate = gate.clone();
-    let request = request.map(|body| {
-        if body.is_end_stream() {
-            gate.busy.store(true, Ordering::Relaxed);
-        }
-        Body::new(Received { body, gate })
-    });
+    let handling = Handling(gate);
+    // Most reads are complete at the headers. Only allocate a body observer
+    // when there are still bytes to receive under the connection deadline.
+    let request = if request.body().is_end_stream() {
+        handling.0.busy.store(true, Ordering::Relaxed);
+        request
+    } else {
+        request.map(|body| {
+            Body::new(Received {
+                body,
+                gate: handling.0.clone(),
+            })
+        })
+    };
     let response = next.run(request).await;
     if let Some(control) = response.extensions().get::<QueryControl>()
         && control.holds_capacity()
@@ -217,7 +223,7 @@ pub async fn in_flight(request: Request, next: Next) -> Response {
         // Rendered in full, so only the client decides how long this takes.
         let len = response.body().size_hint().lower() as usize;
         let rate = SCARCE_READER_RATE.max(scarce_reply_rate(len));
-        *response_gate.delivery() = Some(control.delivery(Instant::now().into(), len, rate));
+        *handling.0.delivery() = Some(control.delivery(Instant::now().into(), len, rate));
     }
     response
 }

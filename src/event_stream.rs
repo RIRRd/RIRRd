@@ -31,7 +31,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
@@ -358,19 +358,10 @@ impl Selection {
     }
 }
 
-enum Chunk {
-    Data(Bytes),
-    /// Without this the response is aborted, so that a client can tell an
-    /// interrupted download from a complete one.
-    End,
-}
-
 /// Sends the download from its own thread, which waits for the client.
 struct Output {
-    /// Given up before the last chunk, so a client that has read everything
-    /// can start its next download at once.
-    held: Option<(OwnedSemaphorePermit, Arc<Slot>)>,
-    sender: mpsc::Sender<Chunk>,
+    _held: (OwnedSemaphorePermit, Arc<Slot>),
+    sender: mpsc::Sender<Bytes>,
     runtime: tokio::runtime::Handle,
     shutdown: watch::Receiver<bool>,
     live: watch::Receiver<Arc<Reloadable>>,
@@ -394,8 +385,12 @@ impl Output {
         Ok(())
     }
 
-    fn send(&mut self, chunk: Chunk) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
         self.check()?;
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buffer, Vec::with_capacity(CHUNK + CHUNK / 4));
         let (mut shutdown, mut live) = (self.shutdown.clone(), self.live.clone());
         let client = self.client;
         self.runtime.block_on(async {
@@ -405,20 +400,12 @@ impl Output {
                 Ok(_) = live.wait_for(|live| !live.permits_event_stream(client)) => {
                     anyhow::bail!("access denied")
                 }
-                sent = timeout_at(self.deadline, self.sender.send(chunk)) => {
+                sent = timeout_at(self.deadline, self.sender.send(chunk.into())) => {
                     sent.context("download exceeded event_stream.download_seconds")?
                         .ok().context("client disconnected")
                 }
             }
         })
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
-        let data = std::mem::replace(&mut self.buffer, Vec::with_capacity(CHUNK + CHUNK / 4));
-        self.send(Chunk::Data(data.into()))
     }
 
     fn line(&mut self, value: &Value) -> Result<()> {
@@ -482,10 +469,28 @@ fn download(hub: &Hub, selection: &Selection, output: &mut Output) -> Result<(u6
             Ok(())
         },
     )?;
+    let serial = pin.serial;
+    drop(pin);
     output.flush()?;
-    output.held = None;
-    output.send(Chunk::End)?;
-    Ok((pin.serial, objects))
+    Ok((serial, objects))
+}
+
+// A full data queue must never keep the worker waiting to send an EOF marker.
+// Only a successful worker result lets the HTTP response end normally.
+async fn next_chunk(
+    receiver: &mut mpsc::Receiver<Bytes>,
+    job: &mut oneshot::Receiver<Result<()>>,
+) -> io::Result<Option<Bytes>> {
+    if let Some(data) = receiver.recv().await {
+        return Ok(Some(data));
+    }
+    match job.await {
+        Ok(Ok(())) => Ok(None),
+        _ => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "event stream download ended early",
+        )),
+    }
 }
 
 async fn initial(
@@ -524,7 +529,7 @@ async fn initial(
     }
     let (sender, mut receiver) = mpsc::channel(CHUNKS);
     let mut output = Output {
-        held: Some((permit, slot.clone())),
+        _held: (permit, slot.clone()),
         sender,
         runtime: tokio::runtime::Handle::current(),
         shutdown: hub.settings.shutdown.clone(),
@@ -549,26 +554,19 @@ async fn initial(
         outcome.map(|_| ())
     });
     // The header line decides the status. The rest follows on the same body.
-    let Some(Chunk::Data(first)) = receiver.recv().await else {
+    let Some(first) = receiver.recv().await else {
         return match job.await {
             Ok(Err(error)) => unavailable(&error),
             _ => text(StatusCode::SERVICE_UNAVAILABLE, "Event stream unavailable"),
         };
     };
-    let rest = futures::stream::unfold(Some((receiver, slot)), |state| async {
-        let (mut receiver, slot) = state?;
-        match receiver.recv().await {
-            Some(Chunk::Data(data)) => Some((Ok(data), Some((receiver, slot)))),
-            Some(Chunk::End) => None,
-            None => Some((
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "event stream download ended early",
-                )),
-                None,
-            )),
-        }
-    });
+    let rest = futures::stream::try_unfold(
+        (receiver, job, slot),
+        |(mut receiver, mut job, slot)| async move {
+            let data = next_chunk(&mut receiver, &mut job).await?;
+            Ok::<_, io::Error>(data.map(|data| (data, (receiver, job, slot))))
+        },
+    );
     let first = futures::stream::iter([Ok(first)]);
     (
         [
@@ -891,6 +889,31 @@ async fn stream(
 mod tests {
     use super::*;
     use crate::{rpsl::Object, storage::events::tests::validator};
+
+    #[tokio::test]
+    async fn full_download_queue_needs_no_end_marker_and_detects_interruption() -> Result<()> {
+        for outcome in [Some(Ok(())), Some(Err(anyhow::anyhow!("failed"))), None] {
+            let success = matches!(outcome, Some(Ok(())));
+            let (sender, mut receiver) = mpsc::channel(1);
+            let (done, mut job) = oneshot::channel();
+            let last = Bytes::from_static(b"last\n");
+            sender.try_send(last.clone())?;
+            drop(sender);
+            if let Some(result) = outcome {
+                done.send(result).unwrap();
+            } else {
+                drop(done);
+            }
+            assert_eq!(next_chunk(&mut receiver, &mut job).await?, Some(last));
+            let end = next_chunk(&mut receiver, &mut job).await;
+            if success {
+                assert_eq!(end?, None);
+            } else {
+                assert_eq!(end.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_change_without_text_has_only_its_identity() -> Result<()> {
