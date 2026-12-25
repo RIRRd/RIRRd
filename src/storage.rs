@@ -3355,7 +3355,11 @@ impl Store {
             for entry in prefixes.routes(source, class, first, last)? {
                 check_query_deadline()?;
                 let (net, len, origin) = entry?;
-                if visibility.object_at(source, class, &route_key(class, net, len, origin)?)? {
+                // The range already restricts the address family. Only policy
+                // and ROV need a textual key for these numeric index entries.
+                if visibility.unrestricted()
+                    || visibility.object_at(source, class, &route_key(class, net, len, origin)?)?
+                {
                     let found = crate::network_prefix::Prefix { net, len, ..prefix };
                     if !visit(index, found, origin)? {
                         return Ok(false);

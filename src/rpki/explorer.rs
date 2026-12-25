@@ -2,7 +2,7 @@
 //!
 //! One request answers a whole page of the console, so that a visitor costs
 //! one admission instead of one per registered route.
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
+use std::{cmp::Reverse, collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -77,8 +77,11 @@ impl Totals {
             _ => self.not_found += 1,
         }
     }
+    fn total(&self) -> usize {
+        self.valid + self.invalid + self.not_found
+    }
     fn report(&self) -> Value {
-        json!({"total":self.valid + self.invalid + self.not_found,"valid":self.valid,
+        json!({"total":self.total(),"valid":self.valid,
             "invalid":self.invalid,"not_found":self.not_found})
     }
 }
@@ -89,64 +92,82 @@ struct Registry<'a> {
     snapshot: Arc<Snapshot>,
 }
 
-type Registrations = BTreeMap<(Prefix, u32), Vec<usize>>;
-
 impl Registry<'_> {
-    fn row(&self, prefix: Prefix, asn: u32, sources: &[usize]) -> Value {
-        let (status, reason, _) = self.snapshot.evaluate(prefix, asn, None);
-        let sources: Vec<_> = sources.iter().map(|&i| &self.sources[i]).collect();
-        json!({"prefix":prefix.to_string(),"asn":asn,"status":status,"reason":reason,
-            "sources":sources})
+    fn row(
+        &self,
+        prefix: Prefix,
+        asn: u32,
+        sources: impl Iterator<Item = usize>,
+        status: &str,
+        reason: &str,
+    ) -> Value {
+        let mut row =
+            json!({"prefix":prefix.to_string(),"asn":asn,"status":status,"reason":reason});
+        row["sources"] = sources
+            .map(|i| Value::from(self.sources[i].as_str()))
+            .collect();
+        row
     }
 
     fn at_prefix(&self, prefix: Prefix) -> Result<Value> {
-        let mut above = Registrations::new();
+        // Every covering network is a truncation of the same address. Sort
+        // just the length, ASN and source, most specific first.
+        let mut above = Vec::new();
         self.store
             .visit_route_origins(prefix, false, self.sources, |source, found, asn| {
-                above.entry((found, asn)).or_default().push(source);
+                above.push((Reverse(found.len), asn, source));
                 Ok(true)
             })?;
-        // The first rows of the whole answer are among the first of each
-        // source, so no source is read further than one page.
-        let mut below = Registrations::new();
-        let mut seen = (usize::MAX, 0);
-        self.store
-            .visit_route_origins(prefix, true, self.sources, |source, found, asn| {
-                if seen.0 != source {
-                    seen = (source, 0);
-                }
-                seen.1 += 1;
-                below.entry((found, asn)).or_default().push(source);
-                Ok(seen.1 <= PAGE)
-            })?;
-
+        check_query_deadline()?;
+        above.sort_unstable();
         let mut totals = Totals::default();
-        // Most specific first, as a router would select them.
-        let mut covering: Vec<_> = above.iter().collect();
-        covering.sort_by_key(|((found, asn), _)| (std::cmp::Reverse(found.len), *asn));
-        for ((found, asn), _) in &covering {
-            totals.add(self.snapshot.evaluate(*found, *asn, None).0);
+        let mut routes = Vec::new();
+        for group in above.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            check_query_deadline()?;
+            let (Reverse(len), asn, _) = group[0];
+            let found = prefix.truncate(len);
+            let (status, reason, _) = self.snapshot.evaluate(found, asn, None);
+            totals.add(status);
+            if routes.len() < PAGE {
+                routes.push(self.row(found, asn, group.iter().map(|r| r.2), status, reason));
+            }
         }
         let mut registered = totals.report();
-        registered["truncated"] = (covering.len() > PAGE).into();
-        registered["routes"] = covering
-            .iter()
-            .take(PAGE)
-            .map(|((found, asn), sources)| self.row(*found, *asn, sources))
-            .collect();
-        let more: Vec<_> = below
-            .iter()
-            .take(PAGE)
-            .map(|((found, asn), sources)| self.row(*found, *asn, sources))
-            .collect();
+        registered["truncated"] = (totals.total() > PAGE).into();
+        registered["routes"] = Value::Array(routes);
+
+        // Each source walks in network, length and ASN order. Keep only the
+        // first page across all sources. A tie must still add its source.
+        let mut below = BTreeMap::<(Prefix, u32), Vec<usize>>::new();
+        let mut truncated = false;
+        self.store
+            .visit_route_origins(prefix, true, self.sources, |source, found, asn| {
+                let key = (found, asn);
+                if below.len() == PAGE
+                    && below.last_key_value().is_some_and(|(last, _)| key > *last)
+                {
+                    truncated = true;
+                    return Ok(false);
+                }
+                below.entry(key).or_default().push(source);
+                if below.len() > PAGE {
+                    truncated = true;
+                    below.pop_last();
+                }
+                Ok(true)
+            })?;
 
         // No origin was given, so only the evidence of this answer applies.
-        let mut answer = self.snapshot.explain(prefix, 0);
-        for field in ["asn", "status", "reason"] {
-            answer.as_object_mut().context("an object")?.remove(field);
-        }
+        let mut answer = self.snapshot.explain(prefix, None);
         answer["registered"] = registered;
-        answer["more_specific"] = json!({"routes":more,"truncated":below.len() > PAGE});
+        answer["more_specific"] = json!({"truncated":truncated});
+        let mut rows = Vec::with_capacity(below.len());
+        for ((found, asn), sources) in below {
+            check_query_deadline()?;
+            let (status, reason, _) = self.snapshot.evaluate(found, asn, None);
+            rows.push(self.row(found, asn, sources.into_iter(), status, reason));
+        }
+        answer["more_specific"]["routes"] = Value::Array(rows);
         Ok(answer)
     }
 
@@ -170,12 +191,17 @@ impl Registry<'_> {
         for group in found.chunk_by(|a, b| a.0 == b.0) {
             check_query_deadline()?;
             let prefix = group[0].0;
-            let state = self.snapshot.evaluate(prefix, asn, None).0;
+            let (state, reason, _) = self.snapshot.evaluate(prefix, asn, None);
             totals.add(state);
             if status.is_none_or(|wanted| wanted == state) {
                 if selected >= offset && routes.len() < PAGE {
-                    let sources: Vec<_> = group.iter().map(|row| row.1).collect();
-                    routes.push(self.row(prefix, asn, &sources));
+                    routes.push(self.row(
+                        prefix,
+                        asn,
+                        group.iter().map(|row| row.1),
+                        state,
+                        reason,
+                    ));
                 }
                 selected += 1;
             }
@@ -187,8 +213,10 @@ impl Registry<'_> {
         registered["next_offset"] = (!routes.is_empty() && next < selected)
             .then_some(next)
             .into();
-        registered["routes"] = routes.into();
-        Ok(json!({"asn":asn,"registered":registered,"generated":self.snapshot.built}))
+        registered["routes"] = Value::Array(routes);
+        let mut answer = json!({"asn":asn,"generated":self.snapshot.built});
+        answer["registered"] = registered;
+        Ok(answer)
     }
 }
 
@@ -208,7 +236,7 @@ async fn validate(
         (Some(prefix), Some(asn)) => {
             let snapshot = context.store.current_rpki();
             let snapshot = snapshot.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            return Ok(Json(snapshot.explain(prefix, asn)));
+            return Ok(Json(snapshot.explain(prefix, Some(asn))));
         }
         (Some(prefix), None) => Lookup::Prefix(prefix),
         (None, Some(asn)) => {
@@ -465,6 +493,43 @@ mod tests {
         let (_, below) = ask(&routes, "prefix=10.0.0.0/8").await;
         assert_eq!(rows(&below["more_specific"]).len(), 100);
         assert_eq!(below["more_specific"]["truncated"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prefix_pages_keep_overlapping_sources_and_count_the_unlisted_routes() -> Result<()> {
+        let (_dir, store, service) = service(false)?;
+        let route = |asn| ("route", "10.0.0.0/16", asn);
+        store.replace_source("AA", (2..=101).map(|n| registration("AA", route(n))))?;
+        store.replace_source("BB", (2..=101).map(|n| registration("BB", route(n))))?;
+
+        let (_, page) = ask(&service, "prefix=10.0.0.0/8").await;
+        let below = &page["more_specific"];
+        assert_eq!(below["truncated"], false);
+        assert_eq!(below["routes"][99]["sources"], json!(["AA", "BB"]));
+
+        // AA now stops early. BB still inserts a lower key, keeps the new
+        // boundary and also has a row beyond the boundary.
+        store.replace_source("AA", (2..=102).map(|n| registration("AA", route(n))))?;
+        store.replace_source(
+            "BB",
+            [1, 100, 101, 102]
+                .into_iter()
+                .map(|n| registration("BB", route(n))),
+        )?;
+        let (_, page) = ask(&service, "prefix=10.0.0.0/8").await;
+        let below = &page["more_specific"];
+        assert_eq!(below["truncated"], true);
+        assert_eq!(below["routes"][0]["asn"], 1);
+        assert_eq!(below["routes"][0]["sources"], json!(["BB"]));
+        assert_eq!(below["routes"][99]["asn"], 100);
+        assert_eq!(below["routes"][99]["sources"], json!(["AA", "BB"]));
+        let (_, page) = ask(&service, "prefix=10.0.0.1").await;
+        let above = &page["registered"];
+        assert_eq!(above["total"], 102);
+        assert_eq!(above["not_found"], 102);
+        assert_eq!(above["truncated"], true);
+        assert_eq!(above["routes"], below["routes"]);
         Ok(())
     }
 
